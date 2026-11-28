@@ -4558,17 +4558,28 @@ fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
         } else {
             assert_eq!(missing, None);
             assert!(
-                model_uncovered_after_launch(&s, &before, &after, &[], &TU, &uncovered).is_some()
+                model_uncovered_after_launch(&s, &before, &after, &[], &TU, &uncovered).is_some(),
+                "a proof from an unlaunched unit cannot cover a changed input"
             );
-            assert!(model_uncovered_after_launch(
-                &s,
-                &before,
-                &Value::Null,
-                &launches,
-                &TU,
-                &uncovered
-            )
-            .is_some());
+            assert!(
+                model_uncovered_after_launch(&s, &before, &Value::Null, &launches, &TU, &uncovered)
+                    .is_some(),
+                "a missing bundle cannot cover a changed input"
+            );
+            let mut stale = after.clone();
+            for version in stale["units"]["tests/c.t"].as_array_mut().unwrap() {
+                version["guard"] = Value::String("not the current guard".to_owned());
+            }
+            assert!(
+                model_uncovered_after_launch(&s, &before, &stale, &launches, &TU, &uncovered)
+                    .is_some(),
+                "a stale proof cannot cover a changed input"
+            );
+            let grouped = model_launch_units(&["tests/a.t tests/c.t".to_owned()], true);
+            assert_eq!(
+                model_uncovered_after_launch(&s, &before, &after, &grouped, &TU, &uncovered),
+                None
+            );
         }
     }
 }
