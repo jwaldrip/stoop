@@ -92,6 +92,29 @@ impl ProofFile {
     }
 }
 
+/// A local witness for an earlier whole-command input. It is not part of a proof.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SeenStat {
+    pub(crate) size: u64,
+    pub(crate) mtime_s: i64,
+    pub(crate) hash: String,
+    pub(crate) content: bool,
+}
+
+#[derive(Deserialize)]
+struct StatsFile {
+    v: u32,
+    key: String,
+    files: BTreeMap<String, SeenStat>,
+}
+
+#[derive(Serialize)]
+struct StatsFileRef<'a> {
+    v: u32,
+    key: &'a str,
+    files: &'a BTreeMap<String, SeenStat>,
+}
+
 pub struct ProofSummary {
     pub key: String,
     pub count: usize,
@@ -150,6 +173,37 @@ impl Store {
         self.dir
             .join("proofs")
             .join(format!("{}.json", sanitize(key)))
+    }
+
+    fn stats_file(&self, key: &str) -> PathBuf {
+        self.dir
+            .join("stats")
+            .join(format!("{}.json", sanitize(key)))
+    }
+
+    /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
+    pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
+        let Ok(bytes) = fs::read(self.stats_file(key)) else {
+            return BTreeMap::new();
+        };
+        match serde_json::from_slice::<StatsFile>(&bytes) {
+            Ok(file) if file.v == 1 && file.key == key => file.files,
+            _ => BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn save_stats(
+        &self,
+        key: &str,
+        files: &BTreeMap<String, SeenStat>,
+    ) -> io::Result<()> {
+        let path = self.stats_file(key);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let body =
+            serde_json::to_vec(&StatsFileRef { v: 1, key, files }).map_err(io::Error::other)?;
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, body)?;
+        fs::rename(tmp, path)
     }
 
     /// Missing, unreadable or foreign-version files read as "no proof":
@@ -233,11 +287,17 @@ impl Store {
     }
 
     pub fn forget(&self, key: &str) -> io::Result<bool> {
-        match fs::remove_file(self.file(key)) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        let removed = match fs::remove_file(self.file(key)) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        match fs::remove_file(self.stats_file(key)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+        Ok(removed)
     }
 
     pub fn list(&self) -> Vec<ProofSummary> {
@@ -702,6 +762,32 @@ mod tests {
         s.save("k", proof("f:1")).unwrap();
         fs::write(s.file("k"), b"{not json").unwrap();
         assert!(s.load("k").is_empty());
+    }
+
+    #[test]
+    fn stat_record_round_trips_and_ignores_foreign_or_corrupt_files() {
+        let s = store("stats");
+        let files = BTreeMap::from([(
+            "src/a".to_string(),
+            SeenStat {
+                size: 4,
+                mtime_s: -1,
+                hash: "abc".into(),
+                content: true,
+            },
+        )]);
+        s.save_stats("k", &files).unwrap();
+        assert_eq!(s.stats("k"), files);
+        assert!(s.export("k").is_none());
+        let path = s.stats_file("k");
+        fs::write(&path, b"{not json").unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::write(&path, br#"{"v":2,"key":"k","files":{}}"#).unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::write(&path, br#"{"v":1,"key":"other","files":{}}"#).unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::remove_file(&path).unwrap();
+        assert!(s.stats("k").is_empty());
     }
 
     #[test]

@@ -57,7 +57,12 @@ impl Ws {
     }
 
     fn stoop(&self, args: &[&str]) -> (i32, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        self.invoke(args, false)
+    }
+
+    fn invoke(&self, args: &[&str], forced: bool) -> (i32, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
             .args(args)
             .current_dir(&self.root)
             .env("STOOP_STORE", &self.store)
@@ -68,9 +73,11 @@ impl Ws {
             .env_remove("STOOP_MATRIX")
             .env_remove("STOOP_SYNC")
             .env_remove("STOOP_SYNC_WRITE")
-            .env_remove("STOOP_ENV_SALT")
-            .output()
-            .unwrap();
+            .env_remove("STOOP_ENV_SALT");
+        if forced {
+            command.env("STOOP_FULL", "1");
+        }
+        let output = command.output().unwrap();
         (
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -79,6 +86,13 @@ impl Ws {
 
     fn sh(&self, script: &str) -> (i32, String) {
         self.stoop(&["run", "--root", ".", "--key", "t", "--", "sh", "-c", script])
+    }
+
+    fn sh_forced(&self, script: &str) -> (i32, String) {
+        self.invoke(
+            &["run", "--root", ".", "--key", "t", "--", "sh", "-c", script],
+            true,
+        )
     }
 
     fn proof_count(&self) -> usize {
@@ -156,6 +170,57 @@ fn a_stat_only_input_never_read_by_content_still_records() {
     assert!(stderr.contains("stoop: recorded"), "{stderr}");
     assert!(!stderr.contains("not recorded"), "{stderr}");
     assert_eq!(w.proof_count(), 2);
+}
+
+#[test]
+fn an_unchanged_stat_only_record_retains_the_content_witness() {
+    let w = Ws::new("retain-content");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let (_, first) = w.sh(RUNNER);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (_, second) = w.sh_forced(RUNNER);
+    assert!(second.contains("stoop: recorded"), "{second}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.sh(RUNNER);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains(REFUSAL), "{stderr}");
+    assert_eq!(w.proof_count(), 1);
+}
+
+#[test]
+fn content_reads_through_aliases_are_ored_with_stat_only_touches() {
+    let w = Ws::new("alias-content");
+    w.write("src.txt", "pass");
+    std::os::unix::fs::symlink("src.txt", w.root.join("alias")).unwrap();
+    let original_time = w.modified("src.txt");
+    let command = "test -e src.txt && cat alias >/dev/null";
+    let (_, first) = w.sh(command);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.sh(command);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains("stoop: recorded"), "{stderr}");
+    assert!(!stderr.contains("not recorded"), "{stderr}");
+}
+
+#[test]
+fn quiet_refusal_keeps_the_passing_status_without_saving_a_proof() {
+    let w = Ws::new("quiet");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let (_, first) = w.sh(RUNNER);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.stoop(&[
+        "run", "--quiet", "--root", ".", "--key", "t", "--", "sh", "-c", RUNNER,
+    ]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stderr.contains("not recorded"), "{stderr}");
+    assert_eq!(w.proof_count(), 1);
 }
 
 #[test]

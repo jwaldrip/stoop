@@ -7,7 +7,7 @@ pub(crate) use units::hook::safe;
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
-use crate::proof::{now, sanitize, Proof, Store};
+use crate::proof::{now, sanitize, Proof, SeenStat, Store};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
@@ -1921,7 +1921,21 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             priors,
             read_reasons,
             write_reasons,
+            stats,
         }) => {
+            let mut previous = store.stats(&key);
+            if let Some(path) = stale_stat(&stats, &inputs, &previous) {
+                if !o.quiet {
+                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
+                }
+                return Outcome {
+                    status,
+                    key,
+                    how: How::Unrecorded(
+                        "a cache keyed on a file's size and modification time may be stale".into(),
+                    ),
+                };
+            }
             let n = inputs.len();
             let proof = Proof {
                 created: now(),
@@ -1956,6 +1970,44 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             let saved = match store.save(&key, proof) {
                 Ok(()) => {
+                    let saved_proofs = store.load(&key);
+                    if let Some(newest) = saved_proofs.first() {
+                        for stat in &stats {
+                            let Ok(index) =
+                                newest.inputs.binary_search_by(|i| i.path.cmp(&stat.key))
+                            else {
+                                continue;
+                            };
+                            let Some(hash) = file_hash(&newest.inputs[index].id) else {
+                                continue;
+                            };
+                            let mtime_s = seconds(stat.mtime_ns);
+                            let content = stat.content
+                                || previous.get(&stat.key).is_some_and(|old| {
+                                    old.content
+                                        && old.size == stat.size
+                                        && old.mtime_s == mtime_s
+                                        && old.hash == hash
+                                });
+                            previous.insert(
+                                stat.key.clone(),
+                                SeenStat {
+                                    size: stat.size,
+                                    mtime_s,
+                                    hash: hash.to_owned(),
+                                    content,
+                                },
+                            );
+                        }
+                        let paths: BTreeSet<&str> = saved_proofs
+                            .iter()
+                            .flat_map(|proof| proof.inputs.iter().map(|input| input.path.as_str()))
+                            .collect();
+                        previous.retain(|path, _| paths.contains(path.as_str()));
+                        if let Err(e) = store.save_stats(&key, &previous) {
+                            eprintln!("stoop: could not save local cache witnesses: {e}");
+                        }
+                    }
                     if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
                     }
@@ -2038,6 +2090,96 @@ pub(crate) fn launch_traced(
     )
 }
 
+struct RecordedStat {
+    key: String,
+    size: u64,
+    mtime_ns: i128,
+    content: bool,
+}
+
+fn seconds(mtime_ns: i128) -> i64 {
+    (mtime_ns.div_euclid(1_000_000_000)) as i64
+}
+
+fn file_hash(id: &str) -> Option<&str> {
+    id.strip_prefix("f:").or_else(|| id.strip_prefix("x:"))
+}
+
+/// The stats and inputs are sorted by path, so the first refusal names the first path.
+fn stale_stat<'a>(
+    stats: &'a [RecordedStat],
+    inputs: &[Input],
+    previous: &BTreeMap<String, SeenStat>,
+) -> Option<&'a str> {
+    stats.iter().find_map(|stat| {
+        let old = previous.get(&stat.key)?;
+        let index = inputs
+            .binary_search_by(|input| input.path.cmp(&stat.key))
+            .ok()?;
+        let hash = file_hash(&inputs[index].id)?;
+        (!stat.content
+            && old.content
+            && old.size == stat.size
+            && old.mtime_s == seconds(stat.mtime_ns)
+            && old.hash != hash)
+            .then_some(stat.key.as_str())
+    })
+}
+
+#[cfg(test)]
+mod stale_stat_tests {
+    use super::*;
+
+    #[test]
+    fn stale_stat_rule_table() {
+        let old = BTreeMap::from([(
+            "src".to_string(),
+            SeenStat {
+                size: 4,
+                mtime_s: 1,
+                hash: "old".into(),
+                content: true,
+            },
+        )]);
+        let input = |id: &str| Input {
+            path: "src".into(),
+            id: id.into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let stat = |size, mtime_ns, content| RecordedStat {
+            key: "src".into(),
+            size,
+            mtime_ns,
+            content,
+        };
+        let cases = [
+            (stat(4, 1_999_999_999, false), "f:new", true, true),
+            (stat(4, 2_000_000_000, false), "f:new", true, false),
+            (stat(5, 1_999_999_999, false), "f:new", true, false),
+            (stat(4, 1_999_999_999, false), "f:old", true, false),
+            (stat(4, 1_999_999_999, false), "x:old", true, false),
+            (stat(4, 1_999_999_999, false), "f:new", false, false),
+            (stat(4, 1_999_999_999, true), "f:new", true, false),
+        ];
+        for (observed, id, read_before, expected) in cases {
+            let mut prior = old.clone();
+            prior.get_mut("src").unwrap().content = read_before;
+            assert_eq!(
+                stale_stat(&[observed], &[input(id)], &prior).is_some(),
+                expected,
+                "{id}, prior content={read_before}"
+            );
+        }
+        let mut prior = old;
+        prior.get_mut("src").unwrap().mtime_s = -1;
+        assert_eq!(
+            stale_stat(&[stat(4, -1, false)], &[input("f:new")], &prior),
+            Some("src")
+        );
+    }
+}
+
 pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
     pub(crate) outputs: Vec<Input>,
@@ -2045,6 +2187,7 @@ pub(crate) struct Assembled {
     priors: Vec<Input>,
     read_reasons: Vec<String>,
     write_reasons: Vec<String>,
+    stats: Vec<RecordedStat>,
 }
 
 pub(crate) fn assemble(
@@ -2066,7 +2209,7 @@ pub(crate) fn assemble_with(
 ) -> Result<Assembled, NotRecorded> {
     let mut phys = Physical::new(root, real_root);
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
-    let (mut inputs, read_reasons) =
+    let (mut inputs, read_reasons, stats) =
         build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
     let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
     let priors = build_priors(trace);
@@ -2091,6 +2234,7 @@ pub(crate) fn assemble_with(
         removed,
         priors,
         read_reasons,
+        stats,
         write_reasons,
     })
 }
@@ -2279,17 +2423,18 @@ pub fn build_inputs(
     written: &BTreeSet<String>,
 ) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
     build_inputs_with(root, phys, trace, ignore, written, RootListing::Drop)
+        .map(|(inputs, reasons, _)| (inputs, reasons))
 }
 
 /// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
-pub(crate) fn build_inputs_with(
+fn build_inputs_with(
     root: &Path,
     phys: &mut Physical,
     trace: &Trace,
     ignore: &Ignore,
     written: &BTreeSet<String>,
     root_listing: RootListing,
-) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
+) -> Result<(Vec<Input>, Vec<String>, Vec<RecordedStat>), NotRecorded> {
     if let Some(u) = trace.unsound.first() {
         return Err(u.clone().into());
     }
@@ -2322,8 +2467,8 @@ pub(crate) fn build_inputs_with(
     );
     let mut reasons: Vec<String> = Vec::new();
     let mut reads_git = false;
-    // (path, key, lexical inside, entries listed, repository-relative physical key)
-    let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>)> = Vec::new();
+    // (path, key, lexical inside, entries listed, physical key, read by content)
+    let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>, bool)> = Vec::new();
     for (lex, touch) in &trace.touched {
         let inside = lex.starts_with(root);
         let key = to_key(root, lex);
@@ -2352,6 +2497,7 @@ pub(crate) fn build_inputs_with(
                                 true,
                                 touch.listed,
                                 Some(pkey.to_string()),
+                                touch.content,
                             ));
                         }
                     }
@@ -2373,7 +2519,7 @@ pub(crate) fn build_inputs_with(
         // against the root (`identity::skip`), so `.` is the listing after that launch.
         if root_listing == RootListing::Record && key.is_empty() {
             if touch.listed && !ignore.is_ignored("") {
-                cands.push((lex.clone(), ".".to_owned(), inside, true, None));
+                cands.push((lex.clone(), ".".to_owned(), inside, true, None, false));
             }
             continue;
         }
@@ -2407,11 +2553,18 @@ pub(crate) fn build_inputs_with(
             .and_then(Path::to_str)
             .filter(|_| inside)
             .map(str::to_owned);
-        cands.push((lex.clone(), key, inside, touch.listed, physical_key));
+        cands.push((
+            lex.clone(),
+            key,
+            inside,
+            touch.listed,
+            physical_key,
+            touch.content,
+        ));
     }
     // A symlink hides a second file: record where it points, whether or not the link is
     // ignored (an alias under an ignored /tmp can point into the repository).
-    for lex in trace.touched.keys() {
+    for (lex, touch) in &trace.touched {
         if trace.magic_links.contains(lex) {
             continue;
         }
@@ -2458,6 +2611,7 @@ pub(crate) fn build_inputs_with(
                     true,
                     false,
                     Some(tkey.to_string()),
+                    touch.content,
                 ));
             }
             _ => {
@@ -2473,7 +2627,7 @@ pub(crate) fn build_inputs_with(
                 if ignore.is_ignored(&link_key) || ignore.is_ignored(&tk) {
                     continue;
                 }
-                cands.push((target.clone(), tk, false, false, None));
+                cands.push((target.clone(), tk, false, false, None, touch.content));
             }
         }
     }
@@ -2496,7 +2650,7 @@ pub(crate) fn build_inputs_with(
         };
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
-    let ids = par_map(&cands, |(path, key, inside, listed, physical_key)| {
+    let ids = par_map(&cands, |(path, key, inside, listed, physical_key, _)| {
         let basis = physical_key
             .as_ref()
             .and_then(|physical| epoch.and_then(|epoch| epoch.basis.get(physical)));
@@ -2520,11 +2674,12 @@ pub(crate) fn build_inputs_with(
         (id, post)
     });
     let mut out: Vec<Input> = Vec::with_capacity(cands.len());
+    let mut stats: BTreeMap<&str, RecordedStat> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
     let mut skipped = Vec::new();
     let mut changed: Option<&str> = None;
-    for ((path, key, _, listed, _), (id, post)) in cands.iter().zip(ids) {
+    for ((path, key, inside, listed, _, content), (id, post)) in cands.iter().zip(ids) {
         match compare_candidate(trace, path, *listed, &post) {
             Ok(Some(reason)) if debug => skipped.push((key.as_str(), reason)),
             Ok(_) => {}
@@ -2535,6 +2690,23 @@ pub(crate) fn build_inputs_with(
             }
         }
         if let Some((id, oid, oid_basis)) = id {
+            if let (true, RootListing::Drop, trace::identity::Post::File { stat, .. }) =
+                (*inside, root_listing, &post)
+            {
+                if let Some(existing) = stats.get_mut(key.as_str()) {
+                    existing.content |= *content;
+                } else {
+                    stats.insert(
+                        key.as_str(),
+                        RecordedStat {
+                            key: key.clone(),
+                            size: stat.size,
+                            mtime_ns: stat.mtime_ns,
+                            content: *content,
+                        },
+                    );
+                }
+            }
             if seen.insert(key.clone()) {
                 out.push(Input {
                     path: key.clone(),
@@ -2558,7 +2730,7 @@ pub(crate) fn build_inputs_with(
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((out, reasons))
+    Ok((out, reasons, stats.into_values().collect()))
 }
 
 #[cfg(test)]
