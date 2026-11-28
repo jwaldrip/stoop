@@ -1500,6 +1500,23 @@ fn r10x_run_e3(
         let mut ops = scripted.unwrap_or_default();
         world.forced = false;
         for op in &ops {
+            if case == Some(R10Case::LateUncovered) {
+                if let Step::Rewrite(unit) = op {
+                    // Pick a reachable listing that drops the changed source.
+                    let seed = (1..=256)
+                        .find(|&seed| {
+                            let body = world.listing(&mut Rng::new(seed), unit);
+                            let lines: Vec<_> = body.lines().collect();
+                            !lines.contains(&"src/s3")
+                                && ["tests/m1.u", "tests/m1.flag"]
+                                    .iter()
+                                    .all(|line| lines.contains(line))
+                        })
+                        .expect("a concrete generated listing");
+                    world.apply(&s, &mut Rng::new(seed), op);
+                    continue;
+                }
+            }
             world.apply(&s, &mut rng, op);
         }
         for _ in 0..count {
@@ -1512,6 +1529,24 @@ fn r10x_run_e3(
             };
             world.apply(&s, &mut rng, &op);
             ops.push(op);
+        }
+        let mut removed_appeared_flag = None;
+        if case == Some(R10Case::AppearedAbsentFlag) && step == 5 {
+            let test = ops
+                .iter()
+                .find_map(|op| match op {
+                    Step::PublishStaged(test) => Some(test.clone()),
+                    _ => None,
+                })
+                .expect("seed 14039 step 5 publishes its staged test");
+            if let Some(at) = ops.iter().position(|op| matches!(op, Step::Noop)) {
+                ops.remove(at);
+            }
+            assert!(ops.len() < 3, "{ops:?}");
+            let op = Step::Flag(test.clone(), "removed");
+            world.apply(&s, &mut rng, &op);
+            ops.push(op);
+            removed_appeared_flag = Some(test);
         }
         log.push(format!("step {step}: {ops:?}"));
         let foo_value = world.foo.to_string();
@@ -1557,6 +1592,24 @@ fn r10x_run_e3(
                     subject.status = std::process::ExitStatus::from_raw(0);
                     launches.clear();
                 }
+                (R10Case::LateUncovered, 12) => {
+                    assert_eq!(
+                        decision,
+                        ModelDecision::Subset(vec!["tests/m3.t".to_owned()])
+                    );
+                    assert_eq!(code(&subject), 125, "{}", stderr(&subject));
+                    assert_eq!(launches, ["tests/m3.t"]);
+                    assert_eq!(
+                        no_verdict_changed(&subject).as_deref(),
+                        Some("src/s3"),
+                        "{}",
+                        stderr(&subject)
+                    );
+                    eprintln!("R12 late refusal: actual=125 decision={decision:?} launches={launches:?} exact_path=src/s3");
+                    // Only the exit status is simulated. Keep the actual launches and bundle.
+                    use std::os::unix::process::ExitStatusExt;
+                    subject.status = std::process::ExitStatus::from_raw(0);
+                }
                 (R10Case::UnexplainedSecond, 9) => {
                     assert_eq!(code(&subject), 0, "{}", stderr(&subject));
                     assert_eq!(launches, ["tests/m3.t"]);
@@ -1575,6 +1628,28 @@ fn r10x_run_e3(
         let failed = oracle_failed_tests(&s);
         let policy_failures = oracle_policy_failures(&s);
         s.clear_log();
+        if case == Some(R10Case::LateUncovered) && step == 12 {
+            assert_eq!(failed, ["tests/m0.u"]);
+            assert!(policy_failures.is_empty());
+        }
+        if let Some(test) = removed_appeared_flag {
+            let flag = flag_of(&test);
+            assert_eq!(model_identity(&s, &flag, false).as_deref(), Some("a"));
+            assert_eq!(
+                (code(&subject), code(&oracle)),
+                (0, 1),
+                "{}",
+                stderr(&subject)
+            );
+            assert_eq!(failed, [test.clone()]);
+            assert!(policy_failures.is_empty());
+            assert!(e3_launched_content_path(
+                &e3_listings(&s, &world.units),
+                &launched_units,
+                &test
+            ));
+            eprintln!("R12 exact appeared test, absent flag: exit=0 oracle=1 failed={failed:?} decision={decision:?} launches={launches:?}");
+        }
         tally.steps += 1;
         let report = |why: &str| {
             let files: Vec<String> = world
@@ -4056,6 +4131,8 @@ enum R10Case {
     HeldRoster,
     HeldForced,
     LaunchedSources,
+    LateUncovered,
+    AppearedAbsentFlag,
     Mixed,
     UnexplainedSecond,
 }
@@ -4068,12 +4145,20 @@ fn r10x_ops(case: R10Case, step: usize, foo: usize) -> Option<Vec<Step>> {
             | R10Case::HeldSetup
             | R10Case::HeldRoster
             | R10Case::HeldForced
-            | R10Case::LaunchedSources,
+            | R10Case::LaunchedSources
+            | R10Case::LateUncovered,
             9,
         ) => Some(vec![flag("ok"), Step::Forced]),
         (R10Case::LaunchedSources, 10) => {
             Some(vec![Step::Source(0), Step::Source(2), flag("fail")])
         }
+        (R10Case::LateUncovered, 10) => Some(vec![flag("fail")]),
+        (R10Case::LateUncovered, 11) => Some(vec![flag("ok")]),
+        (R10Case::LateUncovered, 12) => Some(vec![
+            flag("fail"),
+            Step::Rewrite("tests/m3.t".to_owned()),
+            Step::Source(3),
+        ]),
         (R10Case::HeldEnv | R10Case::HeldSetup | R10Case::HeldRoster | R10Case::HeldForced, 10) => {
             Some(vec![flag("fail")])
         }
@@ -4377,4 +4462,34 @@ fn r11_reader_rejects_a_stale_input_in_every_proof_based_exemption() {
 #[test]
 fn r11_reader_rejects_a_stale_output_in_every_proof_based_exemption() {
     r11_stale_reader_case("output");
+}
+
+#[test]
+fn r12x_held_w22_must_not_excuse_a_late_coverage_refusal() {
+    let mut tally = E3Tally::default();
+    let result = r10x_run_e3(10037, 12, &mut tally, false, Some(R10Case::LateUncovered));
+    eprintln!(
+        "R12 late refusal simulation: result={result:?} W22={}",
+        tally.gap_w22
+    );
+    assert!(
+        result.is_err(),
+        "a correct launch list did not make the real subset successful"
+    );
+}
+
+#[test]
+fn r12x_e5_accepts_an_appeared_test_with_an_absent_flag() {
+    let mut tally = E3Tally::default();
+    r10x_run_e3(
+        14039,
+        5,
+        &mut tally,
+        false,
+        Some(R10Case::AppearedAbsentFlag),
+    )
+    .unwrap_or_else(|why| {
+        panic!("the exact appeared test was read in the successful subset:\n{why}")
+    });
+    assert_eq!(tally.gap_e5, 1);
 }
