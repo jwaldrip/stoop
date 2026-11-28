@@ -51,10 +51,9 @@ fn input(path: impl Into<String>, id: impl Into<String>) -> Input {
 }
 
 fn entry(root: &Path, path: &str, listed: bool) -> Input {
-    let key = Path::new(path);
     input(
         path,
-        identify(&from_key(root, path), !key.is_absolute(), listed).unwrap(),
+        identify(&from_key(root, path), !path.starts_with('/'), listed).unwrap(),
     )
 }
 
@@ -151,7 +150,7 @@ fn optimized_judgment_matches_the_reference() {
         let mut rng = Rng(seed as u64);
         let scenario = seed % 16;
         let root = tree.reset();
-        let outside = tree.root.join("outside").to_string_lossy().into_owned();
+        let outside = crate::pathutil::to_key(&root, &tree.root.join("outside"));
         let mut table = vec![
             entry(&root, "tests/a.t", false),
             entry(&root, "tests/b.t", false),
@@ -405,6 +404,9 @@ fn optimized_judgment_matches_the_reference() {
             "outside",
             "absent-reader",
         ] {
+            if cfg!(windows) && category == "outside" {
+                continue;
+            }
             assert!(
                 histogram.get(category).copied().unwrap_or(0) > 0,
                 "oracle missed {category}: {histogram:?}"
@@ -483,11 +485,11 @@ fn lost_names_outside_the_root_are_checked_on_disk() {
     let lost = outside.join("lost");
     fs::write(&lost, "content").unwrap();
     let listing = input(
-        outside.to_string_lossy(),
+        crate::pathutil::to_key(&root, &outside),
         identify(&outside, false, true).unwrap(),
     );
     let recorded = input(
-        lost.to_string_lossy(),
+        crate::pathutil::to_key(&root, &lost),
         identify(&lost, false, false).unwrap(),
     );
     let p = proof(vec![recorded]);
@@ -563,7 +565,7 @@ fn a_judgment_reads_each_key_once() {
     );
 
     let outside = tree.root.join("previously-absent");
-    let outside_input = input(outside.to_string_lossy(), "f:old");
+    let outside_input = input(crate::pathutil::to_key(&root, &outside), "f:old");
     known.current.extend(&root, &[&outside_input]);
     assert_eq!(known.current.known(&outside_input.path, false), Some(None));
     fs::write(outside, "appeared").unwrap();

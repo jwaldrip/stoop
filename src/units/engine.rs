@@ -1429,7 +1429,7 @@ fn listing_holds(
         .map(|(unit, _)| unit.as_str())
         .chain(state.read_entries.iter().copied().filter(|key| under(key)))
         .filter(|key| {
-            if !Path::new(key).is_absolute() {
+            if !key.starts_with('/') {
                 if let Some(id) = state.current.known(key, false) {
                     return id == Some("a");
                 }
