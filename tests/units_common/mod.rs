@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod engine_model;
+pub mod model;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -970,26 +971,30 @@ pub fn listed_policy_runner(script: &str) -> String {
 }
 
 /// Start with two empty directories, one listed and one serving as a link target.
-pub fn listed_policy_setup(s: &Suite) {
-    fs::create_dir_all(s.path("policy-r6/zone")).unwrap();
-    fs::create_dir_all(s.path("policy-r6/target")).unwrap();
+pub fn listed_policy_setup(s: &impl model::Tree) {
+    for root in s.roots() {
+        fs::create_dir_all(root.join("policy-r6/zone")).unwrap();
+        fs::create_dir_all(root.join("policy-r6/target")).unwrap();
+    }
 }
 
 /// Replace the listed directory with an absence, empty directory, regular file or link.
-pub fn listed_policy_replace(s: &Suite, kind: usize) {
-    let path = s.path("policy-r6/zone");
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir(&path).unwrap(),
-        Ok(_) => fs::remove_file(&path).unwrap(),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => panic!("cannot inspect listed directory: {error}"),
-    }
-    match kind {
-        0 => {}
-        1 => fs::create_dir(&path).unwrap(),
-        2 => fs::write(&path, "not a directory\n").unwrap(),
-        3 => std::os::unix::fs::symlink("target", &path).unwrap(),
-        _ => panic!("unknown listed-directory kind {kind}"),
+pub fn listed_policy_replace(s: &impl model::Tree, kind: usize) {
+    for root in s.roots() {
+        let path = root.join("policy-r6/zone");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir(&path).unwrap(),
+            Ok(_) => fs::remove_file(&path).unwrap(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot inspect listed directory: {error}"),
+        }
+        match kind {
+            0 => {}
+            1 => fs::create_dir(&path).unwrap(),
+            2 => fs::write(&path, "not a directory\n").unwrap(),
+            3 => std::os::unix::fs::symlink("target", &path).unwrap(),
+            _ => panic!("unknown listed-directory kind {kind}"),
+        }
     }
     println!("R6 MODEL listed-directory kind={kind}");
 }
