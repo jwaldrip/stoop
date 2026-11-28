@@ -4737,6 +4737,7 @@ mod settle_tests {
             proofs: Vec::new(),
             hit_idx: None,
             why: String::new(),
+            seen: Default::default(),
             t0: Instant::now(),
         };
         engine::settle(&cx, pending, &lookup, dir, "key", 0)
