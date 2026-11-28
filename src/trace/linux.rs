@@ -786,6 +786,7 @@ pub fn run<'a>(
     cont(pid, 0);
     let mut root_finished = false;
     let mut wait_failed = false;
+    let mut root_execed = false;
 
     loop {
         // A missing parent notification must not leave a child stopped forever.
@@ -860,6 +861,7 @@ pub fn run<'a>(
             tr.live_tasks.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
+                tr.t.exec_failed = !root_execed;
                 root_finished = true;
             }
             tr.cwds.remove(&p);
@@ -937,6 +939,9 @@ pub fn run<'a>(
                 cont(p, 0);
             }
             e if e == libc::PTRACE_EVENT_EXEC => {
+                if p == pid {
+                    root_execed = true;
+                }
                 if let Some(execs) = &mut tr.execs {
                     execs.exec(p);
                 }
