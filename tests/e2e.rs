@@ -63,6 +63,32 @@ fn skipped(s: &str) -> bool {
 }
 
 #[test]
+fn a_missing_command_still_exits_127_with_the_same_output() {
+    let w = Ws::new("missing-command");
+    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "legacy-missing",
+            "--",
+            "/nonexistent/stoop-exec-probe",
+        ])
+        .current_dir(&w.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.join("store"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"stoop: run legacy-missing: no proof yet\n");
+}
+
+#[test]
 fn shell_steps_in_different_working_directories_do_not_share_proofs() {
     let w = Ws::new("shell-cwd");
     fs::create_dir(w.root.join(".git")).unwrap();
