@@ -743,13 +743,25 @@ fn rvw_outside_mutation_is_checked_again_for_fresh_judgment() {
     let env = BTreeMap::new();
     let judged = cx(&root, &roster, &proofs, &env, guard);
     let fresh = judge(&judged, &view);
-    assert_eq!(fresh, reference::judgment(&judged, &view));
+    assert_eq!(
+        fresh,
+        reference::judgment(&judged, &view),
+        "fresh decision for outside key {outside:?}: {fresh:?}"
+    );
+    // Windows stores a drive path as /C:/..., which Path::is_absolute does not treat as absolute.
+    // Keep that platform's existing reference behavior; the explicit outside reason applies on Unix.
+    #[cfg(unix)]
     assert!(
-        matches!(fresh.decision, Decision::Full(Some(reason)) if reason.ends_with("changed outside the repository"))
+        matches!(&fresh.decision, Decision::Full(Some(reason)) if reason.ends_with("changed outside the repository")),
+        "fresh decision for outside key {outside:?}: {fresh:?}"
     );
     let old = judge(&judged.seeded(&seed), &view);
     assert!(
-        matches!(old.decision, Decision::Skip(_)),
+        matches!(&old.decision, Decision::Skip(_)),
         "seed predates the edit: {old:?}"
+    );
+    assert_ne!(
+        fresh, old,
+        "the fresh judgment must observe the outside edit"
     );
 }
