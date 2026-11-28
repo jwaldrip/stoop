@@ -354,6 +354,10 @@ pub(super) fn launch_each(
                 record_untraced(&mut ran, status, &name);
                 status
             }
+            Ok(trace) if trace.exec_failed => {
+                not_launched(&mut ran, quiet, &name, &"its command could not be started");
+                continue;
+            }
             Ok(trace) => {
                 ran.ran += 1;
                 let observed = Observed::of(&trace, cx.root, real_root, ignore);
@@ -516,8 +520,7 @@ fn file_breach(skipped: &[SkippedUnit], written: &Written) -> Option<Breach> {
 }
 
 /// A grouped trace error never falls through to an untraced launch, regardless of its error kind. A singleton keeps its
-/// untraced fallback, whose exit 0 is no verdict (`record_untraced`). Linux execvp failures inside the traced child
-/// return status 127 rather than an error; the command-line fit check is the defense for E2BIG on that path.
+/// untraced fallback, whose exit 0 is no verdict (`record_untraced`).
 fn grouped_trace_failure(
     ran: &mut Ran,
     grouped: bool,
@@ -979,12 +982,12 @@ fn say(quiet: bool, line: String) {
 /// Marks a unit as not launched and says why. Such a unit has no status, so the run has no verdict unless a launch fails
 /// (spec 3.7). One line for the operator says why, unless `--quiet` asks for none.
 ///
-/// Four branches reach this. The launch directory cannot be made when its name is already
+/// Five branches reach this. The launch directory cannot be made when its name is already
 /// taken or the suite directory refuses a new entry. The name comes from a counter that the bundle's writes share, and
 /// I10 pins the taken-name case. The list files cannot be written into the directory this iteration has just made, so
 /// only an I/O error reaches that branch. The arguments cannot be expanded only if `screen` had not run `expands` on
 /// the same units, and it always has, so that branch is a guard for a later change to `screen`. A grouped trace failure
-/// also cannot fall back to a plain launch.
+/// also cannot fall back to a plain launch. A traced command that never started is not launched either.
 fn not_launched(ran: &mut Ran, quiet: bool, unit: &str, why: &dyn fmt::Display) {
     ran.unlaunched = true;
     say(quiet, format!("stoop: not launched for {unit}: {why}"));
