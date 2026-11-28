@@ -1503,6 +1503,15 @@ struct Current(HashMap<String, [Option<Option<String>>; 2]>);
 
 impl Current {
     fn extend(&mut self, root: &Path, entries: &[&Input]) {
+        if let [input] = entries {
+            let path = input.path.as_str();
+            let listed = input.id.starts_with("dl:");
+            if self.known(path, listed).is_none() {
+                let id = identify(&from_key(root, path), !path.starts_with('/'), listed);
+                self.0.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
+            }
+            return;
+        }
         let mut keys: Vec<(&str, bool)> = entries
             .iter()
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
@@ -1514,6 +1523,9 @@ impl Current {
         keys.sort_unstable();
         keys.dedup();
         keys.retain(|&(path, listed)| self.known(path, listed).is_none());
+        if keys.is_empty() {
+            return;
+        }
         let ids = par_map(keys, |&(path, listed)| {
             identify(&from_key(root, path), !path.starts_with('/'), listed)
         });
