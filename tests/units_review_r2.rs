@@ -18,7 +18,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
-use units_common::engine_model::{engine_would_decide, model_whole_proof, ModelDecision};
+use units_common::engine_model::{
+    engine_would_decide, model_uncovered_after_launch, model_whole_proof, ModelDecision,
+};
 use units_common::*;
 
 const SPLIT: (&str, &str) = ("STOOP_SPLIT", "1");
@@ -1017,6 +1019,30 @@ fn e3_valid_flag_reader(
     e3_flag_reader(stored, s, units, flag, content, Some((&guard, previous)))
 }
 
+/// E5 requires a launched, current proof reading the appeared test itself.
+fn e3_appeared_test_read(
+    s: &Suite,
+    stored: &Value,
+    listings: &ModelListings,
+    launches: &[String],
+    test: &str,
+    flag: &str,
+    env: &[(&str, &str)],
+) -> bool {
+    let readers: Vec<String> = launches
+        .iter()
+        .filter(|unit| e3_launched_content_path(listings, std::slice::from_ref(*unit), test))
+        .cloned()
+        .collect();
+    let test_read = fs::read_to_string(s.path(test))
+        .is_ok_and(|content| e3_valid_flag_reader(stored, s, &readers, test, &content, env, None));
+    let flag_read = match fs::read_to_string(s.path(flag)) {
+        Ok(content) => e3_valid_flag_reader(stored, s, &readers, flag, &content, env, None),
+        Err(_) => model_identity(s, flag, false).as_deref() == Some("a"),
+    };
+    test_read && flag_read
+}
+
 #[test]
 fn e3_stored_content_requires_a_content_line_and_matching_proof() {
     let s = Suite::new();
@@ -1593,10 +1619,11 @@ fn r10x_run_e3(
                     launches.clear();
                 }
                 (R10Case::LateUncovered, 12) => {
-                    assert_eq!(
-                        decision,
-                        ModelDecision::Subset(vec!["tests/m3.t".to_owned()])
-                    );
+                    let ModelDecision::Subset { units, uncovered } = &decision else {
+                        panic!("expected a subset decision, got {decision:?}");
+                    };
+                    assert_eq!(units, &["tests/m3.t".to_owned()]);
+                    assert!(uncovered.iter().any(|path| path == "src/s3"));
                     assert_eq!(code(&subject), 125, "{}", stderr(&subject));
                     assert_eq!(launches, ["tests/m3.t"]);
                     assert_eq!(
@@ -1771,10 +1798,22 @@ fn r10x_run_e3(
                     "WRONG VERDICT: model requires the full command ({reason})"
                 )));
             }
-            ModelDecision::Subset(units) => {
+            ModelDecision::Subset { units, uncovered } => {
                 if units != &launched_units {
                     return Err(report(&format!(
                         "WRONG VERDICT: model requires launches {units:?}, observed {launched_units:?}"
+                    )));
+                }
+                if let Some(path) = model_uncovered_after_launch(
+                    &s,
+                    &stored,
+                    &after_stored,
+                    &launched_units,
+                    &env,
+                    uncovered,
+                ) {
+                    return Err(report(&format!(
+                        "WRONG VERDICT: model requires no verdict: {path} changed, and no launched unit's new proof reads it"
                     )));
                 }
             }
@@ -1915,26 +1954,15 @@ fn r10x_run_e3(
                     }),
                     sticky_reader_valid: valid_sticky_reader(test),
                     current_content: listed_now(&flag),
-                    appeared_test_content: {
-                        let readers: Vec<String> = launched_units
-                            .iter()
-                            .filter(|unit| {
-                                e3_launched_content_path(&after, std::slice::from_ref(*unit), test)
-                            })
-                            .cloned()
-                            .collect();
-                        fs::read_to_string(s.path(&flag)).is_ok_and(|content| {
-                            e3_valid_flag_reader(
-                                &after_stored,
-                                &s,
-                                &readers,
-                                &flag,
-                                &content,
-                                &env,
-                                None,
-                            )
-                        })
-                    },
+                    appeared_test_content: e3_appeared_test_read(
+                        &s,
+                        &after_stored,
+                        &after,
+                        &launched_units,
+                        test,
+                        &flag,
+                        &env,
+                    ),
                 };
                 match e3_classify_failure(
                     divergence.as_ref(),
@@ -4467,15 +4495,14 @@ fn r11_reader_rejects_a_stale_output_in_every_proof_based_exemption() {
 #[test]
 fn r12x_held_w22_must_not_excuse_a_late_coverage_refusal() {
     let mut tally = E3Tally::default();
-    let result = r10x_run_e3(10037, 12, &mut tally, false, Some(R10Case::LateUncovered));
-    eprintln!(
-        "R12 late refusal simulation: result={result:?} W22={}",
-        tally.gap_w22
-    );
+    let why = r10x_run_e3(10037, 12, &mut tally, false, Some(R10Case::LateUncovered))
+        .expect_err("a correct launch list did not make the real subset successful");
     assert!(
-        result.is_err(),
-        "a correct launch list did not make the real subset successful"
+        why.contains("model requires no verdict: src/s3 changed"),
+        "{why}"
     );
+    assert!(why.contains("seed 10037, step 12"), "{why}");
+    assert_eq!(tally.gap_w22, 2);
 }
 
 #[test]
@@ -4492,4 +4519,160 @@ fn r12x_e5_accepts_an_appeared_test_with_an_absent_flag() {
         panic!("the exact appeared test was read in the successful subset:\n{why}")
     });
     assert_eq!(tally.gap_e5, 1);
+}
+
+#[test]
+fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
+    let flag = "tests/z.flag";
+    for (body, expected) in [
+        ("src/c.src\n", 125),
+        ("src/c.src\nstat:tests/z.flag\n", 125),
+        ("src/c.src\ntests/z.u\ntests/z.flag\n", 0),
+    ] {
+        let s = r7_policy_fixture();
+        let units: Vec<String> = ROSTER.iter().map(|unit| (*unit).to_owned()).collect();
+        let before = bundle(&s);
+        let whole = model_whole_proof(&s, &before).unwrap();
+        s.write("tests/c.t", body);
+        s.write(flag, "fail\n");
+        let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
+        let ModelDecision::Subset {
+            units: planned,
+            uncovered,
+        } = decision
+        else {
+            panic!("expected a subset, got {decision:?}");
+        };
+        assert_eq!(planned, ["tests/c.t"]);
+        assert!(uncovered.iter().any(|path| path == flag), "{uncovered:?}");
+        s.clear_log();
+        let subject = split(&s, &TU);
+        let launches = launched(&s);
+        let after = bundle(&s);
+        assert_eq!(code(&subject), expected, "{}", stderr(&subject));
+        assert_eq!(launches, ["tests/c.t"]);
+        let missing = model_uncovered_after_launch(&s, &before, &after, &launches, &TU, &uncovered);
+        if expected == 125 {
+            assert_eq!(no_verdict_changed(&subject).as_deref(), Some(flag));
+            assert_eq!(missing, Some(flag));
+        } else {
+            assert_eq!(missing, None);
+            assert!(
+                model_uncovered_after_launch(&s, &before, &after, &[], &TU, &uncovered).is_some()
+            );
+            assert!(model_uncovered_after_launch(
+                &s,
+                &before,
+                &Value::Null,
+                &launches,
+                &TU,
+                &uncovered
+            )
+            .is_some());
+        }
+    }
+}
+
+#[test]
+fn r12x_e5_requires_a_current_launched_content_proof() {
+    let s = r7_policy_fixture();
+    let units: Vec<String> = ROSTER.iter().map(|unit| (*unit).to_owned()).collect();
+    let stored = bundle(&s);
+    let listings = e3_listings(&s, &units);
+    let launched = vec!["tests/c.t".to_owned()];
+    assert!(e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    let mut without_test = stored.clone();
+    let table = without_test["table"].as_array().unwrap().clone();
+    let mut removed = false;
+    for version in without_test["units"]["tests/c.t"].as_array_mut().unwrap() {
+        let deltas: Vec<u64> = version["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|delta| delta.as_u64().unwrap())
+            .collect();
+        let mut index = 0;
+        let mut last = None;
+        let mut kept = Vec::new();
+        for (at, delta) in deltas.into_iter().enumerate() {
+            index = if at == 0 { delta } else { index + delta };
+            if table[index as usize]["path"] == "tests/z.u" {
+                removed = true;
+                continue;
+            }
+            kept.push(last.map_or(index, |previous| index - previous));
+            last = Some(index);
+        }
+        version["inputs"] = serde_json::json!(kept);
+    }
+    assert!(removed, "the original proof must read the test");
+    let flag = fs::read_to_string(s.path("tests/z.flag")).unwrap();
+    assert!(e3_valid_flag_reader(
+        &without_test,
+        &s,
+        &launched,
+        "tests/z.flag",
+        &flag,
+        &TU,
+        None
+    ));
+    assert!(
+        !e3_appeared_test_read(
+            &s,
+            &without_test,
+            &listings,
+            &launched,
+            "tests/z.u",
+            "tests/z.flag",
+            &TU
+        ),
+        "a flag proof cannot replace the appeared test's content proof"
+    );
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &[],
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    assert!(!e3_appeared_test_read(
+        &s,
+        &Value::Null,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    s.write("tests/z.u", "src/shared.src\n");
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    s.write("tests/z.u", "src/c.src\n");
+    s.write("tests/c.t", "src/c.src\nstat:tests/z.u\ntests/z.flag\n");
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &e3_listings(&s, &units),
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
 }

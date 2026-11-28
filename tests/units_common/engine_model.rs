@@ -9,7 +9,10 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModelDecision {
     Full(&'static str),
-    Subset(Vec<String>),
+    Subset {
+        units: Vec<String>,
+        uncovered: Vec<String>,
+    },
     Skip,
 }
 
@@ -60,6 +63,44 @@ fn content_id(id: &str) -> bool {
         || ["f:", "x:", "dl:", "l:"]
             .iter()
             .any(|prefix| id.starts_with(prefix))
+}
+
+/// Return the first changed whole input that no launched unit's current proof reads by content.
+pub fn model_uncovered_after_launch<'a>(
+    s: &Suite,
+    before: &Value,
+    after: &Value,
+    launched: &[String],
+    env: &[(&str, &str)],
+    uncovered: &'a [String],
+) -> Option<&'a str> {
+    let guard = model_current_guard(s, before, env);
+    let table = after["table"].as_array();
+    let units = after["units"].as_object();
+    uncovered
+        .iter()
+        .find(|key| {
+            let (Some(guard), Some(table), Some(units)) = (guard.as_deref(), table, units) else {
+                return true;
+            };
+            !launched.iter().any(|unit| {
+                units
+                    .get(unit)
+                    .and_then(Value::as_array)
+                    .is_some_and(|versions| {
+                        versions.iter().any(|version| {
+                            model_version_holds(s, table, version, guard, None)
+                                && entries(table, version, "inputs").is_some_and(|inputs| {
+                                    inputs.iter().any(|entry| {
+                                        path(entry) == Some(key.as_str())
+                                            && id(entry).is_some_and(content_id)
+                                    })
+                                })
+                        })
+                    })
+            })
+        })
+        .map(String::as_str)
 }
 
 fn listing_holds(
@@ -254,6 +295,7 @@ pub fn engine_would_decide(
     }
     let mut affected = Vec::new();
     let mut by_unit = Vec::new();
+    let mut kept = BTreeSet::new();
     let mut known_outputs = BTreeSet::new();
     for unit in roster {
         let versions = units.get(unit).and_then(Value::as_array);
@@ -261,7 +303,8 @@ pub fn engine_would_decide(
         let mut changed = BTreeSet::new();
         let mut valid = false;
         for version in versions.into_iter().flatten() {
-            valid |= model_version_holds(s, table, version, &guard, None);
+            let holding = model_version_holds(s, table, version, &guard, None);
+            valid |= holding;
             let Some(version_inputs) = entries(table, version, "inputs") else {
                 return ModelDecision::Full("invalid unit inputs");
             };
@@ -269,6 +312,9 @@ pub fn engine_would_decide(
                 let Some(key) = path(entry) else {
                     return ModelDecision::Full("invalid unit input");
                 };
+                if holding && id(entry).is_some_and(content_id) {
+                    kept.insert(key.to_owned());
+                }
                 reads.insert(key.to_owned());
                 if !holds(s, entry) {
                     changed.insert(key.to_owned());
@@ -416,7 +462,23 @@ pub fn engine_would_decide(
                 }
             }
         }
-        return ModelDecision::Subset(affected);
+        let uncovered: BTreeSet<String> = inputs
+            .iter()
+            .filter_map(|entry| {
+                let key = path(entry)?;
+                let identity = id(entry)?;
+                (content_id(identity)
+                    && !identity.starts_with("dl:")
+                    && !kept.contains(key)
+                    && !holds(s, entry)
+                    && model_identity(s, key, false).as_deref() != Some("a"))
+                .then(|| key.to_owned())
+            })
+            .collect();
+        return ModelDecision::Subset {
+            units: affected,
+            uncovered: uncovered.into_iter().collect(),
+        };
     }
     let mut live = std::collections::BTreeMap::<String, bool>::new();
     let mut departed = std::collections::BTreeMap::<String, bool>::new();
