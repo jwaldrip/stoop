@@ -641,6 +641,7 @@ fn time_lines_print_only_with_debug_on_hooked_runs() {
     let unprofiled = split(&s, &[]);
     success(&unprofiled);
     assert!(!stderr(&unprofiled).contains("stoop: time: "));
+    assert!(!stderr(&unprofiled).contains("stoop: debug: identities read "));
     let disabled = split(&s, &[("STOOP_DEBUG", "0")]);
     success(&disabled);
     assert!(!stderr(&disabled).contains("stoop: time: "));
@@ -692,6 +693,7 @@ fn time_lines_print_only_with_debug_on_hooked_runs() {
     success(&skip);
     let skip_log = stderr(&skip);
     assert!(skip_log.contains("no tracked input changed"), "{skip_log}");
+    assert!(identity_counts(&skip).is_some(), "{skip_log}");
     phases(
         &skip,
         &[
@@ -730,6 +732,8 @@ fn decide_cost() {
     };
     let mut hit_phases = std::collections::BTreeMap::new();
     let mut skip_phases = std::collections::BTreeMap::new();
+    let mut identity_reads = Vec::new();
+    let mut identity_reused = Vec::new();
     let s = Suite::new();
     // `Suite::new` writes three units, so these fill the rest and the roster is `units` in all.
     for n in 0..units.saturating_sub(3) {
@@ -774,6 +778,9 @@ fn decide_cost() {
         );
         if profile {
             collect_phases(&mut skip_phases, &skip);
+            let (reads, reused) = identity_counts(&skip).expect("missing identity counts");
+            identity_reads.push(reads);
+            identity_reused.push(reused);
         }
         ms
     });
@@ -790,6 +797,12 @@ fn decide_cost() {
                 eprintln!("decide_cost profile {label} {phase}={}", samples[2]);
             }
         }
+        identity_reads.sort_unstable();
+        identity_reused.sort_unstable();
+        eprintln!(
+            "decide_cost identities skip read={} reused={}",
+            identity_reads[2], identity_reused[2]
+        );
     }
 }
 
@@ -805,6 +818,15 @@ fn collect_phases(samples: &mut std::collections::BTreeMap<String, Vec<u128>>, o
             samples.entry(phase.to_owned()).or_default().push(micros);
         }
     }
+}
+
+fn identity_counts(out: &Output) -> Option<(usize, usize)> {
+    let log = stderr(out);
+    let counts = log
+        .lines()
+        .find_map(|line| line.strip_prefix("stoop: debug: identities read "))?;
+    let (read, reused) = counts.split_once(", reused ")?;
+    Some((read.parse().ok()?, reused.parse().ok()?))
 }
 
 /// The median of five runs of `run`, in milliseconds. One run on a shared runner is too noisy to compare two paths that

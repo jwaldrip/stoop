@@ -14,12 +14,12 @@ use super::hook::{safe, Base, FileMode, Hook};
 use super::profile;
 use super::residue;
 use crate::ignore::Ignore;
-use crate::input::{identify, list_hash_of_names, par_map, Input};
+use crate::input::{identify, list_hash_of_names, par_map, Input, Seen};
 use crate::pathutil::from_key;
 use crate::proof::{now, Proof};
 use crate::run::{Lookup, RunCx, HOOK_ENV};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -166,7 +166,9 @@ pub(crate) fn decide(
         return plain();
     };
     let started = profile::start();
-    let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
+    let judged = Judged::new(cx, pending, &lookup.proofs, max_age)
+        .seeded(&lookup.seen)
+        .grouping(cx, store);
     profile::record("engine.judged", started);
     let started = profile::start();
     let verdict = judge(&judged, &view);
@@ -210,6 +212,8 @@ pub(super) struct Judged<'a> {
     unit_env_digest: Option<String>,
     max_age: u64,
     now: u64,
+    /// Only the unlocked decision may reuse identities from this invocation's lookup.
+    seed: Option<&'a Seen>,
     /// The grouped launch of this decision, when grouping is on and the hook takes it (spec 5.1).
     group: Option<Group>,
 }
@@ -231,8 +235,14 @@ impl<'a> Judged<'a> {
             unit_env_digest: pending.unit_env_digest(),
             max_age,
             now: now(),
+            seed: None,
             group: None,
         }
+    }
+
+    fn seeded(mut self, seed: &'a Seen) -> Judged<'a> {
+        self.seed = Some(seed);
+        self
     }
 
     /// The grouped form of this decision, when `STOOP_SPLIT_GROUP` is on and the hook takes that form (spec 5.1). `store`
@@ -996,7 +1006,7 @@ pub(super) fn holds(cx: &Judged<'_>, view: &View) -> bool {
 /// Units with a valid inexact version, but no valid exact version, in roster order.
 fn inexact_only<'a>(
     cx: &'a Judged<'_>,
-    known: &'a Known<'_>,
+    known: &'a Known<'_, '_>,
 ) -> impl Iterator<Item = &'a String> + 'a {
     cx.roster.iter().enumerate().filter_map(|(index, unit)| {
         let versions = known.versions[index]?;
@@ -1043,7 +1053,7 @@ fn units_that_left_held_a_reader(cx: &Judged<'_>, view: &View) -> bool {
 fn uncovered_changes(
     cx: &Judged<'_>,
     view: &View,
-    known: &mut Known<'_>,
+    known: &mut Known<'_, '_>,
     proof: &Proof,
 ) -> Vec<String> {
     let kept: BTreeSet<&str> = known
@@ -1088,7 +1098,7 @@ fn departed_only_change(
     view: &View,
     proof: &Proof,
     affected: &[Affected],
-    current: &mut Current,
+    current: &mut Current<'_>,
 ) -> Option<String> {
     if affected.is_empty() {
         return None;
@@ -1138,7 +1148,7 @@ fn absent_reader_change(
     cx: &Judged<'_>,
     view: &View,
     proof: &Proof,
-    current: &mut Current,
+    current: &mut Current<'_>,
 ) -> Option<String> {
     // A departed unit's own file is not checked here: the full command no longer runs that unit, so its absence changes
     // no verdict. Its other inputs, and every input of a unit still in the roster, are checked.
@@ -1196,7 +1206,7 @@ fn pairs(affected: &[Affected]) -> Vec<(String, String)> {
 fn listings_change(
     cx: &Judged<'_>,
     view: &View,
-    known: &mut Known<'_>,
+    known: &mut Known<'_, '_>,
     proof: &Proof,
     affected: &[Affected],
 ) -> Result<Vec<Excused>, String> {
@@ -1313,7 +1323,11 @@ fn listing_matches(root: &Path, recorded: &Input) -> bool {
 /// (spec 3.10, E16). A file such as a unit's flag can appear after the whole proof. The unit's version verified its
 /// identity, so the unit's own proof covers the file. A version that does not hold covers nothing, and neither does a
 /// unit that has left the roster.
-fn covered_reads(view: &View, known: &Known<'_>, recorded: &BTreeSet<&str>) -> BTreeSet<String> {
+fn covered_reads(
+    view: &View,
+    known: &Known<'_, '_>,
+    recorded: &BTreeSet<&str>,
+) -> BTreeSet<String> {
     let mut reads = BTreeSet::new();
     let mut counted = vec![false; view.table.len()];
     for (versions, validity) in known.versions.iter().zip(&known.valid) {
@@ -1386,7 +1400,7 @@ struct ListingState<'a> {
     root: &'a Path,
     view: &'a View,
     roster: &'a [String],
-    current: &'a Current,
+    current: &'a Current<'a>,
     read_entries: &'a BTreeSet<&'a str>,
     covered: &'a BTreeSet<String>,
 }
@@ -1478,19 +1492,43 @@ fn is_absent(path: &Path) -> bool {
 }
 
 /// The identities sampled during one judgment, keyed by the exact path and listing mode.
-/// The outer option distinguishes an unread key from an identity read that returned none.
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
-struct Current(HashMap<String, [Option<Option<String>>; 2]>);
+struct Current<'a> {
+    entries: Seen,
+    seed: Option<&'a Seen>,
+    reused: Option<HashSet<(String, bool)>>,
+}
 
-impl Current {
+impl<'a> Current<'a> {
+    fn new(seed: Option<&'a Seen>) -> Self {
+        Self {
+            entries: Seen::default(),
+            seed,
+            reused: (seed.is_some() && profile::enabled()).then(HashSet::new),
+        }
+    }
+
+    fn needs_read(&mut self, path: &str, listed: bool) -> bool {
+        if self.entries.get(path, listed).is_some() {
+            return false;
+        }
+        if self.seed.and_then(|seed| seed.get(path, listed)).is_some() {
+            if let Some(reused) = &mut self.reused {
+                reused.insert((path.to_owned(), listed));
+            }
+            return false;
+        }
+        true
+    }
+
     fn extend(&mut self, root: &Path, entries: &[&Input]) {
         if let [input] = entries {
             let path = input.path.as_str();
             let listed = input.id.starts_with("dl:");
-            if self.known(path, listed).is_none() {
+            if self.needs_read(path, listed) {
                 let id = identify(&from_key(root, path), !path.starts_with('/'), listed);
-                self.0.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
+                self.entries.insert(path, listed, id);
             }
             return;
         }
@@ -1504,7 +1542,7 @@ impl Current {
     fn extend_keys(&mut self, root: &Path, keys: &mut Vec<(&str, bool)>) {
         keys.sort_unstable();
         keys.dedup();
-        keys.retain(|&(path, listed)| self.known(path, listed).is_none());
+        keys.retain(|&(path, listed)| self.needs_read(path, listed));
         if keys.is_empty() {
             return;
         }
@@ -1512,15 +1550,15 @@ impl Current {
             identify(&from_key(root, path), !path.starts_with('/'), listed)
         });
         for ((path, listed), id) in keys.iter().copied().zip(ids) {
-            self.0.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
+            self.entries.insert(path, listed, id);
         }
     }
 
     /// The outer option reports whether the key was sampled.
     fn known(&self, path: &str, listed: bool) -> Option<Option<&str>> {
-        self.0.get(path)?[usize::from(listed)]
-            .as_ref()
-            .map(Option::as_deref)
+        self.entries
+            .get(path, listed)
+            .or_else(|| self.seed.and_then(|seed| seed.get(path, listed)))
     }
 
     /// The current identity of `input`, or `None` when its path cannot be read.
@@ -1538,20 +1576,32 @@ impl Current {
     }
 }
 
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        if let Some(reused) = &self.reused {
+            profile::note(format!(
+                "identities read {}, reused {}",
+                self.entries.len(),
+                reused.len()
+            ));
+        }
+    }
+}
+
 /// Version validity and table-entry identities for this judgment only.
-struct Known<'v> {
-    current: Current,
+struct Known<'v, 'seed> {
+    current: Current<'seed>,
     versions: Vec<Option<&'v [Version]>>,
     holds: Vec<bool>,
     valid: Vec<Vec<bool>>,
 }
 
-impl<'v> Known<'v> {
-    fn new(cx: &Judged<'_>, view: &'v View) -> Self {
-        Self::with_current(cx, view, Current::default())
+impl<'v, 'seed> Known<'v, 'seed> {
+    fn new(cx: &Judged<'seed>, view: &'v View) -> Self {
+        Self::with_current(cx, view, Current::new(cx.seed))
     }
 
-    fn with_current(cx: &Judged<'_>, view: &'v View, mut current: Current) -> Self {
+    fn with_current(cx: &Judged<'_>, view: &'v View, mut current: Current<'seed>) -> Self {
         let versions: Vec<Option<&[Version]>> = cx
             .roster
             .iter()
@@ -1609,7 +1659,7 @@ impl<'v> Known<'v> {
 }
 
 /// Step E13: affected roster units and their reasons, in roster order.
-fn analyse(cx: &Judged<'_>, view: &View, known: &Known<'_>) -> Vec<Affected> {
+fn analyse(cx: &Judged<'_>, view: &View, known: &Known<'_, '_>) -> Vec<Affected> {
     let mut affected = Vec::new();
     for (index, unit) in cx.roster.iter().enumerate() {
         let Some(versions) = known.versions[index].filter(|versions| !versions.is_empty()) else {
@@ -1647,7 +1697,7 @@ fn analyse(cx: &Judged<'_>, view: &View, known: &Known<'_>) -> Vec<Affected> {
 fn version_reasons(
     cx: &Judged<'_>,
     view: &View,
-    current: &Current,
+    current: &Current<'_>,
     version: &Version,
 ) -> (Vec<String>, Vec<String>) {
     let mut reasons = Vec::new();
@@ -1710,7 +1760,7 @@ fn global_change(
     cx: &Judged<'_>,
     view: &View,
     proof: &Proof,
-    known: &mut Known<'_>,
+    known: &mut Known<'_, '_>,
 ) -> Option<String> {
     let mut interned: HashMap<&str, usize> = HashMap::new();
     let mut paths = Vec::new();
@@ -1777,7 +1827,7 @@ fn output_missing(
     cx: &Judged<'_>,
     view: &View,
     proof: &Proof,
-    current: &mut Current,
+    current: &mut Current<'_>,
 ) -> Option<String> {
     let listed: BTreeSet<&str> = cx
         .roster
@@ -2247,11 +2297,14 @@ mod tests {
     }
 
     /// A view whose table is `table` and whose units are `units`, with every table entry as it is now on disk.
-    fn view_of(units: Vec<(&str, Vec<Version>)>, table: Vec<Input>) -> (View, Current) {
+    fn view_of(units: Vec<(&str, Vec<Version>)>, table: Vec<Input>) -> (View, Current<'static>) {
         let mut current = Current::default();
         for entry in &table {
-            current.0.entry(entry.path.clone()).or_default()
-                [usize::from(entry.id.starts_with("dl:"))] = Some(Some(entry.id.clone()));
+            current.entries.insert(
+                &entry.path,
+                entry.id.starts_with("dl:"),
+                Some(entry.id.clone()),
+            );
         }
         let view = View {
             whole: "whole".to_owned(),
@@ -2291,6 +2344,7 @@ mod tests {
             unit_env_digest: None,
             max_age,
             now: 1_000,
+            seed: None,
             group: None,
         }
     }
@@ -2332,7 +2386,7 @@ mod tests {
         version
     }
 
-    fn identity_matrix_view() -> (View, Current, Vec<String>) {
+    fn identity_matrix_view() -> (View, Current<'static>, Vec<String>) {
         let entries = [
             ("tests/a.t", "f:a"),
             ("tests/b.t", "x:b"),
@@ -2345,11 +2399,13 @@ mod tests {
             ("output", "f:out"),
         ];
         let table: Vec<Input> = entries.iter().map(|(path, id)| input(path, id)).collect();
-        let mut values = HashMap::new();
+        let mut current = Current::default();
         for entry in &table {
-            let mut slots = [None, None];
-            slots[usize::from(entry.id.starts_with("dl:"))] = Some(Some(entry.id.clone()));
-            values.insert(entry.path.clone(), slots);
+            current.entries.insert(
+                &entry.path,
+                entry.id.starts_with("dl:"),
+                Some(entry.id.clone()),
+            );
         }
         let group = || {
             let mut version = inexact_version((0..8).collect());
@@ -2361,7 +2417,7 @@ mod tests {
             vec![("tests/a.t", vec![group()]), ("tests/b.t", vec![group()])],
             table,
         );
-        (view, Current(values), roster)
+        (view, current, roster)
     }
 
     #[test]
@@ -2381,15 +2437,17 @@ mod tests {
         let (view, mut current, roster) = identity_matrix_view();
         let cx = judged(&roster, 0);
         for entry in &view.table {
-            let slot = usize::from(entry.id.starts_with("dl:"));
-            current.0.get_mut(&entry.path).unwrap()[slot] = Some(None);
+            let listed = entry.id.starts_with("dl:");
+            current.entries.insert(&entry.path, listed, None);
             let known = Known::with_current(&cx, &view, current.clone());
             let affected: Vec<String> = analyse(&cx, &view, &known)
                 .into_iter()
                 .map(|unit| unit.unit)
                 .collect();
             assert_eq!(affected, roster, "changed identity {}", entry.path);
-            current.0.get_mut(&entry.path).unwrap()[slot] = Some(Some(entry.id.clone()));
+            current
+                .entries
+                .insert(&entry.path, listed, Some(entry.id.clone()));
         }
     }
 

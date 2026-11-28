@@ -414,6 +414,7 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
 
 /// Identities read while checking proofs that missed, keyed by the recorded path and listing mode.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Seen {
     entries: HashMap<String, [Option<Option<String>>; 2]>,
 }
@@ -429,7 +430,6 @@ impl Seen {
         self.entries.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
     }
 
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries
             .values()

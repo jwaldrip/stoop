@@ -4743,6 +4743,216 @@ mod settle_tests {
         engine::settle(&cx, pending, &lookup, dir, "key", 0)
     }
 
+    // Run the screen in a subprocess without CI, which otherwise forces the legacy path.
+    fn in_unforced_process(test: &str) -> bool {
+        if std::env::var_os("STOOP_C2_TEST_CHILD").is_some() {
+            return false;
+        }
+        let test = test.split_once("::").map_or(test, |(_, path)| path);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("STOOP_C2_TEST_CHILD", "1")
+            .env_remove("CI")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SPLIT_GROUP")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    fn with_lookup_fixture(
+        name: &str,
+        seed_b: bool,
+        check: impl FnOnce(&RunCx<'_>, &Pending, &Lookup, &Path),
+    ) {
+        let dir = std::env::temp_dir().join(format!("stoop-c2-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for path in ["tests/a.t", "tests/b.t"] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        let o = Opts::default();
+        let rel_cwd = String::new();
+        let scope = None;
+        let proof_store = crate::proof::Store::new(dir.join("proofs"));
+        let words = ["runner".into(), "{changed:*.t}".into()];
+        let hook = super::super::hook::prepare(&words).unwrap();
+        let full_reason = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &o,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &proof_store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now: BTreeMap::new(),
+            env_excluded: Vec::new(),
+            salt: &salt,
+            remote: None,
+        };
+        let pending = pending_for(&["tests/a.t", "tests/b.t"]);
+        let ignore =
+            crate::ignore::Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
+        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending);
+        let table: Vec<Input> = ["tests/a.t", "tests/b.t"]
+            .iter()
+            .map(|path| Input {
+                path: (*path).into(),
+                id: crate::input::identify(&root.join(path), true, false).unwrap(),
+                oid: None,
+                oid_basis: None,
+            })
+            .collect();
+        let proof = Proof {
+            created: 1,
+            argv: Vec::new(),
+            cwd: Some(String::new()),
+            scope: None,
+            provenance: Some(Provenance::current()),
+            env: BTreeMap::new(),
+            inputs: table.clone(),
+            outputs: Vec::new(),
+            removed: Vec::new(),
+            ignore: Some(ignore.patterns()),
+            priors: None,
+            unplannable: Vec::new(),
+            probes: BTreeMap::new(),
+            env_excluded: Vec::new(),
+        };
+        let digest = proof.digest();
+        let mut a = version(0);
+        let mut b = version(1);
+        a.guard = guard.digest();
+        b.guard = guard.digest();
+        let shape = pending_for(&["tests/a.t", "tests/b.t"]);
+        let bundle = SuiteBundleV1 {
+            v: VERSION,
+            generation: GENERATION,
+            suite: shape.suite,
+            provenance: Provenance::current(),
+            origin: shape.origin,
+            whole_key_digest: digest_text("stoop whole key v1", "key"),
+            whole: Some(digest.clone()),
+            policy: shape.policy,
+            guard_digest: guard.digest(),
+            guard,
+            roster: shape.roster,
+            whole_roster: vec!["tests/a.t".into(), "tests/b.t".into()],
+            table: table.clone(),
+            units: BTreeMap::from([
+                ("tests/a.t".into(), vec![a]),
+                ("tests/b.t".into(), vec![b.clone()]),
+                ("tests/gone.t".into(), vec![b]),
+            ]),
+            residue: Residue {
+                state: ResidueState::Confirmed,
+                paths: Vec::new(),
+                count: 0,
+                whole: Some(digest),
+            },
+            state: SuiteState::Ready,
+        };
+        let area = Area::open(&dir, true).unwrap().unwrap();
+        write_bundle(&area, &bundle).unwrap();
+        let mut lookup = Lookup {
+            proofs: vec![proof],
+            hit_idx: None,
+            why: String::new(),
+            seen: Default::default(),
+            t0: Instant::now(),
+        };
+        let misses: Vec<Input> = table
+            .iter()
+            .take(if seed_b { 2 } else { 1 })
+            .cloned()
+            .map(|mut input| {
+                input.id = "f:old".into();
+                input
+            })
+            .collect();
+        assert_eq!(
+            crate::input::verify_seen(&root, &misses, true, &mut lookup.seen).len(),
+            misses.len()
+        );
+        check(&cx, &pending, &lookup, &dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pre_lock_judgment_reads_only_what_the_lookup_did_not() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::the_pre_lock_judgment_reads_only_what_the_lookup_did_not"
+        )) {
+            return;
+        }
+        with_lookup_fixture("counter", false, |cx, pending, lookup, dir| {
+            let reads = crate::input::count_reads_under(cx.root);
+            let verdict = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(matches!(verdict.decision, Decision::Skip(_)), "{verdict:?}");
+            assert_eq!(
+                reads.count(),
+                1,
+                "only tests/b.t was absent from the lookup"
+            );
+        });
+    }
+
+    #[test]
+    fn a_locked_judgment_reads_the_tree_again() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::a_locked_judgment_reads_the_tree_again"
+        )) {
+            return;
+        }
+        with_lookup_fixture("poison", true, |cx, pending, lookup, dir| {
+            fs::write(cx.root.join("tests/a.t"), "changed since lookup").unwrap();
+            let verdict = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(
+                matches!(verdict.decision, Decision::Skip(_)),
+                "the pre-lock decision must use the poisoned lookup: {verdict:?}"
+            );
+            assert!(
+                matches!(
+                    engine::settle(cx, pending, lookup, dir, "key", 0),
+                    Some(Decision::Subset(_))
+                ),
+                "settle must observe the edit rather than drop versions"
+            );
+            let judged = engine::Judged::new(cx, pending, &lookup.proofs, 0);
+            let ignore = crate::ignore::Ignore::new(
+                &cx.o.ignore,
+                Some(&cx.root.join(".stoopignore")),
+                &cx.o.transient,
+            );
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            match keep(dir, pending, "key", guard, |view| {
+                engine::judge_units(&judged, view)
+            }) {
+                Kept::Locked(_, plan) => {
+                    assert_eq!(plan.affected.len(), 1);
+                    assert_eq!(plan.affected[0].unit, "tests/a.t");
+                }
+                _ => panic!("the locked unit judgment must launch the changed unit"),
+            }
+        });
+    }
+
     /// m39: a locked view that declines writes nothing, so the second judgment is what decides the drop.
     #[test]
     fn settle_writes_nothing_when_the_locked_view_declines() {

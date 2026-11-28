@@ -118,6 +118,7 @@ fn cx<'a>(
         unit_env_digest: None,
         max_age: 0,
         now: 1_000,
+        seed: None,
         group: None,
     }
 }
@@ -138,11 +139,20 @@ impl Rng {
 // roster history, proof state, and up to three independent filesystem mutations.
 #[test]
 fn optimized_judgment_matches_the_reference() {
+    judgment_oracle(false);
+}
+
+#[test]
+fn seeded_judgment_matches_an_unseeded_one() {
+    judgment_oracle(true);
+}
+
+fn judgment_oracle(seeded: bool) {
     let seeds: usize = std::env::var("STOOP_ORACLE_SEEDS")
         .ok()
         .map(|s| s.parse().expect("STOOP_ORACLE_SEEDS must be an integer"))
         .unwrap_or(300);
-    let tree = Tree::new("oracle");
+    let tree = Tree::new(if seeded { "seed-oracle" } else { "oracle" });
     let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
     let env = BTreeMap::new();
     let mut histogram = BTreeMap::<&str, usize>::new();
@@ -341,6 +351,34 @@ fn optimized_judgment_matches_the_reference() {
             }
         }
         let actual = judge(&judged, &v);
+        if seeded {
+            let mut seen = Seen::default();
+            crate::input::verify_seen(&root, &proofs[0].inputs, false, &mut seen);
+            let mut older = proofs[0].inputs.clone();
+            let changed = rng.next(older.len());
+            older[changed].id = if older[changed].id.starts_with("dl:") {
+                "dl:older".into()
+            } else {
+                "f:older".into()
+            };
+            crate::input::verify_seen(&root, &older, rng.next(2) == 0, &mut seen);
+            let mut oldest = v.table.clone();
+            let changed = rng.next(oldest.len());
+            oldest[changed].id = if oldest[changed].id.starts_with("dl:") {
+                "dl:oldest".into()
+            } else {
+                "f:oldest".into()
+            };
+            crate::input::verify_seen(&root, &oldest, rng.next(2) == 0, &mut seen);
+            assert!(seen.len() > 0, "lookup must have sampled identities");
+            let seeded_judged = judged.seeded(&seen);
+            assert_eq!(
+                judge(&seeded_judged, &v),
+                actual,
+                "seeded judgment differs on static tree at seed {seed}"
+            );
+            continue;
+        }
         let expected = reference::judgment(&judged, &v);
         assert_eq!(
             format!("{actual:?}"),
@@ -387,6 +425,10 @@ fn optimized_judgment_matches_the_reference() {
             Decision::Full(_) => "other-full",
         };
         *histogram.entry(category).or_default() += 1;
+    }
+    if seeded {
+        println!("seeded judgment oracle seeds={seeds}");
+        return;
     }
     println!("judgment oracle seeds={seeds} histogram={histogram:?}");
     if seeds >= 300 {
@@ -575,4 +617,23 @@ fn a_judgment_reads_each_key_once() {
         Some(None),
         "a sampled None must not be treated as unread"
     );
+}
+
+#[test]
+fn judgment_reads_override_the_seed_and_preserve_listing_modes_and_none() {
+    let tree = Tree::new("seed-modes");
+    let root = tree.reset();
+    let mut seed = Seen::default();
+    seed.insert("tests", false, Some("d".into()));
+    seed.insert("tests", true, Some("dl:seed".into()));
+    seed.insert("tests/missing", false, None);
+    let mut current = Current::new(Some(&seed));
+    current.entries.insert("tests", false, Some("local".into()));
+    assert_eq!(current.known("tests", false), Some(Some("local")));
+    assert_eq!(current.known("tests", true), Some(Some("dl:seed")));
+    assert_eq!(current.known("tests/missing", false), Some(None));
+    assert_eq!(current.known("tests/missing", true), None);
+    let reads = crate::input::count_reads_under(&root);
+    current.extend(&root, &[&input("tests/missing", "f:old")]);
+    assert_eq!(reads.count(), 0, "a sampled None must not be read again");
 }

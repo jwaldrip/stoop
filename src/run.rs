@@ -955,7 +955,6 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
-    #[allow(dead_code)]
     pub(crate) seen: Seen,
     t0: Instant,
 }

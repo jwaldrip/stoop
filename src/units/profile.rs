@@ -22,6 +22,10 @@ pub(crate) fn enable(hooked: bool) {
     });
 }
 
+pub(crate) fn enabled() -> bool {
+    PROFILE.with(|profile| profile.borrow().enabled)
+}
+
 pub(crate) fn start() -> Option<Instant> {
     PROFILE.with(|profile| profile.borrow().enabled.then(Instant::now))
 }
@@ -38,7 +42,6 @@ pub(crate) fn record(phase: &'static str, start: Option<Instant>) {
     }
 }
 
-#[allow(dead_code)] // Later judgment profiling uses the same opt-in output.
 pub(crate) fn note(note: String) {
     PROFILE.with(|profile| {
         let mut profile = profile.borrow_mut();
