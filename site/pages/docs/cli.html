@@ -188,4 +188,6 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dd>An eligible input's first observed identity differs from its exit state. The command keeps its exit status and no proof is saved. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. See <a href="blind-spots.html#mid-run-edits">the coverage limits</a>.</dd>
   <dt>stoop: debug: not compared KEY: REASON</dt>
   <dd>With <code>STOOP_DEBUG</code>, an input comparison was skipped because its observation, physical route or write footprint could not support it.</dd>
+  <dt>stoop: time: PHASE N us</dt>
+  <dd>With <code>STOOP_DEBUG</code>, hooked decisions print phase timings in microseconds, even with <code>--quiet</code>.</dd>
 </dl>

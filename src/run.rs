@@ -5,7 +5,7 @@ pub(crate) mod units;
 pub(crate) use units::hook::safe;
 
 use crate::ignore::Ignore;
-use crate::input::{identify_post, par_map, verify, Input};
+use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 use crate::proof::{now, sanitize, Proof, Store};
 use crate::sync::Remote;
@@ -955,10 +955,12 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
+    pub(crate) seen: Seen,
     t0: Instant,
 }
 
 fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+    let profile_started = env_flag("STOOP_DEBUG").then(Instant::now);
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
         eprintln!("stoop: no command given");
@@ -1051,6 +1053,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             expanded = true;
         }
     }
+    units::profile::enable(hook.is_some());
     let bypass = expanded || matches > 1;
     // Stoop owns the hook variables for its child. A hook exports them empty. Any other run
     // replaces an inherited value and names it, unless a placeholder reached stoop intact.
@@ -1100,6 +1103,11 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         None
     };
     if let Some(line) = note {
+        if explain {
+            units::profile::record("run.prepare", profile_started);
+            units::profile::record("run.total", profile_started);
+            units::profile::print();
+        }
         eprintln!("{line}");
         if explain {
             return Outcome {
@@ -1142,6 +1150,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // STOOP_OFF runs a hook's first-run form without tracing, and its hints still print above.
     if env_switch("STOOP_OFF", true) && !explain {
+        units::profile::record("run.prepare", profile_started);
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         return Outcome {
             status: plain(&o.argv, &[]),
             key: initial_key,
@@ -1186,6 +1197,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if !trace::supported() {
+        units::profile::record("run.prepare", profile_started);
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         if explain {
             match &hook {
                 Some(h) => eprintln!(
@@ -1336,7 +1350,12 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         salt: &salt,
         remote,
     };
-    let mut lookup = legacy_lookup(&cx, &key);
+    units::profile::record("run.prepare", profile_started);
+    let split = units::engine::switch() == Some(true);
+    let started = units::profile::start();
+    let mut lookup = legacy_lookup(&cx, &key, split && cx.hook.is_some());
+    units::profile::record("run.lookup", started);
+    let started = units::profile::start();
     // The roster is taken before the command launches. Only a run that launches takes it: a
     // whole-command hit that is skipped never walks the tree. This is the skip legacy_finish applies.
     let launches = cx.full_reason.is_some() || lookup.hit_idx.is_none();
@@ -1345,9 +1364,10 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     } else {
         None
     };
+    units::profile::record("run.bookkeeping", started);
+    let started = units::profile::start();
     // With `STOOP_SPLIT` on, the decision engine judges the run before any attribution pass (spec 3.10). Explain judges
     // the suite it names, because it takes no roster. A run judges the roster it took.
-    let split = units::engine::switch() == Some(true);
     let named = (explain && split)
         .then(|| {
             let refusal = units_refusal(&cx, config_invalid, independent_false);
@@ -1374,9 +1394,10 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             })
         })
         .flatten();
-    let (decision, clean, affected) = match verdict {
-        Some(verdict) => (Some(verdict.decision), verdict.clean, verdict.affected),
-        None => (None, false, None),
+    units::profile::record("engine.decide", started);
+    let (decision, affected) = match verdict {
+        Some(verdict) => (Some(verdict.decision), verdict.affected),
+        None => (None, None),
     };
     // Explain prints the decision of a subset or an attribution pass, and launches nothing (spec 3.12). Its decision line
     // prints whatever the quiet setting, and its suite lines follow when the run is not quiet.
@@ -1384,6 +1405,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         if let Some(units::engine::Decision::Pass(plan) | units::engine::Decision::Subset(plan)) =
             &decision
         {
+            units::profile::record("run.total", profile_started);
+            units::profile::print();
             let whole = matches!(&decision, Some(units::engine::Decision::Pass(_)));
             eprintln!("{}", units::subset::decision_line(&cx, &key, plan, whole));
             if let (false, Some(suite)) = (o.quiet, named.as_ref()) {
@@ -1411,26 +1434,30 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // A subset or an attribution pass launches under the suite lock, which decides again before it launches (spec 3.10).
     // The verdict the lock reads is the run's decision when it no longer keeps the launches.
-    let (decision, clean, affected) = match decision {
+    let (decision, affected) = match decision {
         Some(units::engine::Decision::Pass(_) | units::engine::Decision::Subset(_)) => {
             match pending.as_ref() {
-                Some(pending) => match units::subset::execute(
-                    &cx,
-                    &lookup,
-                    pending,
-                    &volatile_store,
-                    &key,
-                    max_age,
-                ) {
-                    units::subset::Attempt::Ran(outcome) => return outcome,
-                    units::subset::Attempt::Decided(verdict) => {
-                        (Some(verdict.decision), verdict.clean, verdict.affected)
+                Some(pending) => {
+                    units::profile::record("run.total", profile_started);
+                    units::profile::print();
+                    match units::subset::execute(
+                        &cx,
+                        &lookup,
+                        pending,
+                        &volatile_store,
+                        &key,
+                        max_age,
+                    ) {
+                        units::subset::Attempt::Ran(outcome) => return outcome,
+                        units::subset::Attempt::Decided(verdict) => {
+                            (Some(verdict.decision), verdict.affected)
+                        }
                     }
-                },
-                None => (Some(units::engine::Decision::Full(None)), false, None),
+                }
+                None => (Some(units::engine::Decision::Full(None)), None),
             }
         }
-        other => (other, clean, affected),
+        other => (other, affected),
     };
     // A skip that drops versions of units that left the roster settles them under the suite lock, and may change its
     // decision there (spec 3.10, E16). Explain writes nothing, so it never settles.
@@ -1457,6 +1484,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_))
     );
     if let Some(units::engine::Decision::Skip(skip)) = decision {
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         if !o.quiet {
             eprintln!("{}", units::engine::skip_line(&key, &skip));
             if let Some(suite) = named.as_ref().filter(|_| explain) {
@@ -1472,9 +1501,13 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::UnitsSkipped,
         };
     }
-    // The disagreement check is armed when every unit held and the residue was covered, and a full command follows
-    // (spec 3.10, E1). A forced run arms it, and so does a full decision of the engine.
-    let armed = clean && (forced || engine_full);
+    // A failed full run can disagree only if fresh unit proofs held both before it and under the suite lock.
+    let check_disagreement = split
+        && !explain
+        && (forced || engine_full)
+        && pending.as_ref().is_some_and(|pending| {
+            units::engine::disagreement_clean(&cx, pending, &lookup, &volatile_store, &key, max_age)
+        });
     let after_full = match (&decision, named.as_ref()) {
         (
             Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_)),
@@ -1500,7 +1533,15 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // verdict: the full command does (spec 3.10, issue #84), so the call is skipped there too.
     if !engine_full && !split {
         if let Some(outcome) = pending.as_ref().and_then(|pending| {
-            units::attribution::pass(&cx, &config, &lookup, pending, &volatile_store, &key)
+            units::attribution::pass(
+                &cx,
+                &config,
+                &lookup,
+                pending,
+                &volatile_store,
+                &key,
+                profile_started,
+            )
         }) {
             return outcome;
         }
@@ -1544,14 +1585,23 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             suite_lines.get_or_insert_with(Vec::new).push(line);
         }
     }
-    let outcome = legacy_finish(&cx, key, lookup);
+    units::profile::record("run.total", profile_started);
+    units::profile::print();
+    let outcome = legacy_finish(&cx, key, &mut lookup);
     for line in suite_lines.into_iter().flatten() {
         eprintln!("{line}");
     }
     // The disagreement check (spec 3.10, E1): the full command failed while every unit's proof held.
-    if armed && matches!(outcome.how, How::Failed) {
+    if check_disagreement && matches!(outcome.how, How::Failed) {
         if let Some(pending) = pending.as_ref() {
-            units::engine::disagree(&volatile_store, pending, &outcome.key, o.quiet);
+            units::engine::disagree(
+                &cx,
+                pending,
+                &lookup,
+                &volatile_store,
+                &outcome.key,
+                max_age,
+            );
         }
     }
     if let (Some(pending), How::Recorded { proof: digest }) = (pending, &outcome.how) {
@@ -1586,7 +1636,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     outcome
 }
 
-fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
+fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let o = cx.o;
     let cwd = cx.cwd;
     let root = cx.root;
@@ -1608,6 +1658,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
     let mut why;
     let mut hit_idx: Option<usize>;
+    let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
         hit_idx = None;
@@ -1633,10 +1684,13 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
             {
                 vec![("env exclusions".to_string(), "changed")]
             } else {
-                let mut d: Vec<(String, &'static str)> = verify(root, &p.inputs, explain)
-                    .into_iter()
-                    .map(|m| (m.path, m.why))
-                    .collect();
+                let input_diffs = if record {
+                    verify_seen(root, &p.inputs, explain, &mut seen)
+                } else {
+                    verify(root, &p.inputs, explain)
+                };
+                let mut d: Vec<(String, &'static str)> =
+                    input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
                 if d.is_empty() {
                     // Inputs match, but a skip also needs what the run produced to be in place.
                     d = verify(root, &p.outputs, explain)
@@ -1707,15 +1761,17 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
         proofs,
         hit_idx,
         why,
+        seen,
         t0,
     }
 }
 
-fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: Lookup) -> Outcome {
+fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let Lookup {
         proofs,
         hit_idx,
-        mut why,
+        why,
+        seen: _,
         t0,
     } = lookup;
     let o = cx.o;
@@ -1747,7 +1803,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: Lookup) -> Outcome {
                 how: How::Skipped { proof: p.digest() },
             };
         }
-        why = full_reason.clone().unwrap_or_else(|| why.clone());
+        *why = full_reason.clone().unwrap_or_else(|| why.clone());
     }
     if hook.is_some() {
         if let Some(reason) = full_reason {
@@ -3315,5 +3371,112 @@ mod direct_promotion_tests {
         let (_, _, _, verified) = build_outputs(&root, &written, &trace);
         assert!(verified.is_empty(), "a directory cannot be promoted");
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod lookup_seen_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_reuses_only_missed_inputs_and_leaves_hits_and_outputs_unrecorded() {
+        let dir = std::env::temp_dir().join(format!("stoop-lookup-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a"), b"a").unwrap();
+        std::fs::write(root.join("b"), b"b").unwrap();
+        let input = |name: &str| Input {
+            path: name.into(),
+            id: crate::input::identify(&root.join(name), true, false).unwrap(),
+            oid: None,
+            oid_basis: None,
+        };
+        let a = input("a");
+        let b = input("b");
+        let missing = |name: &str| Input {
+            path: name.into(),
+            id: "f:old".into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let hit = Proof {
+            created: now(),
+            argv: vec!["test".into()],
+            cwd: Some(String::new()),
+            scope: None,
+            provenance: Some(trace::Provenance::current()),
+            env: BTreeMap::new(),
+            inputs: vec![a.clone(), b.clone()],
+            outputs: vec![a.clone()],
+            removed: vec![],
+            ignore: None,
+            priors: None,
+            unplannable: vec![],
+            probes: BTreeMap::new(),
+            env_excluded: vec![],
+        };
+        let mut miss1 = hit.clone();
+        miss1.inputs = vec![a.clone(), missing("missing1")];
+        let mut miss2 = hit.clone();
+        miss2.inputs = vec![a.clone(), missing("missing2")];
+        let mut output_miss = hit.clone();
+        output_miss.inputs = vec![a.clone()];
+        output_miss.outputs = vec![missing("missing-output")];
+        let store = Store::new(dir.join("store"));
+        store.save("mixed", hit.clone()).unwrap();
+        store.save("mixed", miss2).unwrap();
+        store.save("mixed", miss1).unwrap();
+        store.save("hit", hit).unwrap();
+        store.save("output-miss", output_miss).unwrap();
+        let o = Opts::default();
+        let rel_cwd = String::new();
+        let scope = None;
+        let hook = None;
+        let full_reason = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &o,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now: BTreeMap::new(),
+            env_excluded: Vec::new(),
+            salt: &salt,
+            remote: None,
+        };
+        let reads = crate::input::count_reads_under(&root);
+        let hit = legacy_lookup(&cx, "hit", true);
+        assert_eq!(hit.hit_idx, Some(0));
+        assert_eq!(hit.seen.len(), 0);
+        assert_eq!(reads.count(), 3);
+        let output_miss = legacy_lookup(&cx, "output-miss", true);
+        assert_eq!(output_miss.hit_idx, None);
+        assert_eq!(output_miss.seen.len(), 0);
+        assert_eq!(reads.count(), 5);
+        let with_seen = legacy_lookup(&cx, "mixed", true);
+        assert_eq!(with_seen.hit_idx, Some(2));
+        assert_eq!(with_seen.seen.len(), 3);
+        assert_eq!(with_seen.seen.get("a", false), Some(Some(a.id.as_str())));
+        assert_eq!(with_seen.seen.get("b", false), None);
+        assert_eq!(reads.count(), 10);
+        let without_seen = legacy_lookup(&cx, "mixed", false);
+        assert_eq!(without_seen.hit_idx, with_seen.hit_idx);
+        assert_eq!(without_seen.why, with_seen.why);
+        assert_eq!(without_seen.seen.len(), 0);
+        assert_eq!(reads.count(), 17);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

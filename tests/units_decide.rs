@@ -618,6 +618,217 @@ fn an_expired_unit_proof_is_affected() {
         "the attribution pass launches each unit once"
     );
 }
+/// Profiling is opt-in, limited to hooked runs and remains visible with `--quiet`.
+#[test]
+fn time_lines_print_only_with_debug_on_hooked_runs() {
+    fn phases(out: &Output, expected: &[&str]) {
+        let log = stderr(out);
+        for phase in expected {
+            let prefix = format!("stoop: time: {phase} ");
+            let line = log
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing {phase} timing:\n{log}"));
+            let micros = line
+                .strip_suffix(" us")
+                .unwrap_or_else(|| panic!("invalid {phase} timing: {line}"));
+            assert!(micros.parse::<u128>().is_ok(), "invalid timing: {line}");
+        }
+    }
+
+    let s = Suite::new();
+    success(&passed(&s, &[], &[SPLIT]));
+    let unprofiled = split(&s, &[]);
+    success(&unprofiled);
+    assert!(!stderr(&unprofiled).contains("stoop: time: "));
+    assert!(!stderr(&unprofiled).contains("stoop: debug: identities read "));
+    let disabled = split(&s, &[("STOOP_DEBUG", "0")]);
+    success(&disabled);
+    assert!(!stderr(&disabled).contains("stoop: time: "));
+
+    let debug = [SPLIT, ("STOOP_DEBUG", "1")];
+    let hit = s.run(&s.root, &["--quiet"], &["./t", HOOK], &debug);
+    success(&hit);
+    phases(
+        &hit,
+        &[
+            "run.prepare",
+            "run.lookup",
+            "run.bookkeeping",
+            "engine.decide",
+            "run.total",
+        ],
+    );
+
+    let plain = s.run(
+        &s.root,
+        &[],
+        &["sh", "-c", "exit 0"],
+        &[("STOOP_DEBUG", "1")],
+    );
+    success(&plain);
+    assert!(!stderr(&plain).contains("stoop: time: "));
+
+    s.write("tests/a.flag", "ok\n");
+    let subset = split(&s, &[("STOOP_DEBUG", "1")]);
+    success(&subset);
+    assert_eq!(decision(&subset), "subset", "{}", stderr(&subset));
+    phases(
+        &subset,
+        &[
+            "engine.screen",
+            "engine.view",
+            "engine.judged",
+            "engine.judge",
+        ],
+    );
+    let subset_log = stderr(&subset);
+    assert!(
+        subset_log.find("stoop: time: run.total").unwrap()
+            < subset_log.find("stoop: tracked ").unwrap(),
+        "{subset_log}"
+    );
+
+    let skip = split(&s, &[("STOOP_DEBUG", "1")]);
+    success(&skip);
+    let skip_log = stderr(&skip);
+    assert!(skip_log.contains("no tracked input changed"), "{skip_log}");
+    assert!(identity_counts(&skip).is_some(), "{skip_log}");
+    phases(
+        &skip,
+        &[
+            "run.prepare",
+            "run.lookup",
+            "run.bookkeeping",
+            "engine.decide",
+            "engine.screen",
+            "engine.view",
+            "engine.judged",
+            "engine.judge",
+            "run.total",
+        ],
+    );
+    assert!(
+        skip_log.find("stoop: time: run.total").unwrap() < skip_log.find("stoop: skip ").unwrap(),
+        "{skip_log}"
+    );
+}
+
+#[test]
+fn test_rvw_debug_profiles_default_attribution_decisions_only_when_enabled() {
+    for debug in ["0", "1"] {
+        let suite = Suite::new();
+        let env = [("STOOP_SPLIT", "0"), ("STOOP_DEBUG", debug)];
+        success(&suite.hook(&env));
+        suite.write("tests/a.t", "src/shared.src\n\n");
+        suite.clear_log();
+        let out = suite.hook(&env);
+        success(&out);
+        let log = stderr(&out);
+        assert!(log.contains("stoop: attribution pass: 3 units"), "{log}");
+        assert!(
+            suite
+                .launches()
+                .iter()
+                .any(|launch| launch.args == ["tests/c.t"]),
+            "the attribution pass must launch the third unit"
+        );
+        assert_eq!(
+            log.lines().any(|line| line.starts_with("stoop: time: ")),
+            debug == "1",
+            "{log}"
+        );
+        if debug == "1" {
+            assert!(
+                log.find("stoop: time: run.total").unwrap()
+                    < log.find("stoop: attribution pass:").unwrap(),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rvw_forced_run_never_persists_disagreement_from_the_lookup_seed() {
+    let suite = Suite::new();
+    suite.write("tests/a.t", "src/a.src\n");
+    suite.write("src/a.src", "a\n");
+    let source = suite.outside.join("seed-race.c");
+    let library = suite.outside.join("seed-race.so");
+    fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int fired;
+ssize_t read(int fd, void *buf, size_t len) {
+    static ssize_t (*real_read)(int, void *, size_t);
+    if (!real_read) real_read = dlsym(RTLD_NEXT, "read");
+    ssize_t n = real_read(fd, buf, len);
+    const char *target = getenv("STOOP_RVW_S7_MUTATE");
+    if (n != 0 || len == 0 || fired || !target) return n;
+    char exe[4096];
+    ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n_exe < 1) return n;
+    exe[n_exe] = 0;
+    const char *name = strrchr(exe, '/');
+    if (!name || strcmp(name + 1, "stoop")) return n;
+    char fd_path[64], resolved[4096];
+    snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", fd);
+    ssize_t n_path = readlink(fd_path, resolved, sizeof resolved - 1);
+    if (n_path < 1) return n;
+    resolved[n_path] = 0;
+    if (strcmp(target, resolved)) return n;
+    fired = 1;
+    int out = open(target, O_WRONLY | O_TRUNC);
+    static const char body[] = "fail\n\n\n\n\n\n\n";
+    if (out >= 0) { write(out, body, sizeof body - 1); close(out); }
+    return n;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = spawning(|| {
+        Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&source)
+            .args(["-ldl", "-o"])
+            .arg(&library)
+            .output()
+    })
+    .unwrap();
+    assert!(compiled.status.success(), "{}", text(&compiled.stderr));
+    let library = library.to_str().unwrap();
+    let env = [SPLIT, ("LD_PRELOAD", library)];
+    success(&suite.hook(&env));
+    let bundle = suite.bundle().unwrap();
+    assert_eq!(bundle["residue"]["state"], "confirmed");
+    assert_eq!(bundle["residue"]["count"], 0);
+    suite.write("tests/a.t", "src/a.src\n\n");
+    let changed = suite.hook(&env);
+    success(&changed);
+    assert_eq!(decision(&changed), "subset", "{}", stderr(&changed));
+    let target = fs::canonicalize(suite.root.join("tests/a.t")).unwrap();
+    let forced = suite.hook(&[
+        SPLIT,
+        ("LD_PRELOAD", library),
+        ("STOOP_FULL", "1"),
+        ("STOOP_RVW_S7_MUTATE", target.to_str().unwrap()),
+    ]);
+    assert_eq!(fs::read_to_string(target).unwrap(), "fail\n\n\n\n\n\n\n");
+    assert_eq!(code(&forced), 1, "{}", stderr(&forced));
+    assert_eq!(
+        suite.bundle().unwrap()["state"]["status"],
+        "ready",
+        "the stale lookup seed must not persist a disagreement: {}",
+        stderr(&forced)
+    );
+}
 
 /// The cost of an engine skip against a legacy hit at `STOOP_BENCH_UNITS` roster units (256, 1024 or 4096). It prints
 /// the median of five runs of each and their ratio. Spec S7 stops W7-1 when a skip costs more than three legacy hits at
@@ -629,6 +840,16 @@ fn decide_cost() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(256);
+    let profile = std::env::var("STOOP_BENCH_PROFILE").is_ok_and(|value| value == "1");
+    let profile_env: &[(&str, &str)] = if profile {
+        &[("STOOP_DEBUG", "1")]
+    } else {
+        &[]
+    };
+    let mut hit_phases = std::collections::BTreeMap::new();
+    let mut skip_phases = std::collections::BTreeMap::new();
+    let mut identity_reads = Vec::new();
+    let mut identity_reused = Vec::new();
     let s = Suite::new();
     // `Suite::new` writes three units, so these fill the rest and the roster is `units` in all.
     for n in 0..units.saturating_sub(3) {
@@ -639,7 +860,7 @@ fn decide_cost() {
     success(&s.hook(&[("STOOP_FULL", "1")]));
     let hit_ms = median_ms(|| {
         let started = Instant::now();
-        let hit = split(&s, &[]);
+        let hit = split(&s, profile_env);
         let ms = started.elapsed().as_secs_f64() * 1e3;
         success(&hit);
         assert!(stderr(&hit).contains("stoop: skip "), "{}", stderr(&hit));
@@ -648,6 +869,9 @@ fn decide_cost() {
             "{}",
             stderr(&hit)
         );
+        if profile {
+            collect_phases(&mut hit_phases, &hit);
+        }
         ms
     });
     // A removed unit takes the full form. Record that full run with the switch on so it records the roster, then add a
@@ -660,7 +884,7 @@ fn decide_cost() {
     assert_eq!(decision(&changed), "subset", "{}", stderr(&changed));
     let skip_ms = median_ms(|| {
         let started = Instant::now();
-        let skip = split(&s, &[]);
+        let skip = split(&s, profile_env);
         let ms = started.elapsed().as_secs_f64() * 1e3;
         success(&skip);
         assert!(
@@ -668,12 +892,57 @@ fn decide_cost() {
             "{}",
             stderr(&skip)
         );
+        if profile {
+            collect_phases(&mut skip_phases, &skip);
+            let (reads, reused) = identity_counts(&skip).expect("missing identity counts");
+            identity_reads.push(reads);
+            identity_reused.push(reused);
+        }
         ms
     });
     eprintln!(
         "decide_cost units={units} legacy_hit_ms={hit_ms:.1} engine_skip_ms={skip_ms:.1} ratio={:.2}",
         skip_ms / hit_ms
     );
+    if profile {
+        for (label, phases) in [("hit", hit_phases), ("skip", skip_phases)] {
+            assert!(!phases.is_empty(), "missing {label} phase timings");
+            for (phase, mut samples) in phases {
+                assert_eq!(samples.len(), 5, "{label} {phase} samples");
+                samples.sort_unstable();
+                eprintln!("decide_cost profile {label} {phase}={}", samples[2]);
+            }
+        }
+        identity_reads.sort_unstable();
+        identity_reused.sort_unstable();
+        eprintln!(
+            "decide_cost identities skip read={} reused={}",
+            identity_reads[2], identity_reused[2]
+        );
+    }
+}
+
+fn collect_phases(samples: &mut std::collections::BTreeMap<String, Vec<u128>>, out: &Output) {
+    for line in stderr(out).lines() {
+        if let Some(timing) = line.strip_prefix("stoop: time: ") {
+            let (phase, micros) = timing.split_once(' ').expect("phase timing");
+            let micros = micros
+                .strip_suffix(" us")
+                .expect("microsecond unit")
+                .parse()
+                .expect("numeric phase timing");
+            samples.entry(phase.to_owned()).or_default().push(micros);
+        }
+    }
+}
+
+fn identity_counts(out: &Output) -> Option<(usize, usize)> {
+    let log = stderr(out);
+    let counts = log
+        .lines()
+        .find_map(|line| line.strip_prefix("stoop: debug: identities read "))?;
+    let (read, reused) = counts.split_once(", reused ")?;
+    Some((read.parse().ok()?, reused.parse().ok()?))
 }
 
 /// The median of five runs of `run`, in milliseconds. One run on a shared runner is too noisy to compare two paths that

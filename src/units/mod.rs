@@ -9,6 +9,7 @@ pub(crate) mod hook_store;
 pub(crate) mod independence;
 pub(crate) mod launch;
 pub(crate) mod policy;
+pub(crate) mod profile;
 mod registry;
 pub(crate) mod residue;
 pub(crate) mod subset;

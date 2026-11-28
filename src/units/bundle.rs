@@ -2389,20 +2389,22 @@ fn compact(bundle: &mut SuiteBundleV1) -> Vec<Option<u32>> {
     renumber
 }
 
-/// Stores the suite as disabled for a disagreement (spec 3.4 and 3.6): a full command failed while every unit's proof
-/// held. It is written under the suite lock, and only for a current bundle that is not disabled already. `Ok(false)`
-/// means that nothing was written. A suite lock that another run holds is `WouldBlock`, so the caller can wait and try
-/// again.
+/// Stores a full-run disagreement only if the current bundle still satisfies `judge` under the suite lock.
+/// `Ok(false)` means nothing was written. A busy suite lock returns `WouldBlock` so the caller may retry.
 pub(crate) fn disable_full(
     store: &Path,
     pending: &Pending,
     key: &str,
     label: &str,
+    judge: impl FnOnce(&View) -> bool,
 ) -> io::Result<bool> {
     let Some(area) = Area::open(store, false)? else {
         return Ok(false);
     };
     let _lock = lock(&area, &pending.suite)?;
+    if !view_in(&area, pending, key).as_ref().is_some_and(judge) {
+        return Ok(false);
+    }
     let ReadBundle::Current(mut bundle) = read_bundle(&area, &pending.suite) else {
         return Ok(false);
     };
@@ -4737,9 +4739,408 @@ mod settle_tests {
             proofs: Vec::new(),
             hit_idx: None,
             why: String::new(),
+            seen: Default::default(),
             t0: Instant::now(),
         };
         engine::settle(&cx, pending, &lookup, dir, "key", 0)
+    }
+
+    // Run the screen in a subprocess without CI, which otherwise forces the legacy path.
+    fn in_unforced_process(test: &str) -> bool {
+        if std::env::var_os("STOOP_C2_TEST_CHILD").is_some() {
+            return false;
+        }
+        let test = test.split_once("::").map_or(test, |(_, path)| path);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("STOOP_C2_TEST_CHILD", "1")
+            .env_remove("CI")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SPLIT_GROUP")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    fn with_lookup_fixture(
+        name: &str,
+        seed_b: bool,
+        check: impl FnOnce(&RunCx<'_>, &Pending, &Lookup, &Path),
+    ) {
+        let dir = std::env::temp_dir().join(format!("stoop-c2-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for path in ["tests/a.t", "tests/b.t"] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        let o = Opts::default();
+        let rel_cwd = String::new();
+        let scope = None;
+        let proof_store = crate::proof::Store::new(dir.join("proofs"));
+        let words = ["runner".into(), "{changed:*.t}".into()];
+        let hook = super::super::hook::prepare(&words).unwrap();
+        let full_reason = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &o,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &proof_store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now: BTreeMap::new(),
+            env_excluded: Vec::new(),
+            salt: &salt,
+            remote: None,
+        };
+        let pending = pending_for(&["tests/a.t", "tests/b.t"]);
+        let ignore =
+            crate::ignore::Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
+        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending);
+        let table: Vec<Input> = ["tests/a.t", "tests/b.t"]
+            .iter()
+            .map(|path| Input {
+                path: (*path).into(),
+                id: crate::input::identify(&root.join(path), true, false).unwrap(),
+                oid: None,
+                oid_basis: None,
+            })
+            .collect();
+        let proof = Proof {
+            created: 1,
+            argv: Vec::new(),
+            cwd: Some(String::new()),
+            scope: None,
+            provenance: Some(Provenance::current()),
+            env: BTreeMap::new(),
+            inputs: table.clone(),
+            outputs: Vec::new(),
+            removed: Vec::new(),
+            ignore: Some(ignore.patterns()),
+            priors: None,
+            unplannable: Vec::new(),
+            probes: BTreeMap::new(),
+            env_excluded: Vec::new(),
+        };
+        let digest = proof.digest();
+        let mut a = version(0);
+        let mut b = version(1);
+        a.guard = guard.digest();
+        b.guard = guard.digest();
+        let shape = pending_for(&["tests/a.t", "tests/b.t"]);
+        let bundle = SuiteBundleV1 {
+            v: VERSION,
+            generation: GENERATION,
+            suite: shape.suite,
+            provenance: Provenance::current(),
+            origin: shape.origin,
+            whole_key_digest: digest_text("stoop whole key v1", "key"),
+            whole: Some(digest.clone()),
+            policy: shape.policy,
+            guard_digest: guard.digest(),
+            guard,
+            roster: shape.roster,
+            whole_roster: vec!["tests/a.t".into(), "tests/b.t".into()],
+            table: table.clone(),
+            units: BTreeMap::from([
+                ("tests/a.t".into(), vec![a]),
+                ("tests/b.t".into(), vec![b.clone()]),
+                ("tests/gone.t".into(), vec![b]),
+            ]),
+            residue: Residue {
+                state: ResidueState::Confirmed,
+                paths: Vec::new(),
+                count: 0,
+                whole: Some(digest),
+            },
+            state: SuiteState::Ready,
+        };
+        let area = Area::open(&dir, true).unwrap().unwrap();
+        write_bundle(&area, &bundle).unwrap();
+        let mut lookup = Lookup {
+            proofs: vec![proof],
+            hit_idx: None,
+            why: String::new(),
+            seen: Default::default(),
+            t0: Instant::now(),
+        };
+        let misses: Vec<Input> = table
+            .iter()
+            .take(if seed_b { 2 } else { 1 })
+            .cloned()
+            .map(|mut input| {
+                input.id = "f:old".into();
+                input
+            })
+            .collect();
+        assert_eq!(
+            crate::input::verify_seen(&root, &misses, true, &mut lookup.seen).len(),
+            misses.len()
+        );
+        check(&cx, &pending, &lookup, &dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pre_lock_judgment_reads_only_what_the_lookup_did_not() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::the_pre_lock_judgment_reads_only_what_the_lookup_did_not"
+        )) {
+            return;
+        }
+        with_lookup_fixture("counter", false, |cx, pending, lookup, dir| {
+            let reads = crate::input::count_reads_under(cx.root);
+            let verdict = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(matches!(verdict.decision, Decision::Skip(_)), "{verdict:?}");
+            assert_eq!(
+                reads.count(),
+                1,
+                "only tests/b.t was absent from the lookup"
+            );
+        });
+    }
+
+    #[test]
+    fn a_locked_judgment_reads_the_tree_again() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::a_locked_judgment_reads_the_tree_again"
+        )) {
+            return;
+        }
+        with_lookup_fixture("poison", true, |cx, pending, lookup, dir| {
+            fs::write(cx.root.join("tests/a.t"), "changed since lookup").unwrap();
+            let verdict = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(
+                matches!(verdict.decision, Decision::Skip(_)),
+                "the pre-lock decision must use the poisoned lookup: {verdict:?}"
+            );
+            assert!(
+                matches!(
+                    engine::settle(cx, pending, lookup, dir, "key", 0),
+                    Some(Decision::Subset(_))
+                ),
+                "settle must observe the edit rather than drop versions"
+            );
+            let judged = engine::Judged::new(cx, pending, &lookup.proofs, 0);
+            let ignore = crate::ignore::Ignore::new(
+                &cx.o.ignore,
+                Some(&cx.root.join(".stoopignore")),
+                &cx.o.transient,
+            );
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            match keep(dir, pending, "key", guard, |view| {
+                engine::judge_units(&judged, view)
+            }) {
+                Kept::Locked(_, plan) => {
+                    assert_eq!(plan.affected.len(), 1);
+                    assert_eq!(plan.affected[0].unit, "tests/a.t");
+                }
+                _ => panic!("the locked unit judgment must launch the changed unit"),
+            }
+        });
+    }
+
+    #[test]
+    fn rvw_forced_full_does_not_disable_from_a_pre_edit_seed() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::rvw_forced_full_does_not_disable_from_a_pre_edit_seed"
+        )) {
+            return;
+        }
+        with_lookup_fixture("forced-seed", true, |cx, pending, lookup, dir| {
+            let unit = cx.root.join("tests/a.t");
+            assert_eq!(fs::metadata(&unit).unwrap().len(), 9);
+            fs::write(&unit, "fail fail").unwrap();
+            let forced = Some("STOOP_FULL is set".to_owned());
+            let forced_cx = RunCx {
+                o: cx.o,
+                cwd: cx.cwd,
+                root: cx.root,
+                rel_cwd: cx.rel_cwd,
+                scope: cx.scope,
+                store: cx.store,
+                hook: cx.hook,
+                full_reason: &forced,
+                max_age: cx.max_age,
+                bypass: cx.bypass,
+                explain: cx.explain,
+                observe_runners: cx.observe_runners,
+                env_now: cx.env_now.clone(),
+                env_excluded: cx.env_excluded.clone(),
+                salt: cx.salt,
+                remote: None,
+            };
+            let fresh_lookup = Lookup {
+                proofs: lookup.proofs.clone(),
+                hit_idx: None,
+                why: lookup.why.clone(),
+                seen: Default::default(),
+                t0: Instant::now(),
+            };
+            let fresh = engine::decide(
+                &forced_cx,
+                &Default::default(),
+                &fresh_lookup,
+                pending,
+                dir,
+                "key",
+                0,
+            );
+            assert!(!fresh.clean, "the changed unit must be observed: {fresh:?}");
+            let seeded = engine::decide(
+                &forced_cx,
+                &Default::default(),
+                lookup,
+                pending,
+                dir,
+                "key",
+                0,
+            );
+            assert!(seeded.clean, "the lookup seed must predate the edit");
+            assert!(
+                !engine::disagreement_clean(&forced_cx, pending, lookup, dir, "key", 0),
+                "the pre-run disagreement gate must read the changed unit"
+            );
+            if seeded.clean && fs::read_to_string(&unit).unwrap().contains("fail") {
+                engine::disagree(&forced_cx, pending, lookup, dir, "key", 0);
+            }
+            assert!(
+                disabled(dir, pending.suite()).is_none(),
+                "a stale sample armed a persistent disable: {seeded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn rvw_locked_keep_drop_and_confirmation_reject_same_length_edit() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::rvw_locked_keep_drop_and_confirmation_reject_same_length_edit"
+        )) {
+            return;
+        }
+        with_lookup_fixture("locked-same-length", true, |cx, pending, lookup, dir| {
+            fs::write(cx.root.join("tests/a.t"), "fail fail").unwrap();
+            let ignore = crate::ignore::Ignore::new(
+                &cx.o.ignore,
+                Some(&cx.root.join(".stoopignore")),
+                &cx.o.transient,
+            );
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            let judged = engine::Judged::new(cx, pending, &lookup.proofs, 0);
+            let view = view(dir, pending, "key").unwrap();
+            assert!(!engine::holds(&judged, &view));
+            assert!(matches!(
+                engine::settle(cx, pending, lookup, dir, "key", 0),
+                Some(Decision::Subset(_))
+            ));
+            match keep(dir, pending, "key", guard, |view| {
+                engine::judge_units(&judged, view)
+            }) {
+                Kept::Locked(_, plan) => assert_eq!(plan.affected[0].unit, "tests/a.t"),
+                _ => panic!("locked keep did not observe the edit"),
+            }
+            assert!(matches!(
+                confirm(
+                    dir,
+                    pending,
+                    "key",
+                    &lookup.proofs[0].digest(),
+                    &lookup.proofs[0].inputs,
+                    |view| engine::holds(&judged, view)
+                ),
+                Settled::Declined
+            ));
+        });
+    }
+
+    #[test]
+    fn disagreement_disables_when_fresh_proofs_really_hold() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_disables_when_fresh_proofs_really_hold"
+        )) {
+            return;
+        }
+        with_lookup_fixture("real-disagreement", true, |cx, pending, lookup, dir| {
+            assert!(engine::disagreement_clean(
+                cx, pending, lookup, dir, "key", 0
+            ));
+            engine::disagree(cx, pending, lookup, dir, "key", 0);
+            assert_eq!(
+                disabled(dir, pending.suite()).as_deref(),
+                Some(engine::DISAGREEMENT)
+            );
+        });
+    }
+
+    #[test]
+    fn disagreement_rechecks_changes_after_the_initial_judgment() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_rechecks_changes_after_the_initial_judgment"
+        )) {
+            return;
+        }
+        with_lookup_fixture("late-edit", true, |cx, pending, lookup, dir| {
+            let first = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(first.clean, "all units initially hold");
+            fs::write(cx.root.join("tests/a.t"), "fail fail").unwrap();
+            engine::disagree(cx, pending, lookup, dir, "key", 0);
+            assert!(
+                disabled(dir, pending.suite()).is_none(),
+                "the locked writer must observe a later edit"
+            );
+        });
+    }
+
+    #[test]
+    fn disagreement_does_not_use_a_stale_negative_seed() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_does_not_use_a_stale_negative_seed"
+        )) {
+            return;
+        }
+        with_lookup_fixture("negative-seed", false, |cx, pending, lookup, dir| {
+            let mut stale = Lookup {
+                proofs: lookup.proofs.clone(),
+                hit_idx: None,
+                why: lookup.why.clone(),
+                seen: Default::default(),
+                t0: Instant::now(),
+            };
+            stale
+                .seen
+                .insert("tests/a.t", false, Some("f:stale".into()));
+            let first = engine::decide(cx, &Default::default(), &stale, pending, dir, "key", 0);
+            assert!(!first.clean, "the poisoned seed must look changed");
+            assert!(
+                engine::disagreement_clean(cx, pending, &stale, dir, "key", 0),
+                "a stale negative must not hide a real disagreement"
+            );
+            engine::disagree(cx, pending, &stale, dir, "key", 0);
+            assert_eq!(
+                disabled(dir, pending.suite()).as_deref(),
+                Some(engine::DISAGREEMENT)
+            );
+        });
     }
 
     /// m39: a locked view that declines writes nothing, so the second judgment is what decides the drop.

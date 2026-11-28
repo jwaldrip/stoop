@@ -551,6 +551,69 @@ fn explain_names_the_expanded_hook_and_the_argv_it_would_run() {
 }
 
 #[test]
+fn debug_profiles_hooked_early_exits_without_profiling_unhooked_runs() {
+    let f = Fixture::new();
+    for debug in ["0", "1"] {
+        let out = f
+            .command(true)
+            .env("STOOP_DEBUG", debug)
+            .args(["run", "--"])
+            .arg(&f.runner)
+            .args(["--files", "{changed}"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", err(&out));
+        assert_eq!(err(&out).contains("stoop: time: run.total "), debug == "1");
+    }
+
+    let unhooked = f
+        .command(false)
+        .env("STOOP_DEBUG", "1")
+        .args(["run", "--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    assert!(unhooked.status.success(), "{}", err(&unhooked));
+    assert!(!err(&unhooked).contains("stoop: time: "));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let untraced = f
+            .command(false)
+            .env("STOOP_DEBUG", "1")
+            .args(["run", "--"])
+            .arg(&f.runner)
+            .args(["--files", "{changed}"])
+            .output()
+            .unwrap();
+        let log = err(&untraced);
+        assert!(untraced.status.success(), "{log}");
+        assert!(
+            log.find("stoop: time: run.total ").unwrap()
+                < log.find("no compatible tracer").unwrap(),
+            "{log}"
+        );
+    }
+
+    let recorded = f.invoke(&[], &["--files", "{changed}"], false);
+    assert!(recorded.status.success(), "{}", err(&recorded));
+    let expanded = f
+        .command(false)
+        .env("STOOP_DEBUG", "1")
+        .args(["explain", "--"])
+        .arg(&f.runner)
+        .arg("--files")
+        .output()
+        .unwrap();
+    let log = err(&expanded);
+    assert_eq!(expanded.status.code(), Some(1), "{log}");
+    assert!(
+        log.find("stoop: time: run.total ").unwrap()
+            < log.find("would run full: the shell expanded").unwrap(),
+        "{log}"
+    );
+}
+
+#[test]
 fn explain_names_an_empty_value_with_no_recorded_hook() {
     let f = Fixture::new();
     let out = f

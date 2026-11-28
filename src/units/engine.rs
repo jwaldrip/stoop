@@ -11,18 +11,26 @@ use super::bundle::{self, LaunchGuard, Pending, Settled, Version, View};
 use super::config::Config;
 use super::expand;
 use super::hook::{safe, Base, FileMode, Hook};
+use super::profile;
 use super::residue;
 use crate::ignore::Ignore;
-use crate::input::{identify, list_hash_of_names, par_map, Input};
+use crate::input::{identify, list_hash_of_names, par_map, Input, Seen};
 use crate::pathutil::from_key;
 use crate::proof::{now, Proof};
 use crate::run::{Lookup, RunCx, HOOK_ENV};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io};
+
+#[cfg(test)]
+#[path = "engine_oracle.rs"]
+mod oracle;
+#[cfg(test)]
+#[path = "engine_reference.rs"]
+mod reference;
 
 /// How many affected units explain names before it counts the rest (spec 3.12).
 pub(super) const NAMED: usize = 20;
@@ -53,6 +61,7 @@ fn on(value: &OsStr) -> bool {
 }
 
 /// What the engine decides for one hooked run (spec 3.10). The first step that matches decides.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Decision {
     /// Steps E1 to E7: the switch-off path decides, with the reason it gives. A forced run, or a run whose screen refuses,
     /// keeps that path, which is the full command.
@@ -70,6 +79,7 @@ pub(crate) enum Decision {
 }
 
 /// A skip, with the counts its line names (spec 3.12).
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Skipped {
     /// The roster's units.
     pub(crate) units: usize,
@@ -80,6 +90,7 @@ pub(crate) struct Skipped {
 }
 
 /// The affected set of a decision that launches units (spec 3.9, E17 and E18), in roster order.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Plan {
     /// The roster's units.
     pub(crate) units: usize,
@@ -99,6 +110,7 @@ pub(crate) struct Plan {
 
 /// One affected unit (spec 3.9): its reason, which the header and explain name, and the inputs that changed for its
 /// proof, which `STOOP_CHANGED_INPUTS` names for its launch (spec 3.11). A unit that has no proof changed no input.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Affected {
     pub(crate) unit: String,
     pub(crate) why: String,
@@ -107,12 +119,14 @@ pub(crate) struct Affected {
 
 /// A name that an affected unit's stored proof named, and that the listing of a directory in the whole proof holds as an
 /// added name (spec 3.10, rv32 and rv34). `units` are the affected units whose stored proofs named it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Excused {
     pub(crate) path: String,
     pub(crate) units: Vec<String>,
 }
 
 /// A decision with what explain prints for it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Verdict {
     pub(crate) decision: Decision,
     /// The affected units with their reasons, in roster order. `None` when the decision came before step E13.
@@ -139,15 +153,26 @@ pub(crate) fn decide(
     };
     // Steps E1 to E7 are the switch-off path's screen. A run that refuses there keeps that path, and a forced run is
     // judged only for the disagreement check.
+    let started = profile::start();
     let screened = attribution::screen(cx, hook, config, lookup, Ok(pending)).is_ok();
+    profile::record("engine.screen", started);
     if !screened && !forced {
         return plain();
     }
-    let Some(view) = bundle::view(store, pending, key) else {
+    let started = profile::start();
+    let view = bundle::view(store, pending, key);
+    profile::record("engine.view", started);
+    let Some(view) = view else {
         return plain();
     };
-    let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
+    let started = profile::start();
+    let judged = Judged::new(cx, pending, &lookup.proofs, max_age)
+        .seeded(&lookup.seen)
+        .grouping(cx, store);
+    profile::record("engine.judged", started);
+    let started = profile::start();
     let verdict = judge(&judged, &view);
+    profile::record("engine.judge", started);
     if forced {
         return Verdict {
             decision: Decision::Legacy,
@@ -187,6 +212,8 @@ pub(super) struct Judged<'a> {
     unit_env_digest: Option<String>,
     max_age: u64,
     now: u64,
+    /// Only the unlocked decision may reuse identities from this invocation's lookup.
+    seed: Option<&'a Seen>,
     /// The grouped launch of this decision, when grouping is on and the hook takes it (spec 5.1).
     group: Option<Group>,
 }
@@ -208,8 +235,14 @@ impl<'a> Judged<'a> {
             unit_env_digest: pending.unit_env_digest(),
             max_age,
             now: now(),
+            seed: None,
             group: None,
         }
+    }
+
+    fn seeded(mut self, seed: &'a Seen) -> Judged<'a> {
+        self.seed = Some(seed);
+        self
     }
 
     /// The grouped form of this decision, when `STOOP_SPLIT_GROUP` is on and the hook takes that form (spec 5.1). `store`
@@ -569,8 +602,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         return verdict(Decision::Full(None), None, false);
     }
     let proof = cx.proofs.iter().find(|proof| proof.digest() == view.whole);
-    let current = Current::of(cx.root, &checked(cx, view));
-    let affected = analyse(cx, view, &current);
+    let started = profile::start();
+    let mut known = Known::new(cx, view);
+    profile::record("judge.identities", started);
+    let started = profile::start();
+    let affected = analyse(cx, view, &known);
+    profile::record("judge.analyse", started);
+    let checks_started = profile::start();
     let covered = matches!(view.residue, Some((0, _)));
     let clean = affected.is_empty() && covered;
     // E10 to E12 come before the affected units are judged, so their verdicts carry none.
@@ -614,7 +652,7 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
-    if let Some(path) = global_change(cx, view, proof, &current) {
+    if let Some(path) = global_change(cx, view, proof, &mut known) {
         return verdict(
             Decision::Full(Some(format!(
                 "{} changed and every unit reads it",
@@ -624,12 +662,12 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
-    if let Some(reason) = output_missing(cx, view, proof) {
+    if let Some(reason) = output_missing(cx, view, proof, &mut known.current) {
         return verdict(Decision::Full(Some(reason)), shown, clean);
     }
     // E17 and E18 (spec 3.10, PR 86 review round 2, option B): a changed input that only units which left the roster read
     // has no reader that a launch of this run could check. The full command decides it, before any launch.
-    if let Some(path) = departed_only_change(cx, view, proof, &affected) {
+    if let Some(path) = departed_only_change(cx, view, proof, &affected, &mut known.current) {
         return verdict(
             Decision::Full(Some(format!(
                 "{} changed and only units that left the roster read it",
@@ -664,18 +702,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         .iter()
         .filter(|input| Path::new(&input.path).is_absolute())
         .find(|input| {
-            let held = if let Some(id) = current.id(input) {
-                id == input.id
-            } else {
-                identify(
-                    &from_key(cx.root, &input.path),
-                    false,
-                    input.id.starts_with("dl:"),
-                )
-                .as_deref()
-                    == Some(input.id.as_str())
-            };
-            !held
+            known.current.extend(cx.root, &[input]);
+            !known.current.holds(input)
         })
     {
         return verdict(
@@ -694,12 +722,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         .iter()
         .filter(|input| input.id == "a")
         .find(|input| {
-            let appeared = match current.id(input) {
-                Some(id) => id != "a",
-                None => {
-                    identify(&from_key(cx.root, &input.path), true, false).as_deref() != Some("a")
-                }
-            };
+            known.current.extend(cx.root, &[input]);
+            let appeared = !known.current.absent(input);
             if !appeared {
                 return false;
             }
@@ -729,8 +753,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         .iter()
         .filter(|input| input.id == "d" && !Path::new(&input.path).is_absolute())
         .collect();
-    let now = Current::of(cx.root, &dirs);
-    if let Some(input) = dirs.iter().find(|input| !now.holds(input)) {
+    known.current.extend(cx.root, &dirs);
+    if let Some(input) = dirs.iter().find(|input| !known.current.holds(input)) {
         return verdict(
             Decision::Full(Some(format!(
                 "{} changed, and the full command read it as a directory",
@@ -750,16 +774,9 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
                 && (input.id.starts_with("f:") || input.id.starts_with("x:"))
         })
         .collect();
-    // A unit's version usually reads its own file, so `current` holds that file's identity already. Only the rest is
-    // identified here.
-    let unseen: Vec<&Input> = owns
-        .iter()
-        .copied()
-        .filter(|input| current.id(input).is_none())
-        .collect();
-    let fresh = Current::of(cx.root, &unseen);
+    known.current.extend(cx.root, &owns);
     if let Some(input) = owns.iter().find(|input| {
-        let id = current.id(input).or_else(|| fresh.id(input));
+        let id = known.current.id(input);
         !id.is_some_and(|id| {
             (id.starts_with("f:") || id.starts_with("x:"))
                 && id.starts_with("x:") == input.id.starts_with("x:")
@@ -813,7 +830,12 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         );
     }
     // E16 to E18 each need every listing that the whole proof holds to be as it was (see `listings_change`).
-    let excused = match listings_change(cx, view, &current, proof, &affected) {
+    profile::record("judge.checks", checks_started);
+    let started = profile::start();
+    let listings = listings_change(cx, view, &mut known, proof, &affected);
+    profile::record("judge.listings", started);
+    let started = profile::start();
+    let excused = match listings {
         Ok(excused) => excused,
         Err(reason) => return verdict(Decision::Full(Some(reason)), shown, clean),
     };
@@ -830,11 +852,12 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
                 clean,
             );
         }
+        profile::record("judge.plan", started);
         return verdict(Decision::Skip(skip), shown, clean);
     }
     // A deleted input that a stored version of a roster unit reads takes the full form before any launch (PR 86 review
     // round 3). No launch can vouch for an absence it does not read by content.
-    if let Some(path) = absent_reader_change(cx, view, proof) {
+    if let Some(path) = absent_reader_change(cx, view, proof, &mut known.current) {
         return verdict(
             Decision::Full(Some(format!(
                 "{} was removed, and a unit's stored proof reads it",
@@ -848,7 +871,7 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
     // A subset of two or more units runs as one grouped launch when grouping is on and that launch fits the command line
     // (spec 5.1, 6). A launch that does not fit takes the full form, and the reason says so.
     let whole = affected.len() == cx.roster.len();
-    let uncovered = uncovered_changes(cx, view, &current, proof);
+    let uncovered = uncovered_changes(cx, view, &mut known, proof);
     let as_group =
         !whole && affected.len() >= 2 && cx.group.as_ref().is_some_and(|fit| fit.grouped);
     if as_group
@@ -884,6 +907,7 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         uncovered,
         grouped: as_group,
     };
+    profile::record("judge.plan", started);
     verdict(
         if whole {
             Decision::Pass(plan)
@@ -935,8 +959,8 @@ pub(super) fn learn(cx: &Judged<'_>, view: &View) -> Result<Vec<String>, &'stati
 }
 
 fn learning_units(cx: &Judged<'_>, view: &View, versions_current: bool) -> (Vec<String>, bool) {
-    let current = Current::of(cx.root, &checked(cx, view));
-    let mut units: Vec<String> = analyse(cx, view, &current)
+    let known = Known::new(cx, view);
+    let mut units: Vec<String> = analyse(cx, view, &known)
         .into_iter()
         .map(|affected| affected.unit)
         .collect();
@@ -954,7 +978,7 @@ fn learning_units(cx: &Judged<'_>, view: &View, versions_current: bool) -> (Vec<
                 .cloned(),
         );
     }
-    let mut inexact = inexact_only(cx, view, &current).peekable();
+    let mut inexact = inexact_only(cx, &known).peekable();
     let has_inexact = inexact.peek().is_some();
     if has_inexact {
         units.extend(inexact.cloned());
@@ -968,31 +992,35 @@ fn learning_units(cx: &Judged<'_>, view: &View, versions_current: bool) -> (Vec<
 
 /// Whether every roster unit holds a valid exact version, which lets the residue be confirmed.
 pub(super) fn holds(cx: &Judged<'_>, view: &View) -> bool {
-    let current = Current::of(cx.root, &checked(cx, view));
+    let known = Known::new(cx, view);
     bundle::versions_hold_current_unit_env(
         cx.unit_env_digest.as_deref(),
         view.units
             .values()
             .flatten()
             .map(|version| version.unit_env.as_deref()),
-    ) && analyse(cx, view, &current).is_empty()
-        && inexact_only(cx, view, &current).next().is_none()
+    ) && analyse(cx, view, &known).is_empty()
+        && inexact_only(cx, &known).next().is_none()
 }
 
 /// Units with a valid inexact version, but no valid exact version, in roster order.
 fn inexact_only<'a>(
     cx: &'a Judged<'_>,
-    view: &'a View,
-    current: &'a Current,
+    known: &'a Known<'_, '_>,
 ) -> impl Iterator<Item = &'a String> + 'a {
-    cx.roster.iter().filter(|unit| {
-        view.units.get(*unit).is_some_and(|versions| {
-            let valid =
-                |version: &Version| version_reasons(cx, view, current, version).0.is_empty();
-            versions.iter().any(|version| !version.exact)
-                && !versions.iter().filter(|version| version.exact).any(valid)
-                && versions.iter().filter(|version| !version.exact).any(valid)
-        })
+    cx.roster.iter().enumerate().filter_map(|(index, unit)| {
+        let versions = known.versions[index]?;
+        let valid = &known.valid[index];
+        let any_inexact = versions.iter().any(|version| !version.exact);
+        let exact = versions
+            .iter()
+            .zip(valid)
+            .any(|(version, valid)| version.exact && *valid);
+        let inexact = versions
+            .iter()
+            .zip(valid)
+            .any(|(version, valid)| !version.exact && *valid);
+        (any_inexact && !exact && inexact).then_some(unit)
     })
 }
 
@@ -1025,16 +1053,21 @@ fn units_that_left_held_a_reader(cx: &Judged<'_>, view: &View) -> bool {
 fn uncovered_changes(
     cx: &Judged<'_>,
     view: &View,
-    current: &Current,
+    known: &mut Known<'_, '_>,
     proof: &Proof,
 ) -> Vec<String> {
-    let kept: BTreeSet<&str> = cx
-        .roster
+    let kept: BTreeSet<&str> = known
+        .versions
         .iter()
-        .filter_map(|unit| view.units.get(unit))
-        .flatten()
-        .filter(|version| version_reasons(cx, view, current, version).0.is_empty())
-        .flat_map(|version| version.inputs.iter())
+        .zip(&known.valid)
+        .flat_map(|(versions, valid)| {
+            versions
+                .iter()
+                .flat_map(|versions| versions.iter())
+                .zip(valid)
+        })
+        .filter(|(_, valid)| **valid)
+        .flat_map(|(version, _)| version.inputs.iter())
         .map(|&index| &view.table[index as usize])
         .filter(|input| bundle::content_id(&input.id))
         .map(|input| input.path.as_str())
@@ -1045,10 +1078,10 @@ fn uncovered_changes(
         .filter(|input| bundle::content_id(&input.id) && !input.id.starts_with("dl:"))
         .filter(|input| !kept.contains(input.path.as_str()))
         .collect();
-    let fresh = Current::of(cx.root, &inputs);
+    known.current.extend(cx.root, &inputs);
     let mut paths: Vec<String> = inputs
         .iter()
-        .filter(|&&input| !fresh.holds(input) && !fresh.absent(input))
+        .filter(|&&input| !known.current.holds(input) && !known.current.absent(input))
         .map(|&input| input.path.clone())
         .collect();
     paths.sort();
@@ -1065,6 +1098,7 @@ fn departed_only_change(
     view: &View,
     proof: &Proof,
     affected: &[Affected],
+    current: &mut Current<'_>,
 ) -> Option<String> {
     if affected.is_empty() {
         return None;
@@ -1097,10 +1131,10 @@ fn departed_only_change(
                 .is_some_and(|&(live, gone)| gone && !live)
         })
         .collect();
-    let fresh = Current::of(cx.root, &inputs);
+    current.extend(cx.root, &inputs);
     let mut paths: Vec<String> = inputs
         .iter()
-        .filter(|input| !fresh.holds(input) && !fresh.absent(input))
+        .filter(|input| !current.holds(input) && !current.absent(input))
         .map(|input| input.path.clone())
         .collect();
     paths.sort();
@@ -1110,7 +1144,12 @@ fn departed_only_change(
 /// The first changed whole-proof input that is absent now, and that a stored version of any unit reads, live or departed (PR 86
 /// review round 3). A launch does not vouch for an absence unless it reads the path by content, and a failed open is no
 /// content read. A unit that still lists the path may also stop listing it in this step. The full command decides it.
-fn absent_reader_change(cx: &Judged<'_>, view: &View, proof: &Proof) -> Option<String> {
+fn absent_reader_change(
+    cx: &Judged<'_>,
+    view: &View,
+    proof: &Proof,
+    current: &mut Current<'_>,
+) -> Option<String> {
     // A departed unit's own file is not checked here: the full command no longer runs that unit, so its absence changes
     // no verdict. Its other inputs, and every input of a unit still in the roster, are checked.
     let live: BTreeSet<&str> = view
@@ -1131,10 +1170,10 @@ fn absent_reader_change(cx: &Judged<'_>, view: &View, proof: &Proof) -> Option<S
         .filter(|input| bundle::content_id(&input.id) && !input.id.starts_with("dl:"))
         .filter(|input| live.contains(input.path.as_str()))
         .collect();
-    let fresh = Current::of(cx.root, &inputs);
+    current.extend(cx.root, &inputs);
     let mut paths: Vec<String> = inputs
         .iter()
-        .filter(|input| !fresh.holds(input) && fresh.absent(input))
+        .filter(|input| !current.holds(input) && current.absent(input))
         .map(|input| input.path.clone())
         .collect();
     paths.sort();
@@ -1167,7 +1206,7 @@ fn pairs(affected: &[Affected]) -> Vec<(String, String)> {
 fn listings_change(
     cx: &Judged<'_>,
     view: &View,
-    current: &Current,
+    known: &mut Known<'_, '_>,
     proof: &Proof,
     affected: &[Affected],
 ) -> Result<Vec<Excused>, String> {
@@ -1178,8 +1217,11 @@ fn listings_change(
         .filter(|input| input.id.starts_with("dl:"))
         .collect();
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    // A run usually finds every listing as it was, and then no excuse is read.
-    let same = par_map(&entries, |input| listing_matches(cx.root, input));
+    known.current.extend(cx.root, &entries);
+    let same: Vec<bool> = entries
+        .iter()
+        .map(|input| known.current.holds(input))
+        .collect();
     if same.iter().all(|&same| same) {
         return Ok(Vec::new());
     }
@@ -1190,22 +1232,45 @@ fn listings_change(
         .filter(|input| input.id != "a")
         .map(|input| input.path.as_str())
         .collect();
-    let valid = covered_reads(cx, view, current, &recorded);
+    let valid = covered_reads(view, known, &recorded);
     let rerun = rerun_reads(view, affected, &recorded);
     let mut covered = valid.clone();
     covered.extend(rerun.keys().cloned());
-    let moved = par_map(&entries, |input| {
-        !listing_holds(cx.root, view, cx.roster, input, proof, &covered)
-    });
-    if let Some(reason) = entries
+    let read_entries: BTreeSet<&str> = proof
+        .inputs
         .iter()
-        .zip(moved)
-        .find_map(|(input, moved)| moved.then(|| format!("{} changed", safe(&input.path))))
-    {
-        return Err(reason);
+        .filter(|input| input.id.starts_with("f:") || input.id.starts_with("x:"))
+        .map(|input| input.path.as_str())
+        .collect();
+    let directories: Vec<&str> = entries
+        .iter()
+        .zip(&same)
+        .filter(|(_, same)| !**same)
+        .map(|(input, _)| input.path.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let listings = par_map(&directories, |path| listed(&from_key(cx.root, path)));
+    let listings: HashMap<_, _> = directories.into_iter().zip(listings).collect();
+    let state = ListingState {
+        root: cx.root,
+        view,
+        roster: cx.roster,
+        current: &known.current,
+        read_entries: &read_entries,
+        covered: &covered,
+    };
+    for (input, held) in entries.iter().zip(&same) {
+        if !held
+            && !listing_holds(
+                &state,
+                input,
+                listings.get(input.path.as_str()).and_then(Option::as_deref),
+            )
+        {
+            return Err(format!("{} changed", safe(&input.path)));
+        }
     }
-    // A name is excused here only in a listed directory whose listing changed, when no valid proof reads it, the whole
-    // proof did not hold it, and it is a regular file now. Where a listing holds, none of its names appeared (rv43).
     let changed: BTreeSet<&str> = entries
         .iter()
         .zip(&same)
@@ -1215,25 +1280,41 @@ fn listings_change(
     Ok(rerun
         .into_iter()
         .filter(|(path, _)| {
-            !valid.contains(path)
-                && !recorded.contains(path.as_str())
-                && Path::new(path)
-                    .parent()
-                    .and_then(Path::to_str)
-                    .is_some_and(|dir| changed.contains(dir))
-                && is_regular(cx.root, path)
+            if valid.contains(path) || recorded.contains(path.as_str()) {
+                return false;
+            }
+            let path = Path::new(path);
+            let Some(dir) = path.parent().and_then(Path::to_str) else {
+                return false;
+            };
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            changed.contains(dir)
+                && listings
+                    .get(dir)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|(entry, regular)| {
+                            *regular && entry.as_slice() == name.as_encoded_bytes()
+                        })
+                    })
         })
         .map(|(path, units)| Excused { path, units })
         .collect())
 }
 
-/// Whether the names that a listing holds now give the digest that the whole proof records for it (spec 3.10, E16).
+/// Independent listing calculation used by the identity-equivalence test.
+#[cfg(test)]
 fn listing_matches(root: &Path, recorded: &Input) -> bool {
     match (
         recorded.id.strip_prefix("dl:"),
         listed(&from_key(root, &recorded.path)),
     ) {
-        (Some(digest), Some(mut names)) => list_hash_of_names(&mut names) == digest,
+        (Some(digest), Some(entries)) => {
+            let mut names: Vec<Vec<u8>> = entries.into_iter().map(|(name, _)| name).collect();
+            list_hash_of_names(&mut names) == digest
+        }
         _ => false,
     }
 }
@@ -1243,19 +1324,27 @@ fn listing_matches(root: &Path, recorded: &Input) -> bool {
 /// identity, so the unit's own proof covers the file. A version that does not hold covers nothing, and neither does a
 /// unit that has left the roster.
 fn covered_reads(
-    cx: &Judged<'_>,
     view: &View,
-    current: &Current,
+    known: &Known<'_, '_>,
     recorded: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
     let mut reads = BTreeSet::new();
-    for unit in cx.roster {
-        for version in view.units.get(unit).into_iter().flatten() {
-            if !version_reasons(cx, view, current, version).0.is_empty() {
+    let mut counted = vec![false; view.table.len()];
+    for (versions, validity) in known.versions.iter().zip(&known.valid) {
+        for (version, valid) in versions
+            .iter()
+            .flat_map(|versions| versions.iter())
+            .zip(validity)
+        {
+            if !valid {
                 continue;
             }
             for &index in &version.inputs {
-                let input = &view.table[index as usize];
+                let index = index as usize;
+                if std::mem::replace(&mut counted[index], true) {
+                    continue;
+                }
+                let input = &view.table[index];
                 let content = input.id.starts_with("f:") || input.id.starts_with("x:");
                 if content && !recorded.contains(input.path.as_str()) {
                     reads.insert(input.path.clone());
@@ -1292,11 +1381,6 @@ fn rerun_reads(
     reads
 }
 
-/// Whether a root-relative key is a regular file now. A link is judged as a link, not by its target (spec 3.10, rv32).
-fn is_regular(root: &Path, key: &str) -> bool {
-    fs::symlink_metadata(from_key(root, key)).is_ok_and(|meta| meta.is_file())
-}
-
 /// Whether a listing that the whole proof records still holds (spec 3.10, E16, as amended for STOP 4 and for files a
 /// unit reads). The current names must give the recorded digest. If they do not, the difference must be explained
 /// exactly, by three kinds of name:
@@ -1312,42 +1396,38 @@ fn is_regular(root: &Path, key: &str) -> bool {
 ///
 /// The root never excuses an added name. The candidate is the current names without the added names, plus the lost
 /// names. It must give the recorded digest exactly, so any other added or removed name is a change.
+struct ListingState<'a> {
+    root: &'a Path,
+    view: &'a View,
+    roster: &'a [String],
+    current: &'a Current<'a>,
+    read_entries: &'a BTreeSet<&'a str>,
+    covered: &'a BTreeSet<String>,
+}
+
 fn listing_holds(
-    root: &Path,
-    view: &View,
-    roster: &[String],
+    state: &ListingState<'_>,
     recorded: &Input,
-    proof: &Proof,
-    covered: &BTreeSet<String>,
+    entries: Option<&[(Vec<u8>, bool)]>,
 ) -> bool {
-    let (Some(digest), Some(mut names)) = (
-        recorded.id.strip_prefix("dl:"),
-        listed(&from_key(root, &recorded.path)),
-    ) else {
+    let (Some(digest), Some(entries)) = (recorded.id.strip_prefix("dl:"), entries) else {
         return false;
     };
-    if list_hash_of_names(&mut names) == digest {
+    let mut candidate: Vec<Vec<u8>> = entries.iter().map(|(name, _)| name.clone()).collect();
+    if list_hash_of_names(&mut candidate) == digest {
         return true;
     }
     let dir = Path::new(&recorded.path);
     let under = |key: &str| Path::new(key).parent() == Some(dir);
-    // Every entry that the whole proof read by content or by stat. A unit that existed when the proof was recorded read
-    // its own file, so its path is among these.
-    let read_entries: BTreeSet<&str> = proof
-        .inputs
-        .iter()
-        .filter(|read| read.id.starts_with("f:") || read.id.starts_with("x:"))
-        .map(|read| read.path.as_str())
-        .collect();
-    // The root never excuses an added name. Elsewhere, a roster unit that the whole proof never read did not exist when
-    // the proof was recorded. Each roster unit is either valid or affected, and an affected unit launches in this run, so
-    // each such unit is excused here. `judge` runs this check before both the skip and the subset.
     let excused = !matches!(recorded.path.as_str(), "" | ".");
-    let added: BTreeSet<Vec<u8>> = roster
+    let added: BTreeSet<Vec<u8>> = state
+        .roster
         .iter()
-        .filter(|unit| excused && under(unit.as_str()) && !read_entries.contains(unit.as_str()))
+        .filter(|unit| {
+            excused && under(unit.as_str()) && !state.read_entries.contains(unit.as_str())
+        })
         .map(String::as_str)
-        .chain(covered.iter().map(String::as_str))
+        .chain(state.covered.iter().map(String::as_str))
         .filter(|path| excused && under(path))
         .filter_map(|path| {
             Path::new(path)
@@ -1355,60 +1435,50 @@ fn listing_holds(
                 .map(|name| name.as_encoded_bytes().to_vec())
         })
         .collect();
-    let lost: BTreeSet<Vec<u8>> = view
+    let lost: BTreeSet<Vec<u8>> = state
+        .view
         .units
         .iter()
         .filter(|(unit, versions)| !versions.is_empty() && under(unit.as_str()))
         .map(|(unit, _)| unit.as_str())
-        .chain(
-            proof
-                .inputs
-                .iter()
-                .filter(|read| read.id.starts_with("f:") || read.id.starts_with("x:"))
-                .filter(|read| under(read.path.as_str()))
-                .map(|read| read.path.as_str()),
-        )
-        .filter(|key| is_absent(&from_key(root, key)))
+        .chain(state.read_entries.iter().copied().filter(|key| under(key)))
+        .filter(|key| {
+            if !key.starts_with('/') {
+                if let Some(id) = state.current.known(key, false) {
+                    return id == Some("a");
+                }
+            }
+            is_absent(&from_key(state.root, key))
+        })
         .filter_map(|key| {
             Path::new(key)
                 .file_name()
                 .map(|name| name.as_encoded_bytes().to_vec())
         })
         .collect();
-    // An added name is excused only while it is a regular file now (rv32): a directory, a link or another type is a change.
-    let regular = regular_names(&from_key(root, &recorded.path));
-    let mut candidate: Vec<Vec<u8>> = names
-        .into_iter()
-        .filter(|name| !(added.contains(name) && regular.contains(name)))
-        .collect();
+    candidate.retain(|name| {
+        !added.contains(name)
+            || !entries
+                .iter()
+                .any(|(entry, regular)| *regular && entry == name)
+    });
     candidate.extend(lost);
     list_hash_of_names(&mut candidate) == digest
 }
 
-/// The entry names of a listed directory as `identify` reads them. `None` when the path is absent, cannot be listed,
-/// or is not a directory now.
-fn listed(dir: &Path) -> Option<Vec<Vec<u8>>> {
+/// One directory read supplies both names and their own file types.
+fn listed(dir: &Path) -> Option<Vec<(Vec<u8>, bool)>> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => fs::read_dir(dir)
             .ok()?
-            .map(|entry| Some(entry.ok()?.file_name().as_encoded_bytes().to_vec()))
+            .map(|entry| {
+                let entry = entry.ok()?;
+                let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+                Some((entry.file_name().as_encoded_bytes().to_vec(), regular))
+            })
             .collect(),
         _ => None,
     }
-}
-
-/// The names of the regular files in a directory now, by each entry's own type, so a link is not one (spec 3.10, rv32).
-fn regular_names(dir: &Path) -> BTreeSet<Vec<u8>> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return BTreeSet::new();
-    };
-    entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let regular = entry.file_type().ok()?.is_file();
-            regular.then(|| entry.file_name().as_encoded_bytes().to_vec())
-        })
-        .collect()
 }
 
 /// Whether a path does not exist, which `identify` records as `a` inside the root.
@@ -1421,99 +1491,203 @@ fn is_absent(path: &Path) -> bool {
     })
 }
 
-/// The inputs and outputs that a decision checks: those of each roster unit's versions. The whole proof's entries are
-/// not among them. E14 and E15 identify the whole proof's entries that they name, and only those.
-fn checked<'a>(cx: &Judged<'_>, view: &'a View) -> Vec<&'a Input> {
-    let mut entries = Vec::new();
-    for unit in cx.roster {
-        for version in view.units.get(unit).into_iter().flatten() {
-            entries.extend(
-                version
-                    .inputs
-                    .iter()
-                    .map(|&index| &view.table[index as usize]),
-            );
-            entries.extend(
-                version
-                    .outputs
-                    .iter()
-                    .map(|&index| &view.table[index as usize]),
-            );
-        }
-    }
-    entries
+/// The identities sampled during one judgment, keyed by the exact path and listing mode.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+struct Current<'a> {
+    entries: Seen,
+    seed: Option<&'a Seen>,
+    reused: Option<HashSet<(String, bool)>>,
 }
 
-/// The current identity of each checked entry, keyed by path and by whether its recorded identity lists a directory.
-/// `input::verify` uses the same key and the same identity, so a check here agrees with a check there.
-struct Current(HashMap<String, [Option<String>; 2]>);
+impl<'a> Current<'a> {
+    fn new(seed: Option<&'a Seen>) -> Self {
+        Self {
+            entries: Seen::default(),
+            seed,
+            reused: (seed.is_some() && profile::enabled()).then(HashSet::new),
+        }
+    }
 
-impl Current {
-    fn of(root: &Path, entries: &[&Input]) -> Current {
-        let keys: Vec<(&str, bool)> = entries
+    fn needs_read(&mut self, path: &str, listed: bool) -> bool {
+        if self.entries.get(path, listed).is_some() {
+            return false;
+        }
+        if self.seed.and_then(|seed| seed.get(path, listed)).is_some() {
+            if let Some(reused) = &mut self.reused {
+                reused.insert((path.to_owned(), listed));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn extend(&mut self, root: &Path, entries: &[&Input]) {
+        if let [input] = entries {
+            let path = input.path.as_str();
+            let listed = input.id.starts_with("dl:");
+            if self.needs_read(path, listed) {
+                let id = identify(&from_key(root, path), !path.starts_with('/'), listed);
+                self.entries.insert(path, listed, id);
+            }
+            return;
+        }
+        let mut keys: Vec<(&str, bool)> = entries
             .iter()
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
-        let ids = par_map(&keys, |&(path, listed)| {
+        self.extend_keys(root, &mut keys);
+    }
+
+    fn extend_keys(&mut self, root: &Path, keys: &mut Vec<(&str, bool)>) {
+        keys.sort_unstable();
+        keys.dedup();
+        keys.retain(|&(path, listed)| self.needs_read(path, listed));
+        if keys.is_empty() {
+            return;
+        }
+        let ids = par_map(keys, |&(path, listed)| {
             identify(&from_key(root, path), !path.starts_with('/'), listed)
         });
-        let mut map: HashMap<String, [Option<String>; 2]> = HashMap::new();
-        for ((path, listed), id) in keys.into_iter().zip(ids) {
-            map.entry(path.to_owned()).or_default()[usize::from(listed)] = id;
+        for ((path, listed), id) in keys.iter().copied().zip(ids) {
+            self.entries.insert(path, listed, id);
         }
-        Current(map)
+    }
+
+    /// The outer option reports whether the key was sampled.
+    fn known(&self, path: &str, listed: bool) -> Option<Option<&str>> {
+        self.entries
+            .get(path, listed)
+            .or_else(|| self.seed.and_then(|seed| seed.get(path, listed)))
     }
 
     /// The current identity of `input`, or `None` when its path cannot be read.
     fn id(&self, input: &Input) -> Option<&str> {
-        let listed = usize::from(input.id.starts_with("dl:"));
-        self.0.get(input.path.as_str())?[listed].as_deref()
+        self.known(&input.path, input.id.starts_with("dl:"))
+            .flatten()
     }
 
-    /// Whether `input` is as it was recorded.
     fn holds(&self, input: &Input) -> bool {
         self.id(input) == Some(input.id.as_str())
     }
 
-    /// Whether `input` is absent now.
     fn absent(&self, input: &Input) -> bool {
         self.id(input) == Some("a")
     }
 }
 
-/// Step E13 (spec 3.9): the roster units whose proof no longer holds, each with its reason, in roster order. A unit
-/// holds when one of its versions holds, and each version is judged against its own stamp, guard and entries.
-fn analyse(cx: &Judged<'_>, view: &View, current: &Current) -> Vec<Affected> {
-    let mut affected = Vec::new();
-    for unit in cx.roster {
-        let judged: Vec<(Vec<String>, Vec<String>)> = view
-            .units
-            .get(unit)
-            .into_iter()
-            .flatten()
-            .map(|version| version_reasons(cx, view, current, version))
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        if let Some(reused) = &self.reused {
+            profile::note(format!(
+                "identities read {}, reused {}",
+                self.entries.len(),
+                reused.len()
+            ));
+        }
+    }
+}
+
+/// Version validity and table-entry identities for this judgment only.
+struct Known<'v, 'seed> {
+    current: Current<'seed>,
+    versions: Vec<Option<&'v [Version]>>,
+    holds: Vec<bool>,
+    valid: Vec<Vec<bool>>,
+}
+
+impl<'v, 'seed> Known<'v, 'seed> {
+    fn new(cx: &Judged<'seed>, view: &'v View) -> Self {
+        Self::with_current(cx, view, Current::new(cx.seed))
+    }
+
+    fn with_current(cx: &Judged<'_>, view: &'v View, mut current: Current<'seed>) -> Self {
+        let versions: Vec<Option<&[Version]>> = cx
+            .roster
+            .iter()
+            .map(|unit| view.units.get(unit).map(Vec::as_slice))
             .collect();
-        if judged.is_empty() {
+        let mut referenced = vec![false; view.table.len()];
+        for version in versions
+            .iter()
+            .flatten()
+            .flat_map(|versions| versions.iter())
+        {
+            for &index in version.inputs.iter().chain(&version.outputs) {
+                referenced[index as usize] = true;
+            }
+        }
+        let mut keys: Vec<(&str, bool)> = view
+            .table
+            .iter()
+            .zip(&referenced)
+            .filter(|(_, referenced)| **referenced)
+            .map(|(entry, _)| (entry.path.as_str(), entry.id.starts_with("dl:")))
+            .collect();
+        current.extend_keys(cx.root, &mut keys);
+        let holds: Vec<bool> = view
+            .table
+            .iter()
+            .zip(&referenced)
+            .map(|(entry, referenced)| *referenced && current.holds(entry))
+            .collect();
+        let valid = versions
+            .iter()
+            .map(|versions| {
+                versions
+                    .iter()
+                    .flat_map(|versions| versions.iter())
+                    .map(|version| {
+                        !(cx.max_age > 0 && cx.now.saturating_sub(version.created) > cx.max_age)
+                            && version.guard == cx.guard
+                            && version
+                                .inputs
+                                .iter()
+                                .chain(&version.outputs)
+                                .all(|&index| holds[index as usize])
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            current,
+            versions,
+            holds,
+            valid,
+        }
+    }
+}
+
+/// Step E13: affected roster units and their reasons, in roster order.
+fn analyse(cx: &Judged<'_>, view: &View, known: &Known<'_, '_>) -> Vec<Affected> {
+    let mut affected = Vec::new();
+    for (index, unit) in cx.roster.iter().enumerate() {
+        let Some(versions) = known.versions[index].filter(|versions| !versions.is_empty()) else {
             affected.push(Affected {
                 unit: unit.clone(),
                 why: NEW.to_owned(),
                 changed: Vec::new(),
             });
-        } else if judged.iter().all(|(reasons, _)| !reasons.is_empty()) {
-            let mut changed: Vec<String> = judged
-                .iter()
-                .flat_map(|(_, changed)| changed.iter().cloned())
-                .collect();
-            changed.sort();
-            changed.dedup();
-            affected.push(Affected {
-                unit: unit.clone(),
-                why: summary(&judged[0].0),
-                changed,
-            });
+            continue;
+        };
+        if known.valid[index].iter().any(|valid| *valid) {
+            continue;
         }
+        let judged: Vec<_> = versions
+            .iter()
+            .map(|version| version_reasons(cx, view, &known.current, version))
+            .collect();
+        let mut changed: Vec<String> = judged
+            .iter()
+            .flat_map(|(_, changed)| changed.iter().cloned())
+            .collect();
+        changed.sort();
+        changed.dedup();
+        affected.push(Affected {
+            unit: unit.clone(),
+            why: summary(&judged[0].0),
+            changed,
+        });
     }
     affected
 }
@@ -1523,7 +1697,7 @@ fn analyse(cx: &Judged<'_>, view: &View, current: &Current) -> Vec<Affected> {
 fn version_reasons(
     cx: &Judged<'_>,
     view: &View,
-    current: &Current,
+    current: &Current<'_>,
     version: &Version,
 ) -> (Vec<String>, Vec<String>) {
     let mut reasons = Vec::new();
@@ -1582,46 +1756,66 @@ fn leftover(cx: &Judged<'_>, view: &View) -> Option<String> {
 
 /// Step E14, g2 (spec 3.10): a changed input that every roster unit with a proof reads, and whose current identity is not
 /// the whole proof's. The first such path in path order is named.
-fn global_change(cx: &Judged<'_>, view: &View, proof: &Proof, current: &Current) -> Option<String> {
-    let proven: Vec<&Vec<Version>> = cx
-        .roster
+fn global_change(
+    cx: &Judged<'_>,
+    view: &View,
+    proof: &Proof,
+    known: &mut Known<'_, '_>,
+) -> Option<String> {
+    let mut interned: HashMap<&str, usize> = HashMap::new();
+    let mut paths = Vec::new();
+    let path_ids: Vec<usize> = view
+        .table
         .iter()
-        .filter_map(|unit| view.units.get(unit))
-        .filter(|versions| !versions.is_empty())
+        .map(|entry| {
+            *interned.entry(entry.path.as_str()).or_insert_with(|| {
+                let index = paths.len();
+                paths.push(entry.path.as_str());
+                index
+            })
+        })
         .collect();
-    if proven.is_empty() {
-        return None;
-    }
-    // One pass finds the paths that every proven unit reads, and the paths whose recorded identity no longer holds for
-    // some proven unit. The first shared path that changed, in path order, is named if its whole-proof entry differs.
-    let mut readers: HashMap<&str, usize> = HashMap::new();
-    let mut changed: BTreeSet<&str> = BTreeSet::new();
-    for versions in &proven {
-        let mut reads: BTreeSet<&str> = BTreeSet::new();
-        for input in versions
-            .iter()
-            .flat_map(|version| version.inputs.iter())
-            .map(|&index| &view.table[index as usize])
-        {
-            reads.insert(input.path.as_str());
-            if !current.holds(input) {
-                changed.insert(input.path.as_str());
+    let mut readers = vec![0usize; paths.len()];
+    let mut last_unit = vec![usize::MAX; paths.len()];
+    let mut changed = vec![false; paths.len()];
+    let mut proven = 0;
+    for versions in known
+        .versions
+        .iter()
+        .flatten()
+        .filter(|versions| !versions.is_empty())
+    {
+        let stamp = proven;
+        proven += 1;
+        for &index in versions.iter().flat_map(|version| version.inputs.iter()) {
+            let index = index as usize;
+            let path = path_ids[index];
+            if last_unit[path] != stamp {
+                last_unit[path] = stamp;
+                readers[path] += 1;
+            }
+            if !known.holds[index] {
+                changed[path] = true;
             }
         }
-        for path in reads {
-            *readers.entry(path).or_insert(0) += 1;
-        }
     }
-    let shared: BTreeSet<&str> = readers
+    if proven == 0 {
+        return None;
+    }
+    let mut shared: Vec<&str> = paths
         .into_iter()
-        .filter(|&(path, count)| count == proven.len() && changed.contains(path))
-        .map(|(path, _)| path)
+        .enumerate()
+        .filter(|(index, _)| readers[*index] == proven && changed[*index])
+        .map(|(_, path)| path)
         .collect();
+    shared.sort_unstable();
     shared.into_iter().find_map(|path| {
-        // The whole proof's entry is identified here, and only for a path that changed (spec 3.10, E14).
         let differs = match proof.inputs.iter().find(|input| input.path == path) {
             None => true,
-            Some(input) => Current::of(cx.root, &[input]).id(input) != Some(input.id.as_str()),
+            Some(input) => {
+                known.current.extend(cx.root, &[input]);
+                !known.current.holds(input)
+            }
         };
         differs.then(|| path.to_owned())
     })
@@ -1629,7 +1823,12 @@ fn global_change(cx: &Judged<'_>, view: &View, proof: &Proof, current: &Current)
 
 /// Step E15 (spec 3.10): an output of the whole proof that no roster unit's version lists must still hold. Only such an
 /// output is identified.
-fn output_missing(cx: &Judged<'_>, view: &View, proof: &Proof) -> Option<String> {
+fn output_missing(
+    cx: &Judged<'_>,
+    view: &View,
+    proof: &Proof,
+    current: &mut Current<'_>,
+) -> Option<String> {
     let listed: BTreeSet<&str> = cx
         .roster
         .iter()
@@ -1642,7 +1841,7 @@ fn output_missing(cx: &Judged<'_>, view: &View, proof: &Proof) -> Option<String>
         if listed.contains(output.path.as_str()) {
             return None;
         }
-        let current = Current::of(cx.root, &[output]);
+        current.extend(cx.root, &[output]);
         if current.holds(output) {
             return None;
         }
@@ -1802,12 +2001,9 @@ pub(crate) fn learn_line(
             if view.disabled.is_some() {
                 return None;
             }
-            let current = Current::of(cx.root, &checked(&judged, &view));
-            let inexact = inexact_only(&judged, &view, &current).count();
-            (
-                analyse(&judged, &view, &current).len() + inexact,
-                inexact > 0,
-            )
+            let known = Known::new(&judged, &view);
+            let inexact = inexact_only(&judged, &known).count();
+            (analyse(&judged, &view, &known).len() + inexact, inexact > 0)
         }
     };
     learning_line(lacking, has_inexact)
@@ -1827,15 +2023,41 @@ fn learning_line(lacking: usize, has_inexact: bool) -> Option<String> {
     })
 }
 
+/// Whether the full command starts with every unit holding, without reusing the earlier lookup sample.
+pub(crate) fn disagreement_clean(
+    cx: &RunCx<'_>,
+    pending: &Pending,
+    lookup: &Lookup,
+    store: &Path,
+    key: &str,
+    max_age: u64,
+) -> bool {
+    bundle::view(store, pending, key).is_some_and(|view| {
+        let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
+        judge(&judged, &view).clean
+    })
+}
+
 /// The disagreement check (spec 3.10, E1): a full command that fails while every unit's proof held disables the suite.
 /// The suite lock may be held by another run, so the write waits for it for up to `DISAGREE_WAIT`. A disagreement that
 /// still cannot be stored is reported. When the state could not be written, the suite's proofs are removed, so that no
 /// later run skips on them.
-pub(crate) fn disagree(store: &Path, pending: &Pending, key: &str, quiet: bool) {
+pub(crate) fn disagree(
+    cx: &RunCx<'_>,
+    pending: &Pending,
+    lookup: &Lookup,
+    store: &Path,
+    key: &str,
+    max_age: u64,
+) {
+    let quiet = cx.o.quiet;
     let id = pending.suite();
     let deadline = Instant::now() + DISAGREE_WAIT;
     let outcome = loop {
-        match bundle::disable_full(store, pending, key, DISAGREEMENT) {
+        match bundle::disable_full(store, pending, key, DISAGREEMENT, |view| {
+            let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
+            judge(&judged, view).clean
+        }) {
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
@@ -2101,13 +2323,15 @@ mod tests {
     }
 
     /// A view whose table is `table` and whose units are `units`, with every table entry as it is now on disk.
-    fn view_of(units: Vec<(&str, Vec<Version>)>, table: Vec<Input>) -> (View, Current) {
-        let current = Current(
-            table
-                .iter()
-                .map(|entry| (entry.path.clone(), [Some(entry.id.clone()), None]))
-                .collect(),
-        );
+    fn view_of(units: Vec<(&str, Vec<Version>)>, table: Vec<Input>) -> (View, Current<'static>) {
+        let mut current = Current::default();
+        for entry in &table {
+            current.entries.insert(
+                &entry.path,
+                entry.id.starts_with("dl:"),
+                Some(entry.id.clone()),
+            );
+        }
         let view = View {
             whole: "whole".to_owned(),
             disabled: None,
@@ -2146,6 +2370,7 @@ mod tests {
             unit_env_digest: None,
             max_age,
             now: 1_000,
+            seed: None,
             group: None,
         }
     }
@@ -2172,6 +2397,13 @@ mod tests {
             version_reasons(&cx, &view, &current, &saved).0,
             ["the environment changed"]
         );
+        let roster = vec!["unit".to_owned()];
+        let (view, _) = view_of(vec![("unit", vec![saved])], Vec::new());
+        let mut cx = judged(&roster, 0);
+        cx.guard = guard("old overlay");
+        assert!(Known::new(&cx, &view).valid[0][0]);
+        cx.guard = guard("new overlay");
+        assert!(!Known::new(&cx, &view).valid[0][0]);
     }
 
     fn inexact_version(inputs: Vec<u32>) -> Version {
@@ -2180,7 +2412,7 @@ mod tests {
         version
     }
 
-    fn identity_matrix_view() -> (View, Current, Vec<String>) {
+    fn identity_matrix_view() -> (View, Current<'static>, Vec<String>) {
         let entries = [
             ("tests/a.t", "f:a"),
             ("tests/b.t", "x:b"),
@@ -2193,11 +2425,13 @@ mod tests {
             ("output", "f:out"),
         ];
         let table: Vec<Input> = entries.iter().map(|(path, id)| input(path, id)).collect();
-        let mut values = HashMap::new();
+        let mut current = Current::default();
         for entry in &table {
-            let mut slots = [None, None];
-            slots[usize::from(entry.id.starts_with("dl:"))] = Some(entry.id.clone());
-            values.insert(entry.path.clone(), slots);
+            current.entries.insert(
+                &entry.path,
+                entry.id.starts_with("dl:"),
+                Some(entry.id.clone()),
+            );
         }
         let group = || {
             let mut version = inexact_version((0..8).collect());
@@ -2209,18 +2443,17 @@ mod tests {
             vec![("tests/a.t", vec![group()]), ("tests/b.t", vec![group()])],
             table,
         );
-        (view, Current(values), roster)
+        (view, current, roster)
     }
 
     #[test]
     fn an_inexact_version_holds_while_every_input_of_its_launch_holds() {
         let (view, current, roster) = identity_matrix_view();
         let cx = judged(&roster, 0);
-        assert!(analyse(&cx, &view, &current).is_empty());
+        let known = Known::with_current(&cx, &view, current);
+        assert!(analyse(&cx, &view, &known).is_empty());
         assert_eq!(
-            inexact_only(&cx, &view, &current)
-                .cloned()
-                .collect::<Vec<_>>(),
+            inexact_only(&cx, &known).cloned().collect::<Vec<_>>(),
             roster
         );
     }
@@ -2230,14 +2463,17 @@ mod tests {
         let (view, mut current, roster) = identity_matrix_view();
         let cx = judged(&roster, 0);
         for entry in &view.table {
-            let slot = usize::from(entry.id.starts_with("dl:"));
-            current.0.get_mut(&entry.path).unwrap()[slot] = None;
-            let affected: Vec<String> = analyse(&cx, &view, &current)
+            let listed = entry.id.starts_with("dl:");
+            current.entries.insert(&entry.path, listed, None);
+            let known = Known::with_current(&cx, &view, current.clone());
+            let affected: Vec<String> = analyse(&cx, &view, &known)
                 .into_iter()
                 .map(|unit| unit.unit)
                 .collect();
             assert_eq!(affected, roster, "changed identity {}", entry.path);
-            current.0.get_mut(&entry.path).unwrap()[slot] = Some(entry.id.clone());
+            current
+                .entries
+                .insert(&entry.path, listed, Some(entry.id.clone()));
         }
     }
 
@@ -2252,12 +2488,26 @@ mod tests {
         );
         let roster = vec!["tests/a.t".to_owned()];
         let cx = judged(&roster, 0);
-        assert_eq!(inexact_only(&cx, &view, &current).count(), 1);
+        assert_eq!(
+            inexact_only(&cx, &Known::with_current(&cx, &view, current.clone())).count(),
+            1
+        );
         view.units
             .get_mut("tests/a.t")
             .unwrap()
             .push(version(1_000, vec![0]));
-        assert_eq!(inexact_only(&cx, &view, &current).count(), 0);
+        assert_eq!(
+            inexact_only(&cx, &Known::with_current(&cx, &view, current)).count(),
+            0
+        );
+        let mut first_stale = version(1_000, vec![0]);
+        first_stale.guard = "old".to_owned();
+        let (view, current) = view_of(
+            vec![("tests/a.t", vec![first_stale, version(1_000, vec![0])])],
+            vec![input("tests/a.t", "f:1")],
+        );
+        let known = Known::with_current(&cx, &view, current);
+        assert!(analyse(&cx, &view, &known).is_empty());
     }
 
     #[test]
@@ -2281,14 +2531,16 @@ mod tests {
             table,
         );
         let roster = vec!["tests/a.t".to_owned()];
-        let covered = covered_reads(&judged(&roster, 0), &view, &current, &BTreeSet::new());
+        let known = Known::with_current(&judged(&roster, 0), &view, current);
+        let covered = covered_reads(&view, &known, &BTreeSet::new());
         assert!(covered.contains("tests/b.flag"));
     }
 
     #[test]
     fn listing_coverage_uses_the_same_identity_kinds_for_inexact_versions() {
         let (view, current, roster) = identity_matrix_view();
-        let covered = covered_reads(&judged(&roster, 0), &view, &current, &BTreeSet::new());
+        let known = Known::with_current(&judged(&roster, 0), &view, current);
+        let covered = covered_reads(&view, &known, &BTreeSet::new());
         for path in ["tests/a.t", "tests/b.t", "/outside-root"] {
             assert!(covered.contains(path), "{path}");
         }
@@ -2302,7 +2554,8 @@ mod tests {
         let table = vec![input("tests/a.t", "f:1"), input("tests/a.flag", "f:2")];
         let (view, current) = view_of(vec![("tests/a.t", vec![version(1_000, vec![0, 1])])], table);
         let roster = vec!["tests/a.t".to_owned()];
-        let covered = covered_reads(&judged(&roster, 0), &view, &current, &BTreeSet::new());
+        let known = Known::with_current(&judged(&roster, 0), &view, current);
+        let covered = covered_reads(&view, &known, &BTreeSet::new());
         assert!(covered.contains("tests/a.flag"), "{covered:?}");
     }
 
@@ -2312,7 +2565,8 @@ mod tests {
         let versions = vec![version(1_000, vec![0]), version(1, vec![0, 1])];
         let (view, current) = view_of(vec![("tests/a.t", versions)], table);
         let roster = vec!["tests/a.t".to_owned()];
-        let covered = covered_reads(&judged(&roster, 100), &view, &current, &BTreeSet::new());
+        let known = Known::with_current(&judged(&roster, 100), &view, current);
+        let covered = covered_reads(&view, &known, &BTreeSet::new());
         assert!(!covered.contains("tests/a.flag"), "{covered:?}");
     }
 
@@ -2325,7 +2579,8 @@ mod tests {
         ];
         let (view, current) = view_of(units, table);
         let roster = vec!["tests/b.t".to_owned()];
-        let covered = covered_reads(&judged(&roster, 0), &view, &current, &BTreeSet::new());
+        let known = Known::with_current(&judged(&roster, 0), &view, current);
+        let covered = covered_reads(&view, &known, &BTreeSet::new());
         assert!(!covered.contains("tests/a.flag"), "{covered:?}");
     }
 
@@ -2354,7 +2609,8 @@ mod tests {
         assert!(!Path::new(&missing).exists());
         let proof = test_proof(vec![input(&missing, "f:old")]);
         let (view, current) = view_of(Vec::new(), Vec::new());
-        assert!(uncovered_changes(&judged(&[], 0), &view, &current, &proof).is_empty());
+        let mut known = Known::with_current(&judged(&[], 0), &view, current);
+        assert!(uncovered_changes(&judged(&[], 0), &view, &mut known, &proof).is_empty());
     }
 
     #[test]
@@ -2435,6 +2691,33 @@ mod tests {
         }
     }
 
+    fn listing_test(
+        root: &Path,
+        view: &View,
+        roster: &[String],
+        input: &Input,
+        proof: &Proof,
+        covered: &BTreeSet<String>,
+    ) -> bool {
+        let read_entries = proof
+            .inputs
+            .iter()
+            .filter(|entry| entry.id.starts_with("f:") || entry.id.starts_with("x:"))
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let current = Current::default();
+        let state = ListingState {
+            root,
+            view,
+            roster,
+            current: &current,
+            read_entries: &read_entries,
+            covered,
+        };
+        let entries = listed(&from_key(root, &input.path));
+        listing_holds(&state, input, entries.as_deref())
+    }
+
     #[test]
     fn an_inexact_kept_version_covers_a_changed_whole_input() {
         let root = TreeDir::new("inexact-kept", &[("shared", "new")]);
@@ -2448,10 +2731,15 @@ mod tests {
             ..judged(&roster, 0)
         };
         let proof = test_proof(vec![input("shared", "f:old")]);
-        let current = Current::of(&root.0, &[&view.table[0]]);
-        assert!(uncovered_changes(&cx, &view, &current, &proof).is_empty());
+        let mut known = Known::new(&cx, &view);
+        assert!(uncovered_changes(&cx, &view, &mut known, &proof).is_empty());
+        drop(known);
         view.units.clear();
-        assert_eq!(uncovered_changes(&cx, &view, &current, &proof), ["shared"]);
+        let mut known = Known::new(&cx, &view);
+        assert_eq!(
+            uncovered_changes(&cx, &view, &mut known, &proof),
+            ["shared"]
+        );
     }
 
     #[test]
@@ -2468,7 +2756,7 @@ mod tests {
         };
         let proof = test_proof(vec![input("missing", "f:old")]);
         assert_eq!(
-            absent_reader_change(&cx, &view, &proof).as_deref(),
+            absent_reader_change(&cx, &view, &proof, &mut Current::default()).as_deref(),
             Some("missing")
         );
     }
@@ -2496,11 +2784,14 @@ mod tests {
             changed: Vec::new(),
         }];
         assert!(!units_that_left_held_a_reader(&cx, &view));
-        assert_eq!(departed_only_change(&cx, &view, &proof, &affected), None);
+        assert_eq!(
+            departed_only_change(&cx, &view, &proof, &affected, &mut Current::default()),
+            None
+        );
         view.units.remove("a.t");
         assert!(units_that_left_held_a_reader(&cx, &view));
         assert_eq!(
-            departed_only_change(&cx, &view, &proof, &affected).as_deref(),
+            departed_only_change(&cx, &view, &proof, &affected, &mut Current::default()).as_deref(),
             Some("shared")
         );
     }
@@ -2521,9 +2812,9 @@ mod tests {
             ..judged(&roster, 0)
         };
         let proof = test_proof(vec![input("shared", "f:old")]);
-        let current = Current::of(&root.0, &[&view.table[0]]);
+        let mut known = Known::new(&cx, &view);
         assert_eq!(
-            global_change(&cx, &view, &proof, &current).as_deref(),
+            global_change(&cx, &view, &proof, &mut known).as_deref(),
             Some("shared")
         );
     }
@@ -2541,10 +2832,13 @@ mod tests {
         };
         let mut proof = test_proof(Vec::new());
         proof.outputs.push(input("output", "f:old"));
-        assert_eq!(output_missing(&cx, &view, &proof), None);
+        assert_eq!(
+            output_missing(&cx, &view, &proof, &mut Current::default()),
+            None
+        );
         view.units.clear();
         assert_eq!(
-            output_missing(&cx, &view, &proof).as_deref(),
+            output_missing(&cx, &view, &proof, &mut Current::default()).as_deref(),
             Some("output output is missing")
         );
     }
@@ -2580,7 +2874,8 @@ mod tests {
             ..judged(&[], 0)
         };
         let check = |holds| {
-            let current = Current::of(&root.0, &[&listing]);
+            let mut current = Current::default();
+            current.extend(&root.0, &[&listing]);
             assert_eq!(listing_matches(&root.0, &listing), holds);
             assert_eq!(current.holds(&listing), holds);
             let input_version = version(1_000, vec![0]);
@@ -2592,6 +2887,22 @@ mod tests {
                     holds
                 );
             }
+            let roster = vec!["unit".to_owned()];
+            let unit_cx = Judged {
+                root: &root.0,
+                ..judged(&roster, 0)
+            };
+            for version in [input_version, output_version] {
+                let (version_view, _) =
+                    view_of(vec![("unit", vec![version])], vec![listing.clone()]);
+                assert_eq!(Known::new(&unit_cx, &version_view).valid[0][0], holds);
+            }
+            let both = version(1_000, vec![0, 1]);
+            let (both_view, _) = view_of(
+                vec![("unit", vec![both])],
+                vec![input("policy", "d"), listing.clone()],
+            );
+            assert_eq!(Known::new(&unit_cx, &both_view).valid[0][0], holds);
             for output in [false, true] {
                 let mut proof = test_proof(if output {
                     Vec::new()
@@ -2602,7 +2913,14 @@ mod tests {
                     proof.outputs.push(listing.clone());
                 }
                 assert_eq!(
-                    listings_change(&cx, &view, &current, &proof, &[]).is_ok(),
+                    listings_change(
+                        &cx,
+                        &view,
+                        &mut Known::with_current(&cx, &view, current.clone()),
+                        &proof,
+                        &[]
+                    )
+                    .is_ok(),
                     holds,
                     "whole proof output={output}"
                 );
@@ -2636,7 +2954,7 @@ mod tests {
         let (view, _) = view_of(Vec::new(), Vec::new());
         let covered = BTreeSet::new();
         fs::remove_file(dir.join("old.flag")).unwrap();
-        assert!(listing_holds(
+        assert!(listing_test(
             &root.0,
             &view,
             &[],
@@ -2645,7 +2963,7 @@ mod tests {
             &covered
         ));
         fs::remove_dir(&dir).unwrap();
-        assert!(!listing_holds(
+        assert!(!listing_test(
             &root.0,
             &view,
             &[],
@@ -2653,8 +2971,14 @@ mod tests {
             &proof,
             &covered
         ));
+        let cx = Judged {
+            root: &root.0,
+            ..judged(&[], 0)
+        };
+        let whole = test_proof(vec![listing.clone(), proof.inputs[0].clone()]);
+        assert!(listings_change(&cx, &view, &mut Known::new(&cx, &view), &whole, &[]).is_err());
         fs::create_dir(&dir).unwrap();
-        assert!(listing_holds(
+        assert!(listing_test(
             &root.0,
             &view,
             &[],
@@ -2665,7 +2989,7 @@ mod tests {
         fs::write(dir.join("old.flag"), "old").unwrap();
         fs::write(dir.join("new.flag"), "new").unwrap();
         let covered = BTreeSet::from(["policy/new.flag".to_owned()]);
-        assert!(listing_holds(
+        assert!(listing_test(
             &root.0,
             &view,
             &[],

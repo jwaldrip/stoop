@@ -1,6 +1,8 @@
 //! Compare the legacy path against a separately built base binary.
 #![cfg(target_os = "linux")]
 
+mod units_common;
+
 use serde_json::Value;
 use std::ffi::CString;
 use std::ffi::OsStr;
@@ -12,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use units_common::model::{Model, Op, Rng, Tree};
 
 struct Pair {
     dir: PathBuf,
@@ -74,9 +77,20 @@ impl Pair {
     }
 
     fn step(&self, label: &str, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> String {
+        self.step_status(label, cwd, args, env).1
+    }
+
+    fn step_status(
+        &self,
+        label: &str,
+        cwd: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, String) {
         let left = self.command(0, cwd, args, env).output().unwrap();
         let right = self.command(1, cwd, args, env).output().unwrap();
-        self.compare_output(label, &left, &right)
+        let text = self.compare_output(label, &left, &right);
+        (left.status.code(), text)
     }
 
     fn compare_output(&self, label: &str, left: &Output, right: &Output) -> String {
@@ -137,6 +151,33 @@ impl Pair {
         let a = fs::read(self.roots[0].join(path)).unwrap();
         let b = fs::read(self.roots[1].join(path)).unwrap();
         assert_eq!(a, b, "{path}");
+    }
+}
+
+impl Tree for Pair {
+    fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    fn write(&self, path: &str, body: &str) {
+        Pair::write(self, path, body);
+    }
+
+    fn remove(&self, path: &str) {
+        Pair::remove(self, path);
+    }
+
+    fn executable(&self, path: &str, body: &str) {
+        self.write(path, body);
+        for root in &self.roots {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let exists = self.roots[0].join(path).exists();
+        assert_eq!(exists, self.roots[1].join(path).exists(), "{path}");
+        exists
     }
 }
 
@@ -1357,6 +1398,78 @@ fn d22_grouping_without_the_switch_matches_the_base() {
     pair.write("setup.src", "setup changed\n");
     step("setup edit");
     step("no-op");
+}
+
+/// D23: M1 operations must make both binaries print, exit and store the same result at every step.
+#[test]
+#[ignore = "requires STOOP_BASE_BIN and a Linux tracer"]
+fn d23_split_on_model_steps_match_the_base() {
+    let count = |name: &str, default| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(default)
+    };
+    let seeds = count("STOOP_D23_SEEDS", 2);
+    let steps = count("STOOP_D23_STEPS", 24);
+    assert!(seeds > 0 && steps > 0);
+    for seed in 1..=seeds {
+        let pair = Pair::new(&format!("d23-{seed}"));
+        pair.executable("lint", "#!/bin/sh\nexit 0\n");
+        for (path, body) in [
+            ("tests/a.t", "src/shared.src\n"),
+            ("tests/b.t", "src/shared.src\n"),
+            ("tests/c.t", "src/c.src\n"),
+            ("e2e/x.u", "src/shared.src\n"),
+            ("slow/s.t", "src/c.src\n"),
+            ("setup.src", "setup\n"),
+            ("src/shared.src", "shared\n"),
+            ("src/c.src", "c\n"),
+            ("src/dead.src", "dead\n"),
+            ("docs/readme.md", "docs\n"),
+        ] {
+            pair.write(path, body);
+        }
+        let mut rng = Rng::new(seed as u64);
+        let mut model = Model::start(&pair, &mut rng);
+        let env = [("STOOP_SPLIT", "1"), ("T_U", "1")];
+        let hook = units_common::HOOK;
+        let run = ["run", "--root", ".", "--key", "d23", "--", "./t", hook];
+        let explain = ["explain", "--root", ".", "--key", "d23", "--", "./t", hook];
+        pair.step(&format!("D23 seed {seed} cold explain"), "", &explain, &env);
+        let (cold, _) = pair.step_status(&format!("D23 seed {seed} cold run"), "", &run, &env);
+        assert_eq!(cold, Some(0), "D23 seed {seed} cold run");
+        pair.compare_store(".stoop");
+
+        let mut last_125 = false;
+        for step in 1..=steps {
+            let retry = last_125 && rng.below(2) == 0;
+            let count = if retry {
+                1
+            } else {
+                match rng.below(20) {
+                    0..=11 => 1,
+                    12..=16 => 2,
+                    _ => 3,
+                }
+            };
+            let mut operations = Vec::new();
+            for _ in 0..count {
+                let op = if retry {
+                    Op::Noop
+                } else {
+                    model.pick(&mut rng)
+                };
+                model.apply(&pair, &mut rng, op);
+                operations.push(op);
+            }
+            let label = format!("D23 seed {seed} step {step} {operations:?}");
+            pair.step(&format!("{label} explain"), "", &explain, &env);
+            let (status, _) = pair.step_status(&format!("{label} run"), "", &run, &env);
+            last_125 = status == Some(125);
+            pair.compare_store(".stoop");
+        }
+    }
 }
 
 #[test]
