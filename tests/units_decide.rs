@@ -795,9 +795,6 @@ fn decide_cost() {
 
 fn collect_phases(samples: &mut std::collections::BTreeMap<String, Vec<u128>>, out: &Output) {
     for line in stderr(out).lines() {
-        if let Some(note) = line.strip_prefix("stoop: debug: ") {
-            eprintln!("decide_cost profile note {note}");
-        }
         if let Some(timing) = line.strip_prefix("stoop: time: ") {
             let (phase, micros) = timing.split_once(' ').expect("phase timing");
             let micros = micros
