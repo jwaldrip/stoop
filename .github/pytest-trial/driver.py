@@ -21,7 +21,9 @@ RESULTS = EVIDENCE / 'results.jsonl'
 WORK = Path(tempfile.mkdtemp(prefix='stoop-pytest-trial-', dir=os.environ['RUNNER_TEMP']))
 STOOP = None
 TESTS = None
-TOUCH = '05-stale-bytecode-touch-is-a-documented-content-identity-skip'
+BASE_TOUCH = '05-stale-bytecode-touch-is-a-documented-content-identity-skip'
+TOUCH = '05-mtime-touch-after-stale-bytecode'
+REFUSAL = 'changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record'
 
 
 def save(path, text):
@@ -188,12 +190,10 @@ def run_case(name, label, root, cmd, env, *, binary=None):
         'stoop_lines': stoop_lines, 'bundles': states,
         'wrong_verdict': a == 0 and b != 0,
     }
-    # This one skip is the deliberately reproduced hidden-cache limitation.
-    # Every other stoop pass with a failing direct run remains a stop.
+    # Only the explicitly supplied base binary is allowed to reproduce the old limitation.
     documented_skip = (
-        name in ('stale-bytecode', 'stale-bytecode-control-head-units-off',
-                 'stale-bytecode-control-base-units-off')
-        and label == TOUCH and item['decision'] == 'skip'
+        name == 'stale-bytecode-control-base-units-off'
+        and label == BASE_TOUCH and item['decision'] == 'skip'
         and item['launches'] == 0 and a == 0 and b == 1
     )
     if documented_skip:
@@ -219,13 +219,15 @@ def expect(item, *, kind, launches, proofs, residue, status='ready',
     bundles = item['bundles']
     assert len(bundles) == 1, f'{name}: expected one suite bundle, found {len(bundles)}'
     bundle = bundles[0]
-    assert bundle['proof_count'] == proofs, f"{name}: expected {proofs} unit proofs, found {bundle['proof_count']}"
+    if proofs is not None:
+        assert bundle['proof_count'] == proofs, f"{name}: expected {proofs} unit proofs, found {bundle['proof_count']}"
     state = bundle['state'] or {}
     assert state.get('status') == status, f"{name}: expected suite {status}, found {state}"
-    observed = bundle['residue'] or {}
-    expected_state, expected_count = residue
-    assert observed.get('state') == expected_state, f"{name}: expected residue {expected_state}, found {observed}"
-    assert observed.get('count') == expected_count, f"{name}: expected residue count {expected_count}, found {observed}"
+    if residue is not None:
+        observed = bundle['residue'] or {}
+        expected_state, expected_count = residue
+        assert observed.get('state') == expected_state, f"{name}: expected residue {expected_state}, found {observed}"
+        assert observed.get('count') == expected_count, f"{name}: expected residue count {expected_count}, found {observed}"
     if reason:
         assert reason in '\n'.join(item['stoop_lines']), f'{name}: expected reason {reason!r}'
 
@@ -309,13 +311,13 @@ def controls(env):
     step(name, '02-edit-one', root, cmd, env, kind='full', launches=TESTS + 1, **common)
 
 
-def legacy_stale_control(name, binary):
+def legacy_stale_control(name, binary, *, expect_refusal):
     # The units engine is explicitly disabled as well as STOOP_SPLIT being absent.
     # This isolates the legacy whole-command cache from unit attribution.
     root, cmd = project(name, unit_env=False, units_enabled=False)
     env = env_for(bytecode=True, split=False)
 
-    def check(label, expected_kind, expected_launches, expected_stoop=0, expected_direct=0, run_env=None):
+    def check(label, expected_kind, expected_launches, expected_stoop=0, expected_direct=0, run_env=None, reason=None):
         item = run_case(name, label, root, cmd, run_env or env, binary=binary)
         expected = {'decision': expected_kind, 'launches': expected_launches,
                     'stoop_rc': expected_stoop, 'direct_rc': expected_direct}
@@ -325,6 +327,8 @@ def legacy_stale_control(name, binary):
         for bundle in item['bundles']:
             residue = bundle['residue'] or {}
             assert residue.get('state') == 'none' and residue.get('count') == 0, f'{name}/{label}: {residue}'
+        if reason:
+            assert reason in '\n'.join(item['stoop_lines']), f'{name}/{label}: expected reason {reason!r}'
 
     check('01-cold', 'full', 1)
     check('02-unchanged', 'skip', 0)
@@ -335,10 +339,14 @@ def legacy_stale_control(name, binary):
     stat = test.stat()
     save(test, failing)
     os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    check('03-same-size-same-mtime', 'full', 1)
-    check('04-forced-full', 'full', 1, run_env=dict(env, STOOP_FULL='1'))
+    reason = REFUSAL if expect_refusal else None
+    check('03-same-size-same-mtime', 'full', 1, reason=reason)
+    check('04-forced-full', 'full', 1, run_env=dict(env, STOOP_FULL='1'), reason=reason)
     os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
-    check(TOUCH, 'skip', 0, expected_stoop=0, expected_direct=1)
+    if expect_refusal:
+        check(TOUCH, 'full', 1, expected_stoop=1, expected_direct=1)
+    else:
+        check(BASE_TOUCH, 'skip', 0, expected_stoop=0, expected_direct=1)
 
 
 def stale_bytecode(env):
@@ -358,15 +366,12 @@ def stale_bytecode(env):
     step(name, '03-same-size-same-mtime', root, cmd, env, kind='subset', launches=1,
          proofs=TESTS, residue=('confirmed', 0), stoop=1, direct=0)
     forced = dict(env, STOOP_FULL='1')
-    step(name, '04-forced-full', root, cmd, forced, kind='full', launches=2,
-         proofs=TESTS, residue=('none', 0), status='disabled',
-         reason='failed alone while the full command passed')
-    # The passing full run has recorded a whole proof for the changed content.
-    # Touching only mtime makes pytest recompile, but does not change that proof's
-    # content identity. The ignored pyc is outside its inputs (issue #99).
+    step(name, '04-forced-full', root, cmd, forced, kind='full', launches=1,
+         proofs=None, residue=None, reason=REFUSAL)
+    # Refusal leaves the earlier whole proof and unit state in place.
     os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
-    step(name, TOUCH, root, cmd, env, kind='skip', launches=0,
-         proofs=TESTS, residue=('none', 0), status='disabled', stoop=0, direct=1)
+    step(name, TOUCH, root, cmd, env, kind='subset', launches=1,
+         proofs=None, residue=None, stoop=1, direct=1)
 
 
 def main():
@@ -387,10 +392,10 @@ def main():
     print('LOCAL_MODE: CI and GITHUB_ACTIONS unset for stoop; full pytest bytecode enabled', flush=True)
     env = env_for(bytecode=True)
     if args.base_stoop:
-        legacy_stale_control('stale-bytecode-control-base-units-off', args.base_stoop.resolve())
+        legacy_stale_control('stale-bytecode-control-base-units-off', args.base_stoop.resolve(), expect_refusal=False)
     else:
         print('PRE_UNIT_ENV_BASE_CONTROL=not supplied', flush=True)
-    legacy_stale_control('stale-bytecode-control-head-units-off', STOOP)
+    legacy_stale_control('stale-bytecode-control-head-units-off', STOOP, expect_refusal=True)
     nested(env)
     controls(env)
     stale_bytecode(env)
