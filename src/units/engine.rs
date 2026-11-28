@@ -642,6 +642,7 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    let started = profile::start();
     if let Some(path) = global_change(cx, view, proof, &mut known) {
         return verdict(
             Decision::Full(Some(format!(
@@ -652,9 +653,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.global", started);
+    let started = profile::start();
     if let Some(reason) = output_missing(cx, view, proof, &mut known.current) {
         return verdict(Decision::Full(Some(reason)), shown, clean);
     }
+    profile::record("judge.checks.output", started);
+    let started = profile::start();
     // E17 and E18 (spec 3.10, PR 86 review round 2, option B): a changed input that only units which left the roster read
     // has no reader that a launch of this run could check. The full command decides it, before any launch.
     if let Some(path) = departed_only_change(cx, view, proof, &affected, &mut known.current) {
@@ -667,6 +672,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.departed", started);
+    let started = profile::start();
     // A missing roster member that the full command read can also be used by the runner outside that unit. No listing
     // or deleted-input excuse can establish otherwise, even if another unit still reads all of its other inputs.
     if let Some((unit, _)) = view.units.iter().find(|(unit, versions)| {
@@ -685,6 +692,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.removed", started);
+    let started = profile::start();
     // An outside-root input may also drive the full runner outside any unit. Unlike root-relative unit data, there is
     // no tracked directory listing to expose a change there, so the whole proof must still hold for that input.
     if let Some(input) = proof
@@ -705,6 +714,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.outside", started);
+    let started = profile::start();
     // An appeared input in a directory the full proof never listed has no listing change to account for the runner's
     // use of the name. Do not let a unit's read alone excuse that appearance.
     if let Some(input) = proof
@@ -736,6 +747,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.appeared", started);
+    let started = profile::start();
     // A directory that the full command recorded as metadata (`d`) is read by no unit's run, and a catalog listing does
     // not cover a metadata read. Its presence and type must hold (PR 86 review round 5, R5a).
     let dirs: Vec<&Input> = proof
@@ -754,6 +767,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.dirs", started);
+    let started = profile::start();
     // A roster unit's own file may change its content, which that unit's run covers. The full command also reads the
     // execute bit and the file type outside any unit's run, so a change in either takes the full form (round 5).
     let owns: Vec<&Input> = proof
@@ -781,6 +796,8 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.owns", started);
+    let started = profile::start();
     // A roster unit that the last full run was not judged with is new to the suite. Its file can be one that the runner
     // only checks by a stat, and a stat records the same identity as a read, so no identity shows that the unit was on
     // the roster. Only the roster that the whole proof recorded decides it (round 5, R5b).
@@ -819,6 +836,7 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    profile::record("judge.checks.roster", started);
     // E16 to E18 each need every listing that the whole proof holds to be as it was (see `listings_change`).
     profile::record("judge.checks", checks_started);
     let started = profile::start();
