@@ -1668,7 +1668,7 @@ fn r10x_run_e3(
                 "{}",
                 stderr(&subject)
             );
-            assert_eq!(failed, [test.clone()]);
+            assert_eq!(failed.as_slice(), std::slice::from_ref(&test));
             assert!(policy_failures.is_empty());
             assert!(e3_launched_content_path(
                 &e3_listings(&s, &world.units),
@@ -4165,7 +4165,7 @@ enum R10Case {
     UnexplainedSecond,
 }
 
-fn r10x_ops(case: R10Case, step: usize, foo: usize) -> Option<Vec<Step>> {
+fn r10x_ops(case: R10Case, step: usize, foo_value: usize) -> Option<Vec<Step>> {
     let flag = |value| Step::Flag("tests/m0.u".to_owned(), value);
     match (case, step) {
         (
@@ -4193,7 +4193,7 @@ fn r10x_ops(case: R10Case, step: usize, foo: usize) -> Option<Vec<Step>> {
         (R10Case::HeldEnv | R10Case::HeldSetup | R10Case::HeldRoster | R10Case::HeldForced, 11) => {
             Some(vec![flag("ok")])
         }
-        (R10Case::HeldEnv, 12) => Some(vec![flag("fail"), Step::Env((foo + 1) % 3)]),
+        (R10Case::HeldEnv, 12) => Some(vec![flag("fail"), Step::Env((foo_value + 1) % 3)]),
         (R10Case::HeldSetup, 12) => Some(vec![flag("fail"), Step::Setup]),
         (R10Case::HeldRoster, 12) => {
             Some(vec![flag("fail"), Step::Add("tests/r11-new.t".to_owned())])
