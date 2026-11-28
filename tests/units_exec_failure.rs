@@ -70,12 +70,17 @@ impl Fixture {
             "[[units.suite]]\nid = 'tests'\nmatch = ['./t', '{HOOK}']\nunit_env = {{ UENV_E2BIG = '1' }}\n"
         ));
         let runner = include_str!("fixtures/hook/t");
-        assert_eq!(runner.matches("note launch\n").count(), 1);
+        assert_eq!(
+            runner
+                .matches("note \"units_set=${STOOP_UNITS+1}\"\n")
+                .count(),
+            1
+        );
         suite.executable(
             "t",
             &runner.replace(
-                "note launch\n",
-                "note launch\nif [ -e \"$STOOP_TEST_EXIT_GATE\" ] && [ \"$#\" -gt 0 ]; then exit 127; fi\n",
+                "note \"units_set=${STOOP_UNITS+1}\"\n",
+                "note \"units_set=${STOOP_UNITS+1}\"\nif [ -e \"$STOOP_TEST_EXIT_GATE\" ] && [ \"$#\" -gt 0 ]; then exit 127; fi\n",
             ),
         );
         let source = suite.outside.join("exec-shim.c");
