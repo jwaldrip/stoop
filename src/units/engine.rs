@@ -11,6 +11,7 @@ use super::bundle::{self, LaunchGuard, Pending, Settled, Version, View};
 use super::config::Config;
 use super::expand;
 use super::hook::{safe, Base, FileMode, Hook};
+use super::profile;
 use super::residue;
 use crate::ignore::Ignore;
 use crate::input::{identify, list_hash_of_names, par_map, Input};
@@ -139,15 +140,24 @@ pub(crate) fn decide(
     };
     // Steps E1 to E7 are the switch-off path's screen. A run that refuses there keeps that path, and a forced run is
     // judged only for the disagreement check.
+    let started = profile::start();
     let screened = attribution::screen(cx, hook, config, lookup, Ok(pending)).is_ok();
+    profile::record("engine.screen", started);
     if !screened && !forced {
         return plain();
     }
-    let Some(view) = bundle::view(store, pending, key) else {
+    let started = profile::start();
+    let view = bundle::view(store, pending, key);
+    profile::record("engine.view", started);
+    let Some(view) = view else {
         return plain();
     };
+    let started = profile::start();
     let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
+    profile::record("engine.judged", started);
+    let started = profile::start();
     let verdict = judge(&judged, &view);
+    profile::record("engine.judge", started);
     if forced {
         return Verdict {
             decision: Decision::Legacy,

@@ -959,6 +959,7 @@ pub(crate) struct Lookup {
 }
 
 fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+    let profile_started = env_flag("STOOP_DEBUG").then(Instant::now);
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
         eprintln!("stoop: no command given");
@@ -1051,6 +1052,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             expanded = true;
         }
     }
+    units::profile::enable(hook.is_some());
     let bypass = expanded || matches > 1;
     // Stoop owns the hook variables for its child. A hook exports them empty. Any other run
     // replaces an inherited value and names it, unless a placeholder reached stoop intact.
@@ -1336,7 +1338,11 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         salt: &salt,
         remote,
     };
+    units::profile::record("run.prepare", profile_started);
+    let started = units::profile::start();
     let mut lookup = legacy_lookup(&cx, &key);
+    units::profile::record("run.lookup", started);
+    let started = units::profile::start();
     // The roster is taken before the command launches. Only a run that launches takes it: a
     // whole-command hit that is skipped never walks the tree. This is the skip legacy_finish applies.
     let launches = cx.full_reason.is_some() || lookup.hit_idx.is_none();
@@ -1345,6 +1351,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     } else {
         None
     };
+    units::profile::record("run.bookkeeping", started);
+    let started = units::profile::start();
     // With `STOOP_SPLIT` on, the decision engine judges the run before any attribution pass (spec 3.10). Explain judges
     // the suite it names, because it takes no roster. A run judges the roster it took.
     let split = units::engine::switch() == Some(true);
@@ -1374,6 +1382,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             })
         })
         .flatten();
+    units::profile::record("engine.decide", started);
     let (decision, clean, affected) = match verdict {
         Some(verdict) => (Some(verdict.decision), verdict.clean, verdict.affected),
         None => (None, false, None),
@@ -1384,6 +1393,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         if let Some(units::engine::Decision::Pass(plan) | units::engine::Decision::Subset(plan)) =
             &decision
         {
+            units::profile::record("run.total", profile_started);
+            units::profile::print();
             let whole = matches!(&decision, Some(units::engine::Decision::Pass(_)));
             eprintln!("{}", units::subset::decision_line(&cx, &key, plan, whole));
             if let (false, Some(suite)) = (o.quiet, named.as_ref()) {
@@ -1414,19 +1425,23 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let (decision, clean, affected) = match decision {
         Some(units::engine::Decision::Pass(_) | units::engine::Decision::Subset(_)) => {
             match pending.as_ref() {
-                Some(pending) => match units::subset::execute(
-                    &cx,
-                    &lookup,
-                    pending,
-                    &volatile_store,
-                    &key,
-                    max_age,
-                ) {
-                    units::subset::Attempt::Ran(outcome) => return outcome,
-                    units::subset::Attempt::Decided(verdict) => {
-                        (Some(verdict.decision), verdict.clean, verdict.affected)
+                Some(pending) => {
+                    units::profile::record("run.total", profile_started);
+                    units::profile::print();
+                    match units::subset::execute(
+                        &cx,
+                        &lookup,
+                        pending,
+                        &volatile_store,
+                        &key,
+                        max_age,
+                    ) {
+                        units::subset::Attempt::Ran(outcome) => return outcome,
+                        units::subset::Attempt::Decided(verdict) => {
+                            (Some(verdict.decision), verdict.clean, verdict.affected)
+                        }
                     }
-                },
+                }
                 None => (Some(units::engine::Decision::Full(None)), false, None),
             }
         }
@@ -1457,6 +1472,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_))
     );
     if let Some(units::engine::Decision::Skip(skip)) = decision {
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         if !o.quiet {
             eprintln!("{}", units::engine::skip_line(&key, &skip));
             if let Some(suite) = named.as_ref().filter(|_| explain) {
@@ -1544,6 +1561,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             suite_lines.get_or_insert_with(Vec::new).push(line);
         }
     }
+    units::profile::record("run.total", profile_started);
+    units::profile::print();
     let outcome = legacy_finish(&cx, key, lookup);
     for line in suite_lines.into_iter().flatten() {
         eprintln!("{line}");

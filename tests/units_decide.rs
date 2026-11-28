@@ -618,6 +618,99 @@ fn an_expired_unit_proof_is_affected() {
         "the attribution pass launches each unit once"
     );
 }
+/// Profiling is opt-in, limited to hooked runs and remains visible with `--quiet`.
+#[test]
+fn time_lines_print_only_with_debug_on_hooked_runs() {
+    fn phases(out: &Output, expected: &[&str]) {
+        let log = stderr(out);
+        for phase in expected {
+            let prefix = format!("stoop: time: {phase} ");
+            let line = log
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing {phase} timing:\n{log}"));
+            let micros = line
+                .strip_suffix(" us")
+                .unwrap_or_else(|| panic!("invalid {phase} timing: {line}"));
+            assert!(micros.parse::<u128>().is_ok(), "invalid timing: {line}");
+        }
+    }
+
+    let s = Suite::new();
+    success(&passed(&s, &[], &[SPLIT]));
+    let unprofiled = split(&s, &[]);
+    success(&unprofiled);
+    assert!(!stderr(&unprofiled).contains("stoop: time: "));
+    let disabled = split(&s, &[("STOOP_DEBUG", "0")]);
+    success(&disabled);
+    assert!(!stderr(&disabled).contains("stoop: time: "));
+
+    let debug = [SPLIT, ("STOOP_DEBUG", "1")];
+    let hit = s.run(&s.root, &["--quiet"], &["./t", HOOK], &debug);
+    success(&hit);
+    phases(
+        &hit,
+        &[
+            "run.prepare",
+            "run.lookup",
+            "run.bookkeeping",
+            "engine.decide",
+            "run.total",
+        ],
+    );
+
+    let plain = s.run(
+        &s.root,
+        &[],
+        &["sh", "-c", "exit 0"],
+        &[("STOOP_DEBUG", "1")],
+    );
+    success(&plain);
+    assert!(!stderr(&plain).contains("stoop: time: "));
+
+    s.write("tests/a.flag", "ok\n");
+    let subset = split(&s, &[("STOOP_DEBUG", "1")]);
+    success(&subset);
+    assert_eq!(decision(&subset), "subset", "{}", stderr(&subset));
+    phases(
+        &subset,
+        &[
+            "engine.screen",
+            "engine.view",
+            "engine.judged",
+            "engine.judge",
+        ],
+    );
+    let subset_log = stderr(&subset);
+    assert!(
+        subset_log.find("stoop: time: run.total").unwrap()
+            < subset_log.find("stoop: tracked ").unwrap(),
+        "{subset_log}"
+    );
+
+    let skip = split(&s, &[("STOOP_DEBUG", "1")]);
+    success(&skip);
+    let skip_log = stderr(&skip);
+    assert!(skip_log.contains("no tracked input changed"), "{skip_log}");
+    phases(
+        &skip,
+        &[
+            "run.prepare",
+            "run.lookup",
+            "run.bookkeeping",
+            "engine.decide",
+            "engine.screen",
+            "engine.view",
+            "engine.judged",
+            "engine.judge",
+            "run.total",
+        ],
+    );
+    assert!(
+        skip_log.find("stoop: time: run.total").unwrap() < skip_log.find("stoop: skip ").unwrap(),
+        "{skip_log}"
+    );
+}
 
 /// The cost of an engine skip against a legacy hit at `STOOP_BENCH_UNITS` roster units (256, 1024 or 4096). It prints
 /// the median of five runs of each and their ratio. Spec S7 stops W7-1 when a skip costs more than three legacy hits at
@@ -629,6 +722,14 @@ fn decide_cost() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(256);
+    let profile = std::env::var("STOOP_BENCH_PROFILE").is_ok_and(|value| value == "1");
+    let profile_env: &[(&str, &str)] = if profile {
+        &[("STOOP_DEBUG", "1")]
+    } else {
+        &[]
+    };
+    let mut hit_phases = std::collections::BTreeMap::new();
+    let mut skip_phases = std::collections::BTreeMap::new();
     let s = Suite::new();
     // `Suite::new` writes three units, so these fill the rest and the roster is `units` in all.
     for n in 0..units.saturating_sub(3) {
@@ -639,7 +740,7 @@ fn decide_cost() {
     success(&s.hook(&[("STOOP_FULL", "1")]));
     let hit_ms = median_ms(|| {
         let started = Instant::now();
-        let hit = split(&s, &[]);
+        let hit = split(&s, profile_env);
         let ms = started.elapsed().as_secs_f64() * 1e3;
         success(&hit);
         assert!(stderr(&hit).contains("stoop: skip "), "{}", stderr(&hit));
@@ -648,6 +749,9 @@ fn decide_cost() {
             "{}",
             stderr(&hit)
         );
+        if profile {
+            collect_phases(&mut hit_phases, &hit);
+        }
         ms
     });
     // A removed unit takes the full form. Record that full run with the switch on so it records the roster, then add a
@@ -660,7 +764,7 @@ fn decide_cost() {
     assert_eq!(decision(&changed), "subset", "{}", stderr(&changed));
     let skip_ms = median_ms(|| {
         let started = Instant::now();
-        let skip = split(&s, &[]);
+        let skip = split(&s, profile_env);
         let ms = started.elapsed().as_secs_f64() * 1e3;
         success(&skip);
         assert!(
@@ -668,12 +772,39 @@ fn decide_cost() {
             "{}",
             stderr(&skip)
         );
+        if profile {
+            collect_phases(&mut skip_phases, &skip);
+        }
         ms
     });
     eprintln!(
         "decide_cost units={units} legacy_hit_ms={hit_ms:.1} engine_skip_ms={skip_ms:.1} ratio={:.2}",
         skip_ms / hit_ms
     );
+    if profile {
+        for (label, phases) in [("hit", hit_phases), ("skip", skip_phases)] {
+            assert!(!phases.is_empty(), "missing {label} phase timings");
+            for (phase, mut samples) in phases {
+                assert_eq!(samples.len(), 5, "{label} {phase} samples");
+                samples.sort_unstable();
+                eprintln!("decide_cost profile {label} {phase}={}", samples[2]);
+            }
+        }
+    }
+}
+
+fn collect_phases(samples: &mut std::collections::BTreeMap<String, Vec<u128>>, out: &Output) {
+    for line in stderr(out).lines() {
+        if let Some(timing) = line.strip_prefix("stoop: time: ") {
+            let (phase, micros) = timing.split_once(' ').expect("phase timing");
+            let micros = micros
+                .strip_suffix(" us")
+                .expect("microsecond unit")
+                .parse()
+                .expect("numeric phase timing");
+            samples.entry(phase.to_owned()).or_default().push(micros);
+        }
+    }
 }
 
 /// The median of five runs of `run`, in milliseconds. One run on a shared runner is too noisy to compare two paths that
