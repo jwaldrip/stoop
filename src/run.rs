@@ -1103,6 +1103,11 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         None
     };
     if let Some(line) = note {
+        if explain {
+            units::profile::record("run.prepare", profile_started);
+            units::profile::record("run.total", profile_started);
+            units::profile::print();
+        }
         eprintln!("{line}");
         if explain {
             return Outcome {
@@ -1145,6 +1150,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // STOOP_OFF runs a hook's first-run form without tracing, and its hints still print above.
     if env_switch("STOOP_OFF", true) && !explain {
+        units::profile::record("run.prepare", profile_started);
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         return Outcome {
             status: plain(&o.argv, &[]),
             key: initial_key,
@@ -1189,6 +1197,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if !trace::supported() {
+        units::profile::record("run.prepare", profile_started);
+        units::profile::record("run.total", profile_started);
+        units::profile::print();
         if explain {
             match &hook {
                 Some(h) => eprintln!(
@@ -1384,9 +1395,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         })
         .flatten();
     units::profile::record("engine.decide", started);
-    let (decision, clean, affected) = match verdict {
-        Some(verdict) => (Some(verdict.decision), verdict.clean, verdict.affected),
-        None => (None, false, None),
+    let (decision, affected) = match verdict {
+        Some(verdict) => (Some(verdict.decision), verdict.affected),
+        None => (None, None),
     };
     // Explain prints the decision of a subset or an attribution pass, and launches nothing (spec 3.12). Its decision line
     // prints whatever the quiet setting, and its suite lines follow when the run is not quiet.
@@ -1423,7 +1434,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // A subset or an attribution pass launches under the suite lock, which decides again before it launches (spec 3.10).
     // The verdict the lock reads is the run's decision when it no longer keeps the launches.
-    let (decision, clean, affected) = match decision {
+    let (decision, affected) = match decision {
         Some(units::engine::Decision::Pass(_) | units::engine::Decision::Subset(_)) => {
             match pending.as_ref() {
                 Some(pending) => {
@@ -1439,14 +1450,14 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     ) {
                         units::subset::Attempt::Ran(outcome) => return outcome,
                         units::subset::Attempt::Decided(verdict) => {
-                            (Some(verdict.decision), verdict.clean, verdict.affected)
+                            (Some(verdict.decision), verdict.affected)
                         }
                     }
                 }
-                None => (Some(units::engine::Decision::Full(None)), false, None),
+                None => (Some(units::engine::Decision::Full(None)), None),
             }
         }
-        other => (other, clean, affected),
+        other => (other, affected),
     };
     // A skip that drops versions of units that left the roster settles them under the suite lock, and may change its
     // decision there (spec 3.10, E16). Explain writes nothing, so it never settles.
@@ -1490,9 +1501,13 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::UnitsSkipped,
         };
     }
-    // The disagreement check is armed when every unit held and the residue was covered, and a full command follows
-    // (spec 3.10, E1). A forced run arms it, and so does a full decision of the engine.
-    let armed = clean && (forced || engine_full);
+    // A failed full run can disagree only if fresh unit proofs held both before it and under the suite lock.
+    let check_disagreement = split
+        && !explain
+        && (forced || engine_full)
+        && pending.as_ref().is_some_and(|pending| {
+            units::engine::disagreement_clean(&cx, pending, &lookup, &volatile_store, &key, max_age)
+        });
     let after_full = match (&decision, named.as_ref()) {
         (
             Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_)),
@@ -1518,7 +1533,15 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // verdict: the full command does (spec 3.10, issue #84), so the call is skipped there too.
     if !engine_full && !split {
         if let Some(outcome) = pending.as_ref().and_then(|pending| {
-            units::attribution::pass(&cx, &config, &lookup, pending, &volatile_store, &key)
+            units::attribution::pass(
+                &cx,
+                &config,
+                &lookup,
+                pending,
+                &volatile_store,
+                &key,
+                profile_started,
+            )
         }) {
             return outcome;
         }
@@ -1564,14 +1587,21 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     units::profile::record("run.total", profile_started);
     units::profile::print();
-    let outcome = legacy_finish(&cx, key, lookup);
+    let outcome = legacy_finish(&cx, key, &mut lookup);
     for line in suite_lines.into_iter().flatten() {
         eprintln!("{line}");
     }
     // The disagreement check (spec 3.10, E1): the full command failed while every unit's proof held.
-    if armed && matches!(outcome.how, How::Failed) {
+    if check_disagreement && matches!(outcome.how, How::Failed) {
         if let Some(pending) = pending.as_ref() {
-            units::engine::disagree(&volatile_store, pending, &outcome.key, o.quiet);
+            units::engine::disagree(
+                &cx,
+                pending,
+                &lookup,
+                &volatile_store,
+                &outcome.key,
+                max_age,
+            );
         }
     }
     if let (Some(pending), How::Recorded { proof: digest }) = (pending, &outcome.how) {
@@ -1736,11 +1766,11 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     }
 }
 
-fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: Lookup) -> Outcome {
+fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let Lookup {
         proofs,
         hit_idx,
-        mut why,
+        why,
         seen: _,
         t0,
     } = lookup;
@@ -1773,7 +1803,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: Lookup) -> Outcome {
                 how: How::Skipped { proof: p.digest() },
             };
         }
-        why = full_reason.clone().unwrap_or_else(|| why.clone());
+        *why = full_reason.clone().unwrap_or_else(|| why.clone());
     }
     if hook.is_some() {
         if let Some(reason) = full_reason {

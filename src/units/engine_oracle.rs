@@ -637,3 +637,119 @@ fn judgment_reads_override_the_seed_and_preserve_listing_modes_and_none() {
     current.extend(&root, &[&input("tests/missing", "f:old")]);
     assert_eq!(reads.count(), 0, "a sampled None must not be read again");
 }
+
+#[test]
+fn rvw_one_path_file_and_listing_versions_keep_separate_slots() {
+    let tree = Tree::new("rvw-slots");
+    let root = tree.reset();
+    fs::remove_dir(root.join("policy")).unwrap();
+    fs::write(root.join("policy"), "old bytes").unwrap();
+    let file = entry(&root, "policy", false);
+    fs::remove_file(root.join("policy")).unwrap();
+    fs::create_dir(root.join("policy")).unwrap();
+    let dir = entry(&root, "policy", false);
+    let listing = entry(&root, "policy", true);
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let judged = cx(&root, &roster, &[], &env, "g".into());
+    let view = view(
+        vec![file, dir, listing],
+        vec![
+            (
+                "tests/a.t",
+                vec![version("g", vec![0], vec![]), version("g", vec![1], vec![])],
+            ),
+            ("tests/b.t", vec![version("g", vec![2], vec![])]),
+        ],
+    );
+    let known = Known::new(&judged, &view);
+    assert_eq!(known.valid, [vec![false, true], vec![true]]);
+    assert_eq!(reference::holding(&judged, &view), holds(&judged, &view));
+}
+
+#[test]
+fn rvw_expired_reader_does_not_excuse_a_new_file() {
+    let tree = Tree::new("rvw-age");
+    let root = tree.reset();
+    let mut stale = version("g", vec![0], vec![]);
+    stale.created = 989;
+    let mut edge = version("g", vec![1], vec![]);
+    edge.created = 990;
+    let view = view(
+        vec![
+            entry(&root, "tests/a.dat", false),
+            entry(&root, "tests/b.dat", false),
+        ],
+        vec![("tests/a.t", vec![stale]), ("tests/b.t", vec![edge])],
+    );
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let mut judged = cx(&root, &roster, &[], &env, "g".into());
+    judged.max_age = 10;
+    let reads = covered_reads(&view, &Known::new(&judged, &view), &BTreeSet::new());
+    assert_eq!(reads, BTreeSet::from(["tests/b.dat".to_owned()]));
+}
+
+#[test]
+fn rvw_same_length_rewrite_is_visible_to_a_fresh_judgment() {
+    let tree = Tree::new("rvw-rewrite");
+    let root = tree.reset();
+    fs::write(root.join("shared"), "good").unwrap();
+    let before = entry(&root, "shared", false);
+    let mut seed = Seen::default();
+    assert_eq!(
+        crate::input::verify_seen(&root, &[input("shared", "f:older")], false, &mut seed).len(),
+        1
+    );
+    fs::write(root.join("shared"), "fail").unwrap();
+    let mut fresh = Current::new(None);
+    fresh.extend(&root, &[&before]);
+    assert!(!fresh.holds(&before));
+    let mut stale = Current::new(Some(&seed));
+    stale.extend(&root, &[&before]);
+    assert!(stale.holds(&before), "the seed represents earlier bytes");
+}
+
+#[test]
+fn rvw_outside_mutation_is_checked_again_for_fresh_judgment() {
+    let tree = Tree::new("rvw-fresh-outside");
+    let root = tree.reset();
+    let outside = crate::pathutil::to_key(&root, &tree.root.join("outside"));
+    let table = vec![
+        entry(&root, "tests/a.t", false),
+        entry(&root, "tests/b.t", false),
+        entry(&root, &outside, false),
+    ];
+    let mut whole = proof(table.clone());
+    whole.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    let guard = whole_guard(&whole, None);
+    let digest = whole.digest();
+    let proofs = [whole];
+    let mut seed = Seen::default();
+    assert_eq!(
+        crate::input::verify_seen(&root, &[input(&outside, "f:older")], false, &mut seed).len(),
+        1
+    );
+    let mut view = view(
+        table,
+        vec![
+            ("tests/a.t", vec![version(&guard, vec![0, 2], vec![])]),
+            ("tests/b.t", vec![version(&guard, vec![1], vec![])]),
+        ],
+    );
+    view.whole = digest;
+    fs::write(tree.root.join("outside"), "outsidE").unwrap();
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let judged = cx(&root, &roster, &proofs, &env, guard);
+    let fresh = judge(&judged, &view);
+    assert_eq!(fresh, reference::judgment(&judged, &view));
+    assert!(
+        matches!(fresh.decision, Decision::Full(Some(reason)) if reason.ends_with("changed outside the repository"))
+    );
+    let old = judge(&judged.seeded(&seed), &view);
+    assert!(
+        matches!(old.decision, Decision::Skip(_)),
+        "seed predates the edit: {old:?}"
+    );
+}

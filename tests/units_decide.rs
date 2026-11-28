@@ -714,6 +714,122 @@ fn time_lines_print_only_with_debug_on_hooked_runs() {
     );
 }
 
+#[test]
+fn test_rvw_debug_profiles_default_attribution_decisions_only_when_enabled() {
+    for debug in ["0", "1"] {
+        let suite = Suite::new();
+        let env = [("STOOP_SPLIT", "0"), ("STOOP_DEBUG", debug)];
+        success(&suite.hook(&env));
+        suite.write("tests/a.t", "src/shared.src\n\n");
+        suite.clear_log();
+        let out = suite.hook(&env);
+        success(&out);
+        let log = stderr(&out);
+        assert!(log.contains("stoop: attribution pass: 3 units"), "{log}");
+        assert!(
+            suite
+                .launches()
+                .iter()
+                .any(|launch| launch.args == ["tests/c.t"]),
+            "the attribution pass must launch the third unit"
+        );
+        assert_eq!(
+            log.lines().any(|line| line.starts_with("stoop: time: ")),
+            debug == "1",
+            "{log}"
+        );
+        if debug == "1" {
+            assert!(
+                log.find("stoop: time: run.total").unwrap()
+                    < log.find("stoop: attribution pass:").unwrap(),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rvw_forced_run_never_persists_disagreement_from_the_lookup_seed() {
+    let suite = Suite::new();
+    suite.write("tests/a.t", "src/a.src\n");
+    suite.write("src/a.src", "a\n");
+    let source = suite.outside.join("seed-race.c");
+    let library = suite.outside.join("seed-race.so");
+    fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int fired;
+ssize_t read(int fd, void *buf, size_t len) {
+    static ssize_t (*real_read)(int, void *, size_t);
+    if (!real_read) real_read = dlsym(RTLD_NEXT, "read");
+    ssize_t n = real_read(fd, buf, len);
+    const char *target = getenv("STOOP_RVW_S7_MUTATE");
+    if (n != 0 || len == 0 || fired || !target) return n;
+    char exe[4096];
+    ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n_exe < 1) return n;
+    exe[n_exe] = 0;
+    const char *name = strrchr(exe, '/');
+    if (!name || strcmp(name + 1, "stoop")) return n;
+    char fd_path[64], resolved[4096];
+    snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", fd);
+    ssize_t n_path = readlink(fd_path, resolved, sizeof resolved - 1);
+    if (n_path < 1) return n;
+    resolved[n_path] = 0;
+    if (strcmp(target, resolved)) return n;
+    fired = 1;
+    int out = open(target, O_WRONLY | O_TRUNC);
+    static const char body[] = "fail\n\n\n\n\n\n\n";
+    if (out >= 0) { write(out, body, sizeof body - 1); close(out); }
+    return n;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = spawning(|| {
+        Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&source)
+            .args(["-ldl", "-o"])
+            .arg(&library)
+            .output()
+    })
+    .unwrap();
+    assert!(compiled.status.success(), "{}", text(&compiled.stderr));
+    let library = library.to_str().unwrap();
+    let env = [SPLIT, ("LD_PRELOAD", library)];
+    success(&suite.hook(&env));
+    let bundle = suite.bundle().unwrap();
+    assert_eq!(bundle["residue"]["state"], "confirmed");
+    assert_eq!(bundle["residue"]["count"], 0);
+    suite.write("tests/a.t", "src/a.src\n\n");
+    let changed = suite.hook(&env);
+    success(&changed);
+    assert_eq!(decision(&changed), "subset", "{}", stderr(&changed));
+    let target = fs::canonicalize(suite.root.join("tests/a.t")).unwrap();
+    let forced = suite.hook(&[
+        SPLIT,
+        ("LD_PRELOAD", library),
+        ("STOOP_FULL", "1"),
+        ("STOOP_RVW_S7_MUTATE", target.to_str().unwrap()),
+    ]);
+    assert_eq!(fs::read_to_string(target).unwrap(), "fail\n\n\n\n\n\n\n");
+    assert_eq!(code(&forced), 1, "{}", stderr(&forced));
+    assert_eq!(
+        suite.bundle().unwrap()["state"]["status"],
+        "ready",
+        "the stale lookup seed must not persist a disagreement: {}",
+        stderr(&forced)
+    );
+}
+
 /// The cost of an engine skip against a legacy hit at `STOOP_BENCH_UNITS` roster units (256, 1024 or 4096). It prints
 /// the median of five runs of each and their ratio. Spec S7 stops W7-1 when a skip costs more than three legacy hits at
 /// 1024 units.

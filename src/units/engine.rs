@@ -2023,15 +2023,41 @@ fn learning_line(lacking: usize, has_inexact: bool) -> Option<String> {
     })
 }
 
+/// Whether the full command starts with every unit holding, without reusing the earlier lookup sample.
+pub(crate) fn disagreement_clean(
+    cx: &RunCx<'_>,
+    pending: &Pending,
+    lookup: &Lookup,
+    store: &Path,
+    key: &str,
+    max_age: u64,
+) -> bool {
+    bundle::view(store, pending, key).is_some_and(|view| {
+        let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
+        judge(&judged, &view).clean
+    })
+}
+
 /// The disagreement check (spec 3.10, E1): a full command that fails while every unit's proof held disables the suite.
 /// The suite lock may be held by another run, so the write waits for it for up to `DISAGREE_WAIT`. A disagreement that
 /// still cannot be stored is reported. When the state could not be written, the suite's proofs are removed, so that no
 /// later run skips on them.
-pub(crate) fn disagree(store: &Path, pending: &Pending, key: &str, quiet: bool) {
+pub(crate) fn disagree(
+    cx: &RunCx<'_>,
+    pending: &Pending,
+    lookup: &Lookup,
+    store: &Path,
+    key: &str,
+    max_age: u64,
+) {
+    let quiet = cx.o.quiet;
     let id = pending.suite();
     let deadline = Instant::now() + DISAGREE_WAIT;
     let outcome = loop {
-        match bundle::disable_full(store, pending, key, DISAGREEMENT) {
+        match bundle::disable_full(store, pending, key, DISAGREEMENT, |view| {
+            let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
+            judge(&judged, view).clean
+        }) {
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {

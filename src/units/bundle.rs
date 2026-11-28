@@ -2389,20 +2389,22 @@ fn compact(bundle: &mut SuiteBundleV1) -> Vec<Option<u32>> {
     renumber
 }
 
-/// Stores the suite as disabled for a disagreement (spec 3.4 and 3.6): a full command failed while every unit's proof
-/// held. It is written under the suite lock, and only for a current bundle that is not disabled already. `Ok(false)`
-/// means that nothing was written. A suite lock that another run holds is `WouldBlock`, so the caller can wait and try
-/// again.
+/// Stores a full-run disagreement only if the current bundle still satisfies `judge` under the suite lock.
+/// `Ok(false)` means nothing was written. A busy suite lock returns `WouldBlock` so the caller may retry.
 pub(crate) fn disable_full(
     store: &Path,
     pending: &Pending,
     key: &str,
     label: &str,
+    judge: impl FnOnce(&View) -> bool,
 ) -> io::Result<bool> {
     let Some(area) = Area::open(store, false)? else {
         return Ok(false);
     };
     let _lock = lock(&area, &pending.suite)?;
+    if !view_in(&area, pending, key).as_ref().is_some_and(judge) {
+        return Ok(false);
+    }
     let ReadBundle::Current(mut bundle) = read_bundle(&area, &pending.suite) else {
         return Ok(false);
     };
@@ -4950,6 +4952,194 @@ mod settle_tests {
                 }
                 _ => panic!("the locked unit judgment must launch the changed unit"),
             }
+        });
+    }
+
+    #[test]
+    fn rvw_forced_full_does_not_disable_from_a_pre_edit_seed() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::rvw_forced_full_does_not_disable_from_a_pre_edit_seed"
+        )) {
+            return;
+        }
+        with_lookup_fixture("forced-seed", true, |cx, pending, lookup, dir| {
+            let unit = cx.root.join("tests/a.t");
+            assert_eq!(fs::metadata(&unit).unwrap().len(), 9);
+            fs::write(&unit, "fail fail").unwrap();
+            let forced = Some("STOOP_FULL is set".to_owned());
+            let forced_cx = RunCx {
+                o: cx.o,
+                cwd: cx.cwd,
+                root: cx.root,
+                rel_cwd: cx.rel_cwd,
+                scope: cx.scope,
+                store: cx.store,
+                hook: cx.hook,
+                full_reason: &forced,
+                max_age: cx.max_age,
+                bypass: cx.bypass,
+                explain: cx.explain,
+                observe_runners: cx.observe_runners,
+                env_now: cx.env_now.clone(),
+                env_excluded: cx.env_excluded.clone(),
+                salt: cx.salt,
+                remote: None,
+            };
+            let fresh_lookup = Lookup {
+                proofs: lookup.proofs.clone(),
+                hit_idx: None,
+                why: lookup.why.clone(),
+                seen: Default::default(),
+                t0: Instant::now(),
+            };
+            let fresh = engine::decide(
+                &forced_cx,
+                &Default::default(),
+                &fresh_lookup,
+                pending,
+                dir,
+                "key",
+                0,
+            );
+            assert!(!fresh.clean, "the changed unit must be observed: {fresh:?}");
+            let seeded = engine::decide(
+                &forced_cx,
+                &Default::default(),
+                lookup,
+                pending,
+                dir,
+                "key",
+                0,
+            );
+            assert!(seeded.clean, "the lookup seed must predate the edit");
+            assert!(
+                !engine::disagreement_clean(&forced_cx, pending, lookup, dir, "key", 0),
+                "the pre-run disagreement gate must read the changed unit"
+            );
+            if seeded.clean && fs::read_to_string(&unit).unwrap().contains("fail") {
+                engine::disagree(&forced_cx, pending, lookup, dir, "key", 0);
+            }
+            assert!(
+                disabled(dir, pending.suite()).is_none(),
+                "a stale sample armed a persistent disable: {seeded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn rvw_locked_keep_drop_and_confirmation_reject_same_length_edit() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::rvw_locked_keep_drop_and_confirmation_reject_same_length_edit"
+        )) {
+            return;
+        }
+        with_lookup_fixture("locked-same-length", true, |cx, pending, lookup, dir| {
+            fs::write(cx.root.join("tests/a.t"), "fail fail").unwrap();
+            let ignore = crate::ignore::Ignore::new(
+                &cx.o.ignore,
+                Some(&cx.root.join(".stoopignore")),
+                &cx.o.transient,
+            );
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            let judged = engine::Judged::new(cx, pending, &lookup.proofs, 0);
+            let view = view(dir, pending, "key").unwrap();
+            assert!(!engine::holds(&judged, &view));
+            assert!(matches!(
+                engine::settle(cx, pending, lookup, dir, "key", 0),
+                Some(Decision::Subset(_))
+            ));
+            match keep(dir, pending, "key", guard, |view| {
+                engine::judge_units(&judged, view)
+            }) {
+                Kept::Locked(_, plan) => assert_eq!(plan.affected[0].unit, "tests/a.t"),
+                _ => panic!("locked keep did not observe the edit"),
+            }
+            assert!(matches!(
+                confirm(
+                    dir,
+                    pending,
+                    "key",
+                    &lookup.proofs[0].digest(),
+                    &lookup.proofs[0].inputs,
+                    |view| engine::holds(&judged, view)
+                ),
+                Settled::Declined
+            ));
+        });
+    }
+
+    #[test]
+    fn disagreement_disables_when_fresh_proofs_really_hold() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_disables_when_fresh_proofs_really_hold"
+        )) {
+            return;
+        }
+        with_lookup_fixture("real-disagreement", true, |cx, pending, lookup, dir| {
+            assert!(engine::disagreement_clean(
+                cx, pending, lookup, dir, "key", 0
+            ));
+            engine::disagree(cx, pending, lookup, dir, "key", 0);
+            assert_eq!(
+                disabled(dir, pending.suite()).as_deref(),
+                Some(engine::DISAGREEMENT)
+            );
+        });
+    }
+
+    #[test]
+    fn disagreement_rechecks_changes_after_the_initial_judgment() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_rechecks_changes_after_the_initial_judgment"
+        )) {
+            return;
+        }
+        with_lookup_fixture("late-edit", true, |cx, pending, lookup, dir| {
+            let first = engine::decide(cx, &Default::default(), lookup, pending, dir, "key", 0);
+            assert!(first.clean, "all units initially hold");
+            fs::write(cx.root.join("tests/a.t"), "fail fail").unwrap();
+            engine::disagree(cx, pending, lookup, dir, "key", 0);
+            assert!(
+                disabled(dir, pending.suite()).is_none(),
+                "the locked writer must observe a later edit"
+            );
+        });
+    }
+
+    #[test]
+    fn disagreement_does_not_use_a_stale_negative_seed() {
+        if in_unforced_process(concat!(
+            module_path!(),
+            "::disagreement_does_not_use_a_stale_negative_seed"
+        )) {
+            return;
+        }
+        with_lookup_fixture("negative-seed", false, |cx, pending, lookup, dir| {
+            let mut stale = Lookup {
+                proofs: lookup.proofs.clone(),
+                hit_idx: None,
+                why: lookup.why.clone(),
+                seen: Default::default(),
+                t0: Instant::now(),
+            };
+            stale
+                .seen
+                .insert("tests/a.t", false, Some("f:stale".into()));
+            let first = engine::decide(cx, &Default::default(), &stale, pending, dir, "key", 0);
+            assert!(!first.clean, "the poisoned seed must look changed");
+            assert!(
+                engine::disagreement_clean(cx, pending, &stale, dir, "key", 0),
+                "a stale negative must not hide a real disagreement"
+            );
+            engine::disagree(cx, pending, &stale, dir, "key", 0);
+            assert_eq!(
+                disabled(dir, pending.suite()).as_deref(),
+                Some(engine::DISAGREEMENT)
+            );
         });
     }
 

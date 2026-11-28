@@ -36,6 +36,7 @@ pub(crate) fn pass(
     pending: &Pending,
     store: &Path,
     key: &str,
+    profile_started: Option<std::time::Instant>,
 ) -> Option<Outcome> {
     let hook = cx.hook.as_ref()?;
     // Checks 1 to 7 are decided by `screen`, which `stoop explain` calls too.
@@ -83,6 +84,8 @@ pub(crate) fn pass(
             }
         }
     };
+    super::profile::record("run.total", profile_started);
+    super::profile::print();
     let units = pending.units();
     say(
         quiet,
