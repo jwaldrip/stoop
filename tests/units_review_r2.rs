@@ -4765,4 +4765,16 @@ fn r12x_statted_identity_is_not_launch_content() {
         None,
         "a valid launched content reader covers the changed input"
     );
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &[], &listings, &TU, &uncovered),
+        Some(flag),
+        "a proof from an unlaunched unit cannot cover a changed input"
+    );
+    let mut stale = proof.clone();
+    stale["units"][unit][0]["guard"] = Value::String("stale".to_owned());
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &stale, &launched, &listings, &TU, &uncovered),
+        Some(flag),
+        "a stale proof cannot cover a changed input"
+    );
 }
