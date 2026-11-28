@@ -940,19 +940,27 @@ impl ModelWholeInputs {
     }
 }
 
+/// Whether one fixture unit opens this path for content during its launch.
+pub fn model_unit_reads_content(
+    s: &Suite,
+    unit: &str,
+    lines: &std::collections::BTreeSet<String>,
+    path: &str,
+) -> bool {
+    let own_flag = unit
+        .rsplit_once('.')
+        .is_some_and(|(stem, _)| path.strip_suffix(".flag") == Some(stem));
+    matches!(path, "t" | "setup.src")
+        || unit == path
+        || (own_flag && s.path(path).is_file())
+        || lines.iter().any(|line| content_line(line) == Some(path))
+}
+
 /// Whether no roster unit reads this path by content in the current model state.
 pub fn no_content_reader(s: &Suite, units: &ModelListings, path: &str) -> bool {
-    if !units.is_empty() && matches!(path, "t" | "setup.src") {
-        return false;
-    }
-    units.iter().all(|(unit, lines)| {
-        let own_flag = unit
-            .rsplit_once('.')
-            .is_some_and(|(stem, _)| path.strip_suffix(".flag") == Some(stem));
-        unit != path
-            && !(own_flag && s.path(path).is_file())
-            && !lines.iter().any(|line| content_line(line) == Some(path))
-    })
+    units
+        .iter()
+        .all(|(unit, lines)| !model_unit_reads_content(s, unit, lines, path))
 }
 
 /// Make the full runner list and require a directory that its unit discovery prunes.

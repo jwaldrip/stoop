@@ -1,5 +1,8 @@
 //! Independent full/subset/skip prediction for the generated E3 fixture.
-use super::{model_current_guard, model_identity, model_proof_digest, model_version_holds, Suite};
+use super::{
+    model_current_guard, model_identity, model_proof_digest, model_unit_reads_content,
+    model_version_holds, ModelListings, Suite,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -65,12 +68,13 @@ fn content_id(id: &str) -> bool {
             .any(|prefix| id.starts_with(prefix))
 }
 
-/// Return the first changed whole input that no launched unit's current proof reads by content.
+/// Return the first changed whole input not read by a launch with a current proof.
 pub fn model_uncovered_after_launch<'a>(
     s: &Suite,
     before: &Value,
     after: &Value,
     launched: &[String],
+    listings: &ModelListings,
     env: &[(&str, &str)],
     uncovered: &'a [String],
 ) -> Option<&'a str> {
@@ -84,20 +88,23 @@ pub fn model_uncovered_after_launch<'a>(
                 return true;
             };
             !launched.iter().any(|unit| {
-                units
-                    .get(unit)
-                    .and_then(Value::as_array)
-                    .is_some_and(|versions| {
-                        versions.iter().any(|version| {
-                            model_version_holds(s, table, version, guard, None)
-                                && entries(table, version, "inputs").is_some_and(|inputs| {
-                                    inputs.iter().any(|entry| {
-                                        path(entry) == Some(key.as_str())
-                                            && id(entry).is_some_and(content_id)
-                                    })
+                listings.get(unit).is_some_and(|lines| {
+                    model_unit_reads_content(s, unit, lines, key)
+                        && units
+                            .get(unit)
+                            .and_then(Value::as_array)
+                            .is_some_and(|versions| {
+                                versions.iter().any(|version| {
+                                    model_version_holds(s, table, version, guard, None)
+                                        && entries(table, version, "inputs").is_some_and(|inputs| {
+                                            inputs.iter().any(|entry| {
+                                                path(entry) == Some(unit.as_str())
+                                                    && id(entry).is_some_and(regular_id)
+                                            })
+                                        })
                                 })
-                        })
-                    })
+                            })
+                })
             })
         })
         .map(String::as_str)
@@ -313,7 +320,7 @@ pub fn engine_would_decide(
                     return ModelDecision::Full("invalid unit input");
                 };
                 if holding && id(entry).is_some_and(content_id) {
-                    kept.insert(key.to_owned());
+                    kept.insert(key);
                 }
                 reads.insert(key.to_owned());
                 if !holds(s, entry) {

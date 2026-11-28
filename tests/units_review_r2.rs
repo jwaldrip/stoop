@@ -1809,6 +1809,7 @@ fn r10x_run_e3(
                     &stored,
                     &after_stored,
                     &launched_units,
+                    &after,
                     &env,
                     uncovered,
                 ) {
@@ -4549,21 +4550,33 @@ fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
         let subject = split(&s, &TU);
         let launches = launched(&s);
         let after = bundle(&s);
+        let listings = e3_listings(&s, &units);
         assert_eq!(code(&subject), expected, "{}", stderr(&subject));
         assert_eq!(launches, ["tests/c.t"]);
-        let missing = model_uncovered_after_launch(&s, &before, &after, &launches, &TU, &uncovered);
+        let missing = model_uncovered_after_launch(
+            &s, &before, &after, &launches, &listings, &TU, &uncovered,
+        );
         if expected == 125 {
             assert_eq!(no_verdict_changed(&subject).as_deref(), Some(flag));
             assert_eq!(missing, Some(flag));
         } else {
             assert_eq!(missing, None);
             assert!(
-                model_uncovered_after_launch(&s, &before, &after, &[], &TU, &uncovered).is_some(),
+                model_uncovered_after_launch(&s, &before, &after, &[], &listings, &TU, &uncovered)
+                    .is_some(),
                 "a proof from an unlaunched unit cannot cover a changed input"
             );
             assert!(
-                model_uncovered_after_launch(&s, &before, &Value::Null, &launches, &TU, &uncovered)
-                    .is_some(),
+                model_uncovered_after_launch(
+                    &s,
+                    &before,
+                    &Value::Null,
+                    &launches,
+                    &listings,
+                    &TU,
+                    &uncovered
+                )
+                .is_some(),
                 "a missing bundle cannot cover a changed input"
             );
             let mut stale = after.clone();
@@ -4571,13 +4584,17 @@ fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
                 version["guard"] = Value::String("not the current guard".to_owned());
             }
             assert!(
-                model_uncovered_after_launch(&s, &before, &stale, &launches, &TU, &uncovered)
-                    .is_some(),
+                model_uncovered_after_launch(
+                    &s, &before, &stale, &launches, &listings, &TU, &uncovered
+                )
+                .is_some(),
                 "a stale proof cannot cover a changed input"
             );
             let grouped = model_launch_units(&["tests/a.t tests/c.t".to_owned()], true);
             assert_eq!(
-                model_uncovered_after_launch(&s, &before, &after, &grouped, &TU, &uncovered),
+                model_uncovered_after_launch(
+                    &s, &before, &after, &grouped, &listings, &TU, &uncovered
+                ),
                 None
             );
         }
@@ -4686,4 +4703,66 @@ fn r12x_e5_requires_a_current_launched_content_proof() {
         "tests/z.flag",
         &TU
     ));
+}
+
+#[test]
+fn r12x_statted_identity_is_not_launch_content() {
+    let s = Suite::new();
+    let unit = "tests/c.t";
+    let flag = "tests/z.flag";
+    s.write(unit, "stat:tests/z.flag\n");
+    s.write(flag, "fail\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut proof = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": unit, "id": model_identity(&s, unit, false).unwrap()},
+            {"path": flag, "id": model_identity(&s, flag, false).unwrap()}
+        ],
+        "units": {
+            unit: [{"guard": guard, "created": created, "inputs": [0, 1], "outputs": []}]
+        }
+    });
+    let launched = vec![unit.to_owned()];
+    let listings = e3_listings(&s, &launched);
+    let lines = &listings[unit];
+    assert!(model_unit_reads_content(&s, unit, lines, unit));
+    assert!(model_unit_reads_content(&s, unit, lines, "t"));
+    assert!(model_unit_reads_content(&s, unit, lines, "setup.src"));
+    assert!(!model_unit_reads_content(&s, unit, lines, flag));
+    assert!(!model_unit_reads_content(&s, unit, lines, "tests/c.flag"));
+    s.write("tests/c.flag", "ok\n");
+    assert!(model_unit_reads_content(&s, unit, lines, "tests/c.flag"));
+    let uncovered = vec![flag.to_owned()];
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &launched, &listings, &TU, &uncovered),
+        Some(flag),
+        "a stat-only path is not launch content even with a content-looking identity"
+    );
+    assert_eq!(
+        model_uncovered_after_launch(
+            &s,
+            &proof,
+            &proof,
+            &launched,
+            &listings,
+            &TU,
+            &[unit.to_owned()]
+        ),
+        None,
+        "a launched unit reads its own file"
+    );
+    s.write(unit, "tests/z.flag\n");
+    proof["table"][0]["id"] = Value::String(model_identity(&s, unit, false).unwrap());
+    let listings = e3_listings(&s, &launched);
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &launched, &listings, &TU, &uncovered),
+        None,
+        "a valid launched content reader covers the changed input"
+    );
 }
