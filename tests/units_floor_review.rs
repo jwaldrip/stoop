@@ -4,6 +4,12 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[allow(dead_code)]
+#[path = "../src/ignore.rs"]
+mod fixture_ignore;
+#[path = "fixture_ignore/mod.rs"]
+mod pathutil;
+
 mod support;
 mod units_common;
 
@@ -28,13 +34,7 @@ impl Outside {
             ));
         fs::create_dir_all(dir.join("pad")).unwrap();
         let dir = fs::canonicalize(dir).unwrap();
-        assert!(
-            !["/tmp", "/var/tmp", "/run", "/var/run", "/proc", "/sys", "/dev"]
-                .iter()
-                .any(|prefix| dir.starts_with(prefix)),
-            "outside fixture must not be under a default ignore: {}",
-            dir.display()
-        );
+        pathutil::assert_not_default_ignored(&dir);
         Self(dir)
     }
 }

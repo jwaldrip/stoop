@@ -4,6 +4,12 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[allow(dead_code)]
+#[path = "../src/ignore.rs"]
+mod fixture_ignore;
+#[path = "fixture_ignore/mod.rs"]
+mod pathutil;
+
 mod support;
 mod units_common;
 
@@ -21,12 +27,16 @@ struct Shadow(PathBuf);
 
 impl Shadow {
     fn new() -> Self {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "stoop-misses-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "stoop-misses-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&path).unwrap();
+        let path = fs::canonicalize(path).unwrap();
+        pathutil::assert_not_default_ignored(&path);
         Self(path)
     }
 

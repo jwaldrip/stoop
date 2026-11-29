@@ -4,6 +4,12 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[allow(dead_code)]
+#[path = "../src/ignore.rs"]
+mod fixture_ignore;
+#[path = "fixture_ignore/mod.rs"]
+mod pathutil;
+
 mod support;
 mod units_common;
 
@@ -560,13 +566,7 @@ fn an_outside_lookup_that_appeared_then_disappeared_keeps_no_unit_proof() {
         .join(format!("stoop-floor-appeared-{}", std::process::id()));
     fs::create_dir_all(shadow.join("real")).unwrap();
     let shadow = fs::canonicalize(shadow).unwrap();
-    assert!(
-        !["/tmp", "/var/tmp", "/run", "/proc", "/sys", "/dev"]
-            .iter()
-            .any(|prefix| shadow.starts_with(prefix)),
-        "fixture is ignored: {}",
-        shadow.display()
-    );
+    pathutil::assert_not_default_ignored(&shadow);
     std::os::unix::fs::symlink("real", shadow.join("alias")).unwrap();
     let candidate = shadow.join("alias/new-parent/file");
     let first = s.outside.join("first");
