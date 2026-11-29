@@ -416,7 +416,8 @@ fn review_absent_miss_becomes_unreadable_before_final_check() {
     let dir = outside.0.join("locked");
     fs::create_dir(&dir).unwrap();
     let _restore = RestoreMode(dir.clone());
-    let target = dir.join("missing");
+    std::os::unix::fs::symlink("locked", outside.0.join("alias")).unwrap();
+    let target = outside.0.join("alias/missing");
     let ready = s.outside.join("ready");
     let release = s.outside.join("release");
     runner(&s);
