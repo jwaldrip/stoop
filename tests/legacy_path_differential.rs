@@ -251,6 +251,64 @@ fn without_clocks(value: &mut Value) {
     }
 }
 
+/// Compare the referenced evidence, not table indexes or unit-only misses added in generation 3.
+fn canonicalize_unit_bundle(value: &mut Value) {
+    let bundle = value.as_object_mut().expect("unit bundle");
+    bundle.remove("generation");
+    let table = bundle
+        .remove("table")
+        .expect("unit table")
+        .as_array()
+        .expect("unit table entries")
+        .clone();
+    for versions in bundle
+        .get_mut("units")
+        .expect("units")
+        .as_object_mut()
+        .expect("unit versions")
+        .values_mut()
+    {
+        for version in versions.as_array_mut().expect("versions") {
+            let version = version.as_object_mut().expect("version");
+            version.remove("misses");
+            for field in ["inputs", "outputs"] {
+                let deltas = version[field].as_array().expect("version indices");
+                let mut index = 0usize;
+                let mut entries: Vec<Value> = deltas
+                    .iter()
+                    .map(|delta| {
+                        index += delta.as_u64().expect("table delta") as usize;
+                        table.get(index).expect("table index").clone()
+                    })
+                    .collect();
+                entries.sort_by_cached_key(Value::to_string);
+                version.insert(field.to_owned(), Value::Array(entries));
+            }
+        }
+    }
+}
+
+#[test]
+fn unit_bundle_canonicalization_retains_referenced_evidence() {
+    let mut first = serde_json::json!({
+        "generation": 2,
+        "table": [{"path":"a","id":"f:1","oid":"abc"}, {"path":"z","id":"f:2"}],
+        "units": {"a": [{"inputs":[0], "outputs":[1], "exact":true}]},
+        "state": {"status":"ready"}
+    });
+    let mut second = serde_json::json!({
+        "generation": 3,
+        "table": [{"path":"/missing","id":"a"}, {"path":"a","id":"f:1","oid":"abc"}, {"path":"z","id":"f:2"}],
+        "units": {"a": [{"inputs":[1], "outputs":[2], "misses":[0], "exact":true}]},
+        "state": {"status":"ready"}
+    });
+    canonicalize_unit_bundle(&mut first);
+    canonicalize_unit_bundle(&mut second);
+    assert_eq!(first, second);
+    second["units"]["a"][0]["inputs"][0]["oid"] = Value::String("different".to_owned());
+    assert_ne!(first, second, "referenced evidence must not be discarded");
+}
+
 fn store_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Value>> {
     fn visit(
         base: &Path,
@@ -274,13 +332,14 @@ fn store_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Val
                         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                     without_created(&mut value);
                     Some(value)
-                } else if relative.starts_with("units")
+                } else if relative.starts_with("units/v1")
                     && relative.extension().is_some_and(|x| x == "json")
                 {
-                    // A suite's bundle is compared by content, without its clocks: the same runs store the same units.
+                    // Compare each version's evidence, independently of the intern table and clocks.
                     let mut value: Value =
                         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                     without_clocks(&mut value);
+                    canonicalize_unit_bundle(&mut value);
                     Some(value)
                 } else {
                     None

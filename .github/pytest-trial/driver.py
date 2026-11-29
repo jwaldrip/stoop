@@ -126,7 +126,7 @@ def env_for(*, bytecode=True, split=True):
 def invoke(argv, root, env):
     start = time.monotonic()
     completed = subprocess.run(argv, cwd=root, env=env, text=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return completed.returncode, time.monotonic() - start, completed.stdout, completed.stderr
 
 
