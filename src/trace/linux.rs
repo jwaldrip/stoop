@@ -1,7 +1,7 @@
 //! Linux tracer: ptrace plus a seccomp-bpf filter.
 //!
-//! The filter stops on syscalls that name files, and on descriptor reads used by the
-//! whole-command cache guard. Legacy input observations still use path operations.
+//! The filter stops on file operations and selected descriptor lifetime calls.
+//! It does not stop on data reads. Legacy input observations still use path operations.
 //!
 //! Paths are read from the tracee at syscall entry, before the call runs. Whether a
 //! path existed is decided later, by looking at the tree after the command exits,
@@ -88,10 +88,11 @@ enum Op {
     },
     /// getdents on an fd: the directory's entries were listed.
     List,
-    /// A descriptor operation that may consume the whole file.
-    Consume {
-        fd: usize,
-    },
+    /// Descriptor operations used only by the whole-command cache guard.
+    CloseFd,
+    SeekFd,
+    ReplaceFd,
+    ForgetDescriptors,
     Chdir {
         path: usize,
     },
@@ -391,15 +392,24 @@ fn table(observe_reads: bool) -> Vec<(i64, Vec<Op>)> {
     ];
     if observe_reads {
         t.extend([
-            (s(libc::SYS_read), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_pread64), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_readv), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_preadv), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_preadv2), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_sendfile), vec![Consume { fd: 1 }]),
-            (s(libc::SYS_splice), vec![Consume { fd: 0 }]),
-            (s(libc::SYS_copy_file_range), vec![Consume { fd: 0 }]),
+            (s(libc::SYS_close), vec![CloseFd]),
+            (s(libc::SYS_lseek), vec![SeekFd]),
+            (s(libc::SYS_dup3), vec![ReplaceFd]),
+            (s(libc::SYS_close_range), vec![ForgetDescriptors]),
+            (s(libc::SYS_sendmsg), vec![ForgetDescriptors]),
+            (s(libc::SYS_sendmmsg), vec![ForgetDescriptors]),
+            (s(libc::SYS_ioctl), vec![SeekFd]),
         ]);
+        for (nr, ops) in &mut t {
+            if *nr == s(libc::SYS_recvmsg)
+                || *nr == s(libc::SYS_recvmmsg)
+                || *nr == s(libc::SYS_pidfd_getfd)
+            {
+                ops.push(ForgetDescriptors);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        t.push((s(libc::SYS_dup2), vec![ReplaceFd]));
     }
     #[cfg(target_arch = "x86_64")]
     t.extend([
@@ -565,50 +575,30 @@ fn denied() -> Vec<i64> {
     vec![libc::SYS_io_uring_setup as i64]
 }
 
-fn bpf_filter(nrs: &[i64], deny: &[i64], observe_reads: bool) -> Vec<libc::sock_filter> {
+fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     const LD_W_ABS: u16 = 0x20;
     const JEQ_K: u16 = 0x15;
-    const JA_K: u16 = 0x05;
-    const JGE_K: u16 = 0x35;
     const RET_K: u16 = 0x06;
     let (n, d) = (nrs.len(), deny.len());
-    let prefix = if observe_reads { 4 } else { 0 };
-    let l_allow = 3 + prefix + n + d;
+    let l_allow = 3 + n + d;
     let l_trace = l_allow + 1;
     let l_errno = l_allow + 2;
-    let l_count = l_errno + 1;
-    let mut f = Vec::with_capacity(l_count + if observe_reads { 6 } else { 0 });
+    let mut f = Vec::with_capacity(l_errno + 1);
     let ins = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     f.push(ins(LD_W_ABS, 0, 0, 4)); // arch
     f.push(ins(JEQ_K, 0, (l_trace - 2) as u8, AUDIT_ARCH));
     f.push(ins(LD_W_ABS, 0, 0, 0)); // syscall number
-    if observe_reads {
-        // Avoid ptrace stops for one-byte pipe loops. Such reads simply earn no credit.
-        for nr in [libc::SYS_read, libc::SYS_pread64] {
-            f.push(ins(JEQ_K, 0, 1, nr as u32));
-            let at = f.len();
-            f.push(ins(JA_K, 0, 0, (l_count - at - 1) as u32));
-        }
-    }
     for (i, nr) in nrs.iter().enumerate() {
-        let idx = 3 + prefix + i;
+        let idx = 3 + i;
         f.push(ins(JEQ_K, (l_trace - idx - 1) as u8, 0, *nr as u32));
     }
     for (i, nr) in deny.iter().enumerate() {
-        let idx = 3 + prefix + n + i;
+        let idx = 3 + n + i;
         f.push(ins(JEQ_K, (l_errno - idx - 1) as u8, 0, *nr as u32));
     }
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_ALLOW));
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_TRACE));
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
-    if observe_reads {
-        f.push(ins(LD_W_ABS, 0, 0, 36)); // high half of count argument
-        f.push(ins(JEQ_K, 0, 2, 0));
-        f.push(ins(LD_W_ABS, 0, 0, 32)); // low half of count argument
-        f.push(ins(JGE_K, 0, 1, 2));
-        f.push(ins(RET_K, 0, 0, SECCOMP_RET_TRACE));
-        f.push(ins(RET_K, 0, 0, SECCOMP_RET_ALLOW));
-    }
     f
 }
 
@@ -685,7 +675,9 @@ struct Tracer<'a> {
     magic_cache: HashMap<PathBuf, (u64, bool)>,
     pending_topology: HashSet<i32>,
     pending_witness: HashMap<i32, PendingWitness>,
-    pending_consumption: HashMap<i32, (i32, identity::FileStat)>,
+    pending_consumption: HashSet<i32>,
+    consumption_fds: HashMap<(i32, i32), identity::FileStat>,
+    observe_consumption: bool,
     shared_fds: bool,
     confirmed_reads: HashMap<PathBuf, Seen>,
     landing_inodes: HashMap<(u64, u64), String>,
@@ -711,12 +703,8 @@ pub fn run<'a>(
     }
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
     let tbl = table(observe_reads);
-    let nrs: Vec<i64> = tbl
-        .iter()
-        .map(|(n, _)| *n)
-        .filter(|n| !observe_reads || (*n != libc::SYS_read && *n != libc::SYS_pread64))
-        .collect();
-    let filter = bpf_filter(&nrs, &denied(), observe_reads);
+    let nrs: Vec<i64> = tbl.iter().map(|(n, _)| *n).collect();
+    let filter = bpf_filter(&nrs, &denied());
     let prog = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_ptr() as *mut libc::sock_filter,
@@ -766,7 +754,9 @@ pub fn run<'a>(
         magic_cache: HashMap::new(),
         pending_topology: HashSet::new(),
         pending_witness: HashMap::new(),
-        pending_consumption: HashMap::new(),
+        pending_consumption: HashSet::new(),
+        consumption_fds: HashMap::new(),
+        observe_consumption: observe_reads,
         shared_fds: false,
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
@@ -903,6 +893,7 @@ pub fn run<'a>(
             tr.after_topology_stop(p);
         }
         if libc::WIFEXITED(st) {
+            tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
@@ -915,6 +906,7 @@ pub fn run<'a>(
             continue;
         }
         if libc::WIFSIGNALED(st) {
+            tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
@@ -954,7 +946,7 @@ pub fn run<'a>(
                     pass,
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
-                        || tr.pending_consumption.contains_key(&p),
+                        || tr.pending_consumption.contains(&p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
@@ -964,12 +956,15 @@ pub fn run<'a>(
                     0,
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
-                        || tr.pending_consumption.contains_key(&p),
+                        || tr.pending_consumption.contains(&p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
             | libc::PTRACE_EVENT_VFORK
             | libc::PTRACE_EVENT_CLONE) => {
+                // A fork can share open file descriptions even without sharing the table.
+                tr.consumption_fds.clear();
+                tr.pending_consumption.clear();
                 if event == libc::PTRACE_EVENT_VFORK {
                     tr.mark_shared_context();
                 }
@@ -987,6 +982,8 @@ pub fn run<'a>(
                 cont(p, 0);
             }
             e if e == libc::PTRACE_EVENT_EXEC => {
+                tr.consumption_fds.retain(|(owner, _), _| *owner != p);
+                tr.pending_consumption.remove(&p);
                 if let Some(execs) = &mut tr.execs {
                     execs.exec(p);
                 }
@@ -1089,6 +1086,13 @@ fn syscall_exit_info(pid: i32) -> Option<(u32, i64)> {
 
 fn syscall_exit_result(pid: i32) -> Option<i64> {
     syscall_exit_info(pid).map(|(_, result)| result)
+}
+
+fn fd_position(pid: i32, fd: i32) -> Option<u64> {
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("pos:"))
+        .and_then(|position| position.trim().parse().ok())
 }
 
 /// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
@@ -2150,10 +2154,19 @@ thread_local! {
 }
 
 impl Tracer<'_> {
-    /// Credit only one successful transfer of the entire unchanged regular file.
-    /// A partial transfer, failed call, mmap or unresolved descriptor earns no exemption.
-    fn begin_consumption(&mut self, pid: i32, fd: i32) {
-        if self.shared_fds || fd < 0 {
+    /// Initial and final offsets are inspected only for descriptors opened by this tracee.
+    /// Seeking, rebinding or sharing makes the inference unavailable rather than guessing.
+    fn after_consumption_stop(&mut self, pid: i32) {
+        if !self.pending_consumption.remove(&pid) || self.shared_fds {
+            return;
+        }
+        let Some((arch, result)) = syscall_exit_info(pid) else {
+            return;
+        };
+        let Ok(fd) = i32::try_from(result) else {
+            return;
+        };
+        if arch != AUDIT_ARCH || fd < 0 {
             return;
         }
         let Some(rec) = &self.rec else { return };
@@ -2161,11 +2174,7 @@ impl Tracer<'_> {
         let Ok(metadata) = fs::metadata(&proc_path) else {
             return;
         };
-        if !metadata.is_file() || metadata.len() == 0 {
-            return;
-        }
-        let stat = identity::file_stat(&metadata);
-        if self.t.consumed.contains(&stat) {
+        if !metadata.is_file() || metadata.len() == 0 || fd_position(pid, fd) != Some(0) {
             return;
         }
         let Ok(path) = fs::read_link(&proc_path) else {
@@ -2181,20 +2190,15 @@ impl Tracer<'_> {
         if rec.ignore.is_ignored(key) {
             return;
         }
-        self.pending_consumption.insert(pid, (fd, stat));
+        self.consumption_fds
+            .insert((pid, fd), identity::file_stat(&metadata));
     }
 
-    fn after_consumption_stop(&mut self, pid: i32) {
-        let Some((fd, before)) = self.pending_consumption.remove(&pid) else {
+    fn close_consumed(&mut self, pid: i32, fd: i32) {
+        let Some(before) = self.consumption_fds.remove(&(pid, fd)) else {
             return;
         };
-        if self.shared_fds {
-            return;
-        }
-        let Some((arch, result)) = syscall_exit_info(pid) else {
-            return;
-        };
-        if arch != AUDIT_ARCH || result <= 0 || (result as u64) < before.size {
+        if self.shared_fds || fd_position(pid, fd).is_none_or(|pos| pos < before.size) {
             return;
         }
         let Ok(metadata) = fs::metadata(format!("/proc/{pid}/fd/{fd}")) else {
@@ -2202,6 +2206,18 @@ impl Tracer<'_> {
         };
         if metadata.is_file() && identity::file_stat(&metadata) == before {
             self.t.consumed.insert(before);
+        }
+    }
+
+    fn invalidate_consumption_inode(&mut self, pid: i32, fd: i32) {
+        if self.consumption_fds.is_empty() {
+            return;
+        }
+        match fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+            Ok(metadata) => self
+                .consumption_fds
+                .retain(|_, stat| stat.dev != metadata.dev() || stat.ino != metadata.ino()),
+            Err(_) => self.consumption_fds.clear(),
         }
     }
 
@@ -3133,6 +3149,16 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access) else {
             return;
         };
+        if self.observe_consumption
+            && !self.shared_fds
+            && content
+            && self
+                .rec
+                .as_ref()
+                .is_some_and(|rec| p.starts_with(rec.phys.real()))
+        {
+            self.pending_consumption.insert(pid);
+        }
         match flags.map(|i| args[i] as i32) {
             // An O_TMPFILE open writes nothing; the later linkat names the file.
             Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
@@ -3555,7 +3581,16 @@ impl Tracer<'_> {
         for op in ops {
             match op {
                 Op::Open { dirfd, path, flags } => self.open(pid, &args, dirfd, path, flags),
-                Op::Consume { fd } => self.begin_consumption(pid, args[fd] as i32),
+                Op::CloseFd => self.close_consumed(pid, args[0] as i32),
+                Op::SeekFd => self.invalidate_consumption_inode(pid, args[0] as i32),
+                Op::ReplaceFd => {
+                    self.consumption_fds.remove(&(pid, args[1] as i32));
+                }
+                Op::ForgetDescriptors => {
+                    self.consumption_fds.clear();
+                    self.pending_consumption.clear();
+                    self.shared_fds = true;
+                }
                 Op::Look { dirfd, path } => {
                     if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Look) {
                         self.touch(p, true, false);
@@ -3721,6 +3756,7 @@ impl Tracer<'_> {
                     if flags.is_none_or(|f| f & libc::CLONE_FILES as u64 != 0) {
                         self.shared_fds = true;
                         self.pending_consumption.clear();
+                        self.consumption_fds.clear();
                     }
                     // CLONE_NEWTIME and all CLONE_NEW* namespace bits.
                     const NAMESPACE_FLAGS: u64 = 0x0000_0080 | 0x7e02_0000;
@@ -3750,8 +3786,8 @@ mod witness_tests;
 mod tests {
     use super::*;
     #[test]
-    fn consumption_filter_traces_only_meaningful_read_sizes() {
-        fn execute(program: &[libc::sock_filter], arch: u32, nr: u32, count: u64) -> u32 {
+    fn consumption_filter_never_traps_data_reads() {
+        fn execute(program: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
             let mut pc = 0usize;
             let mut acc = 0u32;
             loop {
@@ -3761,54 +3797,39 @@ mod tests {
                         acc = match op.k {
                             0 => nr,
                             4 => arch,
-                            32 => count as u32,
-                            36 => (count >> 32) as u32,
                             other => panic!("unexpected load {other}"),
                         };
                         pc += 1;
                     }
                     0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
-                    0x35 => pc += 1 + usize::from(if acc >= op.k { op.jt } else { op.jf }),
-                    0x05 => pc += 1 + op.k as usize,
                     0x06 => return op.k,
                     other => panic!("unexpected opcode {other}"),
                 }
             }
         }
         let table = table(true);
-        let nrs: Vec<_> = table
-            .iter()
-            .map(|(nr, _)| *nr)
-            .filter(|nr| *nr != libc::SYS_read && *nr != libc::SYS_pread64)
-            .collect();
-        let filter = bpf_filter(&nrs, &denied(), true);
-        for nr in [libc::SYS_read, libc::SYS_pread64] {
-            assert_eq!(
-                execute(&filter, AUDIT_ARCH, nr as u32, 0),
-                SECCOMP_RET_ALLOW
-            );
-            assert_eq!(
-                execute(&filter, AUDIT_ARCH, nr as u32, 1),
-                SECCOMP_RET_ALLOW
-            );
-            assert_eq!(
-                execute(&filter, AUDIT_ARCH, nr as u32, 2),
-                SECCOMP_RET_TRACE
-            );
-            assert_eq!(
-                execute(&filter, AUDIT_ARCH, nr as u32, 1u64 << 32),
-                SECCOMP_RET_TRACE
-            );
+        let nrs: Vec<_> = table.iter().map(|(nr, _)| *nr).collect();
+        let filter = bpf_filter(&nrs, &denied());
+        for nr in [
+            libc::SYS_read,
+            libc::SYS_pread64,
+            libc::SYS_readv,
+            libc::SYS_preadv,
+        ] {
+            assert_eq!(execute(&filter, AUDIT_ARCH, nr as u32), SECCOMP_RET_ALLOW);
+        }
+        for nr in [libc::SYS_close, libc::SYS_lseek] {
+            assert_eq!(execute(&filter, AUDIT_ARCH, nr as u32), SECCOMP_RET_TRACE);
         }
         assert_eq!(
-            execute(&filter, AUDIT_ARCH, libc::SYS_openat as u32, 0),
+            execute(&filter, AUDIT_ARCH, libc::SYS_openat as u32),
             SECCOMP_RET_TRACE
         );
         assert_eq!(
-            execute(&filter, AUDIT_ARCH, libc::SYS_io_uring_setup as u32, 0),
+            execute(&filter, AUDIT_ARCH, libc::SYS_io_uring_setup as u32),
             SECCOMP_RET_ERRNO | libc::ENOSYS as u32
         );
-        assert_eq!(execute(&filter, 0, 0, 0), SECCOMP_RET_TRACE);
+        assert_eq!(execute(&filter, 0, 0), SECCOMP_RET_TRACE);
     }
 
     #[test]
@@ -4063,7 +4084,9 @@ mod tests {
             magic_cache: HashMap::new(),
             pending_topology: HashSet::new(),
             pending_witness: HashMap::new(),
-            pending_consumption: HashMap::new(),
+            pending_consumption: HashSet::new(),
+            consumption_fds: HashMap::new(),
+            observe_consumption: false,
             shared_fds: false,
             confirmed_reads: HashMap::new(),
             landing_inodes: HashMap::new(),

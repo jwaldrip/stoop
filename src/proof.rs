@@ -199,6 +199,11 @@ impl Store {
             .join(format!("{}.json", sanitize(key)))
     }
 
+    /// Only a recorded key can need descriptor consumption evidence.
+    pub(crate) fn has_stats(&self, key: &str) -> bool {
+        self.stats_file(key).is_file()
+    }
+
     /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
     pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
         let Ok(bytes) = fs::read(self.stats_file(key)) else {
@@ -236,6 +241,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn save(&self, key: &str, proof: Proof) -> io::Result<()> {
         let _guard = self.lock_key(key)?;
         self.save_locked(key, proof)
@@ -874,6 +880,32 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(guard);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn keys_with_the_same_sanitized_name_share_a_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let s = store("sanitized-lock");
+        let guard = s.lock_key("a/b").unwrap();
+        let dir = s.dir.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx
+                .send(Store::new(dir).save("a_b", proof("f:1")))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
         worker.join().unwrap();
     }
 

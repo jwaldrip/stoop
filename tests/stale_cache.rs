@@ -224,6 +224,61 @@ fn partial_content_read_does_not_exempt_a_stale_cache() {
     assert!(stderr.contains(REFUSAL), "{stderr}");
 }
 
+fn deceptive_offset(operation: &str) {
+    let w = Ws::new(operation);
+    fs::create_dir_all(w.root.join(".cache")).unwrap();
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    w.write(
+        ".cache/offset.c",
+        r#"#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    int first = open("src.txt", O_RDONLY);
+    if (first < 0 || lseek(first, 0, SEEK_END) < 0) return 3;
+    if (!strcmp(argv[1], "replace")) {
+        int second = open("src.txt", O_RDONLY);
+        if (second < 0 || dup2(first, second) < 0 || close(second) < 0) return 4;
+    }
+    return close(first) != 0;
+}
+"#,
+    );
+    let compile = Command::new("cc")
+        .current_dir(&w.root)
+        .args(["-Wall", "-Werror", ".cache/offset.c", "-o", ".cache/offset"])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let script = RUNNER.replace(
+        "r=$(cat .cache/out)",
+        &format!(".cache/offset {operation}; r=$(cat .cache/out)"),
+    );
+    let (_, first) = w.sh(&script);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stale) = w.sh(&script);
+    assert_eq!(status, 0, "{stale}");
+    assert!(stale.contains(REFUSAL), "{stale}");
+}
+
+#[test]
+fn seeking_to_the_end_does_not_count_as_reading() {
+    deceptive_offset("seek");
+}
+
+#[test]
+fn replacing_a_tracked_descriptor_does_not_count_as_reading() {
+    deceptive_offset("replace");
+}
+
 #[test]
 fn content_reads_through_aliases_are_ored_with_stat_only_touches() {
     let w = Ws::new("alias-content");

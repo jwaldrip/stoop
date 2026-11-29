@@ -1845,6 +1845,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     // The ignore set and the scope are fixed before the run: priors are recorded against them.
     let ignore = Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+    // Hits already returned. A cold key cannot have a witness to compare.
+    let observe_reads = !o.no_record && store.has_stats(&key);
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -1852,7 +1854,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         &real_root,
         o.allow_network || !o.probes.is_empty(),
         observe_runners && !o.no_record && !o.quiet,
-        true,
+        (true, observe_reads),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -2090,13 +2092,13 @@ pub(crate) fn launch_traced(
     real_root: &Path,
     allow_network: bool,
     observe_execs: bool,
-    capture_blob_ids: bool,
+    (capture_blob_ids, observe_reads): (bool, bool),
 ) -> std::io::Result<Trace> {
     let trace_scope = (!cx.o.no_record).then(|| trace::Scope {
         root: cx.root,
         real_root: real_root.to_path_buf(),
         ignore,
-        observe_reads: capture_blob_ids,
+        observe_reads,
         // One attribute snapshot per run, taken before the command can change anything. A unit
         // launch takes none, because its proof records no blob id and nothing reads one (spec T2).
         oid_epoch: (capture_blob_ids && trace::supported())
