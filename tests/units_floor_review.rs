@@ -472,3 +472,47 @@ if os.environ.get('STOOP_UNITS') == 'tests/b.t':
         text(&out.stderr)
     );
 }
+
+#[test]
+fn review_kernel_elf_interpreter_through_dotdot_cannot_leave_a_proof() {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let report = support::command("readelf")
+        .args(["-l", "/bin/sh"])
+        .output()
+        .unwrap();
+    assert!(report.status.success(), "{}", text(&report.stderr));
+    let report = text(&report.stdout);
+    let interpreter = report
+        .lines()
+        .find_map(|line| line.split_once("Requesting program interpreter:"))
+        .map(|(_, path)| path.trim().trim_end_matches(']'))
+        .expect("the system shell names its ELF interpreter");
+    let loader = outside.0.join("loader");
+    std::os::unix::fs::symlink(interpreter, &loader).unwrap();
+    let raw = outside.0.join("pad/../loader");
+    let source = outside.0.join("program.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let cc = support::command("cc")
+        .arg(&source)
+        .arg(format!("-Wl,--dynamic-linker={}", raw.display()))
+        .arg("-o")
+        .arg(s.path("action"))
+        .output()
+        .unwrap();
+    assert!(cc.status.success(), "{}", text(&cc.stderr));
+    runner(&s);
+    let env = [SPLIT];
+    let warm = s.hook(&env);
+    ok(&warm);
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "kernel-loaded dotdot ELF interpreter must not leave a proof: {}",
+        text(&warm.stderr)
+    );
+    assert!(text(&warm.stderr).contains("not recorded for tests/b.t"));
+    fs::remove_file(&loader).unwrap();
+    std::os::unix::fs::symlink("/bin/false", &loader).unwrap();
+    check_direct_failure(&s, &env);
+}
