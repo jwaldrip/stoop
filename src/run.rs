@@ -955,7 +955,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
-    pub(crate) first_changed_is_input: bool,
+    pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
     t0: Instant,
 }
@@ -1658,14 +1658,15 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let mut pulled = false;
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
     let mut why;
-    let mut first_changed_is_input;
+    let mut first_changed_input;
     let mut hit_idx: Option<usize>;
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
-        first_changed_is_input = false;
+        first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
+            let mut first_is_changed_input = false;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
@@ -1693,7 +1694,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     verify(root, &p.inputs, explain)
                 };
                 if i == 0 {
-                    first_changed_is_input = input_diffs
+                    first_is_changed_input = input_diffs
                         .first()
                         .is_some_and(|mismatch| mismatch.why == "changed");
                 }
@@ -1750,6 +1751,9 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     eprintln!("  {w}: {}", shown_text(path));
                 }
             }
+            if i == 0 && first_is_changed_input {
+                first_changed_input = Some(std::mem::take(&mut diffs[0].0));
+            }
         }
         // A run may fetch a missing proof; explain inspects only the local store.
         if hit_idx.is_some() || pulled || remote.is_none() || bypass || explain {
@@ -1769,7 +1773,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         proofs,
         hit_idx,
         why,
-        first_changed_is_input,
+        first_changed_input,
         seen,
         t0,
     }
@@ -1780,7 +1784,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
-        first_changed_is_input,
+        first_changed_input,
         seen,
         t0,
     } = lookup;
@@ -1797,8 +1801,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let salt = cx.salt;
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
-    let input_reason =
-        (*first_changed_is_input && (hit.is_none() || full_reason.is_some())).then(|| why.clone());
     if let Some(p) = hit {
         if full_reason.is_none() {
             if !o.quiet {
@@ -1866,19 +1868,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             .stats(&key)
             .into_iter()
             .filter_map(|(path, old)| {
-                let from_reason = input_reason.as_ref().is_some_and(|reason| {
-                    reason
-                        .strip_prefix(&shown_text(&path))
-                        .is_some_and(|suffix| {
-                            suffix == " changed" || suffix.starts_with(" changed (+")
-                        })
-                });
+                let from_lookup = is_first_changed_input(first_changed_input.as_deref(), &path);
                 let changed = seen
                     .get(&path, false)
                     .flatten()
                     .and_then(file_hash)
                     .is_some_and(|hash| hash != old.hash);
-                (old.content && (changed || from_reason)).then_some(path)
+                (old.content && (changed || from_lookup)).then_some(path)
             })
             .collect()
     };
@@ -2188,6 +2184,10 @@ fn file_hash(id: &str) -> Option<&str> {
     id.strip_prefix("f:").or_else(|| id.strip_prefix("x:"))
 }
 
+fn is_first_changed_input(first: Option<&str>, path: &str) -> bool {
+    first == Some(path)
+}
+
 /// The stats and inputs are sorted by path, so the first refusal names the first path.
 fn stale_stat<'a>(
     stats: &'a [RecordedStat],
@@ -2212,6 +2212,14 @@ fn stale_stat<'a>(
 #[cfg(test)]
 mod stale_stat_tests {
     use super::*;
+
+    #[test]
+    fn first_mismatch_uses_raw_path_not_its_rendered_label() {
+        assert_eq!(shown_text("a\n"), shown_text("a\\u{a}"));
+        assert!(is_first_changed_input(Some("a\n"), "a\n"));
+        assert!(!is_first_changed_input(Some("a\n"), "a\\u{a}"));
+        assert!(!is_first_changed_input(None, "a\n"));
+    }
 
     #[test]
     fn stale_stat_rule_table() {
