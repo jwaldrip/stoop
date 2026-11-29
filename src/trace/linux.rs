@@ -3035,15 +3035,7 @@ impl Tracer<'_> {
             return;
         }
         let key = path.to_string_lossy().into_owned();
-        if fs::symlink_metadata(path).is_ok() {
-            if self.t.dotdot_misses.contains(&key) {
-                push_unit_refusal(
-                    &mut self.t.unit_refusals,
-                    format!("it saw {key} appear during the run"),
-                );
-            }
-            return;
-        }
+        let exists = fs::symlink_metadata(path).is_ok();
         // An unresolved parent may pass through a symlink or escape the root. Keep that
         // uncertain lookup: later lstat uses the original path, never a lexical collapse.
         let inside = (path.starts_with(&rec.root) || path.starts_with(rec.phys.real()))
@@ -3051,6 +3043,20 @@ impl Tracer<'_> {
                 .parent()
                 .and_then(|parent| fs::canonicalize(parent).ok())
                 .is_some_and(|parent| parent.starts_with(rec.phys.real()));
+        if exists {
+            if self.t.dotdot_misses.contains(&key) {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    format!("it saw {key} appear during the run"),
+                );
+            } else if !inside {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    format!("it looked up the outside path {key} through .., which a file trace cannot track"),
+                );
+            }
+            return;
+        }
         if inside {
             return;
         }
@@ -4473,6 +4479,69 @@ for path in sys.argv[1:]:
             fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert_eq!(unit.dotdot_misses, expected);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn unit_floor_refuses_successful_outside_dotdot_lookups() {
+        if !floor_test_child(
+            "trace::linux::tests::unit_floor_refuses_successful_outside_dotdot_lookups",
+            "STOOP_TEST_FLOOR_DOTDOT_SUCCESS_CHILD",
+        ) {
+            return;
+        }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("stoop-dotdot-existing-{}", std::process::id()));
+        let root = base.join("repo");
+        let shadow = base.join("shadow");
+        fs::create_dir_all(root.join("x")).unwrap();
+        fs::create_dir_all(shadow.join("x")).unwrap();
+        fs::create_dir_all(shadow.join("ignored")).unwrap();
+        fs::write(root.join("inside"), b"inside").unwrap();
+        fs::write(shadow.join("existing"), b"outside").unwrap();
+        fs::write(shadow.join("ignored/existing"), b"ignored").unwrap();
+        let outside = shadow.join("x/../existing");
+        let inside = root.join("x/../inside");
+        let normal_outside = shadow.join("existing");
+        let ignored = shadow.join("x/../ignored/existing");
+        let ignore = Ignore::new(
+            &[shadow.join("x/../ignored").display().to_string()],
+            None,
+            &[],
+        );
+        let argv = [
+            OsString::from("python3"),
+            OsString::from("-c"),
+            OsString::from("import os, sys\nfor path in sys.argv[1:]: os.stat(path)\n"),
+            inside.as_os_str().to_owned(),
+            normal_outside.as_os_str().to_owned(),
+            ignored.as_os_str().to_owned(),
+            outside.as_os_str().to_owned(),
+        ];
+        let scope = |unit_floor| Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads: false,
+            consumption_candidates: None,
+            unit_floor,
+        };
+        let whole = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
+        let unit = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
+        assert_eq!(whole.status, 0);
+        assert_eq!(unit.status, 0);
+        assert_eq!(whole.unsound, unit.unsound);
+        assert!(whole.unit_refusals.is_empty());
+        assert_eq!(
+            unit.unit_refusals,
+            [format!(
+                "it looked up the outside path {} through .., which a file trace cannot track",
+                outside.display()
+            )]
+        );
+        assert!(unit.dotdot_misses.is_empty());
         fs::remove_dir_all(base).unwrap();
     }
 
