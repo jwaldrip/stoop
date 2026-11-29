@@ -99,6 +99,42 @@ fn unit_floor_dotdot_overflow_cannot_be_hidden_by_later_filtering() {
     fs::remove_dir_all(base).unwrap();
 }
 
+#[test]
+fn unit_floor_dotdot_appearance_refuses_unless_created_by_the_launch() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-appeared-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let missing = shadow.join("x/../appeared");
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::write(shadow.join("appeared"), b"outside writer").unwrap();
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::remove_file(shadow.join("appeared")).unwrap();
+    assert_eq!(
+        tracer.t.unit_refusals,
+        [format!(
+            "it saw {} appear during the run",
+            missing.display()
+        )]
+    );
+
+    tracer.t.unit_refusals.clear();
+    let output = shadow.join("x/../output");
+    tracer.record_dotdot_miss(&output, Access::Look);
+    tracer.t.written.insert(output.clone());
+    fs::write(shadow.join("output"), b"unit writer").unwrap();
+    tracer.record_dotdot_miss(&output, Access::Look);
+    assert!(tracer.t.unit_refusals.is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// Argument registers for a call whose path argument is `path` at index 1 and no dirfd.
 fn path_args(path: &CString) -> [u64; 6] {
     let mut args = [0u64; 6];

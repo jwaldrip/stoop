@@ -1741,6 +1741,7 @@ fn source_named_by_descriptor(olddirfd: Option<i32>, source: &[u8]) -> bool {
 }
 
 /// Capture first observations without changing the existing touched-path bookkeeping.
+#[allow(clippy::too_many_arguments)]
 fn record_touch(
     t: &mut Trace,
     rec: Option<&mut Rec<'_>>,
@@ -1749,6 +1750,7 @@ fn record_touch(
     listed: bool,
     content: bool,
     route_physical: bool,
+    fifo_allowed: bool,
 ) {
     let entry = t.touched.entry(path);
     let path = entry.key();
@@ -1781,6 +1783,7 @@ fn record_touch(
             if let Some(observation) = seen.get_mut(path) {
                 if rec.unit_floor
                     && content
+                    && fifo_allowed
                     && matches!(observation.seen, Seen::Special | Seen::Symlink(_))
                 {
                     if let Some(reason) = named_pipe_reason(rec, path) {
@@ -2033,7 +2036,7 @@ impl Rec<'_> {
         let key = self.key_of(&loc.path, t)?;
         for link in self.links_below_root(raw).unwrap_or_default() {
             let name = to_key(self.phys.real(), &link);
-            record_touch(t, Some(self), link, true, false, false, true);
+            record_touch(t, Some(self), link, true, false, false, true, true);
             push_reason(t, format!("it wrote through the symlink {name}"));
         }
         if !t.priors.contains_key(&key) {
@@ -2938,6 +2941,7 @@ impl Tracer<'_> {
                     false,
                     false,
                     true,
+                    true,
                 );
                 repository_links.push(current.clone());
             }
@@ -2988,6 +2992,11 @@ impl Tracer<'_> {
                 .as_ref()
                 .is_some_and(|r| r.phys.repo_rel(&current).is_some())
         {
+            let fifo_allowed = self.rec.as_ref().is_none_or(|rec| {
+                !rec.unit_floor
+                    || access != Access::Content
+                    || !rec.ignore.is_ignored(&to_key(&rec.root, &raw))
+            });
             record_touch(
                 &mut self.t,
                 self.rec.as_mut(),
@@ -2996,6 +3005,7 @@ impl Tracer<'_> {
                 false,
                 access == Access::Content,
                 true,
+                fifo_allowed,
             );
         }
         self.magic_cache.insert(parent, (self.magic_epoch, magic));
@@ -3024,6 +3034,16 @@ impl Tracer<'_> {
         {
             return;
         }
+        let key = path.to_string_lossy().into_owned();
+        if fs::symlink_metadata(path).is_ok() {
+            if self.t.dotdot_misses.contains(&key) {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    format!("it saw {key} appear during the run"),
+                );
+            }
+            return;
+        }
         // An unresolved parent may pass through a symlink or escape the root. Keep that
         // uncertain lookup: later lstat uses the original path, never a lexical collapse.
         let inside = (path.starts_with(&rec.root) || path.starts_with(rec.phys.real()))
@@ -3034,13 +3054,6 @@ impl Tracer<'_> {
         if inside {
             return;
         }
-        let absent = fs::symlink_metadata(path)
-            .err()
-            .and_then(|error| error.raw_os_error());
-        if !matches!(absent, Some(libc::ENOENT | libc::ENOTDIR)) {
-            return;
-        }
-        let key = path.to_string_lossy().into_owned();
         if !self.t.dotdot_misses.contains(&key) {
             if self.t.dotdot_misses.len() < MAX_UNIT_DOTDOT_MISSES {
                 self.t.dotdot_misses.push(key);
@@ -3111,14 +3124,18 @@ impl Tracer<'_> {
     fn touch(&mut self, lex: PathBuf, read: bool, content: bool) {
         let mut path = lex;
         let mut route_physical = false;
+        let mut fifo_allowed = true;
         if let Some(rec) = &mut self.rec {
             for link in rec.links_below_root(&path).unwrap_or_default() {
-                record_touch(&mut self.t, Some(rec), link, true, false, false, true);
+                record_touch(&mut self.t, Some(rec), link, true, false, false, true, true);
             }
             // Record observations where the call resolved them, not after the run.
             if let Some(loc) = rec.phys.locate(&path) {
                 route_physical = loc.path == path;
                 if loc.path != path && rec.phys.repo_rel(&loc.path).is_some() {
+                    if rec.unit_floor && content {
+                        fifo_allowed = !rec.ignore.is_ignored(&to_key(&rec.root, &path));
+                    }
                     if read && loc.redirected {
                         if let Some(key) = rec.key_of(&loc.path, &mut self.t) {
                             if self.t.keys.contains_key(&loc.path) {
@@ -3145,6 +3162,7 @@ impl Tracer<'_> {
             false,
             content,
             route_physical,
+            fifo_allowed,
         );
     }
 
@@ -3907,7 +3925,16 @@ impl Tracer<'_> {
                 Op::List => {
                     let fd = args[0] as i32;
                     if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) {
-                        record_touch(&mut self.t, self.rec.as_mut(), p, false, true, false, true);
+                        record_touch(
+                            &mut self.t,
+                            self.rec.as_mut(),
+                            p,
+                            false,
+                            true,
+                            false,
+                            true,
+                            true,
+                        );
                     }
                 }
                 Op::Chdir { path } => {
@@ -4213,7 +4240,13 @@ mod tests {
             assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         }
         std::os::unix::fs::symlink("pipe", root.join("pipe-link")).unwrap();
-        let ignore = Ignore::new(&["ignored".to_string()], None, &[]);
+        std::os::unix::fs::symlink("../pipe", root.join("ignored/link")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("ignored-dir")).unwrap();
+        let ignore = Ignore::new(
+            &["ignored".to_string(), "ignored-dir".to_string()],
+            None,
+            &[],
+        );
         let common = r#"
 import ctypes as c, os, socket, struct, sys
 lib = c.CDLL(None, use_errno=True)
@@ -4249,6 +4282,9 @@ def sendmmsg(raw):
 def bind(raw):
     b = buffer(raw)
     lib.bind(-1, b, len(raw))
+def connect(raw):
+    b = buffer(raw)
+    lib.connect(-1, b, len(raw))
 "#;
         let unix_path = root.join("service.sock").display().to_string();
         let cases: Vec<(&str, &str, Option<String>)> = vec![
@@ -4277,8 +4313,14 @@ def bind(raw):
             ("fifo-link", "os.close(os.open(root + '/pipe-link', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
             ("fifo-dotdot", "os.close(os.open(root + '/x/../pipe', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe x/../pipe, whose writer a file trace cannot see".into())),
             ("ignored-fifo", "os.close(os.open(root + '/ignored/pipe', os.O_RDONLY | os.O_NONBLOCK))", None),
+            ("ignored-fifo-rdwr", "os.close(os.open(root + '/ignored/pipe', os.O_RDWR | os.O_NONBLOCK))", None),
+            ("ignored-fifo-link", "os.close(os.open(root + '/ignored/link', os.O_RDONLY | os.O_NONBLOCK))", None),
+            ("ignored-fifo-parent-link", "os.close(os.open(root + '/ignored-dir/pipe', os.O_RDONLY | os.O_NONBLOCK))", None),
             ("private-ipc", "lib.shmget(0, 0, 0)", None),
             ("name-service", "sendto(unix(b'/run/nscd/socket\\0'))", None),
+            ("connect", "connect(inet())", None),
+            ("connect-unix", "connect(unix(os.fsencode(root + '/service.sock') + b'\\0'))", None),
+            ("connect-name-service", "connect(unix(b'/run/nscd/socket\\0'))", None),
             ("socketpair", "a, b = socket.socketpair(); a.send(b'x'); a.close(); b.close()", None),
         ];
         for (name, script, expected) in cases {
@@ -4302,6 +4344,11 @@ def bind(raw):
             assert_eq!(whole.status, 0, "{name}");
             assert_eq!(unit.status, 0, "{name}");
             assert_eq!(whole.unsound, unit.unsound, "{name}");
+            if name == "connect" {
+                assert_eq!(whole.unsound, ["it used the network (connect to 127.0.0.1:9), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway"]);
+            } else if name == "connect-unix" {
+                assert_eq!(whole.unsound, [format!("it connected to a local service ({unix_path}), whose behavior a file trace cannot see; pass --allow-network to record it anyway")]);
+            }
             assert!(whole.unit_refusals.is_empty(), "{name}");
             if let Some(reason) = expected {
                 assert_eq!(unit.unit_refusals.first(), Some(&reason), "{name}");
@@ -4339,6 +4386,7 @@ def bind(raw):
 
     #[test]
     fn unit_floor_records_failed_dotdot_lookups_raw() {
+        use std::os::unix::fs::PermissionsExt;
         if !floor_test_child(
             "trace::linux::tests::unit_floor_records_failed_dotdot_lookups_raw",
             "STOOP_TEST_FLOOR_DOTDOT_CHILD",
@@ -4354,11 +4402,21 @@ def bind(raw):
         fs::create_dir_all(shadow.join("x")).unwrap();
         fs::create_dir_all(shadow.join("bin")).unwrap();
         fs::create_dir_all(shadow.join("ignored")).unwrap();
+        fs::create_dir_all(shadow.join("restricted")).unwrap();
+        std::os::unix::fs::symlink("x", shadow.join("linked")).unwrap();
         fs::write(shadow.join("bin/existing"), b"ok").unwrap();
         let missing = shadow.join("x/../bin/missing");
         let existing = shadow.join("x/../bin/existing");
         let ignored = shadow.join("x/../ignored/missing");
         let escaped = root.join("../shadow/x/../bin/escaped");
+        let linked = shadow.join("linked/../bin/missing");
+        let denied = shadow.join("x/../restricted/missing");
+        let created = shadow.join("x/../bin/created");
+        let restricted = shadow.join("restricted");
+        let unprivileged = unsafe { libc::geteuid() } != 0;
+        if unprivileged {
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+        }
         let ignore = Ignore::new(
             &[shadow.join("x/../ignored").display().to_string()],
             None,
@@ -4366,13 +4424,16 @@ def bind(raw):
         );
         let script = r#"
 import os, sys
+with open(sys.argv[-1], 'w') as output:
+    output.write('created during this launch')
+os.unlink(sys.argv[-1])
 for path in sys.argv[1:]:
     try:
         os.stat(path)
     except OSError:
         pass
 "#;
-        let argv = [
+        let mut argv = vec![
             OsString::from("python3"),
             OsString::from("-c"),
             OsString::from(script),
@@ -4381,7 +4442,12 @@ for path in sys.argv[1:]:
             existing.as_os_str().to_owned(),
             ignored.as_os_str().to_owned(),
             escaped.as_os_str().to_owned(),
+            linked.as_os_str().to_owned(),
         ];
+        if unprivileged {
+            argv.push(denied.as_os_str().to_owned());
+        }
+        argv.push(created.as_os_str().to_owned());
         let scope = |unit_floor| Scope {
             root: &root,
             real_root: root.clone(),
@@ -4397,10 +4463,16 @@ for path in sys.argv[1:]:
         assert_eq!(unit.status, 0);
         assert_eq!(whole.unsound, unit.unsound);
         assert!(whole.dotdot_misses.is_empty());
-        assert_eq!(
-            unit.dotdot_misses,
-            vec![missing.display().to_string(), escaped.display().to_string()]
-        );
+        let mut expected = vec![
+            missing.display().to_string(),
+            escaped.display().to_string(),
+            linked.display().to_string(),
+        ];
+        if unprivileged {
+            expected.push(denied.display().to_string());
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(unit.dotdot_misses, expected);
         fs::remove_dir_all(base).unwrap();
     }
 
