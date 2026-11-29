@@ -331,6 +331,15 @@ fn nofollow_special_target(form: &str, nr: libc::c_long, flags: libc::c_int, cyc
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     runner(&s, LINK_CALL);
+    if cycle {
+        // Whole-command tracing keeps its existing link-walk behavior. Exercise
+        // this control only in the individual unit launch.
+        let script = fs::read_to_string(s.path("t")).unwrap();
+        let full = "\tif [ \"$1\" = tests/b.t ]; then ./action";
+        let unit = "\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/b.t ]; then ./action";
+        assert_eq!(script.matches(full).count(), 1);
+        s.executable("t", &script.replace(full, unit));
+    }
     let path = link.to_str().unwrap();
     let nr = nr.to_string();
     let flags = flags.to_string();
