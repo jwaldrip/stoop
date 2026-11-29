@@ -166,7 +166,7 @@ fn explain_names_the_inherited_descriptor() {
         Stdio::piped(),
         true,
     );
-    ok(&out);
+    assert_eq!(code(&out), 1, "{}", text(&out.stderr));
     let err = format!("{}{}", text(&out.stdout), text(&out.stderr));
     assert!(
         err.contains("standard input is a file, which a trace cannot see"),
@@ -422,12 +422,27 @@ fn unit_launches_inherit_only_the_invocation_descriptors() {
     );
     let log = log.to_str().unwrap();
     let env = [ACTION[0], ACTION[1], ACTION[2], ("FLOOR_FD_LOG", log)];
+    let inherited: Vec<_> = fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let fd = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            if fd < 3 {
+                return None;
+            }
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+                return None;
+            }
+            fs::read_link(entry.path()).ok().map(|target| (fd, target))
+        })
+        .collect();
     let out = s.hook(&env);
     ok(&out);
     let fds = fs::read_to_string(log).unwrap();
     assert!(
         !fds.contains("/.stoop/") && !fds.contains("pipe:[") && !fds.contains("socket:["),
-        "{fds}"
+        "runner: {fds}\ntest process inherited: {inherited:?}"
     );
 }
 
@@ -456,8 +471,9 @@ fn an_outside_lookup_that_appeared_then_disappeared_keeps_no_unit_proof() {
     let s = suite();
     let shadow = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("stoop-floor-appeared-{}", std::process::id()));
-    fs::create_dir_all(&shadow).unwrap();
-    let candidate = shadow.join("new-parent/file");
+    fs::create_dir_all(shadow.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", shadow.join("alias")).unwrap();
+    let candidate = shadow.join("alias/new-parent/file");
     let first = s.outside.join("first");
     let created = s.outside.join("created");
     let second = s.outside.join("second");
@@ -517,6 +533,6 @@ wait(os.environ['FLOOR_REMOVED'])
     let _ = fs::remove_dir_all(shadow);
     ok(&out);
     let err = text(&out.stderr);
-    assert!(err.contains("not recorded for tests/a.t"), "{err}");
     assert_eq!(version_count(&s, "tests/a.t"), 0, "{err}");
+    assert!(err.contains("appeared while the unit ran"), "{err}");
 }
