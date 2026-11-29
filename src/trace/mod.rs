@@ -121,6 +121,9 @@ pub struct Trace {
     pub unsound: Vec<String>,
     /// Exit status of the command (128 + signal when killed).
     pub status: i32,
+    /// The root exited before any successful exec because the tracer child's execvp failed.
+    /// Its status remains the one reported by the root, normally 127.
+    pub exec_failed: bool,
     /// Each in-scope physical path the run wrote, to its key.
     pub keys: HashMap<PathBuf, String>,
     /// State of each in-scope key before the run first wrote it.
