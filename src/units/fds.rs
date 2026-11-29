@@ -262,6 +262,28 @@ mod tests {
     }
 
     #[test]
+    fn refusal_displays_each_kind() {
+        for (kind, what) in [
+            (Kind::File, "a file"),
+            (Kind::Pipe, "an open pipe"),
+            (Kind::NamedPipe, "a named pipe"),
+            (Kind::Socket, "a socket"),
+            (Kind::Device, "a device"),
+            (Kind::Unknown, "a descriptor stoop cannot classify"),
+        ] {
+            assert_eq!(
+                Inherited { fd: 0, kind }.to_string(),
+                format!("standard input is {what}, which a trace cannot see")
+            );
+            assert_eq!(
+                Inherited { fd: 5, kind }.to_string(),
+                format!("inherited descriptor 5 is {what}, which a trace cannot see")
+            );
+        }
+        assert_eq!(classify(-1), Some(Kind::Unknown));
+    }
+
+    #[test]
     fn first_data_skips_cloexec_and_standard_output() {
         let entries = [
             Entry {
