@@ -955,6 +955,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
+    first_changed_is_input: bool,
     pub(crate) seen: Seen,
     t0: Instant,
 }
@@ -1657,10 +1658,12 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let mut pulled = false;
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
     let mut why;
+    let mut first_changed_is_input;
     let mut hit_idx: Option<usize>;
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
+        first_changed_is_input = false;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
@@ -1689,6 +1692,11 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 } else {
                     verify(root, &p.inputs, explain)
                 };
+                if i == 0 {
+                    first_changed_is_input = input_diffs
+                        .first()
+                        .is_some_and(|mismatch| mismatch.why == "changed");
+                }
                 let mut d: Vec<(String, &'static str)> =
                     input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
                 if d.is_empty() {
@@ -1761,6 +1769,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         proofs,
         hit_idx,
         why,
+        first_changed_is_input,
         seen,
         t0,
     }
@@ -1771,6 +1780,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
+        first_changed_is_input,
         seen,
         t0,
     } = lookup;
@@ -1787,6 +1797,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let salt = cx.salt;
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
+    let input_reason =
+        (*first_changed_is_input && (hit.is_none() || full_reason.is_some())).then(|| why.clone());
     if let Some(p) = hit {
         if full_reason.is_none() {
             if !o.quiet {
@@ -1854,12 +1866,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             .stats(&key)
             .into_iter()
             .filter_map(|(path, old)| {
+                let from_reason = input_reason.as_ref().is_some_and(|reason| {
+                    reason
+                        .strip_prefix(&shown_text(&path))
+                        .is_some_and(|suffix| {
+                            suffix == " changed" || suffix.starts_with(" changed (+")
+                        })
+                });
                 let changed = seen
                     .get(&path, false)
                     .flatten()
                     .and_then(file_hash)
                     .is_some_and(|hash| hash != old.hash);
-                (old.content && changed).then_some(path)
+                (old.content && (changed || from_reason)).then_some(path)
             })
             .collect()
     };

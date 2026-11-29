@@ -159,8 +159,9 @@ fn a_content_read_input_with_an_unchanged_stat_still_records() {
 #[test]
 fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
     let w = Ws::new("unchecked-content");
-    w.write("src.txt", "pass");
-    let original_time = w.modified("src.txt");
+    // The file name also collides with the text of an environment mismatch reason.
+    w.write("env", "pass");
+    let original_time = w.modified("env");
     let run = |changed: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
         command
@@ -175,7 +176,7 @@ fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
                 "--",
                 "sh",
                 "-c",
-                "cat src.txt >/dev/null",
+                "cat env >/dev/null",
             ])
             .current_dir(&w.root)
             .env("STOOP_STORE", &w.store)
@@ -197,11 +198,14 @@ fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
     let (status, first) = run(false);
     assert_eq!(status, 0, "{first}");
     assert!(first.contains("stoop: recorded"), "{first}");
-    w.write("src.txt", "fail");
-    w.set_modified("src.txt", original_time);
+    w.write("env", "fail");
+    w.set_modified("env", original_time);
     let (status, second) = run(true);
     assert_eq!(status, 0, "{second}");
-    assert!(second.contains(REFUSAL), "{second}");
+    assert!(
+        second.contains("stoop: not recorded: env changed but kept its size and modification time"),
+        "{second}"
+    );
     assert_eq!(w.proof_count(), 1);
 }
 
