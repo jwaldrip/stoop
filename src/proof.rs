@@ -157,6 +157,17 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.unplannable == b.unplannable
 }
 
+/// The existing proofs that a save of `added` will keep, in current order.
+pub(crate) fn retained_on_save<'a>(
+    proofs: &'a [Proof],
+    added: &'a Proof,
+) -> impl Iterator<Item = &'a Proof> {
+    proofs
+        .iter()
+        .filter(move |proof| !same_proof(proof, added))
+        .take(MAX_PROOFS - 1)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -820,6 +831,21 @@ mod tests {
         assert!(s.stats("k").is_empty());
         fs::remove_file(&path).unwrap();
         assert!(s.stats("k").is_empty());
+    }
+
+    #[test]
+    fn retained_on_save_matches_deduplication_and_capacity() {
+        let proofs: Vec<_> = (0..8).map(|n| proof(&format!("f:{n}"))).collect();
+        let added = proof("f:new");
+        let kept: Vec<_> = retained_on_save(&proofs, &added)
+            .map(|p| p.inputs[0].id.as_str())
+            .collect();
+        assert_eq!(kept, ["f:0", "f:1", "f:2", "f:3", "f:4", "f:5", "f:6"]);
+        let duplicate = proof("f:3");
+        let kept: Vec<_> = retained_on_save(&proofs, &duplicate)
+            .map(|p| p.inputs[0].id.as_str())
+            .collect();
+        assert_eq!(kept, ["f:0", "f:1", "f:2", "f:4", "f:5", "f:6", "f:7"]);
     }
 
     #[test]

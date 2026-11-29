@@ -11,7 +11,7 @@ use crate::proof::{now, sanitize, Proof, SeenStat, Store};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1970,14 +1970,29 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
             let kept = store.load(&key);
             let mut previous = store.stats(&key);
-            // A witness whose supplying content no longer appears in any retained proof is
-            // not evidence for this key, even if an old stats file survived a failed write.
+            // Index each input once, marking whether it exists now and after this save.
+            // An orphan witness must not vouch for content no retained proof contains.
+            let mut known: HashMap<(&str, &str), u8> = HashMap::new();
+            let mut retained = crate::proof::retained_on_save(&kept, &proof).peekable();
+            for saved in &kept {
+                let survives = retained
+                    .peek()
+                    .is_some_and(|next| std::ptr::eq(*next, saved));
+                if survives {
+                    retained.next();
+                }
+                for input in &saved.inputs {
+                    if let Some(hash) = file_hash(&input.id) {
+                        *known.entry((&input.path, hash)).or_default() |=
+                            1 | (u8::from(survives) << 1);
+                    }
+                }
+            }
+            drop(retained);
             previous.retain(|path, stat| {
-                kept.iter().any(|saved| {
-                    saved.inputs.iter().any(|input| {
-                        input.path == *path && file_hash(&input.id) == Some(stat.hash.as_str())
-                    })
-                })
+                known
+                    .get(&(path.as_str(), stat.hash.as_str()))
+                    .is_some_and(|bits| bits & 1 != 0)
             });
             if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
                 if !o.quiet {
@@ -2017,17 +2032,20 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     },
                 );
             }
+            for input in &proof.inputs {
+                if let Some(hash) = file_hash(&input.id) {
+                    *known.entry((&input.path, hash)).or_default() |= 2;
+                }
+            }
+            previous.retain(|path, stat| {
+                known
+                    .get(&(path.as_str(), stat.hash.as_str()))
+                    .is_some_and(|bits| bits & 2 != 0)
+            });
+            drop(known);
             let saved = match store.save_locked(&key, proof) {
                 Ok(()) => {
-                    let saved_proofs = store.load(&key);
-                    previous.retain(|path, stat| {
-                        saved_proofs.iter().any(|saved| {
-                            saved.inputs.iter().any(|input| {
-                                input.path == *path
-                                    && file_hash(&input.id) == Some(stat.hash.as_str())
-                            })
-                        })
-                    });
+                    // `previous` was pruned against the exact list this locked save retains.
                     if let Err(e) = store.save_stats(&key, &previous) {
                         eprintln!("stoop: could not save local cache witnesses: {e}");
                     }
