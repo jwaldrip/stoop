@@ -191,6 +191,28 @@ fn a_readable_inherited_descriptor_above_stderr_keeps_the_full_command() {
 }
 
 #[test]
+fn a_cloexec_pipe_above_stderr_does_not_refuse_the_subset() {
+    use std::os::unix::process::CommandExt;
+    let s = suite();
+    cold(&s, &[SPLIT]);
+    edit_a(&s);
+    let (reader, _writer) = pipe();
+    let source = reader.as_raw_fd();
+    let mut cmd = command(&s, &[SPLIT], false);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(source, 73) < 0 || libc::fcntl(73, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = spawning(|| cmd.output()).unwrap();
+    ok(&out);
+    assert_eq!(launched(&s), ["tests/a.t"], "{}", text(&out.stderr));
+}
+
+#[test]
 fn explain_names_the_inherited_descriptor() {
     let s = suite();
     cold(&s, &[SPLIT]);
@@ -474,22 +496,7 @@ fn unit_launches_inherit_only_the_invocation_descriptors() {
     );
     let log = log.to_str().unwrap();
     let env = [ACTION[0], ACTION[1], ACTION[2], ("FLOOR_FD_LOG", log)];
-    use std::os::unix::process::CommandExt;
-    let mut cmd = command(&s, &env, false);
-    // GitHub's runner itself passes high-numbered pipe descriptors into test processes.
-    // Keep those out of this invocation so any pipe or socket in a unit is stoop's leak.
-    unsafe {
-        cmd.pre_exec(|| {
-            for fd in 3..4096 {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let out = spawning(|| cmd.output()).unwrap();
+    let out = s.hook(&env);
     ok(&out);
     let fds = fs::read_to_string(log).unwrap();
     assert!(
