@@ -329,7 +329,15 @@ pub(super) fn launch_each(
         let root_before = launch::root_names(cx.root);
         let traced = {
             let _environment = ScopedEnv::apply(unit_env);
-            run::launch_traced(cx, &argv, ignore, real_root, false, false, (false, None))
+            run::launch_traced(
+                cx,
+                &argv,
+                ignore,
+                real_root,
+                false,
+                false,
+                (run::Launch::Unit, None),
+            )
         };
         let unit_status = match traced {
             // A grouped launch must not run without tracing: then no member's evidence could be checked.

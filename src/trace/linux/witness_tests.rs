@@ -39,6 +39,7 @@ fn rec_for<'a>(root: &Path, ignore: &'a Ignore) -> Rec<'a> {
         footprint_phys: Physical::new(root, root),
         ignore,
         root: root.to_path_buf(),
+        unit_floor: false,
         hashed: 0,
         read_budget: ReadBudget::default(),
         prior_binding: None,

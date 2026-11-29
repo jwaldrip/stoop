@@ -19,6 +19,8 @@ pub struct Scope<'a> {
     pub observe_reads: bool,
     /// Raw repository-relative paths whose changed contents need read evidence.
     pub consumption_candidates: Option<&'a HashSet<String>>,
+    /// Observe unit-only sources that cannot be represented by a file trace.
+    pub unit_floor: bool,
 }
 
 /// What the run did with a path it looked at.
@@ -121,6 +123,10 @@ pub struct Trace {
     pub created_dirs: Vec<PathBuf>,
     /// Reasons the observation may be incomplete. A run with any is never recorded.
     pub unsound: Vec<String>,
+    /// Unit-only reasons a launch cannot be used as proof.
+    pub unit_refusals: Vec<String>,
+    /// Raw outside lookups containing `..` that failed while a unit ran.
+    pub dotdot_misses: Vec<String>,
     /// Exit status of the command (128 + signal when killed).
     pub status: i32,
     /// The root exited before any successful exec because the tracer child's execvp failed.

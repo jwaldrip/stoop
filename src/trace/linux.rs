@@ -53,6 +53,8 @@ const MAX_FILE_BYTES: u64 = 8 << 20;
 const MAX_RUN_BYTES: u64 = 256 << 20;
 /// Same cap as the tracer's other reasons.
 const MAX_REASONS: usize = 16;
+// Keep one beyond the bundle's limit so its caller can refuse an overflow.
+const MAX_UNIT_DOTDOT_MISSES: usize = 1025;
 
 // Observation is informational, so an unreadable or oversized chain is discarded without
 // affecting the legacy trace or the command. Bounds include live tasks as well as execs.
@@ -660,6 +662,7 @@ struct Rec<'a> {
     ignore: &'a Ignore,
     /// The root as the user spelled it; keys in reasons are relative to it.
     root: PathBuf,
+    unit_floor: bool,
     hashed: u64,
     read_budget: ReadBudget,
     prior_binding: Option<PriorBinding>,
@@ -771,6 +774,7 @@ pub fn run<'a>(
             footprint_phys: Physical::new(s.root, &s.real_root),
             ignore: s.ignore,
             root: s.root.to_path_buf(),
+            unit_floor: s.unit_floor,
             oid_epoch: s.oid_epoch.clone(),
             hashed: 0,
             read_budget: ReadBudget::default(),
@@ -2893,6 +2897,47 @@ impl Tracer<'_> {
         }
     }
 
+    fn record_dotdot_miss(&mut self, path: &Path, access: Access) {
+        let Some(rec) = self.rec.as_ref() else {
+            return;
+        };
+        if !rec.unit_floor
+            || access == Access::Modify
+            || !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            || rec.ignore.is_ignored(&to_key(&rec.root, path))
+            || self.t.is_output(path)
+        {
+            return;
+        }
+        // An unresolved parent may pass through a symlink or escape the root. Keep that
+        // uncertain lookup: later lstat uses the original path, never a lexical collapse.
+        let inside = (path.starts_with(&rec.root) || path.starts_with(rec.phys.real()))
+            && path
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .is_some_and(|parent| parent.starts_with(rec.phys.real()));
+        if inside {
+            return;
+        }
+        let absent = fs::symlink_metadata(path)
+            .err()
+            .and_then(|error| error.raw_os_error());
+        if !matches!(absent, Some(libc::ENOENT | libc::ENOTDIR)) {
+            return;
+        }
+        let key = path.to_string_lossy().into_owned();
+        if self.t.dotdot_misses.len() < MAX_UNIT_DOTDOT_MISSES
+            && !self.t.dotdot_misses.contains(&key)
+        {
+            self.t.dotdot_misses.push(key);
+        }
+    }
+
     /// The path a call names, joined onto its directory. Not normalized: the kernel
     /// resolves `..` through symlinks, and so must the physical lookups.
     fn resolve(
@@ -2923,6 +2968,7 @@ impl Tracer<'_> {
         }
         let p = PathBuf::from(OsString::from_vec(raw));
         if p.is_absolute() {
+            self.record_dotdot_miss(&p, access);
             return self.map_magic_path(pid, without_dots(&p), access);
         }
         let base = match dirfd.map(|i| args[i] as i32) {
@@ -2934,7 +2980,11 @@ impl Tracer<'_> {
                 self.flag("it accessed a deleted directory through a file descriptor");
                 None
             }
-            Some(b) => self.map_magic_path(pid, without_dots(&b.join(&p)), access),
+            Some(b) => {
+                let joined = b.join(&p);
+                self.record_dotdot_miss(&joined, access);
+                self.map_magic_path(pid, without_dots(&joined), access)
+            }
             None => {
                 self.flag("could not resolve a relative path");
                 None
@@ -4247,6 +4297,7 @@ for path in sys.argv[1:]:
             oid_epoch: None,
             observe_reads,
             consumption_candidates: observe_reads.then_some(&candidates),
+            unit_floor: false,
         };
         let before = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
         let after = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
@@ -4283,6 +4334,7 @@ for path in sys.argv[1:]:
             oid_epoch: None,
             observe_reads: true,
             consumption_candidates: Some(&other),
+            unit_floor: false,
         };
         let stops_before = CONSUMPTION_OPEN_STOPS.with(|count| count.get());
         let without_candidate = run(&argv, &root, false, Some(&other_scope), false).unwrap();
