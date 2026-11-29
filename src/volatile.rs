@@ -6,9 +6,9 @@
 //! both: a name the text mentions, and a name forced with `--env`, always count. The command text
 //! is the argv words and the `stoop sh` step body, never the files the command runs.
 //!
-//! - The curated table below. Each name is one a tool documents as per run, per session or per
-//!   commit, and each group cites the page or source it was read from. A name that could not be
-//!   sourced is not here. A group that names a provider is ignored only where that provider's
+//! - The curated table below. Each name is sourced as per run, per session or per commit, from
+//!   documentation or measured runner behavior, and each group cites its source. A group that
+//!   names a provider is ignored only where that provider's
 //!   marker variable is set.
 //! - The learner. A name whose opaque value is new on each of the last few runs of the same proof
 //!   key is excluded for that key, and only while its value is still an identifier. A value that
@@ -207,6 +207,13 @@ pub const GROUPS: &[Group] = &[
         ],
         prefixes: &[],
         requires: &[],
+    },
+    Group {
+        why: "Namespace per-instance runner value",
+        source: "Observed on Namespace GitHub Actions runners, nscloud-ubuntu-24.04-amd64-2x4, 2026-11-29: six instances differed in these three names; NAMESPACE_GITHUB_RUNTIME was present on all six",
+        names: &["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"],
+        prefixes: &[],
+        requires: &["NAMESPACE_GITHUB_RUNTIME"],
     },
     Group {
         why: "CircleCI per-job or per-workflow value",

@@ -87,6 +87,9 @@
           <span class="k">path</span>: .stoop
           <span class="k">key</span>: stoop-${{ github.job }}-${{ github.run_id }}</code></pre>
 
+<h3 id="namespace">Namespace runners</h3>
+<p>Use the GitHub Actions recipe with your Namespace runner label. On a runner with <code>gh</code> installed, set <code>GH_TOKEN</code> for the install step so attestation verification can authenticate. Share proofs with git sync or a cache if GitHub artifact storage is unavailable. On Namespace GitHub Actions runners, stoop excludes the three observed per-instance variables <code>NSC_INSTANCE_ID</code>, <code>NSC_INSTANCE_URL</code>, and <code>NSC_VM_ID</code> when <code>NAMESPACE_GITHUB_RUNTIME</code> is set. This was measured on one Linux runner shape, not macOS or Windows.</p>
+
 <h2 id="gitlab">GitLab CI</h2>
 <p>GitLab keeps caches for protected and unprotected branches separate by default (<a href="https://docs.gitlab.com/ci/caching/">GitLab caching docs</a>), so a merge request pipeline can't read the cache main saved. Git sync is the way to share main's proofs with merge requests:</p>
 <pre><code><span class="k">test</span>:
