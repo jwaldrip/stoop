@@ -4778,3 +4778,213 @@ fn r12x_statted_identity_is_not_launch_content() {
         "a stale proof cannot cover a changed input"
     );
 }
+
+#[rustfmt::skip]
+fn r106x_drop_recorded_input(stored: &mut Value, unit: &str, key: &str) {
+    let table = stored["table"].as_array().unwrap().clone();
+    let mut removed = false;
+    for version in stored["units"][unit].as_array_mut().unwrap() {
+        let mut index = 0u64;
+        let mut last = 0u64;
+        let inputs = version["inputs"].as_array().unwrap().clone();
+        let filtered: Vec<u64> = inputs.iter().filter_map(|delta| {
+            index += delta.as_u64().unwrap();
+            if table[index as usize]["path"] == key {
+                removed = true;
+                None
+            } else {
+                let delta = index - last;
+                last = index;
+                Some(delta)
+            }
+        }).collect();
+        version["inputs"] = serde_json::json!(filtered);
+    }
+    assert!(removed, "the real trial did record {key} for {unit}");
+}
+
+#[rustfmt::skip]
+fn r106x_held_gap_then_change_unrelated_input(stat_only: bool) -> (Suite, Value, Value, Vec<String>, Vec<String>) {
+    let s = zsuite();
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    s.write("src/a-only.src", "before\n");
+    s.write("tests/a.t", "src/shared.src\nsrc/a-only.src\n");
+    learned(&s, &TU);
+    assert_eq!(known(&s), Some(0));
+    s.write("tests/z.flag", "fail\n");
+    let (_, w22, launched, oracle) = judge("r106-held-origin", &s, &TU, true);
+    assert_eq!((code(&w22), oracle), (0, 1));
+    assert_eq!(launched, ["tests/c.t"]);
+    let roster = ROSTER.map(str::to_owned);
+    let before = bundle(&s);
+    let whole = model_whole_proof(&s, &before).unwrap();
+    s.write("src/a-only.src", "after\n");
+    if stat_only {
+        s.write("tests/a.t", "src/shared.src\nstat:src/a-only.src\n");
+    }
+    let decision = engine_would_decide(&s, &before, Some(&whole), &roster, &TU, false);
+    let ModelDecision::Subset { units, uncovered } = decision else { panic!("{decision:?}") };
+    assert_eq!(units, ["tests/a.t"]);
+    assert!(uncovered.iter().any(|key| key == "src/a-only.src"), "{uncovered:?}");
+    assert!(e3_valid_flag_reader(&before, &s, &roster, "tests/z.flag", "fail\n", &TU, None));
+    let (_, actual, launched, oracle) = judge("r106-held-late", &s, &TU, true);
+    assert_eq!(launched, units);
+    assert_eq!((code(&actual), oracle), (if stat_only { 125 } else { 0 }, 1), "{}", stderr(&actual));
+    if stat_only {
+        assert_eq!(no_verdict_changed(&actual).as_deref(), Some("src/a-only.src"));
+    }
+    assert_eq!(r7_oracle(&s, &TU), (1, vec!["tests/z.u".to_owned()], vec![]));
+    let after = bundle(&s);
+    assert!(stored_reads(&after, &launched).iter().any(|input| input == "src/a-only.src"));
+    (s, before, after, launched, uncovered)
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_held_w22_cannot_excuse_an_unrelated_stat() {
+    let (s, before, after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(true);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    let missing = model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered);
+    eprintln!("R106 separate stat-only reader: real exit 125, held W22 current, missing={missing:?}");
+    assert_eq!(missing, Some("src/a-only.src"));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_an_unlaunched_actual_reader_cannot_cover_a_change() {
+    let (s, before, after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(false);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered), None);
+    let wrong_launches = vec!["tests/b.t".to_owned()];
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &wrong_launches, &listings, &TU, &uncovered), Some("src/a-only.src"));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_a_current_launch_proof_must_name_the_changed_input() {
+    let (s, before, mut after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(false);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered), None);
+    r106x_drop_recorded_input(&mut after, "tests/a.t", "src/a-only.src");
+    let missing = model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered);
+    eprintln!("R106 missing exact input in simulated replacement: own proof current, listing reads path, model missing={missing:?}");
+    assert_eq!(missing, Some("src/a-only.src"));
+}
+
+#[rustfmt::skip]
+fn r106x_appeared_reader() -> (Suite, Value, Vec<String>) {
+    let s = Suite::new();
+    s.remove("e2e/x.u");
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    s.write("tests/c.t", "src/c.src\nunit-only:tests/appeared.u\nunit-only:tests/appeared.flag\n");
+    learned(&s, &TU);
+    assert_eq!(known(&s), Some(0));
+    s.write("tests/appeared.u", "src/c.src\n");
+    let (_, actual, launched, oracle) = judge("r106-appeared-reader", &s, &TU, true);
+    assert_eq!((code(&actual), oracle), (0, 1), "{}", stderr(&actual));
+    assert_eq!(launched, ["tests/c.t"]);
+    assert_eq!(r7_oracle(&s, &TU), (1, vec!["tests/appeared.u".to_owned()], vec![]));
+    let after = bundle(&s);
+    (s, after, launched)
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_absent_flag_needs_an_exact_appeared_test_proof() {
+    let (s, mut after, launched) = r106x_appeared_reader();
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    let appeared = |proof: &Value, launches: &[String]| {
+        e3_appeared_test_read(&s, proof, &listings, launches, "tests/appeared.u", "tests/appeared.flag", &TU)
+    };
+    assert!(appeared(&after, &launched));
+    assert!(!appeared(&after, &["tests/b.t".to_owned()]));
+    r106x_drop_recorded_input(&mut after, "tests/c.t", "tests/appeared.u");
+    assert!(!appeared(&after, &launched));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_real_absence_of_the_flag_preserves_e5() {
+    let (s, after, launched) = r106x_appeared_reader();
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_identity(&s, "tests/appeared.flag", false).as_deref(), Some("a"));
+    assert!(e3_appeared_test_read(&s, &after, &listings, &launched, "tests/appeared.u", "tests/appeared.flag", &TU));
+    eprintln!("R106 actual absent flag E5: only c.t launched, full oracle only appeared.u fails");
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
+    const B: &str = "tests/b.t";
+    const C: &str = "tests/c.t";
+    const A: &str = "tests/a.t";
+    const OTHER: &str = "tests/m20.u";
+    const E5: &str = "tests/m21.u";
+    let s = Suite::new();
+    s.remove("e2e/x.u");
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    for source in 0..4 { s.write(&format!("src/s{source}"), "source\n"); }
+    let units = ROSTER.map(str::to_owned);
+    let mut world = World {
+        units: units.to_vec(), runners: vec![], deleted: vec![], staged: vec![], next: 22,
+        revision: 0, foo: 0, forced: false,
+    };
+    learned(&s, &TU);
+    let original_whole = bundle(&s)["whole"].clone();
+    let mut rng = Rng::new(1);
+    let prepare = |label: &str| {
+        let (_, actual, launched, direct) = judge(label, &s, &TU, true);
+        assert_eq!((code(&actual), direct), (0, 0), "{}", stderr(&actual));
+        assert!(!launched.iter().any(String::is_empty), "must not update whole proof: {launched:?}");
+        assert_eq!(bundle(&s)["whole"], original_whole);
+    };
+    world.apply(&s, &mut rng, &Step::StageRunner(A.to_owned(), OTHER.to_owned()));
+    world.apply(&s, &mut rng, &Step::StageRunner(C.to_owned(), E5.to_owned()));
+    prepare("r106-stage-two");
+    world.apply(&s, &mut rng, &Step::StatStaged(B.to_owned(), OTHER.to_owned()));
+    prepare("r106-stage-stat");
+    world.apply(&s, &mut rng, &Step::Rewrite(A.to_owned()));
+    prepare("r106-drop-early-content-reader");
+    assert_eq!(known(&s), Some(0), "{}", residue(&s));
+    let before = bundle(&s);
+    let whole = model_whole_proof(&s, &before).unwrap();
+    assert!(whole["inputs"].as_array().unwrap().iter().all(|input| {
+        ![OTHER, "tests/m20.flag", E5, "tests/m21.flag"].iter().any(|path| input["path"] == *path)
+    }));
+    assert!(stored_reads(&before, &[B.to_owned()]).iter().any(|key| key == OTHER));
+    assert!(stored_reads(&before, &[C.to_owned()]).iter().any(|key| key == E5));
+    let passing_seed = (1..=64).find(|&seed| { let mut r = Rng::new(seed); r.below(4); r.below(2) == 0 }).unwrap();
+    let mut passing_rng = Rng::new(passing_seed);
+    world.apply(&s, &mut passing_rng, &Step::PublishStaged(OTHER.to_owned()));
+    world.apply(&s, &mut rng, &Step::PublishStaged(E5.to_owned()));
+    world.apply(&s, &mut rng, &Step::Flag(E5.to_owned(), "removed"));
+    assert_eq!(fs::read_to_string(s.path("tests/m20.flag")).unwrap(), "ok\n");
+    let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
+    let ModelDecision::Subset { units: planned, uncovered } = &decision else { panic!("{decision:?}") };
+    assert_eq!(planned, &[B.to_owned(), C.to_owned()]);
+    let (_, actual, launches, oracle) = judge("r106-two-appeared", &s, &TU, true);
+    assert_eq!((code(&actual), oracle), (125, 1), "{}", stderr(&actual));
+    assert_eq!(launches, *planned);
+    let err = stderr(&actual);
+    assert!(err.contains("tests/m20.u appeared, and no unit's new proof reads it; earlier proofs of tests/b.t named it"), "{err}");
+    assert_eq!(r7_oracle(&s, &TU), (1, vec![E5.to_owned()], vec![]));
+    let after = bundle(&s);
+    let listings = e3_listings(&s, &units);
+    assert!(!model_unit_reads_content(&s, B, &listings[B], OTHER));
+    let uncovered_after = model_uncovered_after_launch(&s, &before, &after, &launches, &listings, &TU, uncovered);
+    let flag = flag_of(E5);
+    let appeared = e3_appeared_test_read(&s, &after, &listings, &launches, E5, &flag, &TU);
+    let classification = e3_classify_failure(
+        None, &[E5.to_owned()], &[], &world.runners, &units, &launches,
+        E3GapEvidence {
+            runner_only: true, appeared_now: true, current_content: !no_content_reader(&s, &listings, &flag),
+            appeared_test_content: appeared, ..E3GapEvidence::default()
+        },
+    );
+    eprintln!("R106 unrelated appeared stat: actual=125 oracle=1 only={E5} launches={launches:?} planned={decision:?} coverage={uncovered_after:?} E5={classification:?}");
+    // With a simulated status zero, these are the same coverage and E5 gates as run_e3 calls.
+    assert!(uncovered_after.is_some() || classification.is_none(), "a successful E5 reader cannot vouch for the other appeared file");
+}
