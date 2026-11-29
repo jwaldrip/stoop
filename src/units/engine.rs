@@ -1620,23 +1620,29 @@ impl<'v, 'seed> Known<'v, 'seed> {
             .iter()
             .map(|unit| view.units.get(unit).map(Vec::as_slice))
             .collect();
-        let mut referenced = vec![false; view.table.len()];
+        let mut referenced = vec![0u8; view.table.len()];
         for version in versions
             .iter()
             .flatten()
             .flat_map(|versions| versions.iter())
         {
             for &index in version.inputs.iter().chain(&version.outputs) {
-                referenced[index as usize] = true;
+                referenced[index as usize] |= 1;
+            }
+            for &index in &version.misses {
+                referenced[index as usize] |= 2;
             }
         }
-        let mut misses: Vec<&str> = versions
-            .iter()
-            .flatten()
-            .flat_map(|versions| versions.iter())
-            .flat_map(|version| version.misses.iter())
-            .map(|&index| view.table[index as usize].path.as_str())
-            .collect();
+        let mut keys = Vec::new();
+        let mut misses = Vec::new();
+        for (entry, &references) in view.table.iter().zip(&referenced) {
+            if references & 1 != 0 {
+                keys.push((entry.path.as_str(), entry.id.starts_with("dl:")));
+            }
+            if references & 2 != 0 {
+                misses.push(entry.path.as_str());
+            }
+        }
         if !misses.is_empty() {
             misses.sort_unstable();
             misses.dedup();
@@ -1650,19 +1656,13 @@ impl<'v, 'seed> Known<'v, 'seed> {
                     .filter_map(|(path, exists)| exists.then(|| path.to_owned())),
             );
         }
-        let mut keys: Vec<(&str, bool)> = view
-            .table
-            .iter()
-            .zip(&referenced)
-            .filter(|(_, referenced)| **referenced)
-            .map(|(entry, _)| (entry.path.as_str(), entry.id.starts_with("dl:")))
-            .collect();
+        // A miss is never an input: it is sampled separately from content identities.
         current.extend_keys(cx.root, &mut keys);
         let holds: Vec<bool> = view
             .table
             .iter()
             .zip(&referenced)
-            .map(|(entry, referenced)| *referenced && current.holds(entry))
+            .map(|(entry, referenced)| referenced & 1 != 0 && current.holds(entry))
             .collect();
         let valid = versions
             .iter()
