@@ -2986,6 +2986,9 @@ impl Tracer<'_> {
                 );
                 repository_links.push(current.clone());
             }
+            if unit_link_walk && from_raw && raw_left == 0 && nofollow && !special {
+                return Some(raw);
+            }
             let target = match fs::read_link(&current) {
                 Ok(target) => target,
                 Err(_) if special => {
@@ -3580,6 +3583,13 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if nofollow
+            && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
+            && fs::symlink_metadata(&p).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            self.touch(p, true, false);
+            return;
+        }
         // `record_touch` deliberately excludes dotdot paths from legacy observations.
         if content
             && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
