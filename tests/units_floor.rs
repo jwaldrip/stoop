@@ -382,7 +382,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
     cold(&s, &env);
     let before = version_count(&s, "tests/a.t");
     edit_a(&s);
-    fs::write(gate, "on").unwrap();
+    fs::write(&gate, "on").unwrap();
     let out = s.hook(&env);
     let launches = launched(&s);
     assert_eq!(
