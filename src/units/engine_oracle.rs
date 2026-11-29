@@ -567,6 +567,43 @@ fn ignored_observations_are_excluded_and_dotdot_escapes_are_preserved() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn outside_miss_collection_stops_at_the_first_over_limit_entry() {
+    use crate::trace::identity::{Observation, Seen as Observed};
+    use crate::trace::{Touch, Trace};
+
+    let root = Path::new("/stoop-unit-root");
+    let base = format!("/stoop-unit-missing-parent-{}", std::process::id());
+    let mut trace = Trace {
+        seen: Some(HashMap::new()),
+        ..Trace::default()
+    };
+    let ignore = Ignore::new(&[], None, &[]);
+    for n in 0..=super::super::launch::MAX_MISSES {
+        let path = PathBuf::from(format!("{base}/missing-{n}"));
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen.as_mut().unwrap().insert(
+            path,
+            Observation {
+                seen: Observed::Absent,
+                route_physical: false,
+                appeared: false,
+            },
+        );
+        if n + 1 == super::super::launch::MAX_MISSES {
+            assert_eq!(
+                super::super::launch::misses(&trace, root, root, &ignore).len(),
+                super::super::launch::MAX_MISSES
+            );
+        }
+    }
+    assert_eq!(
+        super::super::launch::misses(&trace, root, root, &ignore).len(),
+        super::super::launch::MAX_MISSES + 1
+    );
+}
+
 #[test]
 fn global_change_counts_a_path_once_per_unit_across_versions_and_ids() {
     let tree = Tree::new("global-count");

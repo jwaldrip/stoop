@@ -253,3 +253,29 @@ fn a_path_the_launch_created_outside_is_not_a_miss() {
         .iter()
         .all(|entry| entry["path"] != created));
 }
+
+#[test]
+fn a_launch_with_more_than_1024_outside_misses_is_not_recorded() {
+    let s = Suite::new();
+    let shadow = Shadow::new();
+    let path = shadow.path_env();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/b.t ]; then\n\t\ti=0\n\t\twhile [ \"$i\" -le 1024 ]; do\n\t\t\t[ -e \"$MISS_DIR/miss-$i\" ] || :\n\t\t\ti=$((i + 1))\n\t\tdone\n\tfi\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let missing_dir = shadow.0.to_string_lossy().into_owned();
+    let out = s.hook(&[
+        ("STOOP_SPLIT", "1"),
+        ("PATH", &path),
+        ("MISS_DIR", &missing_dir),
+    ]);
+    let stderr = text(&out.stderr);
+    assert_eq!(code(&out), 0, "{stderr}");
+    assert!(
+        stderr.contains("stoop: not recorded for tests/b.t: it looked for more than 1,024 missing paths outside the repository"),
+        "{stderr}"
+    );
+    assert!(s.bundle().unwrap()["units"].get("tests/b.t").is_none());
+}
