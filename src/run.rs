@@ -3695,6 +3695,95 @@ mod lookup_seen_tests {
     use super::*;
 
     #[test]
+    fn namespace_instance_changes_preserve_proof_only_with_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("stoop-namespace-proof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.join("store"));
+        let names: Vec<String> = ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let markers = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
+        let empty = BTreeSet::new();
+        let active = BTreeMap::new();
+        let snapshot = |marker: &BTreeSet<String>, value: &str| {
+            let plan = crate::volatile::plan(&names, "", &[], &active, marker);
+            let env = plan
+                .counted
+                .iter()
+                .map(|name| (name.clone(), env_hash(name, value, None)))
+                .collect();
+            let excluded = plan.excluded.into_iter().map(|(name, _)| name).collect();
+            (env, excluded)
+        };
+        let (env, env_excluded) = snapshot(&markers, "first-instance-123");
+        let proof = Proof {
+            created: now(),
+            argv: vec!["test".into()],
+            cwd: Some(String::new()),
+            scope: None,
+            provenance: Some(trace::Provenance::current()),
+            env,
+            inputs: vec![],
+            outputs: vec![],
+            removed: vec![],
+            ignore: None,
+            priors: None,
+            unplannable: vec![],
+            probes: BTreeMap::new(),
+            env_excluded,
+        };
+        store.save("with-marker", proof.clone()).unwrap();
+        let (env, env_excluded) = snapshot(&empty, "first-instance-123");
+        store
+            .save(
+                "without-marker",
+                Proof {
+                    env,
+                    env_excluded,
+                    ..proof
+                },
+            )
+            .unwrap();
+        let o = Opts::default();
+        let rel_cwd = String::new();
+        let scope = None;
+        let hook = None;
+        let full_reason = None;
+        let salt = None;
+        let (env_now, env_excluded) = snapshot(&markers, "second-instance-456");
+        let mut cx = RunCx {
+            o: &o,
+            cwd: &dir,
+            root: &dir,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now,
+            env_excluded,
+            salt: &salt,
+            remote: None,
+        };
+        let hit = legacy_lookup(&cx, "with-marker", false);
+        assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
+        assert_eq!(legacy_lookup(&cx, "without-marker", false).hit_idx, None);
+        (cx.env_now, cx.env_excluded) = snapshot(&empty, "second-instance-456");
+        assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
+        let miss = legacy_lookup(&cx, "without-marker", false);
+        assert_eq!(miss.hit_idx, None);
+        assert_eq!(miss.why, "env changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lookup_reuses_only_missed_inputs_and_leaves_hits_and_outputs_unrecorded() {
         let dir = std::env::temp_dir().join(format!("stoop-lookup-seen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

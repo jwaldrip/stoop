@@ -863,18 +863,26 @@ fn evaluate(
                 format!("step {index}: {name} is both counted and excluded in its proof"),
             ));
         }
-        // A learned name is excluded only while its value looks like an identifier now. The planner
-        // cannot see that value, so it cannot replay the exclusion.
-        if let Some(name) = proof.env_excluded.iter().find(|name| {
-            crate::volatile::curated_reason(name.as_str(), &crate::volatile::all_markers())
-                .is_none()
-        }) {
-            stop!(decision(
-                Code::Unplannable,
-                format!(
-                    "step {index}: {name} was learned, so the planner cannot check its exclusion"
-                ),
-            ));
+        // The planner cannot verify a learned exclusion or a provider marker. Only names
+        // curated without a marker requirement can be replayed without checking a value.
+        for name in &proof.env_excluded {
+            if crate::volatile::curated_reason(name, &BTreeSet::new()).is_none() {
+                let detail = if crate::volatile::curated_reason(
+                    name,
+                    &crate::volatile::all_markers(),
+                )
+                .is_some()
+                {
+                    format!(
+                        "step {index}: {name} is excluded only where its provider marker is set, which the planner cannot check"
+                    )
+                } else {
+                    format!(
+                        "step {index}: {name} was learned, so the planner cannot check its exclusion"
+                    )
+                };
+                stop!(decision(Code::Unplannable, detail));
+            }
         }
         for (name, hash) in &proof.env {
             if known_github(name) {
@@ -2392,6 +2400,36 @@ mod tests {
             "{assumed:?}"
         );
     }
+    #[test]
+    fn planner_refuses_namespace_marker_gated_exclusion() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded = vec!["NSC_VM_ID".into()];
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
+    fn planner_refuses_jenkins_marker_gated_exclusion() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded = vec!["EXECUTOR_NUMBER".into()];
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
     #[test]
     fn a_name_both_counted_and_excluded_makes_the_proof_unplannable() {
         let mut f = Fixture::new();
