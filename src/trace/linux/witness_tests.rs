@@ -39,6 +39,7 @@ fn rec_for<'a>(root: &Path, ignore: &'a Ignore) -> Rec<'a> {
         footprint_phys: Physical::new(root, root),
         ignore,
         root: root.to_path_buf(),
+        unit_floor: false,
         hashed: 0,
         read_budget: ReadBudget::default(),
         prior_binding: None,
@@ -71,6 +72,67 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         execs: None,
         t: Trace::default(),
     }
+}
+
+#[test]
+fn unit_floor_dotdot_overflow_cannot_be_hidden_by_later_filtering() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-overflow-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    for index in 0..1026 {
+        tracer.record_dotdot_miss(&shadow.join(format!("x/../missing-{index}")), Access::Look);
+    }
+    assert_eq!(tracer.t.dotdot_misses.len(), 1025);
+    // Even if every retained candidate later appears, the unretained candidate refuses the unit.
+    assert_eq!(
+        tracer.t.unit_refusals,
+        ["it looked for more than 1,024 missing paths outside the repository"]
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_dotdot_appearance_refuses_unless_created_by_the_launch() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-appeared-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let missing = shadow.join("x/../appeared");
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::write(shadow.join("appeared"), b"outside writer").unwrap();
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::remove_file(shadow.join("appeared")).unwrap();
+    assert_eq!(
+        tracer.t.unit_refusals,
+        [format!(
+            "it saw {} appear during the run",
+            missing.display()
+        )]
+    );
+
+    tracer.t.unit_refusals.clear();
+    let output = shadow.join("x/../output");
+    tracer.record_dotdot_miss(&output, Access::Look);
+    tracer.t.written.insert(output.clone());
+    fs::write(shadow.join("output"), b"unit writer").unwrap();
+    tracer.record_dotdot_miss(&output, Access::Look);
+    assert!(tracer.t.unit_refusals.is_empty());
+    fs::remove_dir_all(base).unwrap();
 }
 
 /// Argument registers for a call whose path argument is `path` at index 1 and no dirfd.
