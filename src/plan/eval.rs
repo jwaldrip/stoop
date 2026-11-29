@@ -2393,6 +2393,36 @@ mod tests {
         );
     }
     #[test]
+    fn planner_refuses_namespace_marker_gated_exclusion() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded = vec!["NSC_VM_ID".into()];
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
+    fn planner_refuses_jenkins_marker_gated_exclusion() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded = vec!["EXECUTOR_NUMBER".into()];
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
     fn a_name_both_counted_and_excluded_makes_the_proof_unplannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
