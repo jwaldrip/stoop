@@ -6,7 +6,7 @@ use super::*;
 use crate::ignore::Ignore;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn scratch(name: &str) -> PathBuf {
@@ -132,6 +132,111 @@ fn unit_floor_dotdot_appearance_refuses_unless_created_by_the_launch() {
     fs::write(shadow.join("output"), b"unit writer").unwrap();
     tracer.record_dotdot_miss(&output, Access::Look);
     assert!(tracer.t.unit_refusals.is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_rejects_non_utf8_dotdot_misses_before_interning() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-nonutf8-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let bad = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+    tracer.record_dotdot_miss(&shadow.join("x/..").join(bad), Access::Look);
+    assert!(tracer.t.dotdot_misses.is_empty());
+    assert_eq!(tracer.t.unit_refusals, ["a traced path is not valid UTF-8"]);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_tracks_only_missing_final_link_targets() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-link-misses-{}", std::process::id()));
+    let root = base.join("repo");
+    let outside = base.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let pid = std::process::id() as i32;
+    let link = outside.join("link");
+    let missing = outside.join("missing");
+    symlink(&missing, &link).unwrap();
+    tracer
+        .map_magic_path(pid, link.clone(), Access::Look)
+        .unwrap();
+    assert_eq!(tracer.t.link_misses.get(&missing), Some(&link));
+
+    tracer.t.link_misses.clear();
+    tracer
+        .map_magic_path(pid, link.clone(), Access::Modify)
+        .unwrap();
+    assert!(tracer.t.link_misses.is_empty(), "writes are excluded");
+
+    let existing = outside.join("existing");
+    fs::write(&existing, "present").unwrap();
+    let good_link = outside.join("good");
+    symlink(&existing, &good_link).unwrap();
+    tracer.map_magic_path(pid, good_link, Access::Look).unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "existing targets are excluded"
+    );
+
+    let parent = outside.join("parent");
+    symlink(&outside, &parent).unwrap();
+    tracer
+        .map_magic_path(pid, parent.join("absent-child"), Access::Look)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "parent links use ordinary misses"
+    );
+
+    let inside = outside.join("inside");
+    symlink(root.join("missing"), &inside).unwrap();
+    tracer.map_magic_path(pid, inside, Access::Look).unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "repository targets use normal inputs"
+    );
+
+    let ignored = outside.join("ignored");
+    symlink(std::env::temp_dir().join("stoop-ignored-target"), &ignored).unwrap();
+    tracer.map_magic_path(pid, ignored, Access::Look).unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "ignored targets are excluded"
+    );
+
+    let complex = outside.join("complex");
+    symlink("missing-parent/../later", &complex).unwrap();
+    tracer
+        .map_magic_path(pid, complex.clone(), Access::Look)
+        .unwrap();
+    assert_eq!(
+        tracer.t.link_misses.get(&outside.join("missing-parent")),
+        Some(&complex),
+        "the first missing component controls kernel resolution"
+    );
+
+    tracer.t.link_misses.clear();
+    tracer.rec.as_mut().unwrap().unit_floor = false;
+    tracer.map_magic_path(pid, link, Access::Look).unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "whole launches are unchanged"
+    );
     fs::remove_dir_all(base).unwrap();
 }
 

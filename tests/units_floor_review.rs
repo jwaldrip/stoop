@@ -83,6 +83,11 @@ fn final_only_appearance(kind: &str) {
             outside.0.join("alias/item")
         }
         "dotdot" => outside.0.join("pad/../item"),
+        "dangling" => {
+            let link = outside.0.join("link");
+            std::os::unix::fs::symlink("target", &link).unwrap();
+            link
+        }
         "enotdir" => {
             fs::write(outside.0.join("block"), "not a directory").unwrap();
             outside.0.join("block/item")
@@ -160,6 +165,11 @@ fn review_dotdot_miss_appears_after_last_lookup() {
 #[test]
 fn review_enotdir_miss_appears_after_last_lookup() {
     final_only_appearance("enotdir");
+}
+
+#[test]
+fn review_dangling_target_appears_after_last_lookup() {
+    final_only_appearance("dangling");
 }
 
 #[test]
@@ -262,27 +272,56 @@ fn review_kernel_shebang_through_dotdot_cannot_leave_a_proof() {
 
 #[test]
 fn review_connected_sendmsg_with_zero_name_length_keeps_a_proof() {
-    let s = Suite::new();
-    let outside = Outside::new();
-    let original = include_str!("fixtures/hook/t");
-    let needle = "\tnote \"ran=$1\"\n";
-    s.executable("t", &original.replace(needle, "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/a.t ]; then ./action || STATUS=1; fi\n"));
-    action(
-        &s,
-        r#"import ctypes as c, socket
+    let common = r#"import ctypes as c, socket
 class Iov(c.Structure): _fields_=[('base',c.c_void_p),('len',c.c_size_t)]
 class Msg(c.Structure): _fields_=[('name',c.c_void_p),('namelen',c.c_uint),('iov',c.POINTER(Iov)),('iovlen',c.c_size_t),('control',c.c_void_p),('controllen',c.c_size_t),('flags',c.c_int)]
 left,right=socket.socketpair(type=socket.SOCK_DGRAM)
 body=c.create_string_buffer(b'x'); iov=Iov(c.addressof(body),1); name=c.create_string_buffer(b'x')
-msg=Msg(c.addressof(name),0,c.pointer(iov),1,None,0,0)
-assert c.CDLL(None).sendmsg(left.fileno(),c.byref(msg),0)==1
-assert right.recv(1)==b'x'"#,
-    );
-    let out = s.hook(&[SPLIT, ("FLOOR_UNUSED", outside.0.to_str().unwrap())]);
-    ok(&out);
-    assert!(
-        count(&s, "tests/a.t") > 0,
-        "unnamed connected send must retain proof: {}",
-        text(&out.stderr)
-    );
+lib=c.CDLL(None)"#;
+    for script in [
+        "assert lib.sendto(left.fileno(),body,1,0,None,16)==1",
+        "msg=Msg(None,16,c.pointer(iov),1,None,0,0)\nassert lib.sendmsg(left.fileno(),c.byref(msg),0)==1",
+        "msg=Msg(c.addressof(name),0,c.pointer(iov),1,None,0,0)\nassert lib.sendmsg(left.fileno(),c.byref(msg),0)==1",
+        "assert lib.sendto(left.fileno(),body,1,0,c.addressof(name),0)==1",
+    ] {
+        let s = Suite::new();
+        let original = include_str!("fixtures/hook/t");
+        let needle = "\tnote \"ran=$1\"\n";
+        s.executable("t", &original.replace(needle, "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/a.t ]; then ./action || STATUS=1; fi\n"));
+        action(&s, &format!("{common}\n{script}\nassert right.recv(1)==b'x'"));
+        let out = s.hook(&[SPLIT]);
+        ok(&out);
+        assert!(
+            count(&s, "tests/a.t") > 0,
+            "unnamed connected send must retain proof for {script}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn review_ignored_or_existing_link_targets_keep_a_proof() {
+    for ignored in [false, true] {
+        let s = Suite::new();
+        let outside = Outside::new();
+        let link = outside.0.join("link");
+        let target = if ignored {
+            s.outside.join("ignored-missing-target")
+        } else {
+            let target = outside.0.join("existing-target");
+            fs::write(&target, "present").unwrap();
+            target
+        };
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        runner(&s);
+        action(&s, "import os\nos.path.exists(os.environ['FLOOR_PATH'])");
+        let env = [SPLIT, ("FLOOR_PATH", link.to_str().unwrap())];
+        let out = s.hook(&env);
+        ok(&out);
+        assert!(
+            count(&s, "tests/b.t") > 0,
+            "existing or ignored targets must retain a proof: {}",
+            text(&out.stderr)
+        );
+    }
 }

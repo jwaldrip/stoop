@@ -9,7 +9,7 @@ use crate::pathutil::{from_key, to_key};
 use crate::run::{assemble_with, Assembled, RootListing};
 use crate::trace::identity::Seen;
 use crate::trace::Trace;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -121,7 +121,7 @@ pub(crate) fn judge(cx: &Context<'_>, trace: &Trace, observed: &Observed) -> Ver
     if let Some((path, _)) = trace.seen.as_ref().and_then(|seen| {
         seen.iter()
             .filter(|(path, observation)| {
-                matches!(observation.seen, Seen::Absent)
+                matches!(observation.seen, Seen::Absent | Seen::Unreadable)
                     && observation.appeared
                     && !path.starts_with(cx.root)
                     && !path.starts_with(cx.real_root)
@@ -135,62 +135,100 @@ pub(crate) fn judge(cx: &Context<'_>, trace: &Trace, observed: &Observed) -> Ver
             to_key(cx.root, path)
         ));
     }
-    let misses = misses(trace, cx.root, cx.real_root, cx.ignore);
-    if misses.len() > MAX_MISSES {
-        return Verdict::Unrecorded(
-            "it looked for more than 1,024 missing paths outside the repository".to_owned(),
-        );
-    }
+    let misses = match misses(trace, cx.root, cx.real_root, cx.ignore) {
+        Ok(misses) => misses,
+        Err(reason) => return Verdict::Unrecorded(reason),
+    };
     Verdict::Proven { kept, misses }
 }
 
-/// Missing outside lookups that remain absent and were not made or ignored by the launch.
-pub(crate) fn misses(trace: &Trace, root: &Path, real_root: &Path, ignore: &Ignore) -> Vec<String> {
-    misses_with_dotdot(trace, root, real_root, ignore, &trace.dotdot_misses)
-}
-
-fn misses_with_dotdot(
+/// Missing outside lookups must remain absent and representable when the proof is stored.
+pub(crate) fn misses(
     trace: &Trace,
     root: &Path,
     real_root: &Path,
     ignore: &Ignore,
-    dotdot: &[String],
-) -> Vec<String> {
-    let mut missing = BTreeSet::new();
-    let mut add = |path: &Path, outside: bool| {
-        let key = if outside {
-            path.to_string_lossy().into_owned()
-        } else {
-            to_key(root, path)
-        };
-        if (outside || (!path.starts_with(root) && !path.starts_with(real_root)))
-            && !ignore.is_ignored(&key)
-            && !trace.is_output(path)
-            && fs::symlink_metadata(path).is_err()
+) -> Result<Vec<String>, String> {
+    misses_with(trace, root, real_root, ignore, |path| {
+        fs::symlink_metadata(path).is_ok()
+    })
+}
+
+fn misses_with(
+    trace: &Trace,
+    root: &Path,
+    real_root: &Path,
+    ignore: &Ignore,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<Vec<String>, String> {
+    fn add<'a>(
+        missing: &mut BTreeMap<&'a str, &'a Path>,
+        trace: &Trace,
+        root: &Path,
+        real_root: &Path,
+        ignore: &Ignore,
+        path: &'a Path,
+        outside: bool,
+    ) -> Result<(), String> {
+        if (!outside && (path.starts_with(root) || path.starts_with(real_root)))
+            || trace.is_output(path)
+            || ignore.is_ignored(&to_key(root, path))
         {
-            missing.insert(key);
+            return Ok(());
         }
-        missing.len() > MAX_MISSES
-    };
-    'collect: {
-        if let Some(seen) = &trace.seen {
-            for path in trace.touched.keys() {
-                if seen.get(path).is_some_and(|observation| {
-                    matches!(observation.seen, Seen::Unreadable)
-                        || (matches!(observation.seen, Seen::Absent) && !observation.appeared)
-                }) && add(path, false)
-                {
-                    break 'collect;
-                }
-            }
+        let key = path
+            .to_str()
+            .ok_or_else(|| "a traced path is not valid UTF-8".to_owned())?;
+        missing.insert(key, path);
+        if missing.len() > MAX_MISSES {
+            return Err(
+                "it looked for more than 1,024 missing paths outside the repository".to_owned(),
+            );
         }
-        for path in dotdot {
-            if add(Path::new(path), true) {
-                break;
+        Ok(())
+    }
+
+    let mut missing = BTreeMap::new();
+    if let Some(seen) = &trace.seen {
+        for path in trace.touched.keys() {
+            if seen.get(path).is_some_and(|observation| {
+                matches!(observation.seen, Seen::Absent | Seen::Unreadable)
+            }) {
+                add(&mut missing, trace, root, real_root, ignore, path, false)?;
             }
         }
     }
-    missing.into_iter().collect()
+    for path in &trace.dotdot_misses {
+        add(
+            &mut missing,
+            trace,
+            root,
+            real_root,
+            ignore,
+            Path::new(path),
+            true,
+        )?;
+    }
+    for (target, link) in &trace.link_misses {
+        if !trace.is_output(target)
+            && !trace.is_output(link)
+            && !ignore.is_ignored(&to_key(root, target))
+        {
+            return Err(format!(
+                "it followed {} to {}, which did not exist",
+                to_key(root, link),
+                to_key(root, target)
+            ));
+        }
+    }
+    for (key, path) in &missing {
+        if exists(path) {
+            return Err(format!(
+                "it looked for {key}, which appeared while the unit ran"
+            ));
+        }
+    }
+    Ok(missing.into_keys().map(str::to_owned).collect())
 }
 
 /// Check 6 (spec 3.5). When the launch listed the root and that listing is recorded, the root's names are the same
@@ -427,5 +465,155 @@ mod tests {
         let found = listing(&[skipped("tests/c.t", &["tests"])], &dir, &dir, &trace);
         assert_eq!(found, None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_candidates_are_checked_once_and_no_miss_needs_no_stat() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let root = Path::new("/stoop-root");
+        let ignore = Ignore::new(&[], None, &[]);
+        let calls = Cell::new(0);
+        let mut trace = Trace::default();
+        assert_eq!(
+            misses_with(&trace, root, root, &ignore, |_| {
+                calls.set(calls.get() + 1);
+                false
+            })
+            .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(calls.get(), 0);
+
+        let path = PathBuf::from("/stoop-outside-missing");
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen = Some(HashMap::from([(
+            path,
+            Observation {
+                seen: Seen::Absent,
+                route_physical: false,
+                appeared: false,
+            },
+        )]));
+        assert_eq!(
+            misses_with(&trace, root, root, &ignore, |_| {
+                calls.set(calls.get() + 1);
+                false
+            })
+            .unwrap(),
+            ["/stoop-outside-missing"]
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn missing_limit_is_checked_before_any_final_stat() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let root = Path::new("/stoop-root");
+        let ignore = Ignore::new(&[], None, &[]);
+        let calls = Cell::new(0);
+        let mut trace = Trace {
+            seen: Some(HashMap::new()),
+            ..Trace::default()
+        };
+        for n in 0..=MAX_MISSES {
+            let path = PathBuf::from(format!("/stoop-outside-{n}"));
+            trace.touched.insert(path.clone(), Touch::default());
+            trace.seen.as_mut().unwrap().insert(
+                path,
+                Observation {
+                    seen: Seen::Absent,
+                    route_physical: false,
+                    appeared: false,
+                },
+            );
+        }
+        assert!(misses_with(&trace, root, root, &ignore, |_| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .is_err());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn missing_collector_rejects_non_utf8_without_lossy_keys() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::collections::HashMap;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new("/stoop-root");
+        let ignore = Ignore::new(&[], None, &[]);
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/stoop-missing-\xff".to_vec(),
+        ));
+        let mut trace = Trace::default();
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen = Some(HashMap::from([(
+            path,
+            Observation {
+                seen: Seen::Absent,
+                route_physical: false,
+                appeared: false,
+            },
+        )]));
+        assert_eq!(
+            misses_with(&trace, root, root, &ignore, |_| false).unwrap_err(),
+            "a traced path is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn missing_final_link_respects_outputs_and_ignores() {
+        let root = Path::new("/stoop-root");
+        let target = PathBuf::from("/stoop-outside-target");
+        let link = PathBuf::from("/stoop-outside-link");
+        let mut trace = Trace::default();
+        trace.link_misses.insert(target.clone(), link);
+        let ignore = Ignore::new(&[], None, &[]);
+        assert!(misses_with(&trace, root, root, &ignore, |_| false)
+            .unwrap_err()
+            .contains("which did not exist"));
+        trace.written.insert(target.clone());
+        assert!(misses_with(&trace, root, root, &ignore, |_| false)
+            .unwrap()
+            .is_empty());
+        trace.written.clear();
+        let ignored = Ignore::new(&[target.to_str().unwrap().to_owned()], None, &[]);
+        assert!(misses_with(&trace, root, root, &ignored, |_| false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn initially_unreadable_name_that_is_now_present_refuses() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::collections::HashMap;
+
+        let root = Path::new("/stoop-root");
+        let ignore = Ignore::new(&[], None, &[]);
+        let path = PathBuf::from("/stoop-outside-unreadable");
+        let mut trace = Trace::default();
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen = Some(HashMap::from([(
+            path,
+            Observation {
+                seen: Seen::Unreadable,
+                route_physical: false,
+                appeared: false,
+            },
+        )]));
+        assert!(misses_with(&trace, root, root, &ignore, |_| true)
+            .unwrap_err()
+            .contains("appeared while the unit ran"));
     }
 }

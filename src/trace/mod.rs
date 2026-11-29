@@ -127,6 +127,8 @@ pub struct Trace {
     pub unit_refusals: Vec<String>,
     /// Raw outside lookups containing `..` that failed while a unit ran.
     pub dotdot_misses: Vec<String>,
+    /// Missing outside referents reached through a final symlink in a unit launch, with the original link.
+    pub link_misses: BTreeMap<PathBuf, PathBuf>,
     /// Exit status of the command (128 + signal when killed).
     pub status: i32,
     /// The root exited before any successful exec because the tracer child's execvp failed.

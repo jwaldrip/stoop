@@ -1790,7 +1790,10 @@ fn record_touch(
                         push_unit_refusal(&mut t.unit_refusals, reason);
                     }
                 }
-                if matches!(observation.seen, Seen::Absent) && fs::symlink_metadata(path).is_ok() {
+                if (matches!(observation.seen, Seen::Absent)
+                    || (rec.unit_floor && matches!(observation.seen, Seen::Unreadable)))
+                    && fs::symlink_metadata(path).is_ok()
+                {
                     observation.appeared = true;
                 }
                 if content
@@ -2890,11 +2893,20 @@ impl Tracer<'_> {
             .filter(|part| !part.is_empty() && *part != b".")
             .map(|part| OsString::from_vec(part.to_vec()))
             .collect();
+        let unit_link_walk =
+            access != Access::Modify && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
+        let mut raw_left = parts.len();
+        let mut followed_final = false;
+        let mut missing_target = None;
         let mut current = PathBuf::from("/");
         let mut magic = false;
         let mut links = 0;
         let mut repository_links = Vec::new();
         while let Some(part) = parts.pop_front() {
+            let from_raw = unit_link_walk && parts.len() < raw_left;
+            if from_raw {
+                raw_left -= 1;
+            }
             if part.as_bytes() == b".." {
                 current.pop();
                 continue;
@@ -2909,16 +2921,24 @@ impl Tracer<'_> {
             let special = proc_magic_link(&current);
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {}
-                _ if special => {
-                    self.flag("could not resolve a process path alias");
-                    return None;
+                result => {
+                    if special {
+                        self.flag("could not resolve a process path alias");
+                        return None;
+                    }
+                    if followed_final && missing_target.is_none() && result.is_err() {
+                        missing_target = Some(current.clone());
+                    }
+                    continue;
                 }
-                _ => continue,
             }
             links += 1;
             if links > 40 {
                 self.flag("too many links while resolving a path");
                 return None;
+            }
+            if from_raw && raw_left == 0 && !special {
+                followed_final = true;
             }
             if special {
                 magic = true;
@@ -2983,6 +3003,11 @@ impl Tracer<'_> {
                 parts.push_front(part);
             }
         }
+        if !magic {
+            if let Some(missing) = missing_target {
+                self.record_unit_link_miss(&raw, missing);
+            }
+        }
         // A final-component symlink can be retargeted or removed later in this run.
         // Preserve its call-time in-repository target instead of relying on the
         // post-run link lookup to recover what was actually read.
@@ -3017,6 +3042,35 @@ impl Tracer<'_> {
         }
     }
 
+    /// A unit cannot represent a followed final link whose outside referent was missing.
+    fn record_unit_link_miss(&mut self, link: &Path, missing: PathBuf) {
+        let Some(rec) = self.rec.as_ref() else {
+            return;
+        };
+        if missing.starts_with(&rec.root)
+            || missing.starts_with(rec.phys.real())
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|prefix| missing.starts_with(prefix))
+            || rec.ignore.is_ignored(&to_key(&rec.root, &missing))
+        {
+            return;
+        }
+        if !self.t.link_misses.contains_key(&missing)
+            && self.t.link_misses.len() >= MAX_UNIT_DOTDOT_MISSES
+        {
+            push_unit_refusal(
+                &mut self.t.unit_refusals,
+                "it looked for more than 1,024 missing paths outside the repository".to_owned(),
+            );
+            return;
+        }
+        self.t
+            .link_misses
+            .entry(missing)
+            .or_insert_with(|| link.to_path_buf());
+    }
+
     fn record_dotdot_miss(&mut self, path: &Path, access: Access) {
         let Some(rec) = self.rec.as_ref() else {
             return;
@@ -3034,7 +3088,13 @@ impl Tracer<'_> {
         {
             return;
         }
-        let key = path.to_string_lossy().into_owned();
+        let Some(key) = path.to_str().map(str::to_owned) else {
+            push_unit_refusal(
+                &mut self.t.unit_refusals,
+                "a traced path is not valid UTF-8".to_owned(),
+            );
+            return;
+        };
         let exists = fs::symlink_metadata(path).is_ok();
         // An unresolved parent may pass through a symlink or escape the root. Keep that
         // uncertain lookup: later lstat uses the original path, never a lexical collapse.
@@ -3207,6 +3267,7 @@ impl Tracer<'_> {
                     self.flag("could not resolve a shebang interpreter");
                     return;
                 };
+                self.record_dotdot_miss(&absolute, Access::Content);
                 let Some(next) = self.map_magic_path(pid, absolute, Access::Content) else {
                     return;
                 };
@@ -3223,6 +3284,7 @@ impl Tracer<'_> {
                         self.flag("could not resolve an ELF interpreter");
                         return;
                     };
+                    self.record_dotdot_miss(&absolute, Access::Content);
                     if let Some(interpreter) = self.map_magic_path(pid, absolute, Access::Content) {
                         self.touch(interpreter, true, true);
                     }
@@ -3354,8 +3416,8 @@ impl Tracer<'_> {
             return;
         };
         let address = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
-        if address != 0 {
-            let length = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+        let length = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+        if address != 0 && length != 0 {
             self.unit_address(pid, address, u64::from(length), false);
         }
     }
@@ -4093,7 +4155,7 @@ impl Tracer<'_> {
                     }
                 }
                 Op::UnitSendTo => {
-                    if args[4] != 0 {
+                    if args[4] != 0 && args[5] != 0 {
                         self.unit_address(pid, args[4], args[5], false);
                     }
                 }

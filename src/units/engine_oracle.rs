@@ -568,7 +568,7 @@ fn ignored_observations_are_excluded_and_dotdot_escapes_are_preserved() {
     trace.dotdot_misses.push(escaped.clone());
     let ignore = Ignore::new(&[], None, &[]);
     assert_eq!(
-        super::super::launch::misses(&trace, root, root, &ignore),
+        super::super::launch::misses(&trace, root, root, &ignore).unwrap(),
         [escaped]
     );
 }
@@ -599,14 +599,16 @@ fn outside_miss_collection_stops_at_the_first_over_limit_entry() {
         );
         if n + 1 == super::super::launch::MAX_MISSES {
             assert_eq!(
-                super::super::launch::misses(&trace, root, root, &ignore).len(),
+                super::super::launch::misses(&trace, root, root, &ignore)
+                    .unwrap()
+                    .len(),
                 super::super::launch::MAX_MISSES
             );
         }
     }
     assert_eq!(
-        super::super::launch::misses(&trace, root, root, &ignore).len(),
-        super::super::launch::MAX_MISSES + 1
+        super::super::launch::misses(&trace, root, root, &ignore).unwrap_err(),
+        "it looked for more than 1,024 missing paths outside the repository"
     );
 }
 
