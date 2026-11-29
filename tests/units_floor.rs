@@ -7,7 +7,7 @@
 mod units_common;
 
 use std::fs::{self, File};
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Output, Stdio};
 use units_common::*;
@@ -150,6 +150,44 @@ fn an_exhausted_pipe_on_standard_input_keeps_the_pass() {
         "{}",
         text(&out.stderr)
     );
+}
+
+#[test]
+fn a_buffered_pipe_with_no_writer_keeps_the_full_command() {
+    use std::io::Write;
+    let s = suite();
+    cold(&s, &[]);
+    edit_a(&s);
+    let (reader, mut writer) = pipe();
+    writer.write_all(b"buffered").unwrap();
+    drop(writer);
+    let out = launch(&s, &[], reader.into(), Stdio::piped(), false);
+    ok(&out);
+    assert_eq!(launched(&s), [""], "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_readable_inherited_descriptor_above_stderr_keeps_the_full_command() {
+    use std::os::unix::process::CommandExt;
+    let s = suite();
+    cold(&s, &[SPLIT]);
+    edit_a(&s);
+    let input = s.outside.join("fd-input");
+    fs::write(&input, "data\n").unwrap();
+    let file = File::open(input).unwrap();
+    let source = file.as_raw_fd();
+    let mut cmd = command(&s, &[SPLIT], false);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(source, 73) < 0 || libc::fcntl(73, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = spawning(|| cmd.output()).unwrap();
+    ok(&out);
+    assert_eq!(launched(&s), [""], "{}", text(&out.stderr));
 }
 
 #[test]
@@ -309,6 +347,20 @@ fn a_subset_unit_reading_a_skipped_units_output_disables_the_suite() {
 }
 
 #[test]
+fn a_completion_unit_reading_another_units_output_disables_the_suite() {
+    let s = suite();
+    let env = [SPLIT, ("T_WRITE_EACH", "1")];
+    cold(&s, &env);
+    s.write("tests/a.t", "src/shared.src\ntests/b.out\n");
+    let out = s.hook(&[SPLIT, ("T_WRITE_EACH", "1"), ("STOOP_FULL", "1")]);
+    ok(&out);
+    let state = s.bundle().unwrap()["state"].clone();
+    assert_eq!(state["status"], "disabled", "{}", text(&out.stderr));
+    assert_eq!(state["code"], "read_output", "{state}");
+    assert!(text(&out.stderr).contains("tests/a.t read tests/b.out, which tests/b.t writes"));
+}
+
+#[test]
 fn a_grouped_launch_reading_a_members_output_is_not_a_breach() {
     let s = suite();
     let env = [
@@ -422,27 +474,27 @@ fn unit_launches_inherit_only_the_invocation_descriptors() {
     );
     let log = log.to_str().unwrap();
     let env = [ACTION[0], ACTION[1], ACTION[2], ("FLOOR_FD_LOG", log)];
-    let inherited: Vec<_> = fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let fd = entry.file_name().to_str()?.parse::<i32>().ok()?;
-            if fd < 3 {
-                return None;
+    use std::os::unix::process::CommandExt;
+    let mut cmd = command(&s, &env, false);
+    // GitHub's runner itself passes high-numbered pipe descriptors into test processes.
+    // Keep those out of this invocation so any pipe or socket in a unit is stoop's leak.
+    unsafe {
+        cmd.pre_exec(|| {
+            for fd in 3..4096 {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
-                return None;
-            }
-            fs::read_link(entry.path()).ok().map(|target| (fd, target))
-        })
-        .collect();
-    let out = s.hook(&env);
+            Ok(())
+        });
+    }
+    let out = spawning(|| cmd.output()).unwrap();
     ok(&out);
     let fds = fs::read_to_string(log).unwrap();
     assert!(
         !fds.contains("/.stoop/") && !fds.contains("pipe:[") && !fds.contains("socket:["),
-        "runner: {fds}\ntest process inherited: {inherited:?}"
+        "{fds}"
     );
 }
 
