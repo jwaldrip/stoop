@@ -678,6 +678,7 @@ struct Tracer<'a> {
     pending_consumption: HashSet<i32>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
+    consumption_candidates: Option<&'a HashSet<String>>,
     shared_fds: bool,
     confirmed_reads: HashMap<PathBuf, Seen>,
     landing_inodes: HashMap<(u64, u64), String>,
@@ -757,6 +758,7 @@ pub fn run<'a>(
         pending_consumption: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
+        consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
         shared_fds: false,
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
@@ -1098,6 +1100,14 @@ fn fd_position(pid: i32, fd: i32) -> Option<u64> {
     info.lines()
         .find_map(|line| line.strip_prefix("pos:"))
         .and_then(|position| position.trim().parse().ok())
+}
+
+fn consumption_candidate(candidates: &HashSet<String>, root: &Path, physical: &Path) -> bool {
+    physical
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .is_some_and(|key| candidates.contains(key))
 }
 
 /// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
@@ -2156,9 +2166,49 @@ fn plain_route(real: &Path, lexical: &Path) -> bool {
 #[cfg(test)]
 thread_local! {
     static READ_WITNESS_STOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONSUMPTION_OPEN_STOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Tracer<'_> {
+    /// Match raw candidate names, including a physical target reached through an alias.
+    fn request_consumption_candidate(&mut self, pid: i32, path: &Path) {
+        if !self.observe_consumption || self.shared_fds {
+            return;
+        }
+        let Some(candidates) = self.consumption_candidates else {
+            return;
+        };
+        let Some(rec) = self.rec.as_mut() else { return };
+        let direct = consumption_candidate(candidates, rec.phys.real(), path);
+        let seen = self.t.seen.as_ref();
+        let ordinary = seen
+            .and_then(|observations| observations.get(path))
+            .is_some_and(|observation| !matches!(observation.seen, Seen::Symlink(_)));
+        let matched = if direct {
+            true
+        } else if ordinary {
+            false
+        } else {
+            let Some(location) = rec.phys.locate(path) else {
+                return;
+            };
+            if consumption_candidate(candidates, rec.phys.real(), &location.path) {
+                true
+            } else {
+                let link = seen
+                    .and_then(|observations| observations.get(&location.path))
+                    .is_some_and(|observation| matches!(observation.seen, Seen::Symlink(_)));
+                link && fs::canonicalize(&location.path)
+                    .is_ok_and(|target| consumption_candidate(candidates, rec.phys.real(), &target))
+            }
+        };
+        if matched {
+            #[cfg(test)]
+            CONSUMPTION_OPEN_STOPS.with(|count| count.set(count.get() + 1));
+            self.pending_consumption.insert(pid);
+        }
+    }
+
     /// Initial and final offsets are inspected only for descriptors opened by this tracee.
     /// Seeking, rebinding or sharing makes the inference unavailable rather than guessing.
     fn after_consumption_stop(&mut self, pid: i32) {
@@ -3154,16 +3204,6 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access) else {
             return;
         };
-        if self.observe_consumption
-            && !self.shared_fds
-            && content
-            && self
-                .rec
-                .as_ref()
-                .is_some_and(|rec| p.starts_with(rec.phys.real()))
-        {
-            self.pending_consumption.insert(pid);
-        }
         match flags.map(|i| args[i] as i32) {
             // An O_TMPFILE open writes nothing; the later linkat names the file.
             Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
@@ -3191,6 +3231,16 @@ impl Tracer<'_> {
                     if let Some(candidate) = self.read_candidate(pid, args, dirfd, path, &p) {
                         self.request_read_witness(pid, candidate);
                     }
+                    self.request_consumption_candidate(pid, &p);
+                } else if content
+                    && self.observe_consumption
+                    && self
+                        .rec
+                        .as_ref()
+                        .is_some_and(|rec| p.starts_with(&rec.root))
+                {
+                    self.touch(p.clone(), true, true);
+                    self.request_consumption_candidate(pid, &p);
                 } else {
                     self.touch(p, true, content);
                 }
@@ -3906,12 +3956,14 @@ mod tests {
             OsString::from("/bin/cat"),
             root.join("input").into_os_string(),
         ];
+        let candidates = HashSet::from(["input".to_string()]);
         let scope = |observe_reads| Scope {
             root: &root,
             real_root: root.clone(),
             ignore: &ignore,
             oid_epoch: None,
             observe_reads,
+            consumption_candidates: observe_reads.then_some(&candidates),
         };
         let before = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
         let after = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
@@ -3940,6 +3992,24 @@ mod tests {
         assert!(after.consumed.contains(&identity::file_stat(
             &fs::metadata(root.join("input")).unwrap()
         )));
+        let other = HashSet::from(["not-input".to_string()]);
+        let other_scope = Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads: true,
+            consumption_candidates: Some(&other),
+        };
+        let stops_before = CONSUMPTION_OPEN_STOPS.with(|count| count.get());
+        let without_candidate = run(&argv, &root, false, Some(&other_scope), false).unwrap();
+        let stops_after = CONSUMPTION_OPEN_STOPS.with(|count| count.get());
+        assert_eq!(without_candidate.status, 0);
+        assert_eq!(
+            stops_before, stops_after,
+            "a non-candidate open requested an extra stop"
+        );
+        assert!(without_candidate.consumed.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -4133,6 +4203,7 @@ mod tests {
             pending_consumption: HashSet::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,
+            consumption_candidates: None,
             shared_fds: false,
             confirmed_reads: HashMap::new(),
             landing_inodes: HashMap::new(),

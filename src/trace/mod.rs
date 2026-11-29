@@ -17,6 +17,8 @@ pub struct Scope<'a> {
     pub oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
     /// Observe descriptor offsets for the whole-command cache guard only.
     pub observe_reads: bool,
+    /// Raw repository-relative paths whose changed contents need read evidence.
+    pub consumption_candidates: Option<&'a HashSet<String>>,
 }
 
 /// What the run did with a path it looked at.

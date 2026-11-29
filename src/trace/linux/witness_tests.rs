@@ -59,6 +59,7 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_consumption: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: false,
+        consumption_candidates: None,
         shared_fds: false,
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),

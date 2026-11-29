@@ -1878,7 +1878,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             })
             .collect()
     };
-    let observe_reads = !candidates.is_empty();
+    let observe_reads = (!candidates.is_empty()).then_some(&candidates);
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -2145,13 +2145,14 @@ pub(crate) fn launch_traced(
     real_root: &Path,
     allow_network: bool,
     observe_execs: bool,
-    (capture_blob_ids, observe_reads): (bool, bool),
+    (capture_blob_ids, consumption_candidates): (bool, Option<&HashSet<String>>),
 ) -> std::io::Result<Trace> {
     let trace_scope = (!cx.o.no_record).then(|| trace::Scope {
         root: cx.root,
         real_root: real_root.to_path_buf(),
         ignore,
-        observe_reads,
+        observe_reads: consumption_candidates.is_some(),
+        consumption_candidates,
         // One attribute snapshot per run, taken before the command can change anything. A unit
         // launch takes none, because its proof records no blob id and nothing reads one (spec T2).
         oid_epoch: (capture_blob_ids && trace::supported())
