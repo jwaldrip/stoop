@@ -4,6 +4,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+mod support;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -44,7 +46,7 @@ impl Fixture {
     }
 
     fn command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .current_dir(cwd)
             .env_clear()

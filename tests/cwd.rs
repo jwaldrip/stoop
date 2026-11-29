@@ -1,6 +1,8 @@
 #![cfg(unix)]
 //! Command identity and root discovery, exercised through the real binary.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,7 +46,7 @@ impl Drop for Workspace {
 }
 
 fn stoop(cwd: &Path, args: &[&str], store: Option<&Path>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

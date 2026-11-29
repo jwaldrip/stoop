@@ -1,4 +1,6 @@
 #![cfg(unix)]
+mod support;
+
 use std::{
     fs,
     path::PathBuf,
@@ -44,7 +46,7 @@ impl Repo {
         Self(p)
     }
     fn plan(&self, args: &[&str], full: bool) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_stoop"))
+        support::stoop()
             .current_dir(&self.0)
             .env_remove("STOOP_SYNC")
             .env_remove("STOOP_OFF")
@@ -206,7 +208,7 @@ fn github_workflow_override_is_refused() {
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .current_dir(&r.0)
         .args([
             "plan",
@@ -257,7 +259,7 @@ fn json_output_replaces_previous_file() {
 #[test]
 fn flag_cannot_change_allowlist_in_github_output_mode() {
     let r = Repo::new(WORKFLOW);
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .current_dir(&r.0)
         .env("GITHUB_OUTPUT", r.0.join("output"))
         .args(["plan", "--allow-uses", "example/tool"])
@@ -282,7 +284,7 @@ fn real_recorder_records_plannable_prior_states() {
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let output = support::stoop()
         .current_dir(&r.0)
         .args(["sh", script.to_str().unwrap()])
         .env("GITHUB_ACTIONS", "true")

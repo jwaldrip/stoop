@@ -2,9 +2,10 @@
 //! Linux, so these only run there.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 const SCRIPT: &str = "cat in.txt > /dev/null";
 
@@ -32,7 +33,7 @@ impl Ws {
 
     /// Run stoop in the repository with `env` set. Returns (exit code, stderr).
     fn stoop(&self, env: &[(&str, &str)], args: &[&str]) -> (i32, String) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .args(args)
             .current_dir(self.repo())
@@ -308,7 +309,7 @@ fn forget_volatile_resets_what_was_learned() {
 fn ls_lists_the_excluded_names_of_each_proof() {
     let w = Ws::new("ls");
     w.run(&[("CI_COMMIT_SHA", "1111111")]);
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .args(["ls", "--root", "."])
         .current_dir(w.repo())
         .env("STOOP_STORE", w.store())

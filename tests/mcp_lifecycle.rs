@@ -5,11 +5,12 @@
 //! error text is escaped exactly once.
 
 mod common;
+mod support;
 
 use common::*;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// Start a run that writes its pid to `pidfile` and then sleeps for a minute. `exec` keeps the pid.
@@ -222,7 +223,7 @@ fn a_command_cannot_read_the_protocol_stream() {
 #[test]
 fn outside_a_repository_without_root_the_server_refuses_to_start() {
     let dir = temp_dir("life-no-git");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.arg("mcp").current_dir(&dir).stdin(Stdio::null());
     clear_env(&mut cmd);
     let out = cmd.output().expect("stoop runs");
@@ -316,7 +317,7 @@ fn a_root_that_is_not_utf8_is_refused_at_start() {
     let base = temp_dir("life-utf8-root");
     let root = base.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
     std::fs::create_dir(&root).expect("a directory whose name is not UTF-8");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.args(["mcp", "--root"]).arg(&root).stdin(Stdio::null());
     clear_env(&mut cmd);
     let out = cmd.output().unwrap();
@@ -333,7 +334,7 @@ fn a_git_root_whose_path_is_not_utf8_is_refused_at_start() {
     let project = base.join(std::ffi::OsStr::from_bytes(b"repo-\xff"));
     std::fs::create_dir_all(project.join("sub")).expect("a directory whose name is not UTF-8");
     git(&project, &["init", "-q"]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.arg("mcp")
         .current_dir(project.join("sub"))
         .stdin(Stdio::null());

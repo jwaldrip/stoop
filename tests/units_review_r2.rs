@@ -7,6 +7,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+mod support;
 mod units_common;
 
 use serde_json::Value;
@@ -2388,7 +2389,7 @@ fn r3_killed_completion_leaves_the_new_whole_proof_unmatched() {
 }
 
 fn r3_control_run(s: &Suite, binary: &Path) -> Output {
-    let mut command = std::process::Command::new(binary);
+    let mut command = support::command(binary);
     command
         .current_dir(&s.root)
         .stdin(std::process::Stdio::null())

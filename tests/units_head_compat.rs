@@ -1,10 +1,11 @@
 //! Compare the prepared command with an independently built origin/main binary.
 #![cfg(unix)]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -25,7 +26,7 @@ impl Fixture {
     }
 
     fn invoke(&self, binary: &Path, args: &[&str]) -> (Option<i32>, Vec<u8>) {
-        let output = Command::new(binary)
+        let output = support::command(binary)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
@@ -45,7 +46,7 @@ impl Fixture {
         code: &str,
         args: &[&str],
     ) -> (Option<i32>, Vec<u8>) {
-        let output = Command::new(binary)
+        let output = support::command(binary)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)

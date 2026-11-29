@@ -4,6 +4,7 @@
 //! note, where python3 is not installed.
 
 mod common;
+mod support;
 
 use common::repo;
 use std::path::Path;
@@ -23,7 +24,7 @@ fn an_independent_client_passes_its_checks() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_client.py");
     // The server refuses to start outside a repository without --root, so the client runs in one.
     let dir = repo("interop", &[("in.txt", "one\n")]);
-    let out = Command::new("python3")
+    let out = support::command("python3")
         .arg(&script)
         .arg(env!("CARGO_BIN_EXE_stoop"))
         .arg(&dir)

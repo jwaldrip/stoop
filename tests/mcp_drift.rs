@@ -3,12 +3,12 @@
 //! the server embeds that exact file, and every command, flag and link it names must exist.
 
 mod common;
+mod support;
 
 use common::*;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_path(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
@@ -22,7 +22,7 @@ fn guide_file() -> String {
 /// Stdout of a stoop invocation. Help text is printed to stdout.
 fn help(args: &[&str]) -> String {
     let dir = temp_dir("drift-help");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.args(args).current_dir(&dir);
     clear_env(&mut cmd);
     let out = cmd.output().expect("stoop runs");

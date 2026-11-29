@@ -1,9 +1,11 @@
 #![cfg(unix)]
 //! Proof portability must never cross incompatible tracing platforms.
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 #[path = "../src/trace/version.rs"]
 mod tracer_version;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,7 +54,7 @@ impl Workspace {
     }
 
     fn stoop(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stoop"))
+        support::stoop()
             .current_dir(&self.0)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

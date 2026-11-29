@@ -1,6 +1,8 @@
 //! Regressions from independent review of the read-only unit catalog.
 #![cfg(unix)]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
@@ -49,7 +51,7 @@ impl Fixture {
     }
 
     fn command(&self, action: &str, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut cmd = support::stoop();
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.base.join("home"))

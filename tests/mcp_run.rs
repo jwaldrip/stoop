@@ -3,12 +3,13 @@
 //! explain never fetches from a sync remote.
 
 mod common;
+mod support;
 
 use common::*;
 use serde_json::json;
 #[cfg(target_os = "linux")]
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn run_call(m: &mut Mcp, id: i64, argv: &[&str]) -> serde_json::Value {
     m.call(
@@ -200,7 +201,7 @@ fn status_fd_must_be_a_descriptor_stoop_can_report_on() {
     // Each is refused with exit 2 before anything runs, and nothing reaches stdout.
     let dir = repo("run-status-fd-refuse", &[("in.txt", "one\n")]);
     for fd in ["-1", "0", "1", "2", "97"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut cmd = support::stoop();
         cmd.args([
             "run",
             "--status-fd",

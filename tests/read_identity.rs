@@ -6,6 +6,8 @@
 //! command first looks at them.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use serde_json::Value;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -97,7 +99,7 @@ fn clean(command: &mut Command) {
 }
 
 fn spawn(case: &Case, key: &str, script: &str, env: &[(&str, &Path)]) -> Child {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     clean(&mut command);
     command
         .args(["run", "--root"])
@@ -481,7 +483,7 @@ fn a_stoop_sh_step_with_a_mid_run_edit_is_not_recorded() {
     );
     age();
     let fifo = case.fifo("t18.fifo");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     clean(&mut command);
     let child = command
         .args(["sh", "--root"])
@@ -648,7 +650,7 @@ fn inherited_writable_descriptor_skips_its_inode() {
         .write(true)
         .open(path)
         .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     clean(&mut command);
     command
         .args(["run", "--root"])
@@ -888,7 +890,7 @@ fn writable_reopen_of_an_inherited_unlinked_descriptor_keeps_v9_recording() {
     let fd = OpenOptions::new().read(true).open(&a).unwrap();
     fs::remove_file(a).unwrap();
     let source = fd.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     clean(&mut command);
     command
         .args(["run", "--root"])
@@ -1044,7 +1046,7 @@ fn inherited_readonly_unlinked_descriptor_does_not_hide_external_edit() {
     fs::remove_file(a).unwrap();
     let source = fd.as_raw_fd();
     let fifo = case.fifo("inherited-readonly.fifo");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     clean(&mut command);
     command
         .args(["run", "--root"])

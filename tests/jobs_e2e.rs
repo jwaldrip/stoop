@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+mod support;
+
 use serde_json::Value;
 use std::{
     fs,
@@ -212,7 +214,7 @@ impl Ws {
     fn command_with_options(&self, script: &str, write: &str, options: &[&str]) -> Command {
         let path = self.temp.join("script.sh");
         fs::write(&path, script).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GIT_") {
                 command.env_remove(key);
@@ -579,7 +581,7 @@ fn pull_imports_and_prune_expires_job_files() {
     let key = record["key"].as_str().unwrap().to_string();
     let local = w.root.join(".stoop/jobs").join(format!("{key}.json"));
     fs::remove_file(&local).unwrap();
-    let pull = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let pull = support::stoop()
         .args(["pull", "--sync", "git"])
         .current_dir(&w.root)
         .env_remove("STOOP_STORE")
@@ -603,7 +605,7 @@ fn pull_imports_and_prune_expires_job_files() {
         &w.remote,
         &["update-ref", &format!("refs/stoop/{key}"), &hash],
     );
-    let prune = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let prune = support::stoop()
         .args(["prune", "--sync", "git", "--sync-write", "--max-age", "1"])
         .current_dir(&w.root)
         .output()
@@ -627,7 +629,7 @@ fn import_keeps_the_latest_update_of_a_run() {
     stale["records"][0]["created"] = 1.into();
     stale["records"][0]["status"] = "running".into();
     fs::write(&local, serde_json::to_vec(&stale).unwrap()).unwrap();
-    let pull = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let pull = support::stoop()
         .args(["pull", "--sync", "git"])
         .current_dir(&w.root)
         .env_remove("STOOP_STORE")
@@ -1367,7 +1369,7 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
         "record was not attested: {records:?}"
     );
 
-    let mut plan = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut plan = support::stoop();
     plan.args([
         "plan",
         "--workflow",
@@ -1504,7 +1506,7 @@ fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value
         records[0]["records"][0]["attest"].as_str().is_some(),
         "record was not attested: {records:?}"
     );
-    let mut plan = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut plan = support::stoop();
     plan.args([
         "plan",
         "--workflow",

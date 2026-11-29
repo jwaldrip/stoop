@@ -1,6 +1,7 @@
 //! Compare the legacy path against a separately built base binary.
 #![cfg(target_os = "linux")]
 
+mod support;
 mod units_common;
 
 use serde_json::Value;
@@ -58,7 +59,7 @@ impl Pair {
     }
 
     fn command(&self, side: usize, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(&self.bins[side]);
+        let mut command = support::command(&self.bins[side]);
         command
             .current_dir(self.roots[side].join(cwd))
             .env_clear()

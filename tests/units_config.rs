@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 mod common;
+mod support;
 
 use serde_json::json;
 
@@ -41,7 +42,7 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -1055,7 +1056,7 @@ fn generated_declared_argv_matches_independent_removal_grammar() {
                 f.config(&format!(
                     "[[units.suite]]\nid = 'generated'\nmatch = [\"./runner\", {matches}]\noptions = [{{ names = [\"--zero\"], values = 0 }}, {{ names = [\"--one\"], values = 1 }}, {{ names = [\"--many\", \"-m\"], values = \"many\" }}, {{ names = [\"-foo\"], values = 1 }}]\n"
                 ));
-                let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+                let out = support::stoop()
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
                     .env("HOME", &f.root)

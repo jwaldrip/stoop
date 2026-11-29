@@ -2,6 +2,8 @@
 //! stoop's own options or placeholders, and must never crash stoop.
 #![cfg(unix)]
 
+mod support;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -82,7 +84,7 @@ fn repo(dir: &Path, files: &[(&str, &str)]) {
 
 /// Runs stoop with arguments that may not be UTF-8.
 fn stoop(dir: &Path, args: &[OsString]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     command
         .args(args)
         .current_dir(dir)

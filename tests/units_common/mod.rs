@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 
 pub mod engine_model;
+
 pub mod model;
+#[path = "../support/mod.rs"]
+mod support;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -264,7 +267,7 @@ impl Suite {
 
     /// The stoop CLI in `cwd` with a clean environment: only the variables this suite sets.
     pub fn stoop(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -273,34 +276,6 @@ impl Suite {
             .env("HOME", &self.outside)
             .env("LOG", &self.log)
             .env("STOOP_LEARN_VOLATILE", "0");
-        // The test subject receives only explicitly supplied descriptors. Hosted CI runners can
-        // leave unrelated readable pipes open in the test process, which correctly refuse units.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                command.pre_exec(|| {
-                    // CLOSE_RANGE_CLOEXEC, with a fallback for older Linux kernels.
-                    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 1u32 << 2) == 0 {
-                        return Ok(());
-                    }
-                    let mut limit: libc::rlimit = std::mem::zeroed();
-                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let end = limit.rlim_cur.min(i32::MAX as libc::rlim_t) as i32;
-                    for fd in 3..end {
-                        let flags = libc::fcntl(fd, libc::F_GETFD);
-                        if flags >= 0
-                            && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                    }
-                    Ok(())
-                });
-            }
-        }
         command
     }
 
