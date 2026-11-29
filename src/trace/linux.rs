@@ -3841,6 +3841,289 @@ mod witness_tests;
 mod tests {
     use super::*;
 
+    fn floor_test_child(name: &str, marker: &str) -> bool {
+        if std::env::var_os(marker).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(marker, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        false
+    }
+
+    #[test]
+    fn unit_floor_table_adds_only_unit_syscalls() {
+        if !floor_test_child(
+            "trace::linux::tests::unit_floor_table_adds_only_unit_syscalls",
+            "STOOP_TEST_FLOOR_TABLE_CHILD",
+        ) {
+            return;
+        }
+        for observe_reads in [false, true] {
+            let legacy = table(observe_reads, false);
+            let floor = table(observe_reads, true);
+            let additional = [
+                libc::SYS_sendto,
+                libc::SYS_sendmsg,
+                libc::SYS_sendmmsg,
+                libc::SYS_bind,
+                libc::SYS_shmget,
+                libc::SYS_msgget,
+                libc::SYS_semget,
+                libc::SYS_mq_open,
+                libc::SYS_process_vm_readv,
+                libc::SYS_ptrace,
+            ];
+            let legacy_nrs: Vec<_> = legacy.iter().map(|(nr, _)| *nr).collect();
+            let floor_nrs: Vec<_> = floor.iter().map(|(nr, _)| *nr).collect();
+            let mut expected = legacy_nrs.clone();
+            expected.extend(additional.into_iter().filter(|nr| !legacy_nrs.contains(nr)));
+            assert_eq!(floor_nrs, expected);
+            assert_eq!(
+                floor_nrs.len(),
+                floor_nrs.iter().collect::<HashSet<_>>().len()
+            );
+            for ((legacy_nr, legacy_ops), (floor_nr, floor_ops)) in legacy.iter().zip(&floor) {
+                assert_eq!(legacy_nr, floor_nr);
+                assert!(floor_ops.starts_with(legacy_ops), "syscall {legacy_nr}");
+            }
+            let pidfd = floor
+                .iter()
+                .find(|(nr, _)| *nr == libc::SYS_pidfd_getfd)
+                .unwrap();
+            let old_pidfd = legacy
+                .iter()
+                .find(|(nr, _)| *nr == libc::SYS_pidfd_getfd)
+                .unwrap();
+            assert_eq!(pidfd.1.len(), old_pidfd.1.len() + 1);
+            let filter = |nrs: &[i64]| {
+                bpf_filter(nrs, &denied())
+                    .into_iter()
+                    .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                filter(&legacy_nrs),
+                filter(
+                    &table(observe_reads, false)
+                        .iter()
+                        .map(|(nr, _)| *nr)
+                        .collect::<Vec<_>>()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn unit_floor_refusals_name_each_class() {
+        if !floor_test_child(
+            "trace::linux::tests::unit_floor_refusals_name_each_class",
+            "STOOP_TEST_FLOOR_CLASSES_CHILD",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("stoop-unit-floor-{}", std::process::id()));
+        fs::create_dir_all(root.join("ignored")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        for name in ["pipe", "ignored/pipe"] {
+            let path = CString::new(root.join(name).as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        std::os::unix::fs::symlink("pipe", root.join("pipe-link")).unwrap();
+        let ignore = Ignore::new(&["ignored".to_string()], None, &[]);
+        let common = r#"
+import ctypes as c, os, socket, struct, sys
+lib = c.CDLL(None, use_errno=True)
+root = sys.argv[1]
+class Msg(c.Structure):
+    _fields_ = [('name', c.c_void_p), ('namelen', c.c_uint), ('iov', c.c_void_p),
+                ('iovlen', c.c_size_t), ('control', c.c_void_p),
+                ('controllen', c.c_size_t), ('flags', c.c_int)]
+class Mmsg(c.Structure):
+    _fields_ = [('hdr', Msg), ('length', c.c_uint)]
+assert c.sizeof(Msg) == 56 and c.sizeof(Mmsg) == 64
+def inet(port=9):
+    return struct.pack('=H', socket.AF_INET) + struct.pack('!H', port) + socket.inet_aton('127.0.0.1') + bytes(8)
+def inet6():
+    return struct.pack('=H', socket.AF_INET6) + struct.pack('!H', 9) + bytes(4) + socket.inet_pton(socket.AF_INET6, '::1') + bytes(4)
+def unix(path):
+    return struct.pack('=H', socket.AF_UNIX) + path
+def buffer(raw):
+    return c.create_string_buffer(raw, len(raw))
+def sendto(raw):
+    b = buffer(raw)
+    lib.sendto(-1, b'x', 1, 0, b, len(raw))
+def sendmsg(raw):
+    b = buffer(raw)
+    msg = Msg(c.addressof(b), len(raw), None, 0, None, 0, 0)
+    lib.sendmsg(-1, c.byref(msg), 0)
+def sendmmsg(raw):
+    b = buffer(raw)
+    entries = (Mmsg * 2)()
+    entries[1].hdr.name = c.addressof(b)
+    entries[1].hdr.namelen = len(raw)
+    lib.sendmmsg(-1, entries, 2, 0)
+def bind(raw):
+    b = buffer(raw)
+    lib.bind(-1, b, len(raw))
+"#;
+        let unix_path = root.join("service.sock").display().to_string();
+        let cases: Vec<(&str, &str, Option<String>)> = vec![
+            ("sendto", "sendto(inet())", Some("it sent a datagram to 127.0.0.1:9, whose reply a file trace cannot see".into())),
+            ("sendto-v6", "sendto(inet6())", Some("it sent a datagram to [::1]:9, whose reply a file trace cannot see".into())),
+            ("sendto-vsock", "sendto(struct.pack('=HHII', 40, 0, 9, 2) + bytes(4))", Some("it sent a datagram to a vsock peer, whose reply a file trace cannot see".into())),
+            ("sendto-unix", "sendto(unix(os.fsencode(root + '/service.sock') + b'\\0'))", Some(format!("it sent a datagram to a local service ({unix_path}), whose behavior a file trace cannot see"))),
+            ("sendto-abstract", "sendto(unix(b'\\0floor'))", Some("it sent a datagram to a local service (an abstract socket), whose behavior a file trace cannot see".into())),
+            ("sendmsg", "sendmsg(inet())", Some("it sent a datagram to 127.0.0.1:9, whose reply a file trace cannot see".into())),
+            ("sendmmsg-second", "sendmmsg(inet())", Some("it sent a datagram to 127.0.0.1:9, whose reply a file trace cannot see".into())),
+            ("bad-sendto", "lib.sendto(-1, b'x', 1, 0, c.c_void_p(1), 16)", Some("it sent data the tracer could not inspect".into())),
+            ("bad-sendmsg", "lib.sendmsg(-1, c.c_void_p(1), 0)", Some("it sent data the tracer could not inspect".into())),
+            ("bad-sendmmsg", "lib.sendmmsg(-1, c.c_void_p(1), 2, 0)", Some("it sent data the tracer could not inspect".into())),
+            ("bind", "bind(inet())", Some("it bound a socket to 127.0.0.1:9, which a process outside the trace can reach".into())),
+            ("bind-unix", "bind(unix(os.fsencode(root + '/service.sock') + b'\\0'))", Some(format!("it bound a socket to {unix_path}, which a process outside the trace can reach"))),
+            ("bind-abstract", "bind(unix(b'\\0floor'))", Some("it bound a socket to an abstract socket, which a process outside the trace can reach".into())),
+            ("shmget", "lib.shmget(123456, 1, 0)", Some("it opened System V IPC that a process outside the trace can share".into())),
+            ("msgget", "lib.msgget(123456, 0)", Some("it opened System V IPC that a process outside the trace can share".into())),
+            ("semget", "lib.semget(123456, 1, 0)", Some("it opened System V IPC that a process outside the trace can share".into())),
+            ("mq-open", "lib.mq_open(b'/stoop-floor-nonexistent', os.O_RDONLY | os.O_NONBLOCK)", Some("it opened a POSIX message queue that a process outside the trace can share".into())),
+            ("pidfd-getfd", "lib.syscall(438, -1, -1, 0)", Some("it took a descriptor from another process".into())),
+            ("process-vm", "lib.process_vm_readv(-1, None, 0, None, 0, 0)", Some("it read another process's memory".into())),
+            ("ptrace", "lib.ptrace(-1, -1, None, None)", Some("it traced another process".into())),
+            ("fifo-read", "os.close(os.open(root + '/pipe', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
+            ("fifo-rdwr", "os.close(os.open(root + '/pipe', os.O_RDWR | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
+            ("fifo-link", "os.close(os.open(root + '/pipe-link', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
+            ("ignored-fifo", "os.close(os.open(root + '/ignored/pipe', os.O_RDONLY | os.O_NONBLOCK))", None),
+            ("private-ipc", "lib.shmget(0, 0, 0)", None),
+            ("name-service", "sendto(unix(b'/run/nscd/socket\\0'))", None),
+            ("socketpair", "a, b = socket.socketpair(); a.send(b'x'); a.close(); b.close()", None),
+        ];
+        for (name, script, expected) in cases {
+            let argv = [
+                OsString::from("python3"),
+                OsString::from("-c"),
+                OsString::from(format!("{common}\n{script}\n")),
+                root.as_os_str().to_owned(),
+            ];
+            let scope = |unit_floor| Scope {
+                root: &root,
+                real_root: root.clone(),
+                ignore: &ignore,
+                oid_epoch: None,
+                observe_reads: false,
+                consumption_candidates: None,
+                unit_floor,
+            };
+            let whole = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
+            let unit = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
+            assert_eq!(whole.status, 0, "{name}");
+            assert_eq!(unit.status, 0, "{name}");
+            assert_eq!(whole.unsound, unit.unsound, "{name}");
+            assert!(whole.unit_refusals.is_empty(), "{name}");
+            assert_eq!(
+                unit.unit_refusals,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        let argv = [
+            OsString::from("python3"),
+            OsString::from("-c"),
+            OsString::from(format!(
+                "{common}\nfor i in range(20):\n    sendto(inet(i))\n    sendto(inet(i))\n"
+            )),
+            root.as_os_str().to_owned(),
+        ];
+        let scope = Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads: false,
+            consumption_candidates: None,
+            unit_floor: true,
+        };
+        let trace = run(&argv, &root, false, Some(&scope), false).unwrap();
+        assert_eq!(trace.status, 0);
+        assert_eq!(trace.unit_refusals.len(), 16);
+        assert_eq!(trace.unit_refusals.iter().collect::<HashSet<_>>().len(), 16);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unit_floor_records_failed_dotdot_lookups_raw() {
+        if !floor_test_child(
+            "trace::linux::tests::unit_floor_records_failed_dotdot_lookups_raw",
+            "STOOP_TEST_FLOOR_DOTDOT_CHILD",
+        ) {
+            return;
+        }
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("stoop-dotdot-{}", std::process::id()));
+        let root = base.join("repo");
+        let shadow = base.join("shadow");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(shadow.join("x")).unwrap();
+        fs::create_dir_all(shadow.join("bin")).unwrap();
+        fs::create_dir_all(shadow.join("ignored")).unwrap();
+        fs::write(shadow.join("bin/existing"), b"ok").unwrap();
+        let missing = shadow.join("x/../bin/missing");
+        let existing = shadow.join("x/../bin/existing");
+        let ignored = shadow.join("x/../ignored/missing");
+        let escaped = root.join("../shadow/x/../bin/escaped");
+        let ignore = Ignore::new(
+            &[shadow.join("x/../ignored").display().to_string()],
+            None,
+            &[],
+        );
+        let script = r#"
+import os, sys
+for path in sys.argv[1:]:
+    try:
+        os.stat(path)
+    except OSError:
+        pass
+"#;
+        let argv = [
+            OsString::from("python3"),
+            OsString::from("-c"),
+            OsString::from(script),
+            missing.as_os_str().to_owned(),
+            missing.as_os_str().to_owned(),
+            existing.as_os_str().to_owned(),
+            ignored.as_os_str().to_owned(),
+            escaped.as_os_str().to_owned(),
+        ];
+        let scope = |unit_floor| Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads: false,
+            consumption_candidates: None,
+            unit_floor,
+        };
+        let whole = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
+        let unit = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
+        assert_eq!(whole.status, 0);
+        assert_eq!(unit.status, 0);
+        assert_eq!(whole.unsound, unit.unsound);
+        assert!(whole.dotdot_misses.is_empty());
+        assert_eq!(
+            unit.dotdot_misses,
+            vec![missing.display().to_string(), escaped.display().to_string()]
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn a_root_that_never_execs_is_reported_as_never_started() {
         const CHILD: &str = "STOOP_TEST_ROOT_EXEC_CHILD";

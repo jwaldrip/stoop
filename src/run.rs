@@ -2851,6 +2851,16 @@ fn build_inputs_with(
 #[cfg(test)]
 mod flag_tests {
     #[test]
+    fn whole_launch_scope_has_no_unit_floor() {
+        let root = std::path::Path::new("/");
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let whole = super::trace_scope(root, root, &ignore, super::Launch::Whole, None);
+        let unit = super::trace_scope(root, root, &ignore, super::Launch::Unit, None);
+        assert!(!whole.unit_floor);
+        assert!(unit.unit_floor);
+    }
+
+    #[test]
     fn env_hash_matches_env_hashes() {
         let names = vec![
             "STOOP_S0B_ENV_PRESENT".to_string(),
