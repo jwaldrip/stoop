@@ -607,9 +607,26 @@ fn explain_many() {
     let script = "cat inputs/* >/dev/null";
     for version in 0..8 {
         for n in 0..25 {
-            pair.write(&format!("inputs/{n:02}"), format!("version {version}\n"));
+            let path = format!("inputs/{n:02}");
+            pair.write(&path, format!("version {version}\n"));
+            for root in &pair.roots {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(root.join(&path))
+                    .unwrap();
+                file.set_modified(
+                    std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800 + version),
+                )
+                .unwrap();
+            }
         }
-        contains(&pair.run("D8 record", "many", &[], script, &[]), "recorded");
+        let recorded = pair.run("D8 record", "many", &[], script, &[]);
+        assert!(
+            recorded
+                .lines()
+                .any(|line| line.starts_with("stoop: recorded ")),
+            "D8 version {version} did not record: {recorded}"
+        );
     }
     for n in 0..25 {
         pair.write(&format!("inputs/{n:02}"), "final\n");
