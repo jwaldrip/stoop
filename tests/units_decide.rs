@@ -1129,8 +1129,7 @@ fn t_listed_identity_is_its_own() {
     );
 }
 
-/// The skip line counts each input once: its count is the number of distinct inputs the bundle's table holds, however
-/// many versions list each one.
+/// The skip line counts each roster input once, not outputs or missing outside lookups in the same table.
 #[test]
 fn t_skip_line_counts_distinct_inputs() {
     let s = Suite::new();
@@ -1140,15 +1139,60 @@ fn t_skip_line_counts_distinct_inputs() {
     // next run. A whole-command hit would skip before it.
     edit(&s, 3);
     success(&split(&s, &[]));
+
+    // Add one missing outside lookup to a stored version, independently of the host's installed files.
+    let path = s.bundle_path().expect("a suite bundle");
+    let mut bundle = s.bundle().expect("a suite bundle");
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("stoop-count-miss-{}", std::process::id()));
+    assert!(fs::symlink_metadata(&missing).is_err());
+    let table = bundle["table"].as_array_mut().expect("a table");
+    let miss_index = table.len();
+    table.push(serde_json::json!({"path": missing.to_str().unwrap(), "id": "a"}));
+    let version = &mut bundle["units"]["tests/a.t"][0];
+    if version["misses"].is_null() {
+        version["misses"] = Value::Array(Vec::new());
+    }
+    let misses = version["misses"].as_array_mut().expect("miss indices");
+    let previous: u64 = misses.iter().map(|delta| delta.as_u64().unwrap()).sum();
+    let delta = if misses.is_empty() {
+        miss_index as u64
+    } else {
+        miss_index as u64 - previous
+    };
+    misses.push(Value::from(delta));
+    fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
     s.write("docs/readme.md", "edited\n");
     let out = split(&s, &[]);
     success(&out);
     let (units, inputs) = skip_counts(&stderr(&out));
-    let table = s.bundle().expect("a suite bundle")["table"]
-        .as_array()
-        .expect("a table")
-        .len();
-    assert_eq!((units, inputs), (4, table), "{}", stderr(&out));
+    let bundle = s.bundle().expect("a suite bundle");
+    let table = bundle["table"].as_array().expect("a table");
+    let miss_index = table
+        .iter()
+        .position(|entry| entry["path"] == missing.to_str().unwrap())
+        .expect("the missing lookup remains interned");
+    let mut named = std::collections::BTreeSet::new();
+    for unit in bundle["roster"]["units"].as_array().expect("roster") {
+        for version in bundle["units"][unit.as_str().unwrap()]
+            .as_array()
+            .expect("unit versions")
+        {
+            let mut index = 0usize;
+            for delta in version["inputs"].as_array().expect("input indices") {
+                index += delta.as_u64().unwrap() as usize;
+                assert!(index < table.len());
+                named.insert(index);
+            }
+        }
+    }
+    assert!(
+        !named.contains(&miss_index),
+        "the miss must not be an input"
+    );
+    assert!(named.len() < table.len(), "the table includes the miss");
+    assert_eq!((units, inputs), (4, named.len()), "{}", stderr(&out));
 }
 
 /// A change that every unit reads is global only while a unit holds the old content. Once a pass has recorded every unit
