@@ -210,6 +210,9 @@ fn judgment_oracle(seeded: bool) {
             older_a.inputs.push(11);
         }
         if scenario == 15 {
+            // Keep this version stale without also marking the unit affected:
+            // only a stale reader names an added regular file in a held listing.
+            older_a.guard = "older environment".to_owned();
             table.push(input("tests/stale.flag", "f:old"));
             older_a.inputs.push(12);
         }
@@ -238,17 +241,17 @@ fn judgment_oracle(seeded: bool) {
             for versions in v.units.values_mut() {
                 for version in versions {
                     for index in [start, start + 1] {
-                        if rng.next(2) == 0 {
+                        if scenario != 15 && rng.next(2) == 0 {
                             version.misses.push(index);
                         }
                     }
                 }
             }
         }
-        if seed >= 32 && rng.next(12) == 0 {
+        if scenario != 15 && seed >= 32 && rng.next(12) == 0 {
             v.residue = Some((1, vec!["residual".to_owned()]));
         }
-        if rng.next(2) != 0 {
+        if scenario != 15 && rng.next(2) != 0 {
             v.units.insert(
                 "tests/gone.t".to_owned(),
                 vec![version(&guard, vec![4], Vec::new())],
@@ -326,7 +329,11 @@ fn judgment_oracle(seeded: bool) {
                 1 => 2,
                 _ => 1,
             };
-            let extra = rng.next(4 - base_mutations);
+            let extra = if scenario == 15 {
+                0
+            } else {
+                rng.next(4 - base_mutations)
+            };
             let mut operations = [0, 1, 2, 3, 4, 5, 6];
             for index in 0..extra {
                 let choice = index + rng.next(operations.len() - index);
