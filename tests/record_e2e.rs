@@ -2,6 +2,8 @@
 //! proof JSON of a real run. Linux only, because tracing is.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -142,10 +144,11 @@ impl Ws {
             let cpu = unsafe { libc::sched_getcpu() };
             assert!(cpu >= 0);
             let mut cmd = Command::new("taskset");
+            support::isolate(&mut cmd);
             cmd.args(["-c", &cpu.to_string(), env!("CARGO_BIN_EXE_stoop")]);
             cmd
         } else {
-            Command::new(env!("CARGO_BIN_EXE_stoop"))
+            support::stoop()
         };
         clear_git_env(&mut cmd);
         if debug {
@@ -446,7 +449,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
     let log = store.join("git-invocations");
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .env_clear()
         .env("PATH", path)
         .env("HOME", store.join("home"))
@@ -533,7 +536,7 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         let input_oid = w.git(&["hash-object", "--no-filters", "in.txt"]);
         let prior_oid = w.git(&["hash-object", "--no-filters", "prior.txt"]);
         let store = w.store();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -1248,7 +1251,7 @@ fn inherited_descriptors_follow_the_watched_file_rule() {
             .append(true)
             .open(&target)
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         clear_git_env(&mut command);
         let output = command
             .args([
@@ -1490,7 +1493,7 @@ fn recorder_base_vs_head_timing_fixture() {
                     .join(".git")
                     .join(format!("bench-{workload}-{iteration}-{label}"));
                 let started = Instant::now();
-                let mut command = Command::new(binary);
+                let mut command = support::command(binary);
                 clear_git_env(&mut command);
                 let out = command
                     .args([
@@ -2008,7 +2011,7 @@ fn inherited_stdin_read_then_truncate_records_old_content() {
     let w = Ws::new("inherited-stdin");
     w.write("config.txt", "old content");
     let input = fs::File::open(w.root.join("config.txt")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .args([
             "run",
             "--root",
@@ -3034,7 +3037,7 @@ fn read_identity_timing_fixture() {
                     .root
                     .join(".git")
                     .join(format!("identity-{workload}-{iteration}-{label}"));
-                let mut command = Command::new(binary);
+                let mut command = support::command(binary);
                 clear_git_env(&mut command);
                 let started = Instant::now();
                 let out = command

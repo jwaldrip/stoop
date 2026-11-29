@@ -1,5 +1,8 @@
 #![cfg(unix)]
 //! Exercise diagnostic observations against real traced processes, without runner installs.
+
+mod support;
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -39,7 +42,7 @@ mod linux {
         }
 
         fn command(&self) -> Command {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+            let mut command = super::support::stoop();
             command
                 .current_dir(&self.root)
                 .env_clear()
@@ -759,7 +762,6 @@ pid_t waitpid(pid_t pid, int *status, int options) {
 fn unsupported_platform_runs_without_observation_or_skips() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     let root = std::env::temp_dir().join(format!("stoop-untraced-observe-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
@@ -767,7 +769,7 @@ fn unsupported_platform_runs_without_observation_or_skips() {
     fs::write(&script, "#!/bin/sh\nprintf 'pytest\\n' >> \"$LOG\"\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..2 {
-        let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        let output = support::stoop()
             .current_dir(&root)
             .env_clear()
             .env("LOG", root.join("launches"))

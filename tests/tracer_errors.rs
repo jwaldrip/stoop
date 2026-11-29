@@ -1,6 +1,8 @@
 //! A tracer failure after exec must not run a command a second time.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::process::Command;
 
@@ -69,7 +71,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
         String::from_utf8_lossy(&compiled.stderr)
     );
     let run = |persistent: bool, script: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .current_dir(&root)
             .env_clear()

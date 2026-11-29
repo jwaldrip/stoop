@@ -2,6 +2,8 @@
 //! Tracing needs Linux, so these only run there.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,7 +29,7 @@ impl Ws {
 
     /// Run `stoop <args>` in the workspace. Returns (exit code, stderr).
     fn stoop(&self, args: &[&str]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        let out = support::stoop()
             .args(args)
             .current_dir(&self.root)
             .env(
@@ -65,7 +67,7 @@ fn skipped(s: &str) -> bool {
 #[test]
 fn a_missing_command_still_exits_127_with_the_same_output() {
     let w = Ws::new("missing-command");
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .args([
             "run",
             "--root",
@@ -97,7 +99,7 @@ fn shell_steps_in_different_working_directories_do_not_share_proofs() {
     let script = w.root.join("script.sh");
     fs::write(&script, "cat input >/dev/null\n").unwrap();
     let run = |directory: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        let output = support::stoop()
             .args(["sh", script.to_str().unwrap()])
             .current_dir(w.root.join(directory))
             .env("GITHUB_WORKFLOW", "fixture")
@@ -296,7 +298,7 @@ fn run_with_foo(w: &Ws, v: &str, extra: &[&str]) -> String {
     let mut args = vec!["run", "--root", ".", "--key", "e"];
     args.extend(extra);
     args.extend(["--", "sh", "-c", "cat in.txt > /dev/null"]);
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .args(args)
         .current_dir(&w.root)
         .env("STOOP_STORE", w.root.with_extension("env-store"))
@@ -435,7 +437,7 @@ fn allow_network_records_it_anyway() {
 fn full_mode_never_skips_but_still_records() {
     let w = Ws::new("full");
     w.sh("cat in.txt > /dev/null");
-    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let out = support::stoop()
         .args([
             "run",
             "--root",
@@ -703,7 +705,7 @@ fn republishing_keeps_proofs_other_runs_published() {
 
 /// Run with `--sync git` and the given STOOP_* variables set in the environment.
 fn run_with_env(w: &Ws, vars: &[(&str, &str)]) -> String {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut c = support::stoop();
     c.args([
         "run", "--root", ".", "--key", "s", "--sync", "git", "--", "sh", "-c", SCRIPT,
     ])
@@ -782,7 +784,7 @@ fn run_salted(w: &Ws, vars: &[(&str, &str)], extra: &[&str]) -> String {
     let mut args = vec!["run", "--root", ".", "--key", "salt"];
     args.extend(extra);
     args.extend(["--", "sh", "-c", SCRIPT]);
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut c = support::stoop();
     c.args(args)
         .current_dir(&w.root)
         .env(

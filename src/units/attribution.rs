@@ -8,6 +8,7 @@ use super::bundle::{self, LaunchGuard, Pass, Pending, Scratch, Start, Stored};
 use super::config::Config;
 use super::engine::Excused;
 use super::expand;
+use super::fds;
 use super::hook::{safe, Base, FileMode, Hook};
 use super::independence::{launch_name, Named, Roster, Violation, Written};
 use super::launch::{self, Observed, SkippedUnit, Verdict};
@@ -329,7 +330,15 @@ pub(super) fn launch_each(
         let root_before = launch::root_names(cx.root);
         let traced = {
             let _environment = ScopedEnv::apply(unit_env);
-            run::launch_traced(cx, &argv, ignore, real_root, false, false, (false, None))
+            run::launch_traced(
+                cx,
+                &argv,
+                ignore,
+                real_root,
+                false,
+                false,
+                (run::Launch::Unit, None),
+            )
         };
         let unit_status = match traced {
             // A grouped launch must not run without tracing: then no member's evidence could be checked.
@@ -383,7 +392,7 @@ pub(super) fn launch_each(
                     root_before: &root_before,
                 };
                 match launch::judge(&context, &trace, &observed) {
-                    Verdict::Proven(kept) => {
+                    Verdict::Proven { kept, misses } => {
                         // A stat of a gap path covers it by identity alone. Until the run settles, nothing marks the
                         // residue unknown, so a kill now would leave a known residue beside this proof. Mark it unknown
                         // before the write that stores the proof (spec 3.8, PR 86 review round 3).
@@ -395,7 +404,8 @@ pub(super) fn launch_each(
                         }
                         let olds: Vec<(Vec<Input>, Vec<Input>)> =
                             members.iter().map(|unit| pass.held_of(unit)).collect();
-                        let stored = pass.record(members, &kept.inputs, &kept.outputs, now());
+                        let stored =
+                            pass.record(members, &kept.inputs, &kept.outputs, &misses, now());
                         // A failed write keeps the proof in memory, and the end of the pass writes it (spec 3.11).
                         if matches!(stored, Stored::Stored | Stored::WriteFailed) {
                             ran.stat_gaps.extend(
@@ -785,6 +795,8 @@ pub(crate) enum Refusal {
     NoProof,
     /// A CI job keeps the full command, and a CI reader never writes a suite.
     Ci,
+    /// A descriptor inherited by the command can supply data that a file trace cannot see.
+    Descriptor(fds::Inherited),
     /// Splitting is turned off by `enabled = false`, at the top level or on the suite.
     Disabled,
     /// The hook uses a form one unit cannot stand for: `{changed-inputs}`, or a list with a join.
@@ -823,6 +835,7 @@ impl fmt::Display for Refusal {
                 "no earlier run left a proof for this command, so the first run is the full command"
             }
             Self::Ci => "CI is set, so the run keeps the full command",
+            Self::Descriptor(inherited) => return write!(f, "{inherited}"),
             Self::Disabled => "splitting is turned off by enabled = false",
             Self::Form => {
                 "the hook uses a form a single unit cannot stand for ({changed-inputs}, or a list with a join)"
@@ -881,7 +894,7 @@ pub(crate) fn screen<'p>(
     Ok(pending)
 }
 
-/// Spec 3.1, checks 4 to 7. `screen` runs them for an attribution pass, and a learning run after its full command runs
+/// Spec 3.1, checks 4 to 8. `screen` runs them for an attribution pass, and a learning run after its full command runs
 /// them too (spec 3.10, completion), without the first-run gates that `screen` applies.
 pub(crate) fn roster_screen(
     cx: &RunCx<'_>,
@@ -891,6 +904,9 @@ pub(crate) fn roster_screen(
 ) -> Result<(), Refusal> {
     if policy::ci() {
         return Err(Refusal::Ci);
+    }
+    if let Some(inherited) = fds::inherited() {
+        return Err(Refusal::Descriptor(inherited));
     }
     if config.splitting_disabled(&hook.original, cx.rel_cwd) {
         return Err(Refusal::Disabled);
@@ -1480,6 +1496,111 @@ mod tests {
     #[test]
     fn a_missing_group_member_preempts_assembly_read_written_and_budget() {
         missing_member_preempts_later_judgments("missing-assembly", false);
+    }
+
+    fn floor_judgment(name: &str, make_trace: impl FnOnce(&std::path::Path) -> Trace) -> Verdict {
+        let (dir, real) = tree(name);
+        let members = vec!["tests/a.t".to_owned()];
+        let roster = Roster::new(&["tests/a.t".to_owned(), "tests/b.t".to_owned()]);
+        let trace = make_trace(&dir);
+        let ignore = Ignore::new(&[], None, &[]);
+        let observed = Observed::of(&trace, &dir, &real, &ignore);
+        let written = Written::default();
+        let named = Named::default();
+        let before = Ok(BTreeSet::new());
+        let context = launch::Context {
+            root: &dir,
+            real_root: &real,
+            ignore: &ignore,
+            roster: &roster,
+            members: &members,
+            written: &written,
+            named: &named,
+            root_before: &before,
+        };
+        let verdict = launch::judge(&context, &trace, &observed);
+        fs::remove_dir_all(dir).unwrap();
+        verdict
+    }
+
+    #[test]
+    fn a_coupling_preempts_a_unit_refusal() {
+        let verdict = floor_judgment("floor-coupling", |dir| {
+            let mut trace = trace(&[(dir.join("tests/a.t"), READ), (dir.join("tests/b.t"), READ)]);
+            trace.unit_refusals.push("unit refusal".to_owned());
+            trace
+        });
+        assert!(matches!(
+            verdict,
+            Verdict::Coupled(Violation::ReadUnit { unit, .. }) if unit == "tests/b.t"
+        ));
+    }
+
+    #[test]
+    fn never_ran_preempts_a_unit_refusal() {
+        let verdict = floor_judgment("floor-never-ran", |_| {
+            let mut trace = Trace::default();
+            trace.unit_refusals.push("unit refusal".to_owned());
+            trace
+        });
+        assert!(matches!(
+            verdict,
+            Verdict::Coupled(Violation::NeverRan { unit }) if unit == "tests/a.t"
+        ));
+    }
+
+    #[test]
+    fn a_skipped_outside_appeared_observation_is_not_recorded() {
+        for (name, route_physical, unknown) in [
+            ("floor-appeared-route", false, false),
+            ("floor-appeared-unknown", true, true),
+        ] {
+            let verdict = floor_judgment(name, |dir| {
+                let outside = PathBuf::from("/stoop-floor-absent-appeared");
+                let mut trace = trace(&[(dir.join("tests/a.t"), READ), (outside.clone(), STAT)]);
+                trace.seen = Some(std::collections::HashMap::from([(
+                    outside,
+                    crate::trace::identity::Observation {
+                        seen: crate::trace::identity::Seen::Absent,
+                        route_physical,
+                        appeared: true,
+                    },
+                )]));
+                trace.footprint.unknown = unknown;
+                trace
+            });
+            assert!(matches!(verdict, Verdict::Unrecorded(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_ignored_or_output_appeared_observation_does_not_refuse() {
+        for (name, path, output) in [
+            ("floor-appeared-ignored", "/tmp/stoop-floor-appeared", false),
+            (
+                "floor-appeared-output",
+                "/stoop-floor-output-appeared",
+                true,
+            ),
+        ] {
+            let verdict = floor_judgment(name, |dir| {
+                let outside = PathBuf::from(path);
+                let mut trace = trace(&[(dir.join("tests/a.t"), READ), (outside.clone(), STAT)]);
+                trace.seen = Some(std::collections::HashMap::from([(
+                    outside.clone(),
+                    crate::trace::identity::Observation {
+                        seen: crate::trace::identity::Seen::Absent,
+                        route_physical: false,
+                        appeared: true,
+                    },
+                )]));
+                if output {
+                    trace.written.insert(outside);
+                }
+                trace
+            });
+            assert!(matches!(verdict, Verdict::Proven { .. }), "{name}");
+        }
     }
 
     #[test]

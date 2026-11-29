@@ -4,6 +4,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+mod support;
 mod units_common;
 
 use std::fs;
@@ -198,7 +199,7 @@ fn raw_env_launcher(s: &Suite) -> std::path::PathBuf {
 
 fn duplicate_run(s: &Suite, launcher: &std::path::Path, mode: &str, verb: &str) -> Output {
     use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new(launcher);
+    let mut command = support::command(launcher);
     command
         .current_dir(&s.root)
         .env_clear()

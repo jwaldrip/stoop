@@ -3,6 +3,8 @@
 //! shell fails the test instead of skipping it.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
@@ -37,7 +39,7 @@ impl Dir {
     }
 
     fn command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
+        let mut command = support::command(program);
         command
             .env_clear()
             .env("HOME", &self.root)

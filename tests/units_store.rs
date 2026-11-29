@@ -5,6 +5,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ impl Fixture {
     }
 
     fn stoop(&self, log: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

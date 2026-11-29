@@ -1,6 +1,8 @@
 //! Whole-command proofs must not record a passing run over a stale stat-keyed cache.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -61,7 +63,7 @@ impl Ws {
     }
 
     fn invoke(&self, args: &[&str], forced: bool) -> (i32, String) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .args(args)
             .current_dir(&self.root)
@@ -163,7 +165,7 @@ fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
     w.write("env", "pass");
     let original_time = w.modified("env");
     let run = |changed: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .args([
                 "run",
@@ -603,7 +605,7 @@ int rename(const char *from, const char *to) {
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let mut first = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let mut first = support::stoop()
         .args(["run", "--root", ".", "--key", "t", "--", "sh", "-c", script])
         .current_dir(&w.root)
         .env("STOOP_STORE", &w.store)
@@ -643,7 +645,7 @@ fn concurrent_full_record_does_not_erase_earlier_witness() {
         format!("if [ -e .cache/other ]; then cat extra.txt >/dev/null; exit 0; fi\n{RUNNER}");
     let first = gated_recorder(&w, &script);
     w.write(".cache/other", "switch");
-    let mut second = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let mut second = support::stoop()
         .args([
             "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
         ])
@@ -706,7 +708,7 @@ fn concurrent_stale_run_waits_for_the_prior_witness() {
     let first = gated_recorder(&w, &script);
     w.write("src.txt", "fail");
     w.set_modified("src.txt", original_time);
-    let mut second = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let mut second = support::stoop()
         .args([
             "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
         ])

@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 pub mod engine_model;
+
 pub mod model;
+use crate::support;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -264,7 +266,7 @@ impl Suite {
 
     /// The stoop CLI in `cwd` with a clean environment: only the variables this suite sets.
     pub fn stoop(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -802,6 +804,40 @@ pub fn model_version_holds(
                 .map(|(_, id)| id.to_owned())
                 .or_else(|| model_identity(s, path, id.starts_with("dl:")));
             if current.as_deref() != Some(id) {
+                return false;
+            }
+        }
+    }
+    if let Some(misses) = version.get("misses") {
+        let Some(entries) = misses.as_array() else {
+            return false;
+        };
+        let mut index = 0u64;
+        for (at, delta) in entries.iter().enumerate() {
+            let Some(delta) = delta.as_u64() else {
+                return false;
+            };
+            let Some(next) = (if at == 0 {
+                Some(delta)
+            } else if delta > 0 {
+                index.checked_add(delta)
+            } else {
+                None
+            }) else {
+                return false;
+            };
+            index = next;
+            let Some(path) = table
+                .get(index as usize)
+                .and_then(|entry| entry["path"].as_str())
+            else {
+                return false;
+            };
+            if !matches!(
+                fs::symlink_metadata(s.root.join(path)),
+                Err(error) if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ENOTDIR)
+            ) {
                 return false;
             }
         }

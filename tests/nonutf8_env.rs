@@ -2,6 +2,8 @@
 //! decision, and must make a variable stoop needs unavailable so the job runs.
 #![cfg(unix)]
 
+mod support;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -77,7 +79,7 @@ fn repo(dir: &Path, files: &[(&str, &str)]) {
 }
 
 fn stoop(dir: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut command = support::stoop();
     command
         .args(args)
         .current_dir(dir)

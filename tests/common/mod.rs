@@ -2,6 +2,8 @@
 //! repositories, and inspect processes. Each test file includes this module with `mod common;`.
 #![allow(dead_code)]
 
+use crate::support;
+
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
@@ -91,7 +93,7 @@ pub fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
 
 /// Run the stoop CLI in `dir`. Returns (exit code, stderr).
 pub fn stoop(dir: &Path, args: &[&str]) -> (i32, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+    let mut cmd = support::stoop();
     cmd.args(args).current_dir(dir).stdin(Stdio::null());
     clear_env(&mut cmd);
     let out = cmd.output().expect("stoop runs");
@@ -243,7 +245,7 @@ impl Mcp {
     }
 
     fn start(all: &[String], dir: &Path, env: &[(&str, &str)]) -> Mcp {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut cmd = support::stoop();
         cmd.arg("mcp")
             .args(all)
             .current_dir(dir)

@@ -3,6 +3,7 @@
 //! Recorded-proof behaviour needs tracing, so those cases only run on Linux.
 
 mod common;
+mod support;
 
 use common::*;
 use serde_json::{json, Value};
@@ -547,7 +548,7 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
         "sh",
         "{changed:**/*.t}",
     ];
-    let run = std::process::Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let run = support::stoop()
         .current_dir(&dir)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

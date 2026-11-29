@@ -46,6 +46,7 @@
 //! The root and the outside directory both live under `temp_dir()`, where ignores never apply.
 #![cfg(unix)]
 
+mod support;
 mod units_common;
 
 use std::fs;

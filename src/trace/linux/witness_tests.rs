@@ -6,7 +6,7 @@ use super::*;
 use crate::ignore::Ignore;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn scratch(name: &str) -> PathBuf {
@@ -39,6 +39,7 @@ fn rec_for<'a>(root: &Path, ignore: &'a Ignore) -> Rec<'a> {
         footprint_phys: Physical::new(root, root),
         ignore,
         root: root.to_path_buf(),
+        unit_floor: false,
         hashed: 0,
         read_budget: ReadBudget::default(),
         prior_binding: None,
@@ -71,6 +72,299 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         execs: None,
         t: Trace::default(),
     }
+}
+
+#[test]
+fn unit_floor_dotdot_overflow_cannot_be_hidden_by_later_filtering() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-overflow-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    for index in 0..1026 {
+        tracer.record_dotdot_miss(&shadow.join(format!("x/../missing-{index}")), Access::Look);
+    }
+    assert_eq!(tracer.t.dotdot_misses.len(), 1025);
+    // Even if every retained candidate later appears, the unretained candidate refuses the unit.
+    assert_eq!(
+        tracer.t.unit_refusals,
+        ["it looked for more than 1,024 missing paths outside the repository"]
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_dotdot_appearance_refuses_unless_created_by_the_launch() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-appeared-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let missing = shadow.join("x/../appeared");
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::write(shadow.join("appeared"), b"outside writer").unwrap();
+    tracer.record_dotdot_miss(&missing, Access::Look);
+    fs::remove_file(shadow.join("appeared")).unwrap();
+    assert_eq!(
+        tracer.t.unit_refusals,
+        [format!(
+            "it saw {} appear during the run",
+            missing.display()
+        )]
+    );
+
+    tracer.t.unit_refusals.clear();
+    let output = shadow.join("x/../output");
+    tracer.record_dotdot_miss(&output, Access::Look);
+    tracer.t.written.insert(output.clone());
+    fs::write(shadow.join("output"), b"unit writer").unwrap();
+    tracer.record_dotdot_miss(&output, Access::Look);
+    assert!(tracer.t.unit_refusals.is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_rejects_non_utf8_dotdot_misses_before_interning() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-nonutf8-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let bad = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+    tracer.record_dotdot_miss(&shadow.join("x/..").join(bad), Access::Look);
+    assert!(tracer.t.dotdot_misses.is_empty());
+    assert_eq!(tracer.t.unit_refusals, ["a traced path is not valid UTF-8"]);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_non_utf8_dotdot_does_not_match_lossy_ignore() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-ignore-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let path = shadow
+        .join("x/..")
+        .join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+    let fake_ignore = path.to_string_lossy().into_owned();
+    let ignore = Ignore::new(&[fake_ignore], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer.record_dotdot_miss(&path, Access::Look);
+    assert_eq!(tracer.t.unit_refusals, ["a traced path is not valid UTF-8"]);
+    assert!(tracer.t.dotdot_misses.is_empty());
+    let ancestor_ignore = Ignore::new(&[shadow.to_str().unwrap().to_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ancestor_ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer.record_dotdot_miss(&path, Access::Look);
+    assert!(
+        tracer.t.unit_refusals.is_empty(),
+        "a proven ignored ancestor is excluded"
+    );
+    assert!(tracer.t.dotdot_misses.is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_non_utf8_link_target_does_not_match_lossy_ignore() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-link-ignore-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&shadow).unwrap();
+    let target = shadow.join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+    let link = shadow.join("link");
+    symlink(&target, &link).unwrap();
+    let ignore = Ignore::new(&[target.to_string_lossy().into_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer
+        .map_magic_path(std::process::id() as i32, link.clone(), Access::Look, false)
+        .unwrap();
+    assert_eq!(tracer.t.link_misses.get(&target), Some(&link));
+    let ancestor_ignore = Ignore::new(&[shadow.to_str().unwrap().to_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ancestor_ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer
+        .map_magic_path(std::process::id() as i32, link, Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "a proven ignored ancestor is excluded"
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unit_floor_marks_an_unreadable_name_that_later_appears() {
+    let root = scratch("unreadable-appeared");
+    let path = root.join("input");
+    fs::write(&path, "now present").unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut trace = Trace {
+        seen: Some(HashMap::from([(
+            path.clone(),
+            identity::Observation {
+                seen: Seen::Unreadable,
+                route_physical: true,
+                appeared: false,
+            },
+        )])),
+        ..Trace::default()
+    };
+    record_touch(
+        &mut trace,
+        Some(&mut rec),
+        path.clone(),
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert!(trace.seen.as_ref().unwrap()[&path].appeared);
+    trace
+        .seen
+        .as_mut()
+        .unwrap()
+        .get_mut(&path)
+        .unwrap()
+        .appeared = false;
+    rec.unit_floor = false;
+    record_touch(
+        &mut trace,
+        Some(&mut rec),
+        path.clone(),
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert!(!trace.seen.as_ref().unwrap()[&path].appeared);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unit_floor_tracks_only_missing_final_link_targets() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-link-misses-{}", std::process::id()));
+    let root = base.join("repo");
+    let outside = base.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    let pid = std::process::id() as i32;
+    let link = outside.join("link");
+    let missing = outside.join("missing");
+    symlink(&missing, &link).unwrap();
+    tracer
+        .map_magic_path(pid, link.clone(), Access::Look, false)
+        .unwrap();
+    assert_eq!(tracer.t.link_misses.get(&missing), Some(&link));
+
+    tracer.t.link_misses.clear();
+    tracer
+        .map_magic_path(pid, link.clone(), Access::Modify, false)
+        .unwrap();
+    assert!(tracer.t.link_misses.is_empty(), "writes are excluded");
+
+    let existing = outside.join("existing");
+    fs::write(&existing, "present").unwrap();
+    let good_link = outside.join("good");
+    symlink(&existing, &good_link).unwrap();
+    tracer
+        .map_magic_path(pid, good_link, Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "existing targets are excluded"
+    );
+
+    let parent = outside.join("parent");
+    symlink(&outside, &parent).unwrap();
+    tracer
+        .map_magic_path(pid, parent.join("absent-child"), Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "parent links use ordinary misses"
+    );
+
+    let inside = outside.join("inside");
+    symlink(root.join("missing"), &inside).unwrap();
+    tracer
+        .map_magic_path(pid, inside, Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "repository targets use normal inputs"
+    );
+
+    let ignored = outside.join("ignored");
+    symlink(std::env::temp_dir().join("stoop-ignored-target"), &ignored).unwrap();
+    tracer
+        .map_magic_path(pid, ignored, Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "ignored targets are excluded"
+    );
+
+    let complex = outside.join("complex");
+    symlink("missing-parent/../later", &complex).unwrap();
+    tracer
+        .map_magic_path(pid, complex.clone(), Access::Look, false)
+        .unwrap();
+    assert_eq!(
+        tracer.t.link_misses.get(&outside.join("missing-parent")),
+        Some(&complex),
+        "the first missing component controls kernel resolution"
+    );
+
+    tracer.t.link_misses.clear();
+    tracer.rec.as_mut().unwrap().unit_floor = false;
+    tracer
+        .map_magic_path(pid, link, Access::Look, false)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "whole launches are unchanged"
+    );
+    fs::remove_dir_all(base).unwrap();
 }
 
 /// Argument registers for a call whose path argument is `path` at index 1 and no dirfd.
@@ -607,4 +901,86 @@ fn direct_write_binding_requires_the_witness_and_plain_spelling() {
         assert!(tracer.pending_witness.is_empty());
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unit_floor_non_utf8_lossy_ignore_reaches_judge() {
+    const CHILD: &str = "STOOP_TEST_NONUTF_IGNORE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trace::linux::witness_tests::unit_floor_non_utf8_lossy_ignore_reaches_judge",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("stoop-trace-nonutf-{}", std::process::id()));
+    let root = base.join("repo");
+    let outside = base.join("outside");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(root.join("tests/a.t"), "unit").unwrap();
+    let raw = outside.join(std::ffi::OsString::from_vec(b"missing-\xff".to_vec()));
+    let ignore = Ignore::new(&[raw.to_string_lossy().into_owned()], None, &[]);
+    let before = crate::run::units::launch::root_names(&root);
+    let argv = [
+        OsString::from("/usr/bin/python3"),
+        OsString::from("-c"),
+        OsString::from(
+            "import os,sys\nopen(sys.argv[1],'rb').read()\nassert not os.path.exists(sys.argv[2])",
+        ),
+        root.join("tests/a.t").into_os_string(),
+        raw.clone().into_os_string(),
+    ];
+    let scope = Scope {
+        root: &root,
+        real_root: root.clone(),
+        ignore: &ignore,
+        oid_epoch: None,
+        observe_reads: false,
+        consumption_candidates: None,
+        unit_floor: true,
+    };
+    let trace = run(&argv, &root, false, Some(&scope), false).unwrap();
+    assert_eq!(trace.status, 0);
+    assert!(
+        trace.touched.contains_key(&raw),
+        "the tracer must touch the raw name"
+    );
+    assert!(
+        trace.seen.as_ref().unwrap().contains_key(&raw),
+        "a lossy replacement-character ignore must not suppress the raw observation"
+    );
+    let members = vec!["tests/a.t".to_owned()];
+    let roster = crate::run::units::independence::Roster::new(&members);
+    let written = crate::run::units::independence::Written::default();
+    let named = crate::run::units::independence::Named::default();
+    let observed = crate::run::units::launch::Observed::of(&trace, &root, &root, &ignore);
+    let context = crate::run::units::launch::Context {
+        root: &root,
+        real_root: &root,
+        ignore: &ignore,
+        roster: &roster,
+        members: &members,
+        written: &written,
+        named: &named,
+        root_before: &before,
+    };
+    assert!(matches!(
+        crate::run::units::launch::judge(&context, &trace, &observed),
+        crate::run::units::launch::Verdict::Unrecorded(reason) if reason.contains("not valid UTF-8")
+    ));
+    fs::remove_dir_all(base).unwrap();
 }

@@ -2,6 +2,8 @@
 //! `stoop plan --prefilter` at the command line: other values are a usage error (exit 2), and
 //! the three modes give the same plan for a repository without records.
 
+mod support;
+
 use std::{
     fs,
     path::PathBuf,
@@ -53,7 +55,7 @@ impl Repo {
     }
 
     fn plan(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_stoop"))
+        support::stoop()
             .current_dir(&self.0)
             .env_remove("STOOP_SYNC")
             .env_remove("STOOP_OFF")

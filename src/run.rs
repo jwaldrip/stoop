@@ -1886,7 +1886,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         &real_root,
         o.allow_network || !o.probes.is_empty(),
         observe_runners && !o.no_record && !o.quiet,
-        (true, observe_reads),
+        (Launch::Whole, observe_reads),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -2135,9 +2135,35 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 }
 
-/// One traced launch of `argv`. `capture_blob_ids` takes the repository's attribute snapshot, which
-/// gives each input its Git blob id. A unit launch passes `false`: its proof carries no blob id, and
-/// the snapshot costs several Git probes per launch (spec T2).
+#[derive(Clone, Copy)]
+pub(crate) enum Launch {
+    Whole,
+    Unit,
+}
+
+fn trace_scope<'a>(
+    root: &'a Path,
+    real_root: &Path,
+    ignore: &'a Ignore,
+    kind: Launch,
+    consumption_candidates: Option<&'a HashSet<String>>,
+) -> trace::Scope<'a> {
+    trace::Scope {
+        root,
+        real_root: real_root.to_path_buf(),
+        ignore,
+        observe_reads: consumption_candidates.is_some(),
+        consumption_candidates,
+        unit_floor: matches!(kind, Launch::Unit),
+        // Unit proofs have no blob ids, so only whole launches capture attributes.
+        oid_epoch: (matches!(kind, Launch::Whole) && trace::supported())
+            .then(|| crate::oid_attrs::capture(real_root))
+            .flatten()
+            .map(Arc::new),
+    }
+}
+
+/// One traced launch of `argv`; units omit the Git attribute snapshot.
 pub(crate) fn launch_traced(
     cx: &RunCx<'_>,
     argv: &[OsString],
@@ -2145,21 +2171,10 @@ pub(crate) fn launch_traced(
     real_root: &Path,
     allow_network: bool,
     observe_execs: bool,
-    (capture_blob_ids, consumption_candidates): (bool, Option<&HashSet<String>>),
+    (kind, consumption_candidates): (Launch, Option<&HashSet<String>>),
 ) -> std::io::Result<Trace> {
-    let trace_scope = (!cx.o.no_record).then(|| trace::Scope {
-        root: cx.root,
-        real_root: real_root.to_path_buf(),
-        ignore,
-        observe_reads: consumption_candidates.is_some(),
-        consumption_candidates,
-        // One attribute snapshot per run, taken before the command can change anything. A unit
-        // launch takes none, because its proof records no blob id and nothing reads one (spec T2).
-        oid_epoch: (capture_blob_ids && trace::supported())
-            .then(|| crate::oid_attrs::capture(real_root))
-            .flatten()
-            .map(Arc::new),
-    });
+    let trace_scope = (!cx.o.no_record)
+        .then(|| trace_scope(cx.root, real_root, ignore, kind, consumption_candidates));
     trace::run(
         argv,
         cx.cwd,
@@ -2850,6 +2865,16 @@ fn build_inputs_with(
 
 #[cfg(test)]
 mod flag_tests {
+    #[test]
+    fn whole_launch_scope_has_no_unit_floor() {
+        let root = std::path::Path::new("/");
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let whole = super::trace_scope(root, root, &ignore, super::Launch::Whole, None);
+        let unit = super::trace_scope(root, root, &ignore, super::Launch::Unit, None);
+        assert!(!whole.unit_floor);
+        assert!(unit.unit_floor);
+    }
+
     #[test]
     fn env_hash_matches_env_hashes() {
         let names = vec![

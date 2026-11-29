@@ -1,6 +1,8 @@
 //! Read-only unit catalog discovery through the public CLI.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 #[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,7 +40,7 @@ impl Fixture {
     }
 
     fn command(&self, action: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stoop"))
+        support::stoop()
             .current_dir(&self.root)
             .env("HOME", &self.root)
             .env("STOOP_STORE", self.root.join(".stoop"))
@@ -305,7 +307,7 @@ fn a_hooked_run_preserves_the_full_command_argv() {
     )
     .unwrap();
     fs::set_permissions(f.root.join("runner"), fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+    let output = support::stoop()
         .current_dir(&f.root)
         .env("STOOP_OFF", "1")
         .args([
@@ -392,7 +394,7 @@ fn explain_never_pulls_or_writes_but_the_same_run_can_pull() {
     ]);
     f.git(&["remote", "add", "origin", remote.root.to_str().unwrap()]);
     let invoke = |action: &str, writer: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

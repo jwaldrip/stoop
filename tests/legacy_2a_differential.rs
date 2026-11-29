@@ -4,11 +4,12 @@
 //! The 18 explicitly stored exceptions are the approved delimiter safety rule.
 #![cfg(unix)]
 
+mod support;
+
 use serde::Deserialize;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
 
 #[derive(Deserialize)]
 struct Expected {
@@ -66,7 +67,7 @@ fn matches_v020_for_786_cases_except_the_18_approved_delimiter_outcomes() {
                 (expected.code, expected.stdout.as_str())
             );
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        let output = support::stoop()
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &fixture.0)

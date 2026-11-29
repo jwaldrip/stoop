@@ -1,6 +1,20 @@
 #![allow(dead_code)]
 use super::*;
 
+// This is main's reference judge for trees without misses. The additional miss checks below
+// apply the new outside-lookup rule so the oracle compares both implementations on that rule.
+
+fn reference_miss_reason(root: &Path, path: &str) -> Option<String> {
+    match fs::symlink_metadata(from_key(root, path)) {
+        Ok(_) => Some(format!("{} appeared outside the repository", safe(path))),
+        Err(error) if crate::oid_attrs::is_absent(&error) => None,
+        Err(_) => Some(format!(
+            "could not verify {} was absent outside the repository",
+            safe(path)
+        )),
+    }
+}
+
 /// Spec 3.10 from step E8 on, over the bundle a view holds. It reads the tree and the proofs and never the store, so
 /// a run judges again under the suite lock before it writes.
 fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
@@ -66,6 +80,17 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             shown,
             clean,
         );
+    }
+    let problem = cx
+        .roster
+        .iter()
+        .flat_map(|unit| view.units.get(unit).into_iter().flatten())
+        .flat_map(|version| version.misses.iter())
+        .map(|&index| view.table[index as usize].path.as_str())
+        .filter_map(|path| reference_miss_reason(cx.root, path).map(|reason| (path, reason)))
+        .min_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some((_, reason)) = problem {
+        return verdict(Decision::Full(Some(reason)), shown, clean);
     }
     if let Some(path) = global_change(cx, view, proof, &current) {
         return verdict(
@@ -1003,6 +1028,12 @@ fn version_reasons(
                 "changed"
             };
             reasons.push(format!("output {} {verb}", safe(&output.path)));
+        }
+    }
+    for &index in &version.misses {
+        let path = &view.table[index as usize].path;
+        if let Some(reason) = reference_miss_reason(cx.root, path) {
+            reasons.push(reason);
         }
     }
     (reasons, changed)

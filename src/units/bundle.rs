@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const VERSION: u32 = 1;
-const GENERATION: u32 = 2;
+const GENERATION: u32 = 3;
 const MAX_UNITS: usize = 4096;
 const MAX_UNIT_BYTES: usize = 4096;
 const MAX_VERSIONS: usize = 8;
@@ -103,6 +103,8 @@ struct UnitVersion {
     unit_env: Option<String>,
     inputs: Vec<u32>,
     outputs: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    misses: Vec<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1512,6 +1514,7 @@ impl Pass {
         members: &[String],
         inputs: &[Input],
         outputs: &[Input],
+        misses: &[String],
         created: u64,
     ) -> Stored {
         let Some((last, others)) = members.split_last() else {
@@ -1531,6 +1534,19 @@ impl Pass {
         });
         let inputs = self.indices(inputs);
         let outputs = self.indices(outputs);
+        let mut misses: Vec<u32> = misses
+            .iter()
+            .map(|path| {
+                self.intern(&Input {
+                    path: path.clone(),
+                    id: "a".to_owned(),
+                    oid: None,
+                    oid_basis: None,
+                })
+            })
+            .collect();
+        misses.sort_unstable();
+        misses.dedup();
         let version = UnitVersion {
             created,
             exact: members.len() == 1,
@@ -1539,6 +1555,7 @@ impl Pass {
             unit_env: self.bundle.guard.unit_env.clone(),
             inputs: delta(&inputs),
             outputs: delta(&outputs),
+            misses: delta(&misses),
         };
         let removed = bundle_readers(
             &self.bundle.table,
@@ -2197,6 +2214,7 @@ pub(crate) struct Version {
     pub(crate) unit_env: Option<String>,
     pub(crate) inputs: Vec<u32>,
     pub(crate) outputs: Vec<u32>,
+    pub(crate) misses: Vec<u32>,
 }
 
 /// A suite's bundle as one decision reads it (spec 3.9 and 3.10). A decision reads it without the suite lock, and
@@ -2242,6 +2260,7 @@ impl View {
                         exact: version.exact,
                         inputs: undelta(&version.inputs, len)?,
                         outputs: undelta(&version.outputs, len)?,
+                        misses: undelta(&version.misses, len)?,
                         guard: version.guard,
                         unit_env: version.unit_env,
                     })
@@ -2368,6 +2387,7 @@ fn compact(bundle: &mut SuiteBundleV1) -> Vec<Option<u32>> {
     for version in bundle.units.values().flatten() {
         used.extend(undelta(&version.inputs, len).unwrap_or_default());
         used.extend(undelta(&version.outputs, len).unwrap_or_default());
+        used.extend(undelta(&version.misses, len).unwrap_or_default());
     }
     let mut renumber: Vec<Option<u32>> = vec![None; len];
     let mut table = Vec::with_capacity(used.len());
@@ -2376,7 +2396,11 @@ fn compact(bundle: &mut SuiteBundleV1) -> Vec<Option<u32>> {
         table.push(bundle.table[old as usize].clone());
     }
     for version in bundle.units.values_mut().flatten() {
-        for indices in [&mut version.inputs, &mut version.outputs] {
+        for indices in [
+            &mut version.inputs,
+            &mut version.outputs,
+            &mut version.misses,
+        ] {
             let renamed: Vec<u32> = undelta(indices.as_slice(), len)
                 .unwrap_or_default()
                 .into_iter()
@@ -2507,7 +2531,9 @@ fn valid_versions(bundle: &SuiteBundleV1) -> bool {
     let len = bundle.table.len();
     bundle.units.values().all(|versions| {
         versions.iter().all(|version| {
-            undelta(&version.inputs, len).is_some() && undelta(&version.outputs, len).is_some()
+            undelta(&version.inputs, len).is_some()
+                && undelta(&version.outputs, len).is_some()
+                && undelta(&version.misses, len).is_some()
         })
     })
 }
@@ -2693,9 +2719,9 @@ mod tests {
         ));
     }
 
-    // The same bytes are produced by the main-branch codec in the compatibility probe.
+    // The compatible codec omits empty miss lists and preserves these generation 3 bytes.
     const MAIN_UNSET_BUNDLE: &str = concat!(
-        r#"{"v":1,"generation":2,"suite":"00000000000000000000000000000000","#,
+        r#"{"v":1,"generation":3,"suite":"00000000000000000000000000000000","#,
         r#""provenance":{"os":"linux","arch":"x86_64","tracer":"ptrace-seccomp","version":1},"#,
         r#""origin":{"kind":"hook","cwd":"","scope":null,"invocation":"invocation"},"#,
         r#""whole_key_digest":"key-digest","whole":"p-1","policy":"policy","#,
@@ -2809,6 +2835,7 @@ mod tests {
                 unit_env: None,
                 inputs: Vec::new(),
                 outputs: Vec::new(),
+                misses: Vec::new(),
             })
             .collect();
         bounded.units.insert("tests/a.t".into(), versions);
@@ -3037,6 +3064,7 @@ mod pass_tests {
             unit_env: None,
             inputs,
             outputs: Vec::new(),
+            misses: Vec::new(),
         }
     }
 
@@ -3242,6 +3270,7 @@ mod pass_tests {
                                 unit_env: None,
                                 inputs: version.inputs.clone(),
                                 outputs: version.outputs.clone(),
+                                misses: version.misses.clone(),
                             })
                             .collect();
                         (unit.clone(), copies)
@@ -3273,7 +3302,7 @@ mod pass_tests {
         };
         let mut pass = pass_of(start(&dir, &pending, "key", launch_guard));
         assert!(matches!(
-            pass.record(&[roster[0].into()], &[input("src/shared")], &[], 1),
+            pass.record(&[roster[0].into()], &[input("src/shared")], &[], &[], 1),
             Stored::Stored
         ));
         drop(pass);
@@ -3415,6 +3444,52 @@ mod pass_tests {
     }
 
     #[test]
+    fn an_out_of_range_miss_index_is_corrupt() {
+        let pending = pending_for(&["tests/a.t"]);
+        let id = pending.suite.clone();
+        let mut bundle = bundle_for(pending, "key");
+        bundle.table = vec![input("/outside")];
+        let mut stored = version(Vec::new());
+        stored.misses = vec![1];
+        bundle.units.insert("tests/a.t".into(), vec![stored]);
+        let dir = store("bad-miss-index");
+        let area = Area::open(&dir, true).unwrap().unwrap();
+        write_bytes(&area, &id, &serde_json::to_vec(&bundle).unwrap()).unwrap();
+        assert!(matches!(read_bundle(&area, &id), ReadBundle::Corrupt));
+        bundle.units.get_mut("tests/a.t").unwrap()[0].misses = vec![0];
+        write_bytes(&area, &id, &serde_json::to_vec(&bundle).unwrap()).unwrap();
+        assert!(matches!(read_bundle(&area, &id), ReadBundle::Current(_)));
+    }
+
+    #[test]
+    fn misses_survive_compaction() {
+        let mut bundle = bundle_for(pending_for(&["tests/a.t"]), "key");
+        let mut absent = input("/outside/missing");
+        absent.id = "a".into();
+        bundle.table = vec![
+            input("discarded"),
+            input("tests/a.t"),
+            absent.clone(),
+            input("output"),
+        ];
+        let mut stored = version(vec![1]);
+        stored.outputs = vec![3];
+        stored.misses = vec![2];
+        bundle.units.insert("tests/a.t".into(), vec![stored]);
+        let remap = compact(&mut bundle);
+        assert_eq!(remap, [None, Some(0), Some(1), Some(2)]);
+        let version = &bundle.units["tests/a.t"][0];
+        assert_eq!(version.inputs, [0]);
+        assert_eq!(version.outputs, [2]);
+        assert_eq!(version.misses, [1]);
+        assert_eq!(bundle.table[1].path, absent.path);
+        assert_eq!(bundle.table[1].id, "a");
+        assert!(valid_versions(&bundle));
+        let view = View::of(bundle).unwrap();
+        assert_eq!(view.units["tests/a.t"][0].misses, [1]);
+    }
+
+    #[test]
     fn a_unit_keeps_one_version_and_each_input_is_stored_once() {
         let roster = ["tests/a.t", "tests/b.t"];
         let dir = seed("one-version", &bundle_for(pending_for(&roster), "key"));
@@ -3427,17 +3502,20 @@ mod pass_tests {
             &["tests/a.t".to_owned()],
             &[shared.clone(), setup.clone(), shared.clone()],
             &[],
+            &[],
             1
         )));
         assert!(stored(pass.record(
             &["tests/b.t".to_owned()],
             std::slice::from_ref(&setup),
             &[],
+            &[],
             2
         )));
         assert!(stored(pass.record(
             &["tests/a.t".to_owned()],
             std::slice::from_ref(&setup),
+            &[],
             &[],
             3
         )));
@@ -3466,6 +3544,7 @@ mod pass_tests {
             pass.record(
                 &["tests/a.t".to_owned()],
                 &[input("src/shared.src")],
+                &[],
                 &[],
                 1
             ),
@@ -3645,6 +3724,7 @@ mod pass_tests {
                     std::slice::from_ref(unit),
                     &[input("src/shared.src")],
                     &[],
+                    &[],
                     1
                 ),
                 Stored::Stored
@@ -3668,6 +3748,7 @@ mod pass_tests {
             pass.record(
                 std::slice::from_ref(unit),
                 &[input("src/shared.src")],
+                &[],
                 &[],
                 1,
             );
@@ -3694,11 +3775,13 @@ mod pass_tests {
             std::slice::from_ref(&units[0]),
             &[input("src/shared.src")],
             &[],
+            &[],
             1,
         );
         pass.record(
             std::slice::from_ref(&units[1]),
             &[input("src/shared.src")],
+            &[],
             &[],
             1,
         );
@@ -3801,6 +3884,7 @@ mod pass_tests {
                 std::slice::from_ref(&units[0]),
                 &[input("src/shared.src")],
                 &[],
+                &[],
                 1
             ),
             Stored::Stored
@@ -3810,6 +3894,7 @@ mod pass_tests {
             pass.record(
                 std::slice::from_ref(&units[1]),
                 &[input("src/shared.src")],
+                &[],
                 &[],
                 1
             ),
@@ -3841,6 +3926,7 @@ mod pass_tests {
                 std::slice::from_ref(&units[0]),
                 &[input("src/shared.src")],
                 &[],
+                &[],
                 1
             ),
             Stored::Stored
@@ -3853,6 +3939,7 @@ mod pass_tests {
                 pass.record(
                     std::slice::from_ref(&units[1]),
                     &[input("src/shared.src")],
+                    &[],
                     &[],
                     1
                 ),
@@ -4206,8 +4293,20 @@ mod pass_tests {
         let pending = pending_for(&roster);
         let id = pending.suite().to_owned();
         let mut pass = pass_of(start_after_release(&dir, &pending, "key"));
-        let _ = pass.record(&["tests/a.t".to_owned()], &[input("src/shared")], &[], 1);
-        let _ = pass.record(&["tests/b.t".to_owned()], &[input("src/shared")], &[], 1);
+        let _ = pass.record(
+            &["tests/a.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
+        let _ = pass.record(
+            &["tests/b.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
         pass.settle_residue(&[proof], &[], false);
         drop(pass);
         let stored_residue = stored(&dir, &id).residue;
@@ -4230,8 +4329,20 @@ mod pass_tests {
         let pending = pending_for(&roster);
         let id = pending.suite().to_owned();
         let mut pass = pass_of(start_after_release(&dir, &pending, "key"));
-        let _ = pass.record(&["tests/a.t".to_owned()], &[input("src/shared")], &[], 1);
-        let _ = pass.record(&["tests/b.t".to_owned()], &[input("src/shared")], &[], 1);
+        let _ = pass.record(
+            &["tests/a.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
+        let _ = pass.record(
+            &["tests/b.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
         pass.settle_residue(&[proof], &[], true);
         drop(pass);
         let stored_residue = stored(&dir, &id).residue;
@@ -4252,7 +4363,13 @@ mod pass_tests {
         let pending = pending_for(&roster);
         let id = pending.suite().to_owned();
         let mut pass = pass_of(start_after_release(&dir, &pending, "key"));
-        let _ = pass.record(&["tests/a.t".to_owned()], &[input("src/shared")], &[], 1);
+        let _ = pass.record(
+            &["tests/a.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
         pass.settle_residue(&[proof], &[], false);
         drop(pass);
         let stored_residue = stored(&dir, &id).residue;
@@ -4431,8 +4548,20 @@ mod pass_tests {
         let pending = pending_for(&roster);
         let id = pending.suite().to_owned();
         let mut pass = pass_of(start_after_release(&dir, &pending, "key"));
-        let _ = pass.record(&["tests/a.t".to_owned()], &[input("src/shared")], &[], 1);
-        let _ = pass.record(&["tests/b.t".to_owned()], &[input("src/shared")], &[], 1);
+        let _ = pass.record(
+            &["tests/a.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
+        let _ = pass.record(
+            &["tests/b.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
         pass.settle_residue(&[other], &[], false);
         drop(pass);
         let stored_residue = stored(&dir, &id).residue;
@@ -4455,8 +4584,20 @@ mod pass_tests {
         let pending = pending_for(&roster);
         let id = pending.suite().to_owned();
         let mut pass = pass_of(start_after_release(&dir, &pending, "key"));
-        let _ = pass.record(&["tests/a.t".to_owned()], &[input("src/shared")], &[], 1);
-        let _ = pass.record(&["tests/b.t".to_owned()], &[input("src/shared")], &[], 1);
+        let _ = pass.record(
+            &["tests/a.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
+        let _ = pass.record(
+            &["tests/b.t".to_owned()],
+            &[input("src/shared")],
+            &[],
+            &[],
+            1,
+        );
         pass.settle_residue(&[other, measured], &[], false);
         drop(pass);
         let stored_residue = stored(&dir, &id).residue;
@@ -4511,6 +4652,7 @@ mod cost_tests {
                     unit_env: None,
                     inputs: delta(&pair),
                     outputs: Vec::new(),
+                    misses: Vec::new(),
                 };
                 (unit.clone(), vec![version])
             })
@@ -4660,6 +4802,7 @@ mod settle_tests {
             unit_env: None,
             inputs: delta(&[index]),
             outputs: Vec::new(),
+            misses: Vec::new(),
         }
     }
 
@@ -4752,14 +4895,41 @@ mod settle_tests {
             return false;
         }
         let test = test.split_once("::").map_or(test, |(_, path)| path);
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", test, "--nocapture"])
+            .stdin(std::process::Stdio::null())
             .env("STOOP_C2_TEST_CHILD", "1")
             .env_remove("CI")
             .env_remove("STOOP_OFF")
-            .env_remove("STOOP_SPLIT_GROUP")
-            .output()
-            .unwrap();
+            .env_remove("STOOP_SPLIT_GROUP");
+        // The decision under test is local mode, not the runner's inherited input pipes.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 1u32 << 2) == 0 {
+                        return Ok(());
+                    }
+                    let mut limit: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let end = limit.rlim_cur.min(i32::MAX as libc::rlim_t) as i32;
+                    for fd in 3..end {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0
+                            && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let output = command.output().unwrap();
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "child failed:\n{}\n{}",
@@ -5223,6 +5393,7 @@ mod keep_tests {
             unit_env: None,
             inputs,
             outputs: Vec::new(),
+            misses: Vec::new(),
         }
     }
 
@@ -5282,7 +5453,7 @@ mod keep_tests {
         inputs: &[Input],
         outputs: &[Input],
     ) -> Stored {
-        pass.record(members, inputs, outputs, 2)
+        pass.record(members, inputs, outputs, &[], 2)
     }
 
     fn group_fixture(name: &str, first_reads: &str, second_reads: &str) -> (PathBuf, Pass) {
@@ -5331,6 +5502,7 @@ mod keep_tests {
                 &["tests/a.t".to_owned()],
                 &[input("src/owned")],
                 &[input("out/owned")],
+                &[],
                 3,
             ),
             Stored::Stored
@@ -5407,7 +5579,7 @@ mod keep_tests {
             _ => panic!("the clear pass did not start"),
         };
         assert!(matches!(
-            pass.record(&["tests/a.t".to_owned()], &[input("src/old")], &[], 1),
+            pass.record(&["tests/a.t".to_owned()], &[input("src/old")], &[], &[], 1),
             Stored::Stored
         ));
         let before = serde_json::to_vec(&pass.bundle).unwrap();
@@ -5464,7 +5636,13 @@ mod keep_tests {
     fn a_one_member_record_writes_the_bytes_it_wrote_before() {
         let (dir, mut pass) = group_fixture("single-record-bytes", "src/old-a", "src/old-b");
         assert!(matches!(
-            pass.record(&["tests/a.t".to_owned()], &[input("src/old-a")], &[], 2),
+            pass.record(
+                &["tests/a.t".to_owned()],
+                &[input("src/old-a")],
+                &[],
+                &[],
+                2
+            ),
             Stored::Stored
         ));
         let version = &pass.bundle.units["tests/a.t"][0];
@@ -5581,7 +5759,13 @@ mod keep_tests {
         );
         let mut pass = kept(&dir, &pending_for(&units));
         assert!(matches!(
-            pass.record(&["tests/a.t".to_owned()], &[input("src/c.src")], &[], 2),
+            pass.record(
+                &["tests/a.t".to_owned()],
+                &[input("src/c.src")],
+                &[],
+                &[],
+                2
+            ),
             Stored::Stored
         ));
         assert_eq!(paths(&pass.held_of("tests/a.t").0), ["src/c.src"]);
@@ -5607,7 +5791,13 @@ mod keep_tests {
         let mut pass = kept(&dir, &pending_for(&units));
         pass.budget = 1;
         assert!(matches!(
-            pass.record(&["tests/a.t".to_owned()], &[input("src/c.src")], &[], 2),
+            pass.record(
+                &["tests/a.t".to_owned()],
+                &[input("src/c.src")],
+                &[],
+                &[],
+                2
+            ),
             Stored::OverBudget
         ));
         assert_eq!(paths(&pass.held_of("tests/a.t").0), ["src/a.src"]);
@@ -5644,7 +5834,13 @@ mod keep_tests {
         let pending = pending_for(&units);
         let mut pass = kept(&dir, &pending);
         assert!(matches!(
-            pass.record(&["tests/c.t".to_owned()], &[input("src/c.src")], &[], 2),
+            pass.record(
+                &["tests/c.t".to_owned()],
+                &[input("src/c.src")],
+                &[],
+                &[],
+                2
+            ),
             Stored::Stored
         ));
         assert!(
@@ -5700,13 +5896,14 @@ mod keep_tests {
         let mut pass = kept(&dir, &pending_for(&units));
         // m5 stops reading the grep binary, and m6 reads it again later in the same pass.
         assert!(matches!(
-            pass.record(&["tests/m5.t".to_owned()], &[], &[], 2),
+            pass.record(&["tests/m5.t".to_owned()], &[], &[], &[], 2),
             Stored::Stored
         ));
         assert!(matches!(
             pass.record(
                 &["tests/m6.t".to_owned()],
                 &[input("/usr/bin/grep")],
+                &[],
                 &[],
                 3
             ),
@@ -5760,7 +5957,7 @@ mod keep_tests {
         let dir = seed("stat-reread", &bundle);
         let mut pass = kept(&dir, &pending_for(&units));
         assert!(matches!(
-            pass.record(&["tests/m5.t".to_owned()], &[], &[], 2),
+            pass.record(&["tests/m5.t".to_owned()], &[], &[], &[], 2),
             Stored::Stored
         ));
         let stat = Input {
@@ -5770,7 +5967,7 @@ mod keep_tests {
             oid_basis: None,
         };
         assert!(matches!(
-            pass.record(&["tests/m6.t".to_owned()], &[stat], &[], 3),
+            pass.record(&["tests/m6.t".to_owned()], &[stat], &[], &[], 3),
             Stored::Stored
         ));
         pass.settle_residue(&[proof], &[], false);
@@ -5794,7 +5991,7 @@ mod keep_tests {
         let dir = seed("last-write", &bundle);
         let mut pass = kept(&dir, &pending_for(&units));
         assert!(matches!(
-            pass.record(&["tests/m5.t".to_owned()], &[], &[], 2),
+            pass.record(&["tests/m5.t".to_owned()], &[], &[], &[], 2),
             Stored::Stored
         ));
         pass.settle_residue(&[proof], &[], false);
@@ -5840,7 +6037,7 @@ mod keep_tests {
         let dir = seed("still-read", &bundle);
         let mut pass = kept(&dir, &pending_for(&units));
         assert!(matches!(
-            pass.record(&["tests/m5.t".to_owned()], &[], &[], 2),
+            pass.record(&["tests/m5.t".to_owned()], &[], &[], &[], 2),
             Stored::Stored
         ));
         assert!(

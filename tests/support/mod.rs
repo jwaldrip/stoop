@@ -1,0 +1,44 @@
+//! Start test subjects without unrelated descriptors inherited from the test runner.
+#![allow(dead_code)]
+
+use std::process::Command;
+
+/// Apply before adding any `pre_exec` hook that supplies a descriptor the test intends to pass.
+pub fn isolate(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                // CLOSE_RANGE_CLOEXEC; keep the descriptors open until the child's exec.
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 1u32 << 2) == 0 {
+                    return Ok(());
+                }
+                let mut limit: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let end = limit.rlim_cur.min(i32::MAX as libc::rlim_t) as i32;
+                for fd in 3..end {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    isolate(&mut command);
+    command
+}
+
+pub fn stoop() -> Command {
+    command(env!("CARGO_BIN_EXE_stoop"))
+}

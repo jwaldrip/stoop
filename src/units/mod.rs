@@ -3,6 +3,7 @@ pub(crate) mod bundle;
 pub(crate) mod config;
 pub(crate) mod engine;
 pub(crate) mod expand;
+pub(crate) mod fds;
 pub(crate) mod filter;
 pub(crate) mod hook;
 pub(crate) mod hook_store;

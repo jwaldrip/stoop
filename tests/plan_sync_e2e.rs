@@ -2,6 +2,8 @@
 #[path = "../src/trace/version.rs"]
 mod tracer_version;
 
+mod support;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -117,7 +119,7 @@ impl Fixture {
         }
     }
     fn command(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         hermetic_git(&mut command);
         command
             .current_dir(cwd)
@@ -671,7 +673,7 @@ fn sync_errors_do_not_expose_remote_url_credentials() {
         let remote =
             format!("git:http://dummyuser:dummypass@{address}/repo?token=dummyquerysecret");
         let output_file = f.base.join(format!("output-{format}"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         hermetic_git(&mut command);
         command
             .current_dir(&f.source)
@@ -735,7 +737,7 @@ fn sync_failure_details_are_fixed_in_json_and_github_outputs() {
             let summary_file = f.base.join(format!("redaction-summary-{case}-{format}"));
             fs::write(&output_file, "").unwrap();
             fs::write(&summary_file, "").unwrap();
-            let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+            let mut command = support::stoop();
             hermetic_git(&mut command);
             let out = command
                 .current_dir(&f.source)

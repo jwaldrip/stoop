@@ -1,4 +1,6 @@
 #![cfg(unix)]
+mod support;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -25,7 +27,7 @@ impl Fixture {
         Self(path)
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut cmd = support::stoop();
         cmd.args(args)
             .current_dir(&self.0)
             .env_clear()

@@ -1,6 +1,6 @@
 //! The independence checks of one traced unit launch (spec 3.3 and 3.4). A proof is stored only when its
-//! launch reads no other unit's file, writes nothing that a unit's own file or another unit's proof names,
-//! and reads its own file when it exits 0. Each check names what it found in the words of spec 3.4, so a
+//! launch reads no other unit's file or stored output, writes nothing that a unit's own file or another unit's proof
+//! names, and reads its own file when it exits 0. Each check names what it found in the words of spec 3.4, so a
 //! disabled suite says why. The checks are pure over one launch's trace and the record of its run, so a
 //! pass, a subset and a completion share them.
 
@@ -57,6 +57,12 @@ pub(crate) enum Violation {
     },
     /// The launch of `reader` read the file of `unit`, another unit of the roster.
     ReadUnit { reader: String, unit: String },
+    /// The launch of `reader` read `path`, which another unit's stored proof names as an output.
+    ReadOutput {
+        reader: String,
+        path: String,
+        writer: String,
+    },
     /// The launch of `unit` exited 0 without reading its own file.
     NeverRan { unit: String },
 }
@@ -69,6 +75,7 @@ impl Violation {
             Self::WroteUnit { .. } => "wrote_unit",
             Self::WroteOutput { .. } => "wrote_output",
             Self::ReadUnit { .. } => "read_unit",
+            Self::ReadOutput { .. } => "read_output",
             Self::NeverRan { .. } => "never_ran",
         }
     }
@@ -88,6 +95,11 @@ impl Violation {
                 path,
             } => format!("{writer} and {other} both write {path}"),
             Self::ReadUnit { reader, unit } => format!("{reader} read {unit}"),
+            Self::ReadOutput {
+                reader,
+                path,
+                writer,
+            } => format!("{reader} read {path}, which {writer} writes"),
             Self::NeverRan { unit } => format!("{unit} exited 0 without reading it"),
         };
         safe(&text)
@@ -253,6 +265,31 @@ pub(crate) fn read_written(
     })
 }
 
+/// A launch that reads another unit's stored output breaks independence. Inputs arrive in path order.
+pub(crate) fn read_output(
+    inputs: &[Input],
+    named: &Named,
+    members: &[String],
+) -> Option<Violation> {
+    if members.is_empty() {
+        return None;
+    }
+    inputs
+        .iter()
+        .filter(|input| input.id != "a")
+        .find_map(|input| {
+            let writer = named
+                .outputs
+                .get(&input.path)
+                .and_then(|units| first_other(units, members))?;
+            Some(Violation::ReadOutput {
+                reader: launch_name(members),
+                path: input.path.clone(),
+                writer,
+            })
+        })
+}
+
 /// Check (c): a launch that exits 0 must have read the own file of every member. The first member without one is
 /// named. Evidence is `unit_evidence`'s: a content read, and a stat never counts.
 pub(crate) fn never_ran(
@@ -295,4 +332,48 @@ fn physical_key(phys: &mut Physical, lex: &Path) -> Option<String> {
 /// name differs from the unit, which is the conservative choice.
 pub(crate) fn unit_evidence(root: &Path, real_root: &Path, trace: &Trace, unit: &str) -> bool {
     content_keys(root, real_root, trace).contains(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(path: &str, id: &str) -> Input {
+        Input {
+            path: path.to_owned(),
+            id: id.to_owned(),
+            oid: None,
+            oid_basis: None,
+        }
+    }
+
+    #[test]
+    fn read_output_names_the_first_path_and_first_nonmember_writer() {
+        let mut named = Named::default();
+        named.store("tests/a.t", &[], &["out/a".into()]);
+        named.store("tests/b.t", &[], &["out/a".into(), "out/z".into()]);
+        let members = vec!["tests/a.t".to_owned()];
+        let inputs = vec![input("out/a", "f:1"), input("out/z", "f:2")];
+        let violation = read_output(&inputs, &named, &members).unwrap();
+        assert_eq!(violation.code(), "read_output");
+        assert_eq!(
+            violation.label(),
+            "tests/a.t read out/a, which tests/b.t writes"
+        );
+    }
+
+    #[test]
+    fn read_output_excludes_members_and_absent_paths() {
+        let mut named = Named::default();
+        named.store("tests/a.t", &[], &["out/a".into()]);
+        named.store("tests/b.t", &[], &["out/b".into()]);
+        let members = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+        let inputs = vec![input("out/a", "f:1"), input("out/b", "f:2")];
+        assert_eq!(read_output(&inputs, &named, &members), None);
+        assert_eq!(
+            read_output(&[input("out/b", "a")], &named, &members[..1]),
+            None
+        );
+        assert_eq!(read_output(&inputs, &named, &[]), None);
+    }
 }
