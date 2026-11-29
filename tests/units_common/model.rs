@@ -1,7 +1,25 @@
 //! The seeded M1 operation generator, shared by the verdict and base-comparison tests.
 use super::{listed_policy_replace, listed_policy_runner, listed_policy_setup, Suite};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+// The model exercises content changes, not timestamp-keyed caches. All copies
+// of a generated write get the same, distinct whole-second mtime.
+static MODEL_MTIME: AtomicU64 = AtomicU64::new(1_600_000_000);
+
+fn stamp(roots: &[PathBuf], path: &str) {
+    let time = UNIX_EPOCH + Duration::from_secs(MODEL_MTIME.fetch_add(1, Ordering::Relaxed));
+    for root in roots {
+        OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+}
 
 /// A fixture tree, or a pair of trees to mutate in lockstep.
 pub trait Tree {
@@ -28,12 +46,14 @@ impl Tree for Suite {
     }
     fn write(&self, path: &str, body: &str) {
         Suite::write(self, path, body);
+        stamp(self.roots(), path);
     }
     fn remove(&self, path: &str) {
         Suite::remove(self, path);
     }
     fn executable(&self, path: &str, body: &str) {
         Suite::executable(self, path, body);
+        stamp(self.roots(), path);
     }
     fn exists(&self, path: &str) -> bool {
         self.path(path).exists()
