@@ -56,6 +56,8 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         magic_cache: HashMap::new(),
         pending_topology: HashSet::new(),
         pending_witness: HashMap::new(),
+        pending_consumption: HashMap::new(),
+        shared_fds: false,
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
         shared_context: false,

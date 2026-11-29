@@ -2096,6 +2096,7 @@ pub(crate) fn launch_traced(
         root: cx.root,
         real_root: real_root.to_path_buf(),
         ignore,
+        observe_reads: capture_blob_ids,
         // One attribute snapshot per run, taken before the command can change anything. A unit
         // launch takes none, because its proof records no blob id and nothing reads one (spec T2).
         oid_epoch: (capture_blob_ids && trace::supported())
@@ -2117,6 +2118,7 @@ struct RecordedStat {
     size: u64,
     mtime_ns: i128,
     content: bool,
+    consumed: bool,
 }
 
 fn seconds(mtime_ns: i128) -> i64 {
@@ -2139,7 +2141,7 @@ fn stale_stat<'a>(
             .binary_search_by(|input| input.path.cmp(&stat.key))
             .ok()?;
         let hash = file_hash(&inputs[index].id)?;
-        (!stat.content
+        (!stat.consumed
             && old.content
             && old.size == stat.size
             && old.mtime_s == seconds(stat.mtime_ns)
@@ -2174,6 +2176,7 @@ mod stale_stat_tests {
             size,
             mtime_ns,
             content,
+            consumed: content,
         };
         let cases = [
             (stat(4, 1_999_999_999, false), "f:new", true, true),
@@ -2724,8 +2727,10 @@ fn build_inputs_with(
             if let (true, RootListing::Drop, trace::identity::Post::File { stat, .. }) =
                 (*inside, root_listing, &post)
             {
+                let consumed = trace.consumed.contains(stat);
                 if let Some(existing) = stats.get_mut(key.as_str()) {
-                    existing.content |= *content;
+                    existing.content |= *content || consumed;
+                    existing.consumed |= consumed;
                 } else {
                     stats.insert(
                         key.as_str(),
@@ -2733,7 +2738,8 @@ fn build_inputs_with(
                             key: key.clone(),
                             size: stat.size,
                             mtime_ns: stat.mtime_ns,
-                            content: *content,
+                            content: *content || consumed,
+                            consumed,
                         },
                     );
                 }

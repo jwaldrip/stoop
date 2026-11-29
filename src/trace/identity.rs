@@ -18,7 +18,7 @@ pub const READ_HASH_BUDGET: u64 = 1 << 30;
 pub const MAX_LISTED_NAMES: usize = 1 << 20;
 pub type Names = BTreeSet<Box<[u8]>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStat {
     pub dev: u64,
     pub ino: u64,
