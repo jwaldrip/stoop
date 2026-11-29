@@ -71,7 +71,7 @@ enum Access {
     Modify,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     /// open-family call. `flags` is the open-flags argument; None is `creat`.
     Open {
@@ -170,10 +170,16 @@ enum Op {
     },
     /// A connection: what is on the other side is not a file.
     Connect,
+    UnitSendTo,
+    UnitSendMsg,
+    UnitSendMmsg,
+    UnitBind,
+    UnitKeyedIpc,
+    UnitRefusal(&'static str),
 }
 
 #[allow(clippy::unnecessary_cast)] // c_long is i64 on the supported arches, but not everywhere
-fn table(observe_reads: bool) -> Vec<(i64, Vec<Op>)> {
+fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
     use Op::*;
     let s = |n: libc::c_long| n as i64;
     let mut t: Vec<(i64, Vec<Op>)> = vec![
@@ -565,6 +571,41 @@ fn table(observe_reads: bool) -> Vec<(i64, Vec<Op>)> {
             flags: None,
         }],
     ));
+    if unit_floor {
+        for (nr, op) in [
+            (s(libc::SYS_sendto), UnitSendTo),
+            (s(libc::SYS_sendmsg), UnitSendMsg),
+            (s(libc::SYS_sendmmsg), UnitSendMmsg),
+            (s(libc::SYS_bind), UnitBind),
+            (s(libc::SYS_shmget), UnitKeyedIpc),
+            (s(libc::SYS_msgget), UnitKeyedIpc),
+            (s(libc::SYS_semget), UnitKeyedIpc),
+            (
+                s(libc::SYS_mq_open),
+                UnitRefusal(
+                    "it opened a POSIX message queue that a process outside the trace can share",
+                ),
+            ),
+            (
+                s(libc::SYS_process_vm_readv),
+                UnitRefusal("it read another process's memory"),
+            ),
+            (
+                s(libc::SYS_ptrace),
+                UnitRefusal("it traced another process"),
+            ),
+            (
+                s(libc::SYS_pidfd_getfd),
+                UnitRefusal("it took a descriptor from another process"),
+            ),
+        ] {
+            if let Some((_, ops)) = t.iter_mut().find(|(existing, _)| *existing == nr) {
+                ops.push(op);
+            } else {
+                t.push((nr, vec![op]));
+            }
+        }
+    }
     t
 }
 
@@ -587,15 +628,18 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     let l_errno = l_allow + 2;
     let mut f = Vec::with_capacity(l_errno + 1);
     let ins = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    debug_assert!(u8::try_from(l_trace - 2).is_ok());
     f.push(ins(LD_W_ABS, 0, 0, 4)); // arch
     f.push(ins(JEQ_K, 0, (l_trace - 2) as u8, AUDIT_ARCH));
     f.push(ins(LD_W_ABS, 0, 0, 0)); // syscall number
     for (i, nr) in nrs.iter().enumerate() {
         let idx = 3 + i;
+        debug_assert!(u8::try_from(l_trace - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_trace - idx - 1) as u8, 0, *nr as u32));
     }
     for (i, nr) in deny.iter().enumerate() {
         let idx = 3 + n + i;
+        debug_assert!(u8::try_from(l_errno - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_errno - idx - 1) as u8, 0, *nr as u32));
     }
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_ALLOW));
@@ -695,6 +739,8 @@ struct Tracer<'a> {
     t: Trace,
 }
 
+/// An error is returned only before the command can start. After it starts, tracing faults
+/// are returned in `Trace::unsound` and must never trigger an untraced rerun.
 pub fn run<'a>(
     argv: &[std::ffi::OsString],
     cwd: &Path,
@@ -706,7 +752,7 @@ pub fn run<'a>(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
     }
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
-    let tbl = table(observe_reads);
+    let tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
     let nrs: Vec<i64> = tbl.iter().map(|(n, _)| *n).collect();
     let filter = bpf_filter(&nrs, &denied());
     let prog = libc::sock_fprog {
@@ -1442,25 +1488,84 @@ fn exec_image(pid: i32) -> Option<(PathBuf, Vec<OsString>, PathBuf)> {
     (argv.len() <= MAX_EXEC_ARGS).then_some((executable, argv, cwd))
 }
 
-/// `ip:port` for an IPv4 or IPv6 sockaddr, so a refusal says what the step talked to.
-fn describe_dest(sa: &[u8]) -> String {
+/// Format the address portion of a network refusal.
+fn describe_address(sa: &[u8]) -> String {
     let family = u16::from_ne_bytes([sa[0], sa[1]]) as i32;
     let port = |i: usize| sa.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     match family {
         libc::AF_INET => match (port(2), sa.get(4..8)) {
-            (Some(p), Some(a)) => format!("connect to {}.{}.{}.{}:{p}", a[0], a[1], a[2], a[3]),
-            _ => "connect to an IPv4 address".to_string(),
+            (Some(p), Some(a)) => format!("{}.{}.{}.{}:{p}", a[0], a[1], a[2], a[3]),
+            _ => "an IPv4 address".to_string(),
         },
         libc::AF_INET6 => match (port(2), sa.get(8..24)) {
             (Some(p), Some(a)) => {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(a);
-                format!("connect to [{}]:{p}", std::net::Ipv6Addr::from(octets))
+                format!("[{}]:{p}", std::net::Ipv6Addr::from(octets))
             }
-            _ => "connect to an IPv6 address".to_string(),
+            _ => "an IPv6 address".to_string(),
         },
-        _ => "connect to a vsock peer".to_string(),
+        _ => "a vsock peer".to_string(),
     }
+}
+
+enum Peer {
+    Network(String),
+    Local { what: String, name_service: bool },
+    Other,
+}
+
+fn classify_peer(sa: &[u8]) -> Peer {
+    const NAME_SERVICE_SOCKETS: &[&[u8]] = &[
+        b"/var/run/nscd/socket",
+        b"/run/nscd/socket",
+        b"/run/systemd/resolve/io.systemd.Resolve",
+        b"/run/systemd/userdb/io.systemd.DynamicUser",
+        b"/run/systemd/userdb/io.systemd.Multiplexer",
+        b"/run/systemd/userdb/io.systemd.NameServiceSwitch",
+    ];
+    match u16::from_ne_bytes([sa[0], sa[1]]) as i32 {
+        libc::AF_INET | libc::AF_INET6 | libc::AF_VSOCK => Peer::Network(describe_address(sa)),
+        libc::AF_UNIX => {
+            let rest = &sa[2..];
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            let what = if end == 0 {
+                "an abstract socket".to_string()
+            } else {
+                String::from_utf8_lossy(&rest[..end]).into_owned()
+            };
+            Peer::Local {
+                what,
+                name_service: end != 0 && NAME_SERVICE_SOCKETS.contains(&&rest[..end]),
+            }
+        }
+        _ => Peer::Other,
+    }
+}
+
+fn push_unit_refusal(refusals: &mut Vec<String>, reason: String) {
+    if refusals.len() < MAX_REASONS && !refusals.contains(&reason) {
+        refusals.push(reason);
+    }
+}
+
+fn named_pipe_reason(rec: &Rec<'_>, path: &Path) -> Option<String> {
+    if !rec.unit_floor
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || ["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        || rec.ignore.is_ignored(&to_key(&rec.root, path))
+        || !fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_fifo())
+    {
+        return None;
+    }
+    Some(format!(
+        "it read the named pipe {}, whose writer a file trace cannot see",
+        to_key(&rec.root, path)
+    ))
 }
 
 fn is_dir(p: &Path) -> bool {
@@ -1677,6 +1782,14 @@ fn record_touch(
                 );
             }
             if let Some(observation) = seen.get_mut(path) {
+                if rec.unit_floor
+                    && content
+                    && matches!(observation.seen, Seen::Special | Seen::Symlink(_))
+                {
+                    if let Some(reason) = named_pipe_reason(rec, path) {
+                        push_unit_refusal(&mut t.unit_refusals, reason);
+                    }
+                }
                 if matches!(observation.seen, Seen::Absent) && fs::symlink_metadata(path).is_ok() {
                     observation.appeared = true;
                 }
@@ -3145,17 +3258,8 @@ impl Tracer<'_> {
         }
     }
 
-    /// Sockets that name services use. A shell or libc touches these on startup, and
-    /// what they answer is the machine's identity data, not the job's behavior.
+    /// Name service sockets have the same exemption for connects and datagram sends.
     fn check_connect(&mut self, pid: i32, args: &[u64; 6]) {
-        const NAME_SERVICE_SOCKETS: &[&[u8]] = &[
-            b"/var/run/nscd/socket",
-            b"/run/nscd/socket",
-            b"/run/systemd/resolve/io.systemd.Resolve",
-            b"/run/systemd/userdb/io.systemd.DynamicUser",
-            b"/run/systemd/userdb/io.systemd.Multiplexer",
-            b"/run/systemd/userdb/io.systemd.NameServiceSwitch",
-        ];
         let blind = "pass --allow-network to record it anyway";
         let len = (args[2] as usize).clamp(2, 128);
         let Some(sa) = read_mem(pid, args[1], len).filter(|s| s.len() >= 2) else {
@@ -3164,28 +3268,84 @@ impl Tracer<'_> {
             ));
             return;
         };
-        match u16::from_ne_bytes([sa[0], sa[1]]) as i32 {
-            libc::AF_INET | libc::AF_INET6 | libc::AF_VSOCK => {
-                let dest = describe_dest(&sa);
+        match classify_peer(&sa) {
+            Peer::Network(dest) => {
                 self.flag(&format!(
-                    "it used the network ({dest}), whose results a file trace cannot see; cover it with --probe, or {blind}"
+                    "it used the network (connect to {dest}), whose results a file trace cannot see; cover it with --probe, or {blind}"
                 ));
             }
-            libc::AF_UNIX => {
-                let rest = &sa[2..];
-                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                if end == 0 || !NAME_SERVICE_SOCKETS.contains(&&rest[..end]) {
-                    let what = if end == 0 {
-                        "an abstract socket".to_string()
-                    } else {
-                        String::from_utf8_lossy(&rest[..end]).into_owned()
-                    };
-                    self.flag(&format!(
-                        "it connected to a local service ({what}), whose behavior a file trace cannot see; {blind}"
-                    ));
-                }
+            Peer::Local {
+                what,
+                name_service: false,
+            } => {
+                self.flag(&format!(
+                    "it connected to a local service ({what}), whose behavior a file trace cannot see; {blind}"
+                ));
             }
-            _ => {}
+            Peer::Local { .. } | Peer::Other => {}
+        }
+    }
+
+    fn unit_address(&mut self, pid: i32, address: u64, length: u64, bind: bool) {
+        let len = length.min(128) as usize;
+        let sa = (len >= 2)
+            .then(|| read_mem(pid, address, len))
+            .flatten()
+            .filter(|bytes| bytes.len() == len);
+        let Some(sa) = sa else {
+            let reason = if bind {
+                "it bound a socket the tracer could not inspect"
+            } else {
+                "it sent data the tracer could not inspect"
+            };
+            push_unit_refusal(&mut self.t.unit_refusals, reason.to_string());
+            return;
+        };
+        let reason = match (bind, classify_peer(&sa)) {
+            (true, Peer::Network(what) | Peer::Local { what, .. }) => Some(format!(
+                "it bound a socket to {what}, which a process outside the trace can reach"
+            )),
+            (false, Peer::Network(what)) => Some(format!(
+                "it sent a datagram to {what}, whose reply a file trace cannot see"
+            )),
+            (false, Peer::Local { what, name_service: false }) => Some(format!(
+                "it sent a datagram to a local service ({what}), whose behavior a file trace cannot see"
+            )),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            push_unit_refusal(&mut self.t.unit_refusals, reason);
+        }
+    }
+
+    fn unit_message(&mut self, pid: i32, header: u64) {
+        let Some(bytes) = read_mem(pid, header, 12).filter(|bytes| bytes.len() == 12) else {
+            push_unit_refusal(
+                &mut self.t.unit_refusals,
+                "it sent data the tracer could not inspect".to_string(),
+            );
+            return;
+        };
+        let address = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+        if address != 0 {
+            let length = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+            self.unit_address(pid, address, u64::from(length), false);
+        }
+    }
+
+    fn unit_messages(&mut self, pid: i32, headers: u64, count: u64) {
+        for index in 0..count.min(1024) {
+            let Some(header) = headers.checked_add(index * 64) else {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    "it sent data the tracer could not inspect".to_string(),
+                );
+                break;
+            };
+            self.unit_message(pid, header);
+            if self.t.unit_refusals.len() == MAX_REASONS {
+                break;
+            }
         }
     }
 
@@ -3268,6 +3428,13 @@ impl Tracer<'_> {
             }
             Some(f) => {
                 if writes {
+                    if f & libc::O_ACCMODE != libc::O_WRONLY && f & libc::O_PATH == 0 {
+                        if let Some(reason) =
+                            self.rec.as_ref().and_then(|rec| named_pipe_reason(rec, &p))
+                        {
+                            push_unit_refusal(&mut self.t.unit_refusals, reason);
+                        }
+                    }
                     let creates_exclusively = f & libc::O_CREAT != 0 && f & libc::O_EXCL != 0;
                     let follows = f & libc::O_NOFOLLOW == 0 && !creates_exclusively;
                     self.write_open(pid, args, dirfd, path, &p, follows);
@@ -3879,6 +4046,26 @@ impl Tracer<'_> {
                         self.check_connect(pid, &args);
                     }
                 }
+                Op::UnitSendTo => {
+                    if args[4] != 0 {
+                        self.unit_address(pid, args[4], args[5], false);
+                    }
+                }
+                Op::UnitSendMsg => self.unit_message(pid, args[1]),
+                Op::UnitSendMmsg => self.unit_messages(pid, args[1], args[2]),
+                Op::UnitBind => self.unit_address(pid, args[1], args[2], true),
+                Op::UnitKeyedIpc => {
+                    if args[0] as i32 != libc::IPC_PRIVATE {
+                        push_unit_refusal(
+                            &mut self.t.unit_refusals,
+                            "it opened System V IPC that a process outside the trace can share"
+                                .to_string(),
+                        );
+                    }
+                }
+                Op::UnitRefusal(reason) => {
+                    push_unit_refusal(&mut self.t.unit_refusals, reason.to_string());
+                }
             }
         }
     }
@@ -4116,7 +4303,8 @@ def bind(raw):
         ) {
             return;
         }
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
             .join(format!("stoop-dotdot-{}", std::process::id()));
         let root = base.join("repo");
         let shadow = base.join("shadow");
@@ -4231,7 +4419,7 @@ for path in sys.argv[1:]:
                 }
             }
         }
-        let table = table(true);
+        let table = table(true, false);
         let nrs: Vec<_> = table.iter().map(|(nr, _)| *nr).collect();
         let filter = bpf_filter(&nrs, &denied());
         for nr in [
