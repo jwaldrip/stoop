@@ -1629,6 +1629,31 @@ mod tests {
     }
 
     #[test]
+    fn namespace_instance_names_require_marker_and_respect_explicit_inputs() {
+        let names: Vec<String> = ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let marker = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
+        let active = BTreeMap::new();
+        let with_marker = plan(&names, "", &[], &active, &marker);
+        assert!(with_marker.counted.is_empty());
+        assert_eq!(with_marker.excluded.len(), 3);
+        let without_marker = plan(&names, "", &[], &active, &BTreeSet::new());
+        assert_eq!(without_marker.counted, names);
+        let explicit = plan(
+            &names,
+            "echo $NSC_INSTANCE_ID",
+            &["NSC_VM_ID".to_string()],
+            &active,
+            &marker,
+        );
+        assert_eq!(explicit.counted, vec!["NSC_INSTANCE_ID", "NSC_VM_ID"]);
+        assert_eq!(explicit.excluded.len(), 1);
+        assert!(curated_reason("NSC_INSTANCE_SHAPE", &marker).is_none());
+    }
+
+    #[test]
     fn a_learned_name_that_the_command_mentions_still_counts() {
         let candidates = vec!["FOO".to_string()];
         let learned = BTreeMap::from([("FOO".to_string(), 4)]);
