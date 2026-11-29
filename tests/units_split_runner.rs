@@ -11,8 +11,10 @@
 mod support;
 mod units_common;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 use units_common::*;
 
 /// The switch that turns the engine on (spec 3.1).
@@ -20,6 +22,30 @@ const SPLIT: (&str, &str) = ("STOOP_SPLIT", "1");
 
 fn stderr(out: &Output) -> String {
     text(&out.stderr)
+}
+
+// The model exercises content changes, not timestamp-keyed caches. Each
+// generated file state gets a distinct whole-second mtime on every runner.
+static MODEL_MTIME: AtomicU64 = AtomicU64::new(1_600_000_000);
+
+fn model_stamp(s: &Suite, path: &str) {
+    let time = UNIX_EPOCH + Duration::from_secs(MODEL_MTIME.fetch_add(1, Ordering::Relaxed));
+    OpenOptions::new()
+        .write(true)
+        .open(s.path(path))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn model_write(s: &Suite, path: &str, body: &str) {
+    s.write(path, body);
+    model_stamp(s, path);
+}
+
+fn model_executable(s: &Suite, path: &str, body: &str) {
+    s.executable(path, body);
+    model_stamp(s, path);
 }
 
 /// The model runner supports stat-only reads and a full-command policy that requires or rejects a unit path.
@@ -151,9 +177,9 @@ impl World {
             s.remove(unit);
         }
         s.remove("e2e/x.u");
-        s.write("policy.src", "none\n");
+        model_write(s, "policy.src", "none\n");
         for n in 0..4 {
-            s.write(&format!("src/s{n}"), "source\n");
+            model_write(s, &format!("src/s{n}"), "source\n");
         }
         let mut world = World {
             units: Vec::new(),
@@ -164,7 +190,7 @@ impl World {
         };
         for _ in 0..6 {
             let name = world.fresh("t");
-            s.write(&name, &sources_line(rng));
+            model_write(s, &name, &sources_line(rng));
             world.units.push(name);
         }
         world.units.sort();
@@ -229,8 +255,8 @@ impl World {
             Op::Flag(path, kind) => {
                 let flag = flag_of(path);
                 match *kind {
-                    "fail" => s.write(&flag, "fail\n"),
-                    "ok" => s.write(&flag, "ok\n"),
+                    "fail" => model_write(s, &flag, "fail\n"),
+                    "ok" => model_write(s, &flag, "ok\n"),
                     _ => {
                         if s.path(&flag).exists() {
                             s.remove(&flag);
@@ -240,14 +266,15 @@ impl World {
             }
             Op::Source(n) => {
                 self.revision += 1;
-                s.write(
+                model_write(
+                    s,
                     &format!("src/s{n}"),
                     &format!("revision {}\n", self.revision),
                 );
             }
-            Op::Rewrite(path) => s.write(path, &sources_line(rng)),
+            Op::Rewrite(path) => model_write(s, path, &sources_line(rng)),
             Op::Add(path) | Op::Readd(path) => {
-                s.write(path, &sources_line(rng));
+                model_write(s, path, &sources_line(rng));
                 self.deleted.retain(|gone| gone != path);
                 self.units.push(path.clone());
                 self.units.sort();
@@ -268,7 +295,7 @@ impl World {
                 self.units.sort();
             }
             Op::AddRunnerOnly(path) => {
-                s.write(path, &sources_line(rng));
+                model_write(s, path, &sources_line(rng));
                 self.runner_only.push(path.clone());
             }
             Op::DeleteRunnerOnly(path) => {
@@ -280,7 +307,7 @@ impl World {
             }
             Op::Setup => {
                 self.revision += 1;
-                s.write("setup.src", &format!("setup {}\n", self.revision));
+                model_write(s, "setup.src", &format!("setup {}\n", self.revision));
             }
             Op::StatLine(path) => {
                 let body = fs::read_to_string(s.path(path)).unwrap_or_default();
@@ -295,7 +322,7 @@ impl World {
                         }
                     })
                     .collect();
-                s.write(path, &stated);
+                model_write(s, path, &stated);
             }
             Op::DropSource(n) => {
                 let source = format!("src/s{n}");
@@ -307,7 +334,7 @@ impl World {
                             .filter(|line| *line != source)
                             .map(|line| format!("{line}\n"))
                             .collect();
-                        s.write(unit, &kept);
+                        model_write(s, unit, &kept);
                     }
                 }
                 if s.path(&source).exists() {
@@ -324,19 +351,24 @@ impl World {
                 if matches!(op, Op::SelfFail(_)) {
                     body.push_str("fail\n");
                 }
-                s.write(path, &body);
+                model_write(s, path, &body);
             }
-            Op::Require(path) => s.write("policy.src", &format!("require:{path}\n")),
-            Op::RejectNew => s.write("policy.src", "reject:tests/policy.t\n"),
+            Op::Require(path) => model_write(s, "policy.src", &format!("require:{path}\n")),
+            Op::RejectNew => model_write(s, "policy.src", "reject:tests/policy.t\n"),
             Op::AddRejected => {
                 let path = "tests/policy.t".to_owned();
-                s.write(&path, &sources_line(rng));
+                model_write(s, &path, &sources_line(rng));
                 self.deleted.retain(|gone| gone != &path);
                 self.units.push(path);
                 self.units.sort();
             }
-            Op::ClearPolicy => s.write("policy.src", "none\n"),
-            Op::ListedDirectory(kind) => listed_policy_replace(s, *kind),
+            Op::ClearPolicy => model_write(s, "policy.src", "none\n"),
+            Op::ListedDirectory(kind) => {
+                listed_policy_replace(s, *kind);
+                if *kind == 2 {
+                    model_stamp(s, "policy-r6/zone");
+                }
+            }
             Op::Noop => {}
         }
     }
@@ -382,7 +414,7 @@ fn run_world(
     let mut rng = Rng::new(seed);
     let mut world = World::start(&s, &mut rng);
     listed_policy_setup(&s);
-    s.executable("t", &listed_policy_runner(&stat_runner()));
+    model_executable(&s, "t", &listed_policy_runner(&stat_runner()));
     let env: Vec<(&str, &str)> = if runner_only {
         vec![("T_U", "1")]
     } else {
