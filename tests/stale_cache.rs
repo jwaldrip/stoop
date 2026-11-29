@@ -181,12 +181,13 @@ fn an_unchanged_stat_only_record_retains_the_content_witness() {
     assert!(first.contains("stoop: recorded"), "{first}");
     let (_, second) = w.sh_forced(RUNNER);
     assert!(second.contains("stoop: recorded"), "{second}");
+    let recorded = w.proof_count();
     w.write("src.txt", "fail");
     w.set_modified("src.txt", original_time);
     let (status, stderr) = w.sh(RUNNER);
     assert_eq!(status, 0, "{stderr}");
     assert!(stderr.contains(REFUSAL), "{stderr}");
-    assert_eq!(w.proof_count(), 1);
+    assert_eq!(w.proof_count(), recorded);
 }
 
 #[test]
