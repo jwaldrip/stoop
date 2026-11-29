@@ -120,7 +120,7 @@ pub(crate) fn judge(cx: &Context<'_>, trace: &Trace, observed: &Observed) -> Ver
 
 /// Missing outside lookups that remain absent and were not made or ignored by the launch.
 pub(crate) fn misses(trace: &Trace, root: &Path, real_root: &Path, ignore: &Ignore) -> Vec<String> {
-    misses_with_dotdot(trace, root, real_root, ignore, &[])
+    misses_with_dotdot(trace, root, real_root, ignore, &trace.dotdot_misses)
 }
 
 fn misses_with_dotdot(
