@@ -450,3 +450,73 @@ fn a_named_pipe_under_an_ignored_path_keeps_the_proof() {
     );
     assert!(version_count(&s, "tests/a.t") > 0);
 }
+
+#[test]
+fn an_outside_lookup_that_appeared_then_disappeared_keeps_no_unit_proof() {
+    let s = suite();
+    let shadow = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("stoop-floor-appeared-{}", std::process::id()));
+    fs::create_dir_all(&shadow).unwrap();
+    let candidate = shadow.join("new-parent/file");
+    let first = s.outside.join("first");
+    let created = s.outside.join("created");
+    let second = s.outside.join("second");
+    let removed = s.outside.join("removed");
+    action(
+        &s,
+        r#"import os, time
+def wait(path):
+ for _ in range(1000):
+  if os.path.exists(path): return
+  time.sleep(.01)
+ raise RuntimeError('timed out waiting for ' + path)
+path=os.environ['FLOOR_CANDIDATE']
+assert not os.path.exists(path)
+open(os.environ['FLOOR_FIRST'], 'w').close()
+wait(os.environ['FLOOR_CREATED'])
+assert os.path.exists(path)
+open(os.environ['FLOOR_SECOND'], 'w').close()
+wait(os.environ['FLOOR_REMOVED'])
+"#,
+    );
+    let wait_first = first.clone();
+    let wait_second = second.clone();
+    let worker_candidate = candidate.clone();
+    let signal_created = created.clone();
+    let signal_removed = removed.clone();
+    let worker = std::thread::spawn(move || {
+        let wait = |path: &std::path::Path| {
+            for _ in 0..1000 {
+                if path.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {}", path.display());
+        };
+        wait(&wait_first);
+        fs::create_dir_all(worker_candidate.parent().unwrap()).unwrap();
+        fs::write(&worker_candidate, "appeared").unwrap();
+        fs::write(signal_created, "").unwrap();
+        wait(&wait_second);
+        fs::remove_file(worker_candidate).unwrap();
+        fs::write(signal_removed, "").unwrap();
+    });
+    let env = [
+        ACTION[0],
+        ACTION[1],
+        ACTION[2],
+        ("FLOOR_CANDIDATE", candidate.to_str().unwrap()),
+        ("FLOOR_FIRST", first.to_str().unwrap()),
+        ("FLOOR_CREATED", created.to_str().unwrap()),
+        ("FLOOR_SECOND", second.to_str().unwrap()),
+        ("FLOOR_REMOVED", removed.to_str().unwrap()),
+    ];
+    let out = s.hook(&env);
+    worker.join().unwrap();
+    let _ = fs::remove_dir_all(shadow);
+    ok(&out);
+    let err = text(&out.stderr);
+    assert!(err.contains("not recorded for tests/a.t"), "{err}");
+    assert_eq!(version_count(&s, "tests/a.t"), 0, "{err}");
+}
