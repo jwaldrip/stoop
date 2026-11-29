@@ -817,6 +817,67 @@ mod tests {
     }
 
     #[test]
+    fn same_key_writers_wait_for_the_proof_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for action in ["save", "import", "forget"] {
+            let s = store(&format!("locked-{action}"));
+            s.save("k", proof("f:1")).unwrap();
+            let bytes = s.export("k").unwrap();
+            let guard = s.lock_key("k").unwrap();
+            let dir = s.dir.clone();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let other = Store::new(dir);
+                started_tx.send(()).unwrap();
+                let result = match action {
+                    "save" => other.save("k", proof("f:2")),
+                    "import" => other.import("k", &bytes).map(|_| ()),
+                    "forget" => other.forget("k").map(|_| ()),
+                    _ => unreachable!(),
+                };
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "{action} did not wait for the lock"
+            );
+            drop(guard);
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            worker.join().unwrap();
+            assert!(s.dir.join("locks/k.lock").exists());
+        }
+    }
+
+    #[test]
+    fn different_keys_do_not_share_a_proof_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let s = store("separate-locks");
+        let guard = s.lock_key("a").unwrap();
+        let dir = s.dir.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx
+                .send(Store::new(dir).save("b", proof("f:1")))
+                .unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn forget_removes() {
         let s = store("forget");
         s.save("k", proof("f:1")).unwrap();

@@ -191,6 +191,40 @@ fn an_unchanged_stat_only_record_retains_the_content_witness() {
 }
 
 #[test]
+fn a_witness_without_its_proof_cannot_refuse_a_new_record() {
+    let w = Ws::new("orphan-witness");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let (_, first) = w.sh(RUNNER);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    fs::remove_file(w.store.join("proofs/t.json")).unwrap();
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.sh(RUNNER);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains("stoop: recorded"), "{stderr}");
+    assert!(!stderr.contains(REFUSAL), "{stderr}");
+}
+
+#[test]
+fn partial_content_read_does_not_exempt_a_stale_cache() {
+    let w = Ws::new("partial-consumption");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let script = RUNNER.replace(
+        "r=$(cat .cache/out)",
+        "head -c 2 src.txt >/dev/null; r=$(cat .cache/out)",
+    );
+    let (_, first) = w.sh(&script);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.sh(&script);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains(REFUSAL), "{stderr}");
+}
+
+#[test]
 fn content_reads_through_aliases_are_ored_with_stat_only_touches() {
     let w = Ws::new("alias-content");
     w.write("src.txt", "pass");

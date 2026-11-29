@@ -3750,6 +3750,132 @@ mod witness_tests;
 mod tests {
     use super::*;
     #[test]
+    fn consumption_filter_traces_only_meaningful_read_sizes() {
+        fn execute(program: &[libc::sock_filter], arch: u32, nr: u32, count: u64) -> u32 {
+            let mut pc = 0usize;
+            let mut acc = 0u32;
+            loop {
+                let op = program[pc];
+                match op.code {
+                    0x20 => {
+                        acc = match op.k {
+                            0 => nr,
+                            4 => arch,
+                            32 => count as u32,
+                            36 => (count >> 32) as u32,
+                            other => panic!("unexpected load {other}"),
+                        };
+                        pc += 1;
+                    }
+                    0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
+                    0x35 => pc += 1 + usize::from(if acc >= op.k { op.jt } else { op.jf }),
+                    0x05 => pc += 1 + op.k as usize,
+                    0x06 => return op.k,
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+        }
+        let table = table(true);
+        let nrs: Vec<_> = table
+            .iter()
+            .map(|(nr, _)| *nr)
+            .filter(|nr| *nr != libc::SYS_read && *nr != libc::SYS_pread64)
+            .collect();
+        let filter = bpf_filter(&nrs, &denied(), true);
+        for nr in [libc::SYS_read, libc::SYS_pread64] {
+            assert_eq!(
+                execute(&filter, AUDIT_ARCH, nr as u32, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                execute(&filter, AUDIT_ARCH, nr as u32, 1),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                execute(&filter, AUDIT_ARCH, nr as u32, 2),
+                SECCOMP_RET_TRACE
+            );
+            assert_eq!(
+                execute(&filter, AUDIT_ARCH, nr as u32, 1u64 << 32),
+                SECCOMP_RET_TRACE
+            );
+        }
+        assert_eq!(
+            execute(&filter, AUDIT_ARCH, libc::SYS_openat as u32, 0),
+            SECCOMP_RET_TRACE
+        );
+        assert_eq!(
+            execute(&filter, AUDIT_ARCH, libc::SYS_io_uring_setup as u32, 0),
+            SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+        );
+        assert_eq!(execute(&filter, 0, 0, 0), SECCOMP_RET_TRACE);
+    }
+
+    #[test]
+    fn consumption_traps_leave_legacy_inputs_unchanged() {
+        const CHILD: &str = "STOOP_CONSUMPTION_INVARIANCE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "trace::linux::tests::consumption_traps_leave_legacy_inputs_unchanged",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "stoop-consumption-invariance-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        fs::write(root.join("input"), b"content").unwrap();
+        let ignore = Ignore::new(&[], None, &[]);
+        let argv = ["/bin/sh".into(), "-c".into(), "cat input >/dev/null".into()];
+        let scope = |observe_reads| Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads,
+        };
+        let before = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
+        let after = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.unsound, after.unsound);
+        let touches = |trace: &Trace| {
+            trace
+                .touched
+                .iter()
+                .map(|(path, t)| (path.clone(), (t.read, t.listed, t.content)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(touches(&before), touches(&after));
+        let mut before_physical = Physical::new(&root, &root);
+        let mut after_physical = Physical::new(&root, &root);
+        let written = std::collections::BTreeSet::new();
+        let before_inputs =
+            crate::run::build_inputs(&root, &mut before_physical, &before, &ignore, &written)
+                .unwrap();
+        let after_inputs =
+            crate::run::build_inputs(&root, &mut after_physical, &after, &ignore, &written)
+                .unwrap();
+        assert_eq!(before_inputs, after_inputs);
+        assert!(after.consumed.contains(&identity::file_stat(
+            &fs::metadata(root.join("input")).unwrap()
+        )));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn only_a_relative_source_through_an_explicit_directory_descriptor_is_descriptor_named() {
         assert!(source_named_by_descriptor(Some(3), b"source"));
         assert!(!source_named_by_descriptor(Some(AT_FDCWD), b"source"));

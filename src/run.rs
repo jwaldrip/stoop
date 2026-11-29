@@ -2187,6 +2187,12 @@ mod stale_stat_tests {
             (stat(4, 1_999_999_999, false), "f:new", false, false),
             (stat(4, 1_999_999_999, true), "f:new", true, false),
         ];
+        let mut opened_without_read = stat(4, 1_999_999_999, true);
+        opened_without_read.consumed = false;
+        assert_eq!(
+            stale_stat(&[opened_without_read], &[input("f:new")], &old),
+            Some("src")
+        );
         for (observed, id, read_before, expected) in cases {
             let mut prior = old.clone();
             prior.get_mut("src").unwrap().content = read_before;
