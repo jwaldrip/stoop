@@ -219,15 +219,13 @@ def expect(item, *, kind, launches, proofs, residue, status='ready',
     bundles = item['bundles']
     assert len(bundles) == 1, f'{name}: expected one suite bundle, found {len(bundles)}'
     bundle = bundles[0]
-    if proofs is not None:
-        assert bundle['proof_count'] == proofs, f"{name}: expected {proofs} unit proofs, found {bundle['proof_count']}"
+    assert bundle['proof_count'] == proofs, f"{name}: expected {proofs} unit proofs, found {bundle['proof_count']}"
     state = bundle['state'] or {}
     assert state.get('status') == status, f"{name}: expected suite {status}, found {state}"
-    if residue is not None:
-        observed = bundle['residue'] or {}
-        expected_state, expected_count = residue
-        assert observed.get('state') == expected_state, f"{name}: expected residue {expected_state}, found {observed}"
-        assert observed.get('count') == expected_count, f"{name}: expected residue count {expected_count}, found {observed}"
+    observed = bundle['residue'] or {}
+    expected_state, expected_count = residue
+    assert observed.get('state') == expected_state, f"{name}: expected residue {expected_state}, found {observed}"
+    assert observed.get('count') == expected_count, f"{name}: expected residue count {expected_count}, found {observed}"
     if reason:
         assert reason in '\n'.join(item['stoop_lines']), f'{name}: expected reason {reason!r}'
 
@@ -367,11 +365,11 @@ def stale_bytecode(env):
          proofs=TESTS, residue=('confirmed', 0), stoop=1, direct=0)
     forced = dict(env, STOOP_FULL='1')
     step(name, '04-forced-full', root, cmd, forced, kind='full', launches=1,
-         proofs=None, residue=None, reason=REFUSAL)
+         proofs=TESTS, residue=('confirmed', 0), reason=REFUSAL)
     # Refusal leaves the earlier whole proof and unit state in place.
     os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
     step(name, TOUCH, root, cmd, env, kind='subset', launches=1,
-         proofs=None, residue=None, stoop=1, direct=1)
+         proofs=TESTS, residue=('confirmed', 0), stoop=1, direct=1)
 
 
 def main():
