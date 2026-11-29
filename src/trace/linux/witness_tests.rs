@@ -205,7 +205,7 @@ fn unit_floor_non_utf8_link_target_does_not_match_lossy_ignore() {
     rec.unit_floor = true;
     let mut tracer = tracer_for(rec);
     tracer
-        .map_magic_path(std::process::id() as i32, link.clone(), Access::Look)
+        .map_magic_path(std::process::id() as i32, link.clone(), Access::Look, false)
         .unwrap();
     assert_eq!(tracer.t.link_misses.get(&target), Some(&link));
     let ancestor_ignore = Ignore::new(&[shadow.to_str().unwrap().to_owned()], None, &[]);
@@ -213,7 +213,7 @@ fn unit_floor_non_utf8_link_target_does_not_match_lossy_ignore() {
     rec.unit_floor = true;
     let mut tracer = tracer_for(rec);
     tracer
-        .map_magic_path(std::process::id() as i32, link, Access::Look)
+        .map_magic_path(std::process::id() as i32, link, Access::Look, false)
         .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
@@ -292,13 +292,13 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
     let missing = outside.join("missing");
     symlink(&missing, &link).unwrap();
     tracer
-        .map_magic_path(pid, link.clone(), Access::Look)
+        .map_magic_path(pid, link.clone(), Access::Look, false)
         .unwrap();
     assert_eq!(tracer.t.link_misses.get(&missing), Some(&link));
 
     tracer.t.link_misses.clear();
     tracer
-        .map_magic_path(pid, link.clone(), Access::Modify)
+        .map_magic_path(pid, link.clone(), Access::Modify, false)
         .unwrap();
     assert!(tracer.t.link_misses.is_empty(), "writes are excluded");
 
@@ -306,7 +306,9 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
     fs::write(&existing, "present").unwrap();
     let good_link = outside.join("good");
     symlink(&existing, &good_link).unwrap();
-    tracer.map_magic_path(pid, good_link, Access::Look).unwrap();
+    tracer
+        .map_magic_path(pid, good_link, Access::Look, false)
+        .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
         "existing targets are excluded"
@@ -315,7 +317,7 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
     let parent = outside.join("parent");
     symlink(&outside, &parent).unwrap();
     tracer
-        .map_magic_path(pid, parent.join("absent-child"), Access::Look)
+        .map_magic_path(pid, parent.join("absent-child"), Access::Look, false)
         .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
@@ -324,7 +326,9 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
 
     let inside = outside.join("inside");
     symlink(root.join("missing"), &inside).unwrap();
-    tracer.map_magic_path(pid, inside, Access::Look).unwrap();
+    tracer
+        .map_magic_path(pid, inside, Access::Look, false)
+        .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
         "repository targets use normal inputs"
@@ -332,7 +336,9 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
 
     let ignored = outside.join("ignored");
     symlink(std::env::temp_dir().join("stoop-ignored-target"), &ignored).unwrap();
-    tracer.map_magic_path(pid, ignored, Access::Look).unwrap();
+    tracer
+        .map_magic_path(pid, ignored, Access::Look, false)
+        .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
         "ignored targets are excluded"
@@ -341,7 +347,7 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
     let complex = outside.join("complex");
     symlink("missing-parent/../later", &complex).unwrap();
     tracer
-        .map_magic_path(pid, complex.clone(), Access::Look)
+        .map_magic_path(pid, complex.clone(), Access::Look, false)
         .unwrap();
     assert_eq!(
         tracer.t.link_misses.get(&outside.join("missing-parent")),
@@ -351,7 +357,9 @@ fn unit_floor_tracks_only_missing_final_link_targets() {
 
     tracer.t.link_misses.clear();
     tracer.rec.as_mut().unwrap().unit_floor = false;
-    tracer.map_magic_path(pid, link, Access::Look).unwrap();
+    tracer
+        .map_magic_path(pid, link, Access::Look, false)
+        .unwrap();
     assert!(
         tracer.t.link_misses.is_empty(),
         "whole launches are unchanged"

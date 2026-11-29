@@ -1765,7 +1765,11 @@ fn record_touch(
             && !path.strip_prefix(&rec.root).ok().is_some_and(|relative| {
                 relative.components().any(|part| part.as_os_str() == ".git")
             })
-            && !rec.ignore.is_ignored(&to_key(&rec.root, path));
+            && if rec.unit_floor && path.to_str().is_none() {
+                !rec.ignore.ignores_utf8_ancestor(&rec.root, path)
+            } else {
+                !rec.ignore.is_ignored(&to_key(&rec.root, path))
+            };
         if eligible {
             if !seen.contains_key(path) {
                 let first = identity::observe(path);
@@ -2874,7 +2878,13 @@ impl Tracer<'_> {
 
     /// Resolve proc magic links in the tracee's namespace, not stoop's own `/proc/self`.
     /// Ordinary names remain as written so the regular link walker can track their links.
-    fn map_magic_path(&mut self, pid: i32, raw: PathBuf, access: Access) -> Option<PathBuf> {
+    fn map_magic_path(
+        &mut self,
+        pid: i32,
+        raw: PathBuf,
+        access: Access,
+        nofollow: bool,
+    ) -> Option<PathBuf> {
         use std::collections::VecDeque;
         use std::os::unix::ffi::OsStrExt;
         if self.rec.is_none() {
@@ -2896,7 +2906,7 @@ impl Tracer<'_> {
         let unit_link_walk =
             access != Access::Modify && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
         let mut raw_left = parts.len();
-        let mut followed_final = false;
+        let mut following_link = false;
         let mut missing_target = None;
         let mut current = PathBuf::from("/");
         let mut magic = false;
@@ -2926,8 +2936,19 @@ impl Tracer<'_> {
                         self.flag("could not resolve a process path alias");
                         return None;
                     }
-                    if followed_final && missing_target.is_none() && result.is_err() {
-                        missing_target = Some(current.clone());
+                    if unit_link_walk && !from_raw && following_link && missing_target.is_none() {
+                        match result {
+                            Ok(metadata) if !metadata.is_dir() && !parts.is_empty() => {
+                                missing_target = Some((current.clone(), true));
+                            }
+                            Err(error) => {
+                                let unrepresentable = !parts.is_empty()
+                                    || error.raw_os_error() == Some(libc::ENOTDIR)
+                                    || !is_absent(&error);
+                                missing_target = Some((current.clone(), unrepresentable));
+                            }
+                            _ => {}
+                        }
                     }
                     continue;
                 }
@@ -2937,8 +2958,8 @@ impl Tracer<'_> {
                 self.flag("too many links while resolving a path");
                 return None;
             }
-            if from_raw && raw_left == 0 && !special {
-                followed_final = true;
+            if from_raw && !special {
+                following_link = raw_left > 0 || !nofollow;
             }
             if special {
                 magic = true;
@@ -2971,7 +2992,15 @@ impl Tracer<'_> {
                     self.flag("could not resolve a process path alias");
                     return None;
                 }
-                Err(_) => return Some(raw),
+                Err(_) => {
+                    if unit_link_walk && following_link {
+                        push_unit_refusal(
+                            &mut self.t.unit_refusals,
+                            "it could not inspect a followed symbolic link".to_owned(),
+                        );
+                    }
+                    return Some(raw);
+                }
             };
             if special
                 && (!target.is_absolute() || target.as_os_str().as_bytes().ends_with(b" (deleted)"))
@@ -3004,8 +3033,8 @@ impl Tracer<'_> {
             }
         }
         if !magic {
-            if let Some(missing) = missing_target {
-                self.record_unit_link_miss(&raw, missing);
+            if let Some((missing, unrepresentable)) = missing_target {
+                self.record_unit_link_miss(&raw, missing, unrepresentable);
             }
         }
         // A final-component symlink can be retargeted or removed later in this run.
@@ -3042,13 +3071,13 @@ impl Tracer<'_> {
         }
     }
 
-    /// A unit cannot represent a followed final link whose outside referent was missing.
-    fn record_unit_link_miss(&mut self, link: &Path, missing: PathBuf) {
+    /// A unit cannot represent an incompletely inspected followed link.
+    fn record_unit_link_miss(&mut self, link: &Path, missing: PathBuf, unrepresentable: bool) {
         let Some(rec) = self.rec.as_ref() else {
             return;
         };
-        if missing.starts_with(&rec.root)
-            || missing.starts_with(rec.phys.real())
+        if (!unrepresentable
+            && (missing.starts_with(&rec.root) || missing.starts_with(rec.phys.real())))
             || ["/proc", "/sys", "/dev"]
                 .iter()
                 .any(|prefix| missing.starts_with(prefix))
@@ -3154,6 +3183,7 @@ impl Tracer<'_> {
         dirfd: Option<usize>,
         path: usize,
         access: Access,
+        nofollow: bool,
     ) -> Option<PathBuf> {
         if args[path] == 0 {
             return None; // statx(fd, NULL, AT_EMPTY_PATH): no name involved
@@ -3173,10 +3203,15 @@ impl Tracer<'_> {
         if raw.is_empty() {
             return None; // AT_EMPTY_PATH: the fd itself, which was opened by name earlier
         }
+        let nofollow = nofollow
+            && raw
+                .rsplit(|byte| *byte == b'/')
+                .next()
+                .is_some_and(|last| !last.is_empty() && last != b".");
         let p = PathBuf::from(OsString::from_vec(raw));
         if p.is_absolute() {
             self.record_dotdot_miss(&p, access);
-            return self.map_magic_path(pid, without_dots(&p), access);
+            return self.map_magic_path(pid, without_dots(&p), access, nofollow);
         }
         let base = match dirfd.map(|i| args[i] as i32) {
             None | Some(AT_FDCWD) => self.cwd(pid),
@@ -3190,7 +3225,7 @@ impl Tracer<'_> {
             Some(b) => {
                 let joined = b.join(&p);
                 self.record_dotdot_miss(&joined, access);
-                self.map_magic_path(pid, without_dots(&joined), access)
+                self.map_magic_path(pid, without_dots(&joined), access, nofollow)
             }
             None => {
                 self.flag("could not resolve a relative path");
@@ -3250,14 +3285,34 @@ impl Tracer<'_> {
         if self.rec.is_none() {
             return;
         }
-        // Linux permits at most four recursive script interpreters.
+        // Leave an incomplete chain uncacheable in unit mode.
         for _ in 0..=4 {
             self.touch(path.clone(), true, true);
             let mut bytes = [0u8; 256];
-            let Ok(mut file) = fs::File::open(&path) else {
-                return;
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    if !is_absent(&error) && self.rec.as_ref().is_some_and(|rec| rec.unit_floor) {
+                        push_unit_refusal(
+                            &mut self.t.unit_refusals,
+                            "it could not inspect an executable or interpreter".to_owned(),
+                        );
+                    }
+                    return;
+                }
             };
-            let Ok(n) = file.read(&mut bytes) else { return };
+            let n = match file.read(&mut bytes) {
+                Ok(n) => n,
+                Err(_) => {
+                    if self.rec.as_ref().is_some_and(|rec| rec.unit_floor) {
+                        push_unit_refusal(
+                            &mut self.t.unit_refusals,
+                            "it could not inspect an executable or interpreter".to_owned(),
+                        );
+                    }
+                    return;
+                }
+            };
             if let Some(rest) = bytes[..n].strip_prefix(b"#!") {
                 let rest = rest.split(|b| *b == b'\n').next().unwrap_or_default();
                 let Some(start) = rest.iter().position(|b| !matches!(*b, b' ' | b'\t')) else {
@@ -3280,7 +3335,7 @@ impl Tracer<'_> {
                     return;
                 };
                 self.record_dotdot_miss(&absolute, Access::Content);
-                let Some(next) = self.map_magic_path(pid, absolute, Access::Content) else {
+                let Some(next) = self.map_magic_path(pid, absolute, Access::Content, false) else {
                     return;
                 };
                 path = next;
@@ -3297,7 +3352,9 @@ impl Tracer<'_> {
                         return;
                     };
                     self.record_dotdot_miss(&absolute, Access::Content);
-                    if let Some(interpreter) = self.map_magic_path(pid, absolute, Access::Content) {
+                    if let Some(interpreter) =
+                        self.map_magic_path(pid, absolute, Access::Content, false)
+                    {
                         self.touch(interpreter, true, true);
                     }
                 }
@@ -3305,6 +3362,13 @@ impl Tracer<'_> {
                 Err(_) => self.flag("could not inspect an ELF interpreter"),
             }
             return;
+        }
+        if self.rec.as_ref().is_some_and(|rec| rec.unit_floor) {
+            push_unit_refusal(
+                &mut self.t.unit_refusals,
+                "it followed an interpreter chain the tracer could not completely inspect"
+                    .to_owned(),
+            );
         }
     }
 
@@ -3512,7 +3576,8 @@ impl Tracer<'_> {
         } else {
             Access::Look
         };
-        let Some(p) = self.resolve(pid, args, dirfd, path, access) else {
+        let nofollow = flags.is_some_and(|i| args[i] as i32 & libc::O_NOFOLLOW != 0);
+        let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
         // `record_touch` deliberately excludes dotdot paths from legacy observations.
@@ -3577,7 +3642,7 @@ impl Tracer<'_> {
     }
 
     fn create(&mut self, pid: i32, args: &[u64; 6], dirfd: Option<usize>, path: usize, dir: bool) {
-        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify) else {
+        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify, false) else {
             return;
         };
         self.create_at(pid, p, dir);
@@ -3618,7 +3683,7 @@ impl Tracer<'_> {
         flags: Option<usize>,
         dir: bool,
     ) {
-        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify) else {
+        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify, false) else {
             return;
         };
         let removes_dir = dir || flags.is_some_and(|i| args[i] as i32 & AT_REMOVEDIR != 0);
@@ -3659,8 +3724,8 @@ impl Tracer<'_> {
         flags: Option<usize>,
     ) {
         let (Some(a), Some(b)) = (
-            self.resolve(pid, args, from.0, from.1, Access::Modify),
-            self.resolve(pid, args, to.0, to.1, Access::Modify),
+            self.resolve(pid, args, from.0, from.1, Access::Modify, false),
+            self.resolve(pid, args, to.0, to.1, Access::Modify, false),
         ) else {
             if self.rec.is_some() {
                 self.t.footprint.dir_swap_seen = true;
@@ -3861,7 +3926,7 @@ impl Tracer<'_> {
         flags: Option<usize>,
         nofollow: bool,
     ) {
-        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify) else {
+        let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify, false) else {
             // fchownat with AT_EMPTY_PATH names its descriptor, not a path.
             if let Some(fd) =
                 dirfd.filter(|_| flags.is_some_and(|i| args[i] as i32 & AT_EMPTY_PATH != 0))
@@ -3975,7 +4040,17 @@ impl Tracer<'_> {
                     self.shared_fds = true;
                 }
                 Op::Look { dirfd, path } => {
-                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Look) {
+                    let nofollow = match nr {
+                        libc::SYS_newfstatat | libc::SYS_faccessat2 => {
+                            args[3] as i32 & AT_SYMLINK_NOFOLLOW != 0
+                        }
+                        libc::SYS_statx => args[2] as i32 & AT_SYMLINK_NOFOLLOW != 0,
+                        libc::SYS_readlinkat => true,
+                        #[cfg(target_arch = "x86_64")]
+                        libc::SYS_readlink | libc::SYS_lstat => true,
+                        _ => false,
+                    };
+                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Look, nofollow) {
                         self.touch(p, true, false);
                     }
                 }
@@ -3998,8 +4073,22 @@ impl Tracer<'_> {
                             }
                             _ => self.flag("it executed an unkeyable file descriptor"),
                         }
-                    } else if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Content) {
-                        self.exec_path(pid, p);
+                    } else {
+                        let nofollow =
+                            nr == libc::SYS_execveat && args[4] as i32 & AT_SYMLINK_NOFOLLOW != 0;
+                        if let Some(p) =
+                            self.resolve(pid, &args, dirfd, path, Access::Content, nofollow)
+                        {
+                            let link_only = nofollow
+                                && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
+                                && fs::symlink_metadata(&p)
+                                    .is_ok_and(|metadata| metadata.file_type().is_symlink());
+                            if link_only {
+                                self.touch(p, true, false);
+                            } else {
+                                self.exec_path(pid, p);
+                            }
+                        }
                     }
                 }
                 Op::List => {
@@ -4018,7 +4107,7 @@ impl Tracer<'_> {
                     }
                 }
                 Op::Chdir { path } => {
-                    if let Some(p) = self.resolve(pid, &args, None, path, Access::Look) {
+                    if let Some(p) = self.resolve(pid, &args, None, path, Access::Look, false) {
                         self.touch(p, false, false);
                     }
                     // Threads can share a cwd, so any chdir drops every cached value.
@@ -4040,12 +4129,12 @@ impl Tracer<'_> {
                     flags,
                 } => self.rename(pid, &args, (from_dirfd, from), (to_dirfd, to), flags),
                 Op::Truncate { path } => {
-                    if let Some(p) = self.resolve(pid, &args, None, path, Access::Modify) {
+                    if let Some(p) = self.resolve(pid, &args, None, path, Access::Modify, false) {
                         self.write(&p, true);
                     }
                 }
                 Op::Chmod { dirfd, path, flags } => {
-                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify) {
+                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify, false) {
                         let nofollow =
                             flags.is_some_and(|i| args[i] as i32 & AT_SYMLINK_NOFOLLOW != 0);
                         self.chmod(&p, !nofollow);
@@ -4066,7 +4155,7 @@ impl Tracer<'_> {
                     if self.rec.is_some() {
                         note_symlink_write(&mut self.t, true, self.live_tasks.len());
                     }
-                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify) {
+                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify, false) {
                         self.symlink_target(pid, &args, &p, target);
                         self.create_at(pid, p, false);
                     }
@@ -4089,7 +4178,7 @@ impl Tracer<'_> {
                             note_symlink_write(&mut self.t, true, self.live_tasks.len());
                         }
                     }
-                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify) {
+                    if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify, false) {
                         if self.rec.is_some() {
                             let follows = flags
                                 .is_some_and(|i| args[i] as i32 & libc::AT_SYMLINK_FOLLOW != 0);
