@@ -150,7 +150,7 @@ pub(crate) fn misses(
     ignore: &Ignore,
 ) -> Result<Vec<String>, String> {
     misses_with(trace, root, real_root, ignore, |path| {
-        fs::symlink_metadata(path).is_ok()
+        fs::symlink_metadata(path).map(|_| ())
     })
 }
 
@@ -159,7 +159,7 @@ fn misses_with(
     root: &Path,
     real_root: &Path,
     ignore: &Ignore,
-    exists: impl Fn(&Path) -> bool,
+    stat: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<Vec<String>, String> {
     fn add<'a>(
         missing: &mut BTreeMap<&'a str, &'a Path>,
@@ -222,10 +222,16 @@ fn misses_with(
         }
     }
     for (key, path) in &missing {
-        if exists(path) {
-            return Err(format!(
-                "it looked for {key}, which appeared while the unit ran"
-            ));
+        match stat(path) {
+            Ok(()) => {
+                return Err(format!(
+                    "it looked for {key}, which appeared while the unit ran"
+                ));
+            }
+            Err(error) if crate::oid_attrs::is_absent(&error) => {}
+            Err(_) => {
+                return Err(format!("it could not verify that {key} was absent"));
+            }
         }
     }
     Ok(missing.into_keys().map(str::to_owned).collect())
@@ -481,7 +487,7 @@ mod tests {
         assert_eq!(
             misses_with(&trace, root, root, &ignore, |_| {
                 calls.set(calls.get() + 1);
-                false
+                Err(io::ErrorKind::NotFound.into())
             })
             .unwrap(),
             Vec::<String>::new()
@@ -501,7 +507,7 @@ mod tests {
         assert_eq!(
             misses_with(&trace, root, root, &ignore, |_| {
                 calls.set(calls.get() + 1);
-                false
+                Err(io::ErrorKind::NotFound.into())
             })
             .unwrap(),
             ["/stoop-outside-missing"]
@@ -537,7 +543,7 @@ mod tests {
         }
         assert!(misses_with(&trace, root, root, &ignore, |_| {
             calls.set(calls.get() + 1);
-            false
+            Err(io::ErrorKind::NotFound.into())
         })
         .is_err());
         assert_eq!(calls.get(), 0);
@@ -566,7 +572,10 @@ mod tests {
             },
         )]));
         assert_eq!(
-            misses_with(&trace, root, root, &ignore, |_| false).unwrap_err(),
+            misses_with(&trace, root, root, &ignore, |_| Err(
+                io::ErrorKind::NotFound.into()
+            ))
+            .unwrap_err(),
             "a traced path is not valid UTF-8"
         );
     }
@@ -579,18 +588,24 @@ mod tests {
         let mut trace = Trace::default();
         trace.link_misses.insert(target.clone(), link);
         let ignore = Ignore::new(&[], None, &[]);
-        assert!(misses_with(&trace, root, root, &ignore, |_| false)
-            .unwrap_err()
-            .contains("which did not exist"));
+        assert!(misses_with(&trace, root, root, &ignore, |_| Err(
+            io::ErrorKind::NotFound.into()
+        ))
+        .unwrap_err()
+        .contains("which did not exist"));
         trace.written.insert(target.clone());
-        assert!(misses_with(&trace, root, root, &ignore, |_| false)
-            .unwrap()
-            .is_empty());
+        assert!(misses_with(&trace, root, root, &ignore, |_| Err(
+            io::ErrorKind::NotFound.into()
+        ))
+        .unwrap()
+        .is_empty());
         trace.written.clear();
         let ignored = Ignore::new(&[target.to_str().unwrap().to_owned()], None, &[]);
-        assert!(misses_with(&trace, root, root, &ignored, |_| false)
-            .unwrap()
-            .is_empty());
+        assert!(misses_with(&trace, root, root, &ignored, |_| Err(
+            io::ErrorKind::NotFound.into()
+        ))
+        .unwrap()
+        .is_empty());
     }
 
     #[test]
@@ -612,8 +627,20 @@ mod tests {
                 appeared: false,
             },
         )]));
-        assert!(misses_with(&trace, root, root, &ignore, |_| true)
+        assert!(misses_with(&trace, root, root, &ignore, |_| Ok(()))
             .unwrap_err()
             .contains("appeared while the unit ran"));
+        assert!(misses_with(&trace, root, root, &ignore, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err()
+        .contains("could not verify"));
+        assert_eq!(
+            misses_with(&trace, root, root, &ignore, |_| {
+                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+            })
+            .unwrap(),
+            ["/stoop-outside-unreadable"]
+        );
     }
 }

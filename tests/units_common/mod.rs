@@ -833,7 +833,11 @@ pub fn model_version_holds(
             else {
                 return false;
             };
-            if fs::symlink_metadata(s.root.join(path)).is_ok() {
+            if !matches!(
+                fs::symlink_metadata(s.root.join(path)),
+                Err(error) if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ENOTDIR)
+            ) {
                 return false;
             }
         }

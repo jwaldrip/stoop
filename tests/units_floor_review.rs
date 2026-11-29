@@ -8,6 +8,7 @@ mod support;
 mod units_common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use units_common::*;
@@ -324,4 +325,149 @@ fn review_ignored_or_existing_link_targets_keep_a_proof() {
             text(&out.stderr)
         );
     }
+}
+
+struct RestoreMode(PathBuf);
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn review_unreadable_at_proof_refuses() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let s = Suite::new();
+    let outside = Outside::new();
+    let dir = outside.0.join("locked");
+    fs::create_dir(&dir).unwrap();
+    let _restore = RestoreMode(dir.clone());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let target = dir.join("missing");
+    runner(&s);
+    action(
+        &s,
+        "import os\ntry: os.stat(os.environ['FLOOR_PATH'])\nexcept OSError: pass",
+    );
+    let env = [SPLIT, ("FLOOR_PATH", target.to_str().unwrap())];
+    let out = s.hook(&env);
+    ok(&out);
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "an unreadable miss cannot prove absence: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stderr).contains("not recorded for tests/b.t"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stderr).contains("could not verify"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn review_absent_miss_becomes_unreadable_at_decision() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let s = Suite::new();
+    let outside = Outside::new();
+    let dir = outside.0.join("locked");
+    fs::create_dir(&dir).unwrap();
+    let _restore = RestoreMode(dir.clone());
+    let target = dir.join("missing");
+    runner(&s);
+    action(&s, "import os,sys\ntry: os.stat(os.environ['FLOOR_PATH'])\nexcept FileNotFoundError: sys.exit(0)\nexcept PermissionError: sys.exit(1)\nsys.exit(1)");
+    let env = [SPLIT, ("FLOOR_PATH", target.to_str().unwrap())];
+    let warm = s.hook(&env);
+    ok(&warm);
+    assert!(
+        count(&s, "tests/b.t") > 0,
+        "the missing path must initially be recorded: {}",
+        text(&warm.stderr)
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    s.write("tests/a.t", "src/shared.src\n\n");
+    let direct = s.direct(&s.root, &[], &env);
+    assert_eq!(code(&direct), 1, "{}", text(&direct.stderr));
+    let out = s.hook(&env);
+    assert_eq!(code(&out), 1, "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("could not verify"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn review_absent_miss_becomes_unreadable_before_final_check() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let s = Suite::new();
+    let outside = Outside::new();
+    let dir = outside.0.join("locked");
+    fs::create_dir(&dir).unwrap();
+    let _restore = RestoreMode(dir.clone());
+    let target = dir.join("missing");
+    let ready = s.outside.join("ready");
+    let release = s.outside.join("release");
+    runner(&s);
+    action(
+        &s,
+        r#"import os, time
+try: os.stat(os.environ['FLOOR_PATH'])
+except FileNotFoundError: pass
+if os.environ.get('STOOP_UNITS') == 'tests/b.t':
+ open(os.environ['FLOOR_READY'], 'w').close()
+ for _ in range(1500):
+  if os.path.exists(os.environ['FLOOR_RELEASE']): break
+  time.sleep(.01)
+ else: raise RuntimeError('fixture timed out')"#,
+    );
+    let env = [
+        SPLIT,
+        ("FLOOR_PATH", target.to_str().unwrap()),
+        ("FLOOR_READY", ready.to_str().unwrap()),
+        ("FLOOR_RELEASE", release.to_str().unwrap()),
+    ];
+    let worker_ready = ready.clone();
+    let worker_release = release.clone();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..1500 {
+            if worker_ready.exists() {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+                fs::write(worker_release, "ok").unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("unit did not complete its first lookup");
+    });
+    let out = s.hook(&env);
+    worker.join().unwrap();
+    ok(&out);
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "the final check cannot prove absence: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stderr).contains("not recorded for tests/b.t"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stderr).contains("could not verify"),
+        "{}",
+        text(&out.stderr)
+    );
 }
