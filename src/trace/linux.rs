@@ -2908,6 +2908,7 @@ impl Tracer<'_> {
         let mut raw_left = parts.len();
         let mut following_link = false;
         let mut missing_target = None;
+        let mut inspected_final = false;
         let mut current = PathBuf::from("/");
         let mut magic = false;
         let mut links = 0;
@@ -2986,8 +2987,9 @@ impl Tracer<'_> {
                 );
                 repository_links.push(current.clone());
             }
-            if unit_link_walk && from_raw && raw_left == 0 && nofollow && !special {
-                return Some(raw);
+            if unit_link_walk && from_raw && raw_left == 0 && nofollow {
+                inspected_final = true;
+                break;
             }
             let target = match fs::read_link(&current) {
                 Ok(target) => target,
@@ -3060,7 +3062,7 @@ impl Tracer<'_> {
                 current.clone(),
                 true,
                 false,
-                access == Access::Content,
+                access == Access::Content && !inspected_final,
                 true,
                 fifo_allowed,
             );
@@ -3295,7 +3297,9 @@ impl Tracer<'_> {
             let mut file = match fs::File::open(&path) {
                 Ok(file) => file,
                 Err(error) => {
-                    if !is_absent(&error) && self.rec.as_ref().is_some_and(|rec| rec.unit_floor) {
+                    if (error.raw_os_error() == Some(libc::ENOTDIR) || !is_absent(&error))
+                        && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
+                    {
                         push_unit_refusal(
                             &mut self.t.unit_refusals,
                             "it could not inspect an executable or interpreter".to_owned(),
