@@ -210,6 +210,38 @@ fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
 }
 
 #[test]
+fn an_unchecked_same_second_rewrite_refuses_until_its_mtime_changes() {
+    let w = Ws::new("unchecked-second-input");
+    w.write("a.txt", "same");
+    w.write("z.txt", "pass");
+    let original_time = w.modified("z.txt");
+    let script = "cat a.txt z.txt >/dev/null";
+    let (status, first) = w.sh(script);
+    assert_eq!(status, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("a.txt", "different size");
+    w.write("z.txt", "fail");
+    w.set_modified("z.txt", original_time);
+    for _ in 0..2 {
+        let (status, stderr) = w.sh(script);
+        assert_eq!(status, 0, "{stderr}");
+        assert!(stderr.contains("a.txt changed"), "{stderr}");
+        assert!(
+            stderr.contains(
+                "stoop: not recorded: z.txt changed but kept its size and modification time"
+            ),
+            "{stderr}"
+        );
+        assert_eq!(w.proof_count(), 1, "{stderr}");
+    }
+    w.set_modified("z.txt", original_time + Duration::from_secs(2));
+    let (status, stderr) = w.sh(script);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains("stoop: recorded"), "{stderr}");
+    assert_eq!(w.proof_count(), 2);
+}
+
+#[test]
 fn a_stat_only_input_never_read_by_content_still_records() {
     let w = Ws::new("stat-only");
     w.write("flag", "pass");
