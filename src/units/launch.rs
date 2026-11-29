@@ -210,10 +210,7 @@ fn misses_with(
         )?;
     }
     for (target, link) in &trace.link_misses {
-        if !trace.is_output(target)
-            && !trace.is_output(link)
-            && !ignore.is_ignored(&to_key(root, target))
-        {
+        if !trace.is_output(target) && !ignore.is_ignored(&to_key(root, target)) {
             return Err(format!(
                 "it followed {} to {}, which did not exist",
                 to_key(root, link),
