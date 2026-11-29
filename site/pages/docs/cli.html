@@ -187,7 +187,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dt>stoop: not recorded: KEY changed while the command ran</dt>
   <dd>An eligible input's first observed identity differs from its exit state. The command keeps its exit status and no proof is saved. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. See <a href="blind-spots.html#mid-run-edits">the coverage limits</a>.</dd>
   <dt>stoop: not recorded: KEY changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record</dt>
-  <dd>The passing whole command only statted a changed repository file whose size and whole-second modification time match an earlier content-read record for the same command. The command keeps its exit status, no whole proof is saved, and completion does not run. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
+  <dd>No descriptor supplied evidence of reading the whole changed repository file, whose size and whole-second modification time match an earlier content-open record for the same command. The command keeps its exit status, no whole proof is saved, and completion does not run. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
   <dt>stoop: debug: not compared KEY: REASON</dt>
   <dd>With <code>STOOP_DEBUG</code>, an input comparison was skipped because its observation, physical route or write footprint could not support it.</dd>
   <dt>stoop: time: PHASE N us</dt>

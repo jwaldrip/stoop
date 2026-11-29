@@ -43,7 +43,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 
 ## How it works
 
-1. **Watch.** The command runs under a tracer (ptrace plus a seccomp filter, so only file system calls stop). Every path the process tree opens, executes, looks up or lists is noted.
+1. **Watch.** The command runs under a tracer (ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls). Every path the process tree opens, executes, looks up or lists is noted.
 2. **Record.** When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. **Compare.** Next time it hashes the same paths. If all of them match and the outputs are still in place, the command is skipped.
 4. **When unsure, run.** No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
