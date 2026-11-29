@@ -681,4 +681,24 @@ mod tests {
             "a traced path is not valid UTF-8"
         );
     }
+
+    #[test]
+    fn non_utf8_link_target_is_not_ignored_by_lossy_replacement() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new("/stoop-root");
+        let target = PathBuf::from(std::ffi::OsString::from_vec(b"/stoop-target-\xff".to_vec()));
+        let mut trace = Trace::default();
+        trace
+            .link_misses
+            .insert(target, PathBuf::from("/stoop-link"));
+        let fake = Ignore::new(&["/stoop-target-\u{fffd}".to_owned()], None, &[]);
+        assert_eq!(
+            misses_with(&trace, root, root, &fake, |_| Err(
+                io::ErrorKind::NotFound.into()
+            ))
+            .unwrap_err(),
+            "a traced path is not valid UTF-8"
+        );
+    }
 }

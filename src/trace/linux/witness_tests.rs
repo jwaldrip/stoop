@@ -179,6 +179,29 @@ fn unit_floor_non_utf8_dotdot_does_not_match_lossy_ignore() {
 }
 
 #[test]
+fn unit_floor_non_utf8_link_target_does_not_match_lossy_ignore() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-link-ignore-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&shadow).unwrap();
+    let target = shadow.join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+    let link = shadow.join("link");
+    symlink(&target, &link).unwrap();
+    let ignore = Ignore::new(&[target.to_string_lossy().into_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer
+        .map_magic_path(std::process::id() as i32, link.clone(), Access::Look)
+        .unwrap();
+    assert_eq!(tracer.t.link_misses.get(&target), Some(&link));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn unit_floor_marks_an_unreadable_name_that_later_appears() {
     let root = scratch("unreadable-appeared");
     let path = root.join("input");
