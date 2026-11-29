@@ -64,6 +64,7 @@ stoop: skip sh-c98f8f9c8fef6d65: 71 inputs unchanged since 0s ago (100ms)</code>
 
 <h2 id="names">Names that are not UTF-8</h2>
 <p>A run that accesses a path whose name is not valid UTF-8 is not recorded. This prevents a later skip from relying on a path the proof cannot represent faithfully.</p>
+<p>For a unit's outside missing lookup, an invalid name cannot match an ignore through replacement characters. A provably ignored UTF-8 ancestor still excludes it; otherwise the unit proof is refused.</p>
 
 <h2 id="inherited-input">Inherited input</h2>
 <p>A file opened before stoop starts and passed as standard input, or read through a bind mount alias that stoop cannot map to the repository, may not appear in the trace. If the command reads that file without writing it, changes may not prevent a runtime skip or a planned skip. For a file the run writes, the prior content is recorded.</p>

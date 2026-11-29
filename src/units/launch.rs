@@ -172,13 +172,19 @@ fn misses_with(
     ) -> Result<(), String> {
         if (!outside && (path.starts_with(root) || path.starts_with(real_root)))
             || trace.is_output(path)
-            || ignore.is_ignored(&to_key(root, path))
         {
             return Ok(());
         }
-        let key = path
-            .to_str()
-            .ok_or_else(|| "a traced path is not valid UTF-8".to_owned())?;
+        let Some(key) = path.to_str() else {
+            return if ignore.ignores_utf8_ancestor(root, path) {
+                Ok(())
+            } else {
+                Err("a traced path is not valid UTF-8".to_owned())
+            };
+        };
+        if ignore.is_ignored(&to_key(root, path)) {
+            return Ok(());
+        }
         missing.insert(key, path);
         if missing.len() > MAX_MISSES {
             return Err(
@@ -210,7 +216,16 @@ fn misses_with(
         )?;
     }
     for (target, link) in &trace.link_misses {
-        if !trace.is_output(target) && !ignore.is_ignored(&to_key(root, target)) {
+        if trace.is_output(target) {
+            continue;
+        }
+        if target.to_str().is_none() {
+            if ignore.ignores_utf8_ancestor(root, target) {
+                continue;
+            }
+            return Err("a traced path is not valid UTF-8".to_owned());
+        }
+        if !ignore.is_ignored(&to_key(root, target)) {
             return Err(format!(
                 "it followed {} to {}, which did not exist",
                 to_key(root, link),
@@ -700,5 +715,35 @@ mod tests {
             .unwrap_err(),
             "a traced path is not valid UTF-8"
         );
+    }
+
+    #[test]
+    fn non_utf8_misses_under_a_proven_ignored_ancestor_are_excluded() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::collections::HashMap;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new("/stoop-root");
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/stoop-hidden/invalid-\xff".to_vec(),
+        ));
+        let mut trace = Trace::default();
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen = Some(HashMap::from([(
+            path.clone(),
+            Observation {
+                seen: Seen::Absent,
+                route_physical: false,
+                appeared: false,
+            },
+        )]));
+        trace.link_misses.insert(path, PathBuf::from("/stoop-link"));
+        let ignored = Ignore::new(&["/stoop-hidden".to_owned()], None, &[]);
+        assert!(misses_with(&trace, root, root, &ignored, |_| Err(
+            io::ErrorKind::NotFound.into()
+        ))
+        .unwrap()
+        .is_empty());
     }
 }

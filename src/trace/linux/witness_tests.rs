@@ -175,6 +175,16 @@ fn unit_floor_non_utf8_dotdot_does_not_match_lossy_ignore() {
     tracer.record_dotdot_miss(&path, Access::Look);
     assert_eq!(tracer.t.unit_refusals, ["a traced path is not valid UTF-8"]);
     assert!(tracer.t.dotdot_misses.is_empty());
+    let ancestor_ignore = Ignore::new(&[shadow.to_str().unwrap().to_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ancestor_ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer.record_dotdot_miss(&path, Access::Look);
+    assert!(
+        tracer.t.unit_refusals.is_empty(),
+        "a proven ignored ancestor is excluded"
+    );
+    assert!(tracer.t.dotdot_misses.is_empty());
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -198,6 +208,17 @@ fn unit_floor_non_utf8_link_target_does_not_match_lossy_ignore() {
         .map_magic_path(std::process::id() as i32, link.clone(), Access::Look)
         .unwrap();
     assert_eq!(tracer.t.link_misses.get(&target), Some(&link));
+    let ancestor_ignore = Ignore::new(&[shadow.to_str().unwrap().to_owned()], None, &[]);
+    let mut rec = rec_for(&root, &ancestor_ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer
+        .map_magic_path(std::process::id() as i32, link, Access::Look)
+        .unwrap();
+    assert!(
+        tracer.t.link_misses.is_empty(),
+        "a proven ignored ancestor is excluded"
+    );
     fs::remove_dir_all(base).unwrap();
 }
 

@@ -88,6 +88,13 @@ impl Ignore {
             })
     }
 
+    /// An unrepresentable path is ignored only when a UTF-8 ancestor proves the exclusion.
+    pub(crate) fn ignores_utf8_ancestor(&self, root: &Path, path: &Path) -> bool {
+        path.ancestors()
+            .filter(|ancestor| ancestor.to_str().is_some())
+            .any(|ancestor| self.is_ignored(&crate::pathutil::to_key(root, ancestor)))
+    }
+
     /// Excludes a folder and everything below it, matched by its literal text: no trimming, comment or
     /// glob handling, so `#cache`, ` c?che ` and `c?che` are each matched under their own name. Like a
     /// transient pattern, it is never stored with a proof. An empty folder excludes nothing.

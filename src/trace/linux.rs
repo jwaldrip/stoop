@@ -3052,8 +3052,15 @@ impl Tracer<'_> {
             || ["/proc", "/sys", "/dev"]
                 .iter()
                 .any(|prefix| missing.starts_with(prefix))
-            || rec.ignore.is_ignored(&to_key(&rec.root, &missing))
         {
+            return;
+        }
+        let ignored = if missing.to_str().is_some() {
+            rec.ignore.is_ignored(&to_key(&rec.root, &missing))
+        } else {
+            rec.ignore.ignores_utf8_ancestor(&rec.root, &missing)
+        };
+        if ignored {
             return;
         }
         if !self.t.link_misses.contains_key(&missing)
@@ -3083,18 +3090,23 @@ impl Tracer<'_> {
             || ["/proc", "/sys", "/dev"]
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
-            || rec.ignore.is_ignored(&to_key(&rec.root, path))
             || self.t.is_output(path)
         {
             return;
         }
-        let Some(key) = path.to_str().map(str::to_owned) else {
-            push_unit_refusal(
-                &mut self.t.unit_refusals,
-                "a traced path is not valid UTF-8".to_owned(),
-            );
+        let Some(key) = path.to_str() else {
+            if !rec.ignore.ignores_utf8_ancestor(&rec.root, path) {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    "a traced path is not valid UTF-8".to_owned(),
+                );
+            }
             return;
         };
+        if rec.ignore.is_ignored(&to_key(&rec.root, path)) {
+            return;
+        }
+        let key = key.to_owned();
         let exists = fs::symlink_metadata(path).is_ok();
         // An unresolved parent may pass through a symlink or escape the root. Keep that
         // uncertain lookup: later lstat uses the original path, never a lexical collapse.
