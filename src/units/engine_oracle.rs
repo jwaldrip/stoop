@@ -540,6 +540,33 @@ fn an_appeared_miss_invalidates_the_version_for_holds() {
     assert!(changed.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn ignored_observations_are_excluded_and_dotdot_escapes_are_preserved() {
+    use crate::trace::identity::{Observation, Seen as Observed};
+    use crate::trace::{Touch, Trace};
+
+    let root = Path::new("/stoop-unit-root");
+    let ignored = PathBuf::from("/tmp/stoop-unit-ignored-missing");
+    let escaped = "/stoop-unit-root/../stoop-unit-escaped-missing".to_owned();
+    let mut trace = Trace::default();
+    trace.touched.insert(ignored.clone(), Touch::default());
+    trace.seen = Some(HashMap::from([(
+        ignored,
+        Observation {
+            seen: Observed::Absent,
+            route_physical: false,
+            appeared: false,
+        },
+    )]));
+    trace.dotdot_misses.push(escaped.clone());
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        super::super::launch::misses(&trace, root, root, &ignore),
+        [escaped]
+    );
+}
+
 #[test]
 fn global_change_counts_a_path_once_per_unit_across_versions_and_ids() {
     let tree = Tree::new("global-count");
