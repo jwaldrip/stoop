@@ -4421,7 +4421,7 @@ def connect(raw):
         let restricted = shadow.join("restricted");
         let unprivileged = unsafe { libc::geteuid() } != 0;
         if unprivileged {
-            fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o0)).unwrap();
         }
         let ignore = Ignore::new(
             &[shadow.join("x/../ignored").display().to_string()],

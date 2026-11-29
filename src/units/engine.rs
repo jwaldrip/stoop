@@ -1653,7 +1653,8 @@ impl<'v, 'seed> Known<'v, 'seed> {
                 misses
                     .into_iter()
                     .zip(appeared)
-                    .filter_map(|(path, exists)| exists.then(|| path.to_owned())),
+                    .filter(|(_, exists)| *exists)
+                    .map(|(path, _)| path.to_owned()),
             );
         }
         // A miss is never an input: it is sampled separately from content identities.

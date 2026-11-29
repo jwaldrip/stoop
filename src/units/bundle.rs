@@ -4895,14 +4895,41 @@ mod settle_tests {
             return false;
         }
         let test = test.split_once("::").map_or(test, |(_, path)| path);
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", test, "--nocapture"])
+            .stdin(std::process::Stdio::null())
             .env("STOOP_C2_TEST_CHILD", "1")
             .env_remove("CI")
             .env_remove("STOOP_OFF")
-            .env_remove("STOOP_SPLIT_GROUP")
-            .output()
-            .unwrap();
+            .env_remove("STOOP_SPLIT_GROUP");
+        // The decision under test is local mode, not the runner's inherited input pipes.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 1u32 << 2) == 0 {
+                        return Ok(());
+                    }
+                    let mut limit: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let end = limit.rlim_cur.min(i32::MAX as libc::rlim_t) as i32;
+                    for fd in 3..end {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0
+                            && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let output = command.output().unwrap();
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "child failed:\n{}\n{}",
