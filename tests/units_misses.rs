@@ -118,7 +118,6 @@ fn a_failing_full_run_after_a_tool_appeared_keeps_the_suite_ready() {
     let shadow = Shadow::new();
     let path = shadow.path_env();
     learn(&s, &path);
-    edit_a(&s);
     shadow.install_grep(0);
     let out = s.hook(&[("STOOP_SPLIT", "1"), ("PATH", &path), ("STOOP_FULL", "1")]);
     assert_eq!(code(&out), 1, "{}", text(&out.stderr));
