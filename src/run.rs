@@ -1771,7 +1771,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
-        seen: _,
+        seen,
         t0,
     } = lookup;
     let o = cx.o;
@@ -1845,8 +1845,25 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     // The ignore set and the scope are fixed before the run: priors are recorded against them.
     let ignore = Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-    // Hits already returned. A cold key cannot have a witness to compare.
-    let observe_reads = !o.no_record && store.has_stats(&key);
+    // Only a witnessed file already known to differ can earn a read exemption.
+    // Unknown files still fail closed if the later record check detects staleness.
+    let candidates: HashSet<String> = if o.no_record {
+        HashSet::new()
+    } else {
+        store
+            .stats(&key)
+            .into_iter()
+            .filter_map(|(path, old)| {
+                let changed = seen
+                    .get(&path, false)
+                    .flatten()
+                    .and_then(file_hash)
+                    .is_some_and(|hash| hash != old.hash);
+                (old.content && changed).then_some(path)
+            })
+            .collect()
+    };
+    let observe_reads = !candidates.is_empty();
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -1923,8 +1940,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             priors,
             read_reasons,
             write_reasons,
-            stats,
+            mut stats,
         }) => {
+            for stat in &mut stats {
+                stat.consumed &= candidates.contains(&stat.key);
+            }
             let n = inputs.len();
             let proof = Proof {
                 created: now(),

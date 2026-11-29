@@ -210,11 +210,6 @@ impl Store {
             .join(format!("{}.json", sanitize(key)))
     }
 
-    /// Only a recorded key can need descriptor consumption evidence.
-    pub(crate) fn has_stats(&self, key: &str) -> bool {
-        self.stats_file(key).is_file()
-    }
-
     /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
     pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
         let Ok(bytes) = fs::read(self.stats_file(key)) else {

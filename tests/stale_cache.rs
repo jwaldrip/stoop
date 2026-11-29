@@ -157,6 +157,55 @@ fn a_content_read_input_with_an_unchanged_stat_still_records() {
 }
 
 #[test]
+fn an_unchecked_changed_input_refuses_even_if_read_and_keeps_status() {
+    let w = Ws::new("unchecked-content");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let run = |changed: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "t",
+                "--env",
+                "WITNESS_TEST_UNCHECKED",
+                "--",
+                "sh",
+                "-c",
+                "cat src.txt >/dev/null",
+            ])
+            .current_dir(&w.root)
+            .env("STOOP_STORE", &w.store)
+            .env_remove("WITNESS_TEST_UNCHECKED")
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SYNC")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("CI");
+        if changed {
+            command.env("WITNESS_TEST_UNCHECKED", "changed");
+        }
+        let output = command.output().unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (status, first) = run(false);
+    assert_eq!(status, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, second) = run(true);
+    assert_eq!(status, 0, "{second}");
+    assert!(second.contains(REFUSAL), "{second}");
+    assert_eq!(w.proof_count(), 1);
+}
+
+#[test]
 fn a_stat_only_input_never_read_by_content_still_records() {
     let w = Ws::new("stat-only");
     w.write("flag", "pass");
