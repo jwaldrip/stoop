@@ -467,13 +467,15 @@ pid_t waitpid(pid_t pid, int *status, int options) {
     return real_waitpid(pid, status, options);
 }
 "#).unwrap();
-    let cc = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(&lib)
-        .arg(&source)
-        .arg("-ldl")
-        .output()
-        .unwrap();
+    let cc = spawning(|| {
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&lib)
+            .arg(&source)
+            .arg("-ldl")
+            .output()
+    })
+    .unwrap();
     assert!(cc.status.success(), "{}", text(&cc.stderr));
     let lib = lib.to_str().unwrap();
     let gate_str = gate.to_str().unwrap();

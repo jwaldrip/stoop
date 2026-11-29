@@ -19,12 +19,22 @@ const SPLIT: (&str, &str) = ("STOOP_SPLIT", "1");
 struct Outside(PathBuf);
 impl Outside {
     fn new() -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "stoop-review-floor-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "stoop-review-floor-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(dir.join("pad")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        assert!(
+            !["/tmp", "/var/tmp", "/run", "/var/run", "/proc", "/sys", "/dev"]
+                .iter()
+                .any(|prefix| dir.starts_with(prefix)),
+            "outside fixture must not be under a default ignore: {}",
+            dir.display()
+        );
         Self(dir)
     }
 }
@@ -242,12 +252,14 @@ fn review_kernel_shebang_through_dotdot_cannot_leave_a_proof() {
         ("loader", "-DFLOOR_CODE=0"),
         ("fail-loader", "-DFLOOR_CODE=1"),
     ] {
-        let cc = support::command("cc")
-            .args([define, "-o"])
-            .arg(outside.0.join(name))
-            .arg(&source)
-            .output()
-            .unwrap();
+        let cc = spawning(|| {
+            support::command("cc")
+                .args([define, "-o"])
+                .arg(outside.0.join(name))
+                .arg(&source)
+                .output()
+        })
+        .unwrap();
         assert!(cc.status.success(), "{}", text(&cc.stderr));
     }
     let loader = outside.0.join("pad/../loader");
@@ -256,6 +268,12 @@ fn review_kernel_shebang_through_dotdot_cannot_leave_a_proof() {
     let env = [SPLIT];
     let warm = s.hook(&env);
     ok(&warm);
+    assert_eq!(
+        count(&s, "tests/a.t"),
+        1,
+        "completion must have recorded a unit: {}",
+        text(&warm.stderr)
+    );
     assert_eq!(
         count(&s, "tests/b.t"),
         0,
@@ -477,10 +495,7 @@ if os.environ.get('STOOP_UNITS') == 'tests/b.t':
 fn review_kernel_elf_interpreter_through_dotdot_cannot_leave_a_proof() {
     let s = Suite::new();
     let outside = Outside::new();
-    let report = support::command("readelf")
-        .args(["-l", "/bin/sh"])
-        .output()
-        .unwrap();
+    let report = spawning(|| support::command("readelf").args(["-l", "/bin/sh"]).output()).unwrap();
     assert!(report.status.success(), "{}", text(&report.stderr));
     let report = text(&report.stdout);
     let interpreter = report
@@ -493,18 +508,26 @@ fn review_kernel_elf_interpreter_through_dotdot_cannot_leave_a_proof() {
     let raw = outside.0.join("pad/../loader");
     let source = outside.0.join("program.c");
     fs::write(&source, "int main(void) { return 0; }\n").unwrap();
-    let cc = support::command("cc")
-        .arg(&source)
-        .arg(format!("-Wl,--dynamic-linker={}", raw.display()))
-        .arg("-o")
-        .arg(s.path("action"))
-        .output()
-        .unwrap();
+    let cc = spawning(|| {
+        support::command("cc")
+            .arg(&source)
+            .arg(format!("-Wl,--dynamic-linker={}", raw.display()))
+            .arg("-o")
+            .arg(s.path("action"))
+            .output()
+    })
+    .unwrap();
     assert!(cc.status.success(), "{}", text(&cc.stderr));
     runner(&s);
     let env = [SPLIT];
     let warm = s.hook(&env);
     ok(&warm);
+    assert_eq!(
+        count(&s, "tests/a.t"),
+        1,
+        "completion must have recorded a unit: {}",
+        text(&warm.stderr)
+    );
     assert_eq!(
         count(&s, "tests/b.t"),
         0,
