@@ -1551,9 +1551,6 @@ fn push_unit_refusal(refusals: &mut Vec<String>, reason: String) {
 
 fn named_pipe_reason(rec: &Rec<'_>, path: &Path) -> Option<String> {
     if !rec.unit_floor
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
         || ["/proc", "/sys", "/dev"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
@@ -3420,6 +3417,16 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access) else {
             return;
         };
+        // `record_touch` deliberately excludes dotdot paths from legacy observations.
+        if content
+            && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
+            && p.components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            if let Some(reason) = self.rec.as_ref().and_then(|rec| named_pipe_reason(rec, &p)) {
+                push_unit_refusal(&mut self.t.unit_refusals, reason);
+            }
+        }
         match flags.map(|i| args[i] as i32) {
             // An O_TMPFILE open writes nothing; the later linkat names the file.
             Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
@@ -4154,14 +4161,37 @@ mod tests {
                     .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
                     .collect::<Vec<_>>()
             };
+            // Snapshots of the complete table and BPF program from base efca1ef.
+            let (expected_table, expected_filter) = match (std::env::consts::ARCH, observe_reads) {
+                ("x86_64", false) => (
+                    "9936561065993d82573d73a65e3a65ab1c3abaac3b7690267b6a300e38ebde19",
+                    "00bab550c3fc1d080177fb4fa158830745bd484cc7a5a3c866e387d95968d07e",
+                ),
+                ("x86_64", true) => (
+                    "f10ce2d9d10f69bdb290704026ea0306208e6db292c18f6a0ccfd157d4445009",
+                    "9e0f6818835dd15bf2ebbba6a7352264f3243c24f5f149bd251cdd6ed5ebc3bb",
+                ),
+                ("aarch64", false) => (
+                    "d8666860b1e0bc836d32af0023dd8bd0abc5b1e4644969a1035b8a2de34f6cc3",
+                    "85daa9c280388d7fd0d49c06e2a56f51fe07c95411ab9b87c8c717cb166222b0",
+                ),
+                ("aarch64", true) => (
+                    "8d42a7dc0b3f75082662228635ed3e335d795d2a4c03e1094c9bd7ebe87790bd",
+                    "6ba9f6de31ec1e5d80dc5e67827f8e20ab536c4f63ecdee4a15b122efdc47056",
+                ),
+                _ => unreachable!("unsupported tracer architecture"),
+            };
             assert_eq!(
-                filter(&legacy_nrs),
-                filter(
-                    &table(observe_reads, false)
-                        .iter()
-                        .map(|(nr, _)| *nr)
-                        .collect::<Vec<_>>()
-                )
+                blake3::hash(format!("{legacy:?}").as_bytes())
+                    .to_hex()
+                    .as_str(),
+                expected_table
+            );
+            assert_eq!(
+                blake3::hash(format!("{:?}", filter(&legacy_nrs)).as_bytes())
+                    .to_hex()
+                    .as_str(),
+                expected_filter
             );
         }
     }
@@ -4176,6 +4206,7 @@ mod tests {
         }
         let root = std::env::temp_dir().join(format!("stoop-unit-floor-{}", std::process::id()));
         fs::create_dir_all(root.join("ignored")).unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
         let root = fs::canonicalize(root).unwrap();
         for name in ["pipe", "ignored/pipe"] {
             let path = CString::new(root.join(name).as_os_str().as_bytes()).unwrap();
@@ -4244,6 +4275,7 @@ def bind(raw):
             ("fifo-read", "os.close(os.open(root + '/pipe', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
             ("fifo-rdwr", "os.close(os.open(root + '/pipe', os.O_RDWR | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
             ("fifo-link", "os.close(os.open(root + '/pipe-link', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe pipe, whose writer a file trace cannot see".into())),
+            ("fifo-dotdot", "os.close(os.open(root + '/x/../pipe', os.O_RDONLY | os.O_NONBLOCK))", Some("it read the named pipe x/../pipe, whose writer a file trace cannot see".into())),
             ("ignored-fifo", "os.close(os.open(root + '/ignored/pipe', os.O_RDONLY | os.O_NONBLOCK))", None),
             ("private-ipc", "lib.shmget(0, 0, 0)", None),
             ("name-service", "sendto(unix(b'/run/nscd/socket\\0'))", None),
@@ -4271,11 +4303,15 @@ def bind(raw):
             assert_eq!(unit.status, 0, "{name}");
             assert_eq!(whole.unsound, unit.unsound, "{name}");
             assert!(whole.unit_refusals.is_empty(), "{name}");
-            assert_eq!(
-                unit.unit_refusals,
-                expected.into_iter().collect::<Vec<_>>(),
-                "{name}"
-            );
+            if let Some(reason) = expected {
+                assert_eq!(unit.unit_refusals.first(), Some(&reason), "{name}");
+            } else {
+                assert!(
+                    unit.unit_refusals.is_empty(),
+                    "{name}: {:?}",
+                    unit.unit_refusals
+                );
+            }
         }
         let argv = [
             OsString::from("python3"),
