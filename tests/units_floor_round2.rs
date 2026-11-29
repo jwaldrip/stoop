@@ -318,6 +318,49 @@ link_case!(
     false
 );
 
+fn nofollow_special_target(form: &str, nr: libc::c_long, flags: libc::c_int, cycle: bool) {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let link = outside.0.join("link");
+    let target = outside.0.join("target");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    if cycle {
+        std::os::unix::fs::symlink(&link, &target).unwrap();
+    } else {
+        let path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    runner(&s, LINK_CALL);
+    let path = link.to_str().unwrap();
+    let nr = nr.to_string();
+    let flags = flags.to_string();
+    let env = [
+        SPLIT,
+        ("FLOOR_PATH", path),
+        ("FLOOR_FORM", form),
+        ("FLOOR_NR", nr.as_str()),
+        ("FLOOR_FLAGS", flags.as_str()),
+        ("FLOOR_EXPECT", if cycle { "ok" } else { "ELOOP" }),
+    ];
+    let out = s.hook(&env);
+    ok(&out);
+    assert!(
+        count(&s, "tests/b.t") > 0,
+        "an unfollowed link must not inspect its target: {}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn round2_readlinkat_does_not_follow_a_link_cycle() {
+    nofollow_special_target("readlinkat", libc::SYS_readlinkat, 0, true);
+}
+
+#[test]
+fn round2_open_nofollow_does_not_read_a_fifo_target() {
+    nofollow_special_target("openat", libc::SYS_openat, libc::O_NOFOLLOW, false);
+}
+
 #[test]
 fn round2_final_link_cannot_cancel_enotdir_with_dotdot() {
     let s = Suite::new();
