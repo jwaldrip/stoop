@@ -19,7 +19,8 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 use units_common::engine_model::{
-    engine_would_decide, model_uncovered_after_launch, model_whole_proof, ModelDecision,
+    engine_would_decide, model_uncovered_after_launch, model_unread_after_launch,
+    model_whole_proof, ModelDecision,
 };
 use units_common::*;
 
@@ -1619,7 +1620,10 @@ fn r10x_run_e3(
                     launches.clear();
                 }
                 (R10Case::LateUncovered, 12) => {
-                    let ModelDecision::Subset { units, uncovered } = &decision else {
+                    let ModelDecision::Subset {
+                        units, uncovered, ..
+                    } = &decision
+                    else {
                         panic!("expected a subset decision, got {decision:?}");
                     };
                     assert_eq!(units, &["tests/m3.t".to_owned()]);
@@ -1798,17 +1802,34 @@ fn r10x_run_e3(
                     "WRONG VERDICT: model requires the full command ({reason})"
                 )));
             }
-            ModelDecision::Subset { units, uncovered } => {
+            ModelDecision::Subset {
+                units,
+                uncovered,
+                excused,
+            } => {
                 if units != &launched_units {
                     return Err(report(&format!(
                         "WRONG VERDICT: model requires launches {units:?}, observed {launched_units:?}"
+                    )));
+                }
+                if let Some(path) = model_unread_after_launch(
+                    &s,
+                    &stored,
+                    &after_stored,
+                    &launches,
+                    &after,
+                    &env,
+                    excused,
+                ) {
+                    return Err(report(&format!(
+                        "WRONG VERDICT: model requires no verdict: {path} appeared, and no launched excuser's new proof reads it"
                     )));
                 }
                 if let Some(path) = model_uncovered_after_launch(
                     &s,
                     &stored,
                     &after_stored,
-                    &launched_units,
+                    &launches,
                     &after,
                     &env,
                     uncovered,
@@ -4540,6 +4561,7 @@ fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
         let ModelDecision::Subset {
             units: planned,
             uncovered,
+            ..
         } = decision
         else {
             panic!("expected a subset, got {decision:?}");
@@ -4824,7 +4846,7 @@ fn r106x_held_gap_then_change_unrelated_input(stat_only: bool) -> (Suite, Value,
         s.write("tests/a.t", "src/shared.src\nstat:src/a-only.src\n");
     }
     let decision = engine_would_decide(&s, &before, Some(&whole), &roster, &TU, false);
-    let ModelDecision::Subset { units, uncovered } = decision else { panic!("{decision:?}") };
+    let ModelDecision::Subset { units, uncovered, .. } = decision else { panic!("{decision:?}") };
     assert_eq!(units, ["tests/a.t"]);
     assert!(uncovered.iter().any(|key| key == "src/a-only.src"), "{uncovered:?}");
     assert!(e3_valid_flag_reader(&before, &s, &roster, "tests/z.flag", "fail\n", &TU, None));
@@ -4963,7 +4985,7 @@ fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
     world.apply(&s, &mut rng, &Step::Flag(E5.to_owned(), "removed"));
     assert_eq!(fs::read_to_string(s.path("tests/m20.flag")).unwrap(), "ok\n");
     let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
-    let ModelDecision::Subset { units: planned, uncovered } = &decision else { panic!("{decision:?}") };
+    let ModelDecision::Subset { units: planned, uncovered, excused } = &decision else { panic!("{decision:?}") };
     assert_eq!(planned, &[B.to_owned(), C.to_owned()]);
     let (_, actual, launches, oracle) = judge("r106-two-appeared", &s, &TU, true);
     assert_eq!((code(&actual), oracle), (125, 1), "{}", stderr(&actual));
@@ -4975,6 +4997,20 @@ fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
     let listings = e3_listings(&s, &units);
     assert!(!model_unit_reads_content(&s, B, &listings[B], OTHER));
     let uncovered_after = model_uncovered_after_launch(&s, &before, &after, &launches, &listings, &TU, uncovered);
+    let other = excused.iter().find(|(key, _)| key == OTHER).expect("the stat-only neighbour has an obligation");
+    assert_eq!(other.1, [B.to_owned()]);
+    assert_eq!(
+        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(other)),
+        Some(OTHER),
+        "each appeared name needs its own eligible launched reader"
+    );
+    let e5 = excused.iter().find(|(key, _)| key == E5).expect("the genuine E5 test has an obligation");
+    assert_eq!(
+        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(e5)),
+        None,
+        "the launched content reader satisfies the genuine E5 test"
+    );
+    let unread_after = model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, excused);
     let flag = flag_of(E5);
     let appeared = e3_appeared_test_read(&s, &after, &listings, &launches, E5, &flag, &TU);
     let classification = e3_classify_failure(
@@ -4984,7 +5020,211 @@ fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
             appeared_test_content: appeared, ..E3GapEvidence::default()
         },
     );
-    eprintln!("R106 unrelated appeared stat: actual=125 oracle=1 only={E5} launches={launches:?} planned={decision:?} coverage={uncovered_after:?} E5={classification:?}");
-    // With a simulated status zero, these are the same coverage and E5 gates as run_e3 calls.
-    assert!(uncovered_after.is_some() || classification.is_none(), "a successful E5 reader cannot vouch for the other appeared file");
+    eprintln!("R106 unrelated appeared stat: actual=125 oracle=1 only={E5} launches={launches:?} planned={decision:?} coverage={uncovered_after:?} unread={unread_after:?} E5={classification:?}");
+    assert!(appeared, "the genuine E5 reader must still be accepted");
+    assert!(unread_after.is_some() || uncovered_after.is_some() || classification.is_none(), "a successful E5 reader cannot vouch for the other appeared file");
+}
+
+#[test]
+fn r106x_group_credit_stays_with_eligible_excusers() {
+    let s = Suite::new();
+    let excuser = "tests/a.t";
+    let reader = "tests/c.t";
+    let key = "src/grouped.src";
+    s.write(excuser, "stat:src/grouped.src\n");
+    s.write(reader, "src/grouped.src\n");
+    s.write(key, "data\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": excuser, "id": model_identity(&s, excuser, false).unwrap()},
+            {"path": reader, "id": model_identity(&s, reader, false).unwrap()},
+            {"path": key, "id": model_identity(&s, key, false).unwrap()}
+        ],
+        "units": {
+            excuser: [{"guard": guard, "created": created, "inputs": [0, 1, 1], "outputs": [], "exact": false}],
+            reader: [{"guard": guard, "created": created, "inputs": [0, 1, 1], "outputs": [], "exact": false}]
+        }
+    });
+    let units = vec![excuser.to_owned(), reader.to_owned()];
+    let listings = e3_listings(&s, &units);
+    let excused = vec![(key.to_owned(), vec![excuser.to_owned()])];
+    assert_eq!(
+        model_unread_after_launch(&s, &bundle, &bundle, &units, &listings, &TU, &excused),
+        Some(key),
+        "a separate non-excuser launch cannot satisfy an appeared obligation"
+    );
+    let grouped = vec![format!("{excuser} {reader}")];
+    assert_eq!(
+        model_unread_after_launch(&s, &bundle, &bundle, &grouped, &listings, &TU, &excused),
+        None,
+        "a grouped co-member's content read satisfies the excuser"
+    );
+    let mut missing_key = bundle.clone();
+    r106x_drop_recorded_input(&mut missing_key, excuser, key);
+    assert_eq!(
+        model_unread_after_launch(
+            &s,
+            &bundle,
+            &missing_key,
+            &grouped,
+            &listings,
+            &TU,
+            &excused
+        ),
+        Some(key),
+        "an excuser's replacement must name the appeared input"
+    );
+    let mut missing_reader = bundle.clone();
+    r106x_drop_recorded_input(&mut missing_reader, excuser, reader);
+    assert_eq!(
+        model_unread_after_launch(
+            &s,
+            &bundle,
+            &missing_reader,
+            &grouped,
+            &listings,
+            &TU,
+            &excused
+        ),
+        Some(key),
+        "the replacement must name the grouped reader's own file"
+    );
+}
+
+#[test]
+fn r106x_separate_versions_cannot_combine_changed_input_evidence() {
+    let s = Suite::new();
+    let unit = "tests/a.t";
+    let key = "src/a-only.src";
+    s.write(unit, "src/a-only.src\n");
+    s.write(key, "current\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": unit, "id": model_identity(&s, unit, false).unwrap()},
+            {"path": key, "id": model_identity(&s, key, false).unwrap()}
+        ],
+        "units": {
+            unit: [
+                {"guard": guard, "created": created, "inputs": [0], "outputs": []},
+                {"guard": guard, "created": created, "inputs": [1], "outputs": []}
+            ]
+        }
+    });
+    let launches = vec![unit.to_owned()];
+    let listings = e3_listings(&s, &launches);
+    let uncovered = vec![key.to_owned()];
+    assert_eq!(
+        model_uncovered_after_launch(&s, &bundle, &bundle, &launches, &listings, &TU, &uncovered),
+        Some(key),
+        "one holding version must name both the unit and the changed input"
+    );
+    bundle["units"][unit][0]["inputs"] = serde_json::json!([0, 1]);
+    assert_eq!(
+        model_uncovered_after_launch(&s, &bundle, &bundle, &launches, &listings, &TU, &uncovered),
+        None,
+        "a single current version naming both paths satisfies the change"
+    );
+}
+
+#[test]
+fn r106x_excused_names_follow_changed_listings_and_held_readers() {
+    let s = Suite::new();
+    let a = "tests/a.t";
+    let b = "tests/b.t";
+    let c = "tests/c.t";
+    let appeared = "tests/new.u";
+    s.write(b, "stat:tests/new.u\n");
+    let table = vec![
+        serde_json::json!({"path": a, "id": model_identity(&s, a, false).unwrap()}),
+        serde_json::json!({"path": b, "id": model_identity(&s, b, false).unwrap()}),
+        serde_json::json!({"path": appeared, "id": "a"}),
+        serde_json::json!({"path": c, "id": model_identity(&s, c, false).unwrap()}),
+    ];
+    let listing = model_identity(&s, "tests", true).unwrap();
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "guard_digest": guard,
+        "state": {"status": "ready"},
+        "whole": "proof",
+        "residue": {"whole": "proof", "state": "confirmed", "count": 0},
+        "whole_roster": [a, b, c],
+        "table": table,
+        "units": {
+            a: [{"guard": guard, "created": created, "inputs": [0], "outputs": []}],
+            b: [{"guard": guard, "created": created, "inputs": [1, 1], "outputs": []}],
+            c: [{"guard": guard, "created": created, "inputs": [3], "outputs": []}]
+        }
+    });
+    let whole = serde_json::json!({
+        "inputs": [
+            table[0], table[1], table[3], {"path": "tests", "id": listing}
+        ],
+        "outputs": []
+    });
+    let roster = vec![a.to_owned(), b.to_owned(), c.to_owned()];
+    s.write(appeared, "src/c.src\n");
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&whole), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![(appeared.to_owned(), vec![b.to_owned()])],
+        }
+    );
+    let mut held = bundle.clone();
+    held["table"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": appeared,
+            "id": model_identity(&s, appeared, false).unwrap()
+        }));
+    held["units"][c][0]["inputs"] = serde_json::json!([3, 1]);
+    assert_eq!(
+        engine_would_decide(&s, &held, Some(&whole), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![],
+        },
+        "a valid held reader removes the appeared-name obligation"
+    );
+    let mut unchanged = whole.clone();
+    unchanged["inputs"][3]["id"] = Value::String(model_identity(&s, "tests", true).unwrap());
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&unchanged), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![],
+        },
+        "an unchanged listing creates no appeared-name obligation"
+    );
+    s.remove(appeared);
+    std::os::unix::fs::symlink("../src/c.src", s.path(appeared)).unwrap();
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&whole), &roster, &TU, false),
+        ModelDecision::Full("listing"),
+        "a newly appeared symlink cannot be excused as a regular file"
+    );
 }
