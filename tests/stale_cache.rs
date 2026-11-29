@@ -3,8 +3,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
-use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 const RUNNER: &str = r#"
 key=$(stat -c '%s %Y' src.txt)
@@ -264,4 +264,209 @@ fn a_corrupt_stat_record_does_not_refuse_a_passing_run() {
     assert_eq!(status, 0, "{stderr}");
     assert!(stderr.contains("stoop: recorded"), "{stderr}");
     assert!(!stderr.contains("not recorded"), "{stderr}");
+}
+
+fn stat_helper(w: &Ws, mode: &str) -> String {
+    fs::create_dir_all(w.root.join(".cache")).unwrap();
+    w.write(
+        ".cache/stat.c",
+        r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+    int fd = open("src.txt", MODE);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return 2;
+    printf("%jd %jd\n", (intmax_t)st.st_size, (intmax_t)st.st_mtime);
+    return close(fd) != 0;
+}
+"#,
+    );
+    let result = Command::new("cc")
+        .current_dir(&w.root)
+        .args([
+            "-Wall",
+            "-Werror",
+            &format!("-DMODE={mode}"),
+            ".cache/stat.c",
+            "-o",
+            ".cache/stat-helper",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    RUNNER.replace("stat -c '%s %Y' src.txt", ".cache/stat-helper")
+}
+
+fn descriptor_only(mode: &str) {
+    let w = Ws::new(mode);
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let script = stat_helper(&w, mode);
+    let (status, first) = w.sh(&script);
+    assert_eq!(status, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stale) = w.sh(&script);
+    assert_eq!(status, 0, "{stale}");
+    assert!(stale.contains(REFUSAL), "{stale}");
+    w.set_modified("src.txt", original_time + Duration::from_secs(2));
+    let (status, after) = w.sh(&script);
+    assert_eq!(status, 1, "{after}");
+    let direct = Command::new("sh")
+        .args(["-c", &script])
+        .current_dir(&w.root)
+        .status()
+        .unwrap();
+    assert_eq!(direct.code(), Some(1));
+}
+
+#[test]
+fn fstat_after_read_only_open_is_still_stat_only() {
+    descriptor_only("O_RDONLY");
+}
+
+#[test]
+fn fstat_after_path_open_stays_stat_only() {
+    descriptor_only("O_PATH");
+}
+
+#[test]
+fn concurrent_full_record_does_not_erase_earlier_witness() {
+    let w = Ws::new("concurrent-witness");
+    fs::create_dir_all(w.root.join(".cache")).unwrap();
+    w.write("src.txt", "pass");
+    w.write("extra.txt", "extra");
+    let original_time = w.modified("src.txt");
+    w.write(
+        ".cache/gate.c",
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int rename(const char *from, const char *to) {
+    int (*real)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+    int rc = real(from, to);
+    const char *dir = getenv("STOOP_TEST_GATE");
+    if (rc || !dir || !strstr(to, "/proofs/t.json")) return rc;
+    char arrival[4096], release[4096];
+    snprintf(arrival, sizeof arrival, "%s/arrived", dir);
+    snprintf(release, sizeof release, "%s/release", dir);
+    int fd = open(arrival, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 2000 && access(release, F_OK); ++i) usleep(10000);
+    return rc;
+}
+"#,
+    );
+    let compile = Command::new("cc")
+        .current_dir(&w.root)
+        .args([
+            "-Wall",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            ".cache/gate.c",
+            "-o",
+            ".cache/gate.so",
+            "-ldl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let script =
+        format!("if [ -e .cache/other ]; then cat extra.txt >/dev/null; exit 0; fi\n{RUNNER}");
+    let mut first = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args([
+            "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
+        ])
+        .current_dir(&w.root)
+        .env("STOOP_STORE", &w.store)
+        .env("STOOP_FULL", "1")
+        .env("LD_PRELOAD", w.root.join(".cache/gate.so"))
+        .env("STOOP_TEST_GATE", w.root.join(".cache"))
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("CI")
+        .env_remove("STOOP_SYNC")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !w.root.join(".cache/arrived").exists() && Instant::now() < deadline {
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "first recorder exited before gate"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        w.root.join(".cache/arrived").exists(),
+        "first recorder did not reach gate"
+    );
+    w.write(".cache/other", "switch");
+    let mut second = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args([
+            "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
+        ])
+        .current_dir(&w.root)
+        .env("STOOP_STORE", &w.store)
+        .env("STOOP_FULL", "1")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("CI")
+        .env_remove("STOOP_SYNC")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while second.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    w.write(".cache/release", "");
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(w.proof_count(), 2);
+    fs::remove_file(w.root.join(".cache/other")).unwrap();
+    w.write("extra.txt", "other bytes invalidate the second proof");
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stale) = w.sh(&script);
+    assert_eq!(status, 0, "{stale}");
+    assert!(stale.contains(REFUSAL), "{stale}");
+    assert_eq!(w.proof_count(), 2);
+    w.set_modified("src.txt", original_time + Duration::from_secs(2));
+    let (status, after) = w.sh(&script);
+    assert_eq!(status, 1, "{after}");
+    let direct = Command::new("sh")
+        .args(["-c", &script])
+        .current_dir(&w.root)
+        .status()
+        .unwrap();
+    assert_eq!(direct.code(), Some(1));
 }
