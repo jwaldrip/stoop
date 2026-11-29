@@ -7,11 +7,11 @@ pub(crate) use units::hook::safe;
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
-use crate::proof::{now, sanitize, Proof, Store};
+use crate::proof::{now, sanitize, Proof, SeenStat, Store};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -955,6 +955,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
+    pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
     t0: Instant,
 }
@@ -1657,12 +1658,15 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let mut pulled = false;
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
     let mut why;
+    let mut first_changed_input;
     let mut hit_idx: Option<usize>;
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
+        first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
+            let mut first_is_changed_input = false;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
@@ -1689,6 +1693,11 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 } else {
                     verify(root, &p.inputs, explain)
                 };
+                if i == 0 {
+                    first_is_changed_input = input_diffs
+                        .first()
+                        .is_some_and(|mismatch| mismatch.why == "changed");
+                }
                 let mut d: Vec<(String, &'static str)> =
                     input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
                 if d.is_empty() {
@@ -1742,6 +1751,9 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     eprintln!("  {w}: {}", shown_text(path));
                 }
             }
+            if i == 0 && first_is_changed_input {
+                first_changed_input = Some(std::mem::take(&mut diffs[0].0));
+            }
         }
         // A run may fetch a missing proof; explain inspects only the local store.
         if hit_idx.is_some() || pulled || remote.is_none() || bypass || explain {
@@ -1761,6 +1773,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         proofs,
         hit_idx,
         why,
+        first_changed_input,
         seen,
         t0,
     }
@@ -1771,7 +1784,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
-        seen: _,
+        first_changed_input,
+        seen,
         t0,
     } = lookup;
     let o = cx.o;
@@ -1845,6 +1859,26 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     // The ignore set and the scope are fixed before the run: priors are recorded against them.
     let ignore = Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+    // Only a witnessed file already known to differ can earn a read exemption.
+    // Unknown files still fail closed if the later record check detects staleness.
+    let candidates: HashSet<String> = if o.no_record {
+        HashSet::new()
+    } else {
+        store
+            .stats(&key)
+            .into_iter()
+            .filter_map(|(path, old)| {
+                let from_lookup = is_first_changed_input(first_changed_input.as_deref(), &path);
+                let changed = seen
+                    .get(&path, false)
+                    .flatten()
+                    .and_then(file_hash)
+                    .is_some_and(|hash| hash != old.hash);
+                (old.content && (changed || from_lookup)).then_some(path)
+            })
+            .collect()
+    };
+    let observe_reads = (!candidates.is_empty()).then_some(&candidates);
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -1852,7 +1886,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         &real_root,
         o.allow_network || !o.probes.is_empty(),
         observe_runners && !o.no_record && !o.quiet,
-        true,
+        (true, observe_reads),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -1921,7 +1955,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             priors,
             read_reasons,
             write_reasons,
+            mut stats,
         }) => {
+            for stat in &mut stats {
+                stat.consumed &= candidates.contains(&stat.key);
+            }
             let n = inputs.len();
             let proof = Proof {
                 created: now(),
@@ -1954,8 +1992,98 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     eprintln!("stoop: sync: could not refresh from the remote ({e}); continuing");
                 }
             }
-            let saved = match store.save(&key, proof) {
+            let guard = match store.lock_key(&key) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    eprintln!("stoop: could not lock proof: {e}");
+                    return Outcome {
+                        status,
+                        key,
+                        how: How::Unrecorded("could not lock proof".into()),
+                    };
+                }
+            };
+            let kept = store.load(&key);
+            let mut previous = store.stats(&key);
+            // Index each input once, marking whether it exists now and after this save.
+            // An orphan witness must not vouch for content no retained proof contains.
+            let mut known: HashMap<(&str, &str), u8> = HashMap::new();
+            let mut retained = crate::proof::retained_on_save(&kept, &proof).peekable();
+            for saved in &kept {
+                let survives = retained
+                    .peek()
+                    .is_some_and(|next| std::ptr::eq(*next, saved));
+                if survives {
+                    retained.next();
+                }
+                for input in &saved.inputs {
+                    if let Some(hash) = file_hash(&input.id) {
+                        *known.entry((&input.path, hash)).or_default() |=
+                            1 | (u8::from(survives) << 1);
+                    }
+                }
+            }
+            drop(retained);
+            previous.retain(|path, stat| {
+                known
+                    .get(&(path.as_str(), stat.hash.as_str()))
+                    .is_some_and(|bits| bits & 1 != 0)
+            });
+            if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
+                if !o.quiet {
+                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
+                }
+                return Outcome {
+                    status,
+                    key,
+                    how: How::Unrecorded(
+                        "a cache keyed on a file's size and modification time may be stale".into(),
+                    ),
+                };
+            }
+            // Bind observations to this run's own proof, never to a later store reload.
+            for stat in &stats {
+                let Ok(index) = proof.inputs.binary_search_by(|i| i.path.cmp(&stat.key)) else {
+                    continue;
+                };
+                let Some(hash) = file_hash(&proof.inputs[index].id) else {
+                    continue;
+                };
+                let mtime_s = seconds(stat.mtime_ns);
+                let content = stat.content
+                    || previous.get(&stat.key).is_some_and(|old| {
+                        old.content
+                            && old.size == stat.size
+                            && old.mtime_s == mtime_s
+                            && old.hash == hash
+                    });
+                previous.insert(
+                    stat.key.clone(),
+                    SeenStat {
+                        size: stat.size,
+                        mtime_s,
+                        hash: hash.to_owned(),
+                        content,
+                    },
+                );
+            }
+            for input in &proof.inputs {
+                if let Some(hash) = file_hash(&input.id) {
+                    *known.entry((&input.path, hash)).or_default() |= 2;
+                }
+            }
+            previous.retain(|path, stat| {
+                known
+                    .get(&(path.as_str(), stat.hash.as_str()))
+                    .is_some_and(|bits| bits & 2 != 0)
+            });
+            drop(known);
+            let saved = match store.save_locked(&key, proof) {
                 Ok(()) => {
+                    // `previous` was pruned against the exact list this locked save retains.
+                    if let Err(e) = store.save_stats(&key, &previous) {
+                        eprintln!("stoop: could not save local cache witnesses: {e}");
+                    }
                     if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
                     }
@@ -1966,6 +2094,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     false
                 }
             };
+            drop(guard);
             if let Some(r) = remote
                 .as_ref()
                 .filter(|r| saved && r.write && !o.defer_push)
@@ -2016,12 +2145,14 @@ pub(crate) fn launch_traced(
     real_root: &Path,
     allow_network: bool,
     observe_execs: bool,
-    capture_blob_ids: bool,
+    (capture_blob_ids, consumption_candidates): (bool, Option<&HashSet<String>>),
 ) -> std::io::Result<Trace> {
     let trace_scope = (!cx.o.no_record).then(|| trace::Scope {
         root: cx.root,
         real_root: real_root.to_path_buf(),
         ignore,
+        observe_reads: consumption_candidates.is_some(),
+        consumption_candidates,
         // One attribute snapshot per run, taken before the command can change anything. A unit
         // launch takes none, because its proof records no blob id and nothing reads one (spec T2).
         oid_epoch: (capture_blob_ids && trace::supported())
@@ -2038,6 +2169,116 @@ pub(crate) fn launch_traced(
     )
 }
 
+struct RecordedStat {
+    key: String,
+    size: u64,
+    mtime_ns: i128,
+    content: bool,
+    consumed: bool,
+}
+
+fn seconds(mtime_ns: i128) -> i64 {
+    (mtime_ns.div_euclid(1_000_000_000)) as i64
+}
+
+fn file_hash(id: &str) -> Option<&str> {
+    id.strip_prefix("f:").or_else(|| id.strip_prefix("x:"))
+}
+
+fn is_first_changed_input(first: Option<&str>, path: &str) -> bool {
+    first == Some(path)
+}
+
+/// The stats and inputs are sorted by path, so the first refusal names the first path.
+fn stale_stat<'a>(
+    stats: &'a [RecordedStat],
+    inputs: &[Input],
+    previous: &BTreeMap<String, SeenStat>,
+) -> Option<&'a str> {
+    stats.iter().find_map(|stat| {
+        let old = previous.get(&stat.key)?;
+        let index = inputs
+            .binary_search_by(|input| input.path.cmp(&stat.key))
+            .ok()?;
+        let hash = file_hash(&inputs[index].id)?;
+        (!stat.consumed
+            && old.content
+            && old.size == stat.size
+            && old.mtime_s == seconds(stat.mtime_ns)
+            && old.hash != hash)
+            .then_some(stat.key.as_str())
+    })
+}
+
+#[cfg(test)]
+mod stale_stat_tests {
+    use super::*;
+
+    #[test]
+    fn first_mismatch_uses_raw_path_not_its_rendered_label() {
+        assert_eq!(shown_text("a\n"), shown_text("a\\u{a}"));
+        assert!(is_first_changed_input(Some("a\n"), "a\n"));
+        assert!(!is_first_changed_input(Some("a\n"), "a\\u{a}"));
+        assert!(!is_first_changed_input(None, "a\n"));
+    }
+
+    #[test]
+    fn stale_stat_rule_table() {
+        let old = BTreeMap::from([(
+            "src".to_string(),
+            SeenStat {
+                size: 4,
+                mtime_s: 1,
+                hash: "old".into(),
+                content: true,
+            },
+        )]);
+        let input = |id: &str| Input {
+            path: "src".into(),
+            id: id.into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let stat = |size, mtime_ns, content| RecordedStat {
+            key: "src".into(),
+            size,
+            mtime_ns,
+            content,
+            consumed: content,
+        };
+        let cases = [
+            (stat(4, 1_999_999_999, false), "f:new", true, true),
+            (stat(4, 2_000_000_000, false), "f:new", true, false),
+            (stat(5, 1_999_999_999, false), "f:new", true, false),
+            (stat(4, 1_999_999_999, false), "f:old", true, false),
+            (stat(4, 1_999_999_999, false), "x:old", true, false),
+            (stat(4, 1_999_999_999, false), "f:new", false, false),
+            (stat(4, 1_999_999_999, true), "f:new", true, false),
+        ];
+        let mut opened_without_read = stat(4, 1_999_999_999, true);
+        opened_without_read.consumed = false;
+        assert_eq!(
+            stale_stat(&[opened_without_read], &[input("f:new")], &old),
+            Some("src")
+        );
+        for (observed, id, read_before, expected) in cases {
+            let mut prior = old.clone();
+            prior.get_mut("src").unwrap().content = read_before;
+            assert_eq!(
+                stale_stat(&[observed], &[input(id)], &prior).is_some(),
+                expected,
+                "{id}, prior content={read_before}"
+            );
+        }
+        let mut prior = old;
+        prior.get_mut("src").unwrap().mtime_s = -1;
+        assert_eq!(
+            stale_stat(&[stat(4, -1, false)], &[input("f:new")], &prior),
+            Some("src")
+        );
+    }
+}
+
 pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
     pub(crate) outputs: Vec<Input>,
@@ -2045,6 +2286,7 @@ pub(crate) struct Assembled {
     priors: Vec<Input>,
     read_reasons: Vec<String>,
     write_reasons: Vec<String>,
+    stats: Vec<RecordedStat>,
 }
 
 pub(crate) fn assemble(
@@ -2066,8 +2308,11 @@ pub(crate) fn assemble_with(
 ) -> Result<Assembled, NotRecorded> {
     let mut phys = Physical::new(root, real_root);
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
-    let (mut inputs, read_reasons) =
-        build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
+    let BuiltInputs {
+        mut inputs,
+        reasons: read_reasons,
+        stats,
+    } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
     let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
     let priors = build_priors(trace);
     if !verified.is_empty() {
@@ -2091,6 +2336,7 @@ pub(crate) fn assemble_with(
         removed,
         priors,
         read_reasons,
+        stats,
         write_reasons,
     })
 }
@@ -2279,17 +2525,24 @@ pub fn build_inputs(
     written: &BTreeSet<String>,
 ) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
     build_inputs_with(root, phys, trace, ignore, written, RootListing::Drop)
+        .map(|built| (built.inputs, built.reasons))
+}
+
+struct BuiltInputs {
+    inputs: Vec<Input>,
+    reasons: Vec<String>,
+    stats: Vec<RecordedStat>,
 }
 
 /// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
-pub(crate) fn build_inputs_with(
+fn build_inputs_with(
     root: &Path,
     phys: &mut Physical,
     trace: &Trace,
     ignore: &Ignore,
     written: &BTreeSet<String>,
     root_listing: RootListing,
-) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
+) -> Result<BuiltInputs, NotRecorded> {
     if let Some(u) = trace.unsound.first() {
         return Err(u.clone().into());
     }
@@ -2322,8 +2575,8 @@ pub(crate) fn build_inputs_with(
     );
     let mut reasons: Vec<String> = Vec::new();
     let mut reads_git = false;
-    // (path, key, lexical inside, entries listed, repository-relative physical key)
-    let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>)> = Vec::new();
+    // (path, key, lexical inside, entries listed, physical key, read by content)
+    let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>, bool)> = Vec::new();
     for (lex, touch) in &trace.touched {
         let inside = lex.starts_with(root);
         let key = to_key(root, lex);
@@ -2352,6 +2605,7 @@ pub(crate) fn build_inputs_with(
                                 true,
                                 touch.listed,
                                 Some(pkey.to_string()),
+                                touch.content,
                             ));
                         }
                     }
@@ -2373,7 +2627,7 @@ pub(crate) fn build_inputs_with(
         // against the root (`identity::skip`), so `.` is the listing after that launch.
         if root_listing == RootListing::Record && key.is_empty() {
             if touch.listed && !ignore.is_ignored("") {
-                cands.push((lex.clone(), ".".to_owned(), inside, true, None));
+                cands.push((lex.clone(), ".".to_owned(), inside, true, None, false));
             }
             continue;
         }
@@ -2407,11 +2661,18 @@ pub(crate) fn build_inputs_with(
             .and_then(Path::to_str)
             .filter(|_| inside)
             .map(str::to_owned);
-        cands.push((lex.clone(), key, inside, touch.listed, physical_key));
+        cands.push((
+            lex.clone(),
+            key,
+            inside,
+            touch.listed,
+            physical_key,
+            touch.content,
+        ));
     }
     // A symlink hides a second file: record where it points, whether or not the link is
     // ignored (an alias under an ignored /tmp can point into the repository).
-    for lex in trace.touched.keys() {
+    for (lex, touch) in &trace.touched {
         if trace.magic_links.contains(lex) {
             continue;
         }
@@ -2458,6 +2719,7 @@ pub(crate) fn build_inputs_with(
                     true,
                     false,
                     Some(tkey.to_string()),
+                    touch.content,
                 ));
             }
             _ => {
@@ -2473,7 +2735,7 @@ pub(crate) fn build_inputs_with(
                 if ignore.is_ignored(&link_key) || ignore.is_ignored(&tk) {
                     continue;
                 }
-                cands.push((target.clone(), tk, false, false, None));
+                cands.push((target.clone(), tk, false, false, None, touch.content));
             }
         }
     }
@@ -2496,7 +2758,7 @@ pub(crate) fn build_inputs_with(
         };
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
-    let ids = par_map(&cands, |(path, key, inside, listed, physical_key)| {
+    let ids = par_map(&cands, |(path, key, inside, listed, physical_key, _)| {
         let basis = physical_key
             .as_ref()
             .and_then(|physical| epoch.and_then(|epoch| epoch.basis.get(physical)));
@@ -2520,11 +2782,12 @@ pub(crate) fn build_inputs_with(
         (id, post)
     });
     let mut out: Vec<Input> = Vec::with_capacity(cands.len());
+    let mut stats: BTreeMap<&str, RecordedStat> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
     let mut skipped = Vec::new();
     let mut changed: Option<&str> = None;
-    for ((path, key, _, listed, _), (id, post)) in cands.iter().zip(ids) {
+    for ((path, key, inside, listed, _, content), (id, post)) in cands.iter().zip(ids) {
         match compare_candidate(trace, path, *listed, &post) {
             Ok(Some(reason)) if debug => skipped.push((key.as_str(), reason)),
             Ok(_) => {}
@@ -2535,6 +2798,26 @@ pub(crate) fn build_inputs_with(
             }
         }
         if let Some((id, oid, oid_basis)) = id {
+            if let (true, RootListing::Drop, trace::identity::Post::File { stat, .. }) =
+                (*inside, root_listing, &post)
+            {
+                let consumed = trace.consumed.contains(stat);
+                if let Some(existing) = stats.get_mut(key.as_str()) {
+                    existing.content |= *content || consumed;
+                    existing.consumed |= consumed;
+                } else {
+                    stats.insert(
+                        key.as_str(),
+                        RecordedStat {
+                            key: key.clone(),
+                            size: stat.size,
+                            mtime_ns: stat.mtime_ns,
+                            content: *content || consumed,
+                            consumed,
+                        },
+                    );
+                }
+            }
             if seen.insert(key.clone()) {
                 out.push(Input {
                     path: key.clone(),
@@ -2558,7 +2841,11 @@ pub(crate) fn build_inputs_with(
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((out, reasons))
+    Ok(BuiltInputs {
+        inputs: out,
+        reasons,
+        stats: stats.into_values().collect(),
+    })
 }
 
 #[cfg(test)]

@@ -10,14 +10,15 @@
 mod units_common;
 
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Output;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 use units_common::engine_model::{
     engine_would_decide, model_uncovered_after_launch, model_unread_after_launch,
     model_whole_proof, ModelDecision,
@@ -564,6 +565,26 @@ fn flag_of(path: &str) -> String {
     format!("{}.flag", path.rsplit_once('.').unwrap().0)
 }
 
+// The E3 oracle models content changes, not timestamp-keyed runner caches. Give each generated
+// file state a different whole-second mtime so same-second rewrites cannot make this model's
+// scripted history depend on the host's execution speed. B1 has its own regression controls.
+static E3_MTIME: AtomicU64 = AtomicU64::new(1_600_000_000);
+
+fn e3_stamp(s: &Suite, path: &str) {
+    let time = UNIX_EPOCH + Duration::from_secs(E3_MTIME.fetch_add(1, Ordering::Relaxed));
+    OpenOptions::new()
+        .write(true)
+        .open(s.path(path))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn e3_write(s: &Suite, path: &str, body: &str) {
+    s.write(path, body);
+    e3_stamp(s, path);
+}
+
 /// A flag line that a unit lists: read by content, or stat-only (`stat:flag`) one time in three (PR 86 review round 3).
 fn flag_line(rng: &mut Rng, flag: &str) -> String {
     if rng.below(3) == 0 {
@@ -724,8 +745,8 @@ impl World {
             Step::Flag(path, kind) => {
                 let flag = flag_of(path);
                 match *kind {
-                    "fail" => s.write(&flag, "fail\n"),
-                    "ok" => s.write(&flag, "ok\n"),
+                    "fail" => e3_write(s, &flag, "fail\n"),
+                    "ok" => e3_write(s, &flag, "ok\n"),
                     _ => {
                         if s.path(&flag).exists() {
                             s.remove(&flag);
@@ -735,18 +756,19 @@ impl World {
             }
             Step::Source(n) => {
                 self.revision += 1;
-                s.write(
+                e3_write(
+                    s,
                     &format!("src/s{n}"),
                     &format!("revision {}\n", self.revision),
                 );
             }
             Step::Rewrite(path) => {
                 let body = self.listing(rng, path);
-                s.write(path, &body);
+                e3_write(s, path, &body);
             }
             Step::Add(path) | Step::Readd(path) => {
                 let body = self.listing(rng, path);
-                s.write(path, &body);
+                e3_write(s, path, &body);
                 self.deleted.retain(|gone| gone != path);
                 self.units.push(path.clone());
                 self.units.sort();
@@ -758,6 +780,7 @@ impl World {
             }
             Step::Rename(from, to) => {
                 fs::rename(s.path(from), s.path(to)).unwrap();
+                e3_stamp(s, to);
                 self.units.retain(|unit| unit != from);
                 self.deleted.push(from.clone());
                 self.units.push(to.clone());
@@ -765,14 +788,14 @@ impl World {
                 // Half the time the new name lists its own reads, so a rename can also drop the old name's data reads.
                 if rng.below(2) == 0 {
                     let body = self.listing(rng, to);
-                    s.write(to, &body);
+                    e3_write(s, to, &body);
                 }
             }
             Step::Runner(path) => {
                 let body = World::sources(rng);
-                s.write(path, &body);
+                e3_write(s, path, &body);
                 self.runners.push(path.clone());
-                s.write(&flag_of(path), "ok\n");
+                e3_write(s, &flag_of(path), "ok\n");
             }
             Step::RunnerDelete(path) => {
                 s.remove(path);
@@ -783,7 +806,7 @@ impl World {
             }
             Step::Setup => {
                 self.revision += 1;
-                s.write("setup.src", &format!("setup {}\n", self.revision));
+                e3_write(s, "setup.src", &format!("setup {}\n", self.revision));
             }
             Step::Env(value) => self.foo = *value,
             Step::Forced => self.forced = true,
@@ -798,7 +821,7 @@ impl World {
                             .filter(|line| *line != flag && *line != stated)
                             .map(|line| format!("{line}\n"))
                             .collect();
-                        s.write(unit, &kept);
+                        e3_write(s, unit, &kept);
                     }
                 }
                 if s.path(&flag).exists() {
@@ -815,11 +838,12 @@ impl World {
                 if matches!(step, Step::SelfFail(_)) {
                     body.push_str("fail\n");
                 }
-                s.write(path, &body);
+                e3_write(s, path, &body);
             }
             Step::StageRunner(unit, path) => {
                 let body = fs::read_to_string(s.path(unit)).unwrap();
-                s.write(
+                e3_write(
+                    s,
                     unit,
                     &format!("{body}unit-only:{path}\nunit-only:{}\n", flag_of(path)),
                 );
@@ -827,14 +851,16 @@ impl World {
             }
             Step::StatStaged(unit, path) => {
                 let body = fs::read_to_string(s.path(unit)).unwrap();
-                s.write(
+                e3_write(
+                    s,
                     unit,
                     &format!("{body}stat:{path}\nstat:{}\n", flag_of(path)),
                 );
             }
             Step::PublishStaged(path) => {
-                s.write(path, &World::sources(rng));
-                s.write(
+                e3_write(s, path, &World::sources(rng));
+                e3_write(
+                    s,
                     &flag_of(path),
                     if rng.below(2) == 0 { "ok\n" } else { "fail\n" },
                 );

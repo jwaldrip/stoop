@@ -79,7 +79,7 @@
     <h2>It watches the command, not a list.</h2>
     <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
     <ol class="beats">
-      <li><strong>Watch.</strong> The command runs under a tracer: ptrace plus a seccomp filter, so only file system calls stop. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</li>
+      <li><strong>Watch.</strong> The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</li>
       <li><strong>Record.</strong> When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.</li>
       <li><strong>Compare.</strong> Next time it hashes the same paths. If all of them match, the environment matches, and the outputs are still in place, the command is skipped in the time it takes to hash them.</li>
       <li><strong>When unsure, run.</strong> No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</li>

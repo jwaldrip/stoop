@@ -4,7 +4,7 @@ use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
@@ -92,6 +92,29 @@ impl ProofFile {
     }
 }
 
+/// A local witness for an earlier whole-command input. It is not part of a proof.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SeenStat {
+    pub(crate) size: u64,
+    pub(crate) mtime_s: i64,
+    pub(crate) hash: String,
+    pub(crate) content: bool,
+}
+
+#[derive(Deserialize)]
+struct StatsFile {
+    v: u32,
+    key: String,
+    files: BTreeMap<String, SeenStat>,
+}
+
+#[derive(Serialize)]
+struct StatsFileRef<'a> {
+    v: u32,
+    key: &'a str,
+    files: &'a BTreeMap<String, SeenStat>,
+}
+
 pub struct ProofSummary {
     pub key: String,
     pub count: usize,
@@ -134,6 +157,17 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.unplannable == b.unplannable
 }
 
+/// The existing proofs that a save of `added` will keep, in current order.
+pub(crate) fn retained_on_save<'a>(
+    proofs: &'a [Proof],
+    added: &'a Proof,
+) -> impl Iterator<Item = &'a Proof> {
+    proofs
+        .iter()
+        .filter(move |proof| !same_proof(proof, added))
+        .take(MAX_PROOFS - 1)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -152,6 +186,55 @@ impl Store {
             .join(format!("{}.json", sanitize(key)))
     }
 
+    /// Every same-key writer shares this lock, which remains in place after forget.
+    pub(crate) fn lock_key(&self, key: &str) -> io::Result<File> {
+        let dir = self.dir.join("locks");
+        fs::create_dir_all(&dir)?;
+        let ignore = self.dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = fs::write(ignore, "*\n");
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{}.lock", sanitize(key))))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn stats_file(&self, key: &str) -> PathBuf {
+        self.dir
+            .join("stats")
+            .join(format!("{}.json", sanitize(key)))
+    }
+
+    /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
+    pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
+        let Ok(bytes) = fs::read(self.stats_file(key)) else {
+            return BTreeMap::new();
+        };
+        match serde_json::from_slice::<StatsFile>(&bytes) {
+            Ok(file) if file.v == 1 && file.key == key => file.files,
+            _ => BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn save_stats(
+        &self,
+        key: &str,
+        files: &BTreeMap<String, SeenStat>,
+    ) -> io::Result<()> {
+        let path = self.stats_file(key);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let body =
+            serde_json::to_vec(&StatsFileRef { v: 1, key, files }).map_err(io::Error::other)?;
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, body)?;
+        fs::rename(tmp, path)
+    }
+
     /// Missing, unreadable or foreign-version files read as "no proof":
     /// the command then runs.
     pub fn load(&self, key: &str) -> Vec<Proof> {
@@ -164,7 +247,14 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn save(&self, key: &str, proof: Proof) -> io::Result<()> {
+        let _guard = self.lock_key(key)?;
+        self.save_locked(key, proof)
+    }
+
+    /// The caller must hold this key's lock across the full witness transaction.
+    pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
         let mut proofs = self.load(key);
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
@@ -206,6 +296,7 @@ impl Store {
         if theirs.v < PROOF_VERSION {
             return Ok(0);
         }
+        let _guard = self.lock_key(key)?;
         let mut proofs = self.load(key);
         let mut added = 0;
         for p in theirs.proofs {
@@ -233,11 +324,18 @@ impl Store {
     }
 
     pub fn forget(&self, key: &str) -> io::Result<bool> {
-        match fs::remove_file(self.file(key)) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        let _guard = self.lock_key(key)?;
+        let removed = match fs::remove_file(self.file(key)) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        match fs::remove_file(self.stats_file(key)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+        Ok(removed)
     }
 
     pub fn list(&self) -> Vec<ProofSummary> {
@@ -702,6 +800,134 @@ mod tests {
         s.save("k", proof("f:1")).unwrap();
         fs::write(s.file("k"), b"{not json").unwrap();
         assert!(s.load("k").is_empty());
+    }
+
+    #[test]
+    fn stat_record_round_trips_and_ignores_foreign_or_corrupt_files() {
+        let s = store("stats");
+        let files = BTreeMap::from([(
+            "src/a".to_string(),
+            SeenStat {
+                size: 4,
+                mtime_s: -1,
+                hash: "abc".into(),
+                content: true,
+            },
+        )]);
+        s.save_stats("k", &files).unwrap();
+        assert_eq!(s.stats("k"), files);
+        assert!(s.export("k").is_none());
+        let path = s.stats_file("k");
+        fs::write(&path, b"{not json").unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::write(&path, br#"{"v":2,"key":"k","files":{}}"#).unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::write(&path, br#"{"v":1,"key":"other","files":{}}"#).unwrap();
+        assert!(s.stats("k").is_empty());
+        fs::remove_file(&path).unwrap();
+        assert!(s.stats("k").is_empty());
+    }
+
+    #[test]
+    fn retained_on_save_matches_deduplication_and_capacity() {
+        let proofs: Vec<_> = (0..8).map(|n| proof(&format!("f:{n}"))).collect();
+        let added = proof("f:new");
+        let kept: Vec<_> = retained_on_save(&proofs, &added)
+            .map(|p| p.inputs[0].id.as_str())
+            .collect();
+        assert_eq!(kept, ["f:0", "f:1", "f:2", "f:3", "f:4", "f:5", "f:6"]);
+        let duplicate = proof("f:3");
+        let kept: Vec<_> = retained_on_save(&proofs, &duplicate)
+            .map(|p| p.inputs[0].id.as_str())
+            .collect();
+        assert_eq!(kept, ["f:0", "f:1", "f:2", "f:4", "f:5", "f:6", "f:7"]);
+    }
+
+    #[test]
+    fn same_key_writers_wait_for_the_proof_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for action in ["save", "import", "forget"] {
+            let s = store(&format!("locked-{action}"));
+            s.save("k", proof("f:1")).unwrap();
+            let bytes = s.export("k").unwrap();
+            let guard = s.lock_key("k").unwrap();
+            let dir = s.dir.clone();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let other = Store::new(dir);
+                started_tx.send(()).unwrap();
+                let result = match action {
+                    "save" => other.save("k", proof("f:2")),
+                    "import" => other.import("k", &bytes).map(|_| ()),
+                    "forget" => other.forget("k").map(|_| ()),
+                    _ => unreachable!(),
+                };
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "{action} did not wait for the lock"
+            );
+            drop(guard);
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            worker.join().unwrap();
+            assert!(s.dir.join("locks/k.lock").exists());
+        }
+    }
+
+    #[test]
+    fn different_keys_do_not_share_a_proof_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let s = store("separate-locks");
+        let guard = s.lock_key("a").unwrap();
+        let dir = s.dir.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx
+                .send(Store::new(dir).save("b", proof("f:1")))
+                .unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn keys_with_the_same_sanitized_name_share_a_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let s = store("sanitized-lock");
+        let guard = s.lock_key("a/b").unwrap();
+        let dir = s.dir.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx
+                .send(Store::new(dir).save("a_b", proof("f:1")))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

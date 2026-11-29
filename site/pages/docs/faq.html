@@ -6,7 +6,7 @@
 <p>As fast as hashing every recorded input. The cargo build in <a href="getting-started.html">getting started</a> recorded 668 inputs, the Rust toolchain included; skipping it took 289 ms against 3.64 s for the build. stoop reads every byte rather than trusting timestamps, so the cost grows with the size of what the command read.</p>
 
 <h2 id="tracing-cost">Does tracing slow the first run down?</h2>
-<p>Some. The seccomp filter only stops file and connection system calls, so compute-heavy steps pay little and steps that touch many files pay more. Measure your own steps with <code>time</code> under <code>STOOP_OFF=1</code> and without.</p>
+<p>Some. The seccomp filter stops file operations and selected descriptor and connection calls, so compute-heavy steps pay little and steps that touch many files pay more. Measure your own steps with <code>time</code> under <code>STOOP_OFF=1</code> and without.</p>
 
 <h2 id="vs-cache">How is this different from a build cache?</h2>
 <p>A build cache needs to be told what a task depends on, through declared inputs, globs, or a key you compose. stoop watches the command and finds out. Build caches also restore outputs and model task graphs, which stoop doesn't. They combine fine: wrap the cache's command in stoop and both do their job. The <a href="../index.html#compared">comparison on the home page</a> has sources.</p>

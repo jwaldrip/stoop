@@ -15,6 +15,10 @@ pub struct Scope<'a> {
     pub ignore: &'a Ignore,
     /// Attribute evidence observed once before the traced command starts.
     pub oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
+    /// Observe descriptor offsets for the whole-command cache guard only.
+    pub observe_reads: bool,
+    /// Raw repository-relative paths whose changed contents need read evidence.
+    pub consumption_candidates: Option<&'a HashSet<String>>,
 }
 
 /// What the run did with a path it looked at.
@@ -93,6 +97,8 @@ pub struct AtomicLanding {
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
     pub touched: HashMap<PathBuf, Touch>,
+    /// File versions whose descriptor offsets provide whole-file read evidence.
+    pub consumed: HashSet<identity::FileStat>,
     /// First observations are present only for Linux runs with a recording scope.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub seen: Option<HashMap<PathBuf, identity::Observation>>,
