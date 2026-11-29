@@ -5,8 +5,7 @@
 pub mod engine_model;
 
 pub mod model;
-#[path = "../support/mod.rs"]
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

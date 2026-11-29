@@ -2,8 +2,7 @@
 //! repositories, and inspect processes. Each test file includes this module with `mod common;`.
 #![allow(dead_code)]
 
-#[path = "../support/mod.rs"]
-mod support;
+use crate::support;
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;

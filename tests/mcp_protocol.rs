@@ -3,6 +3,7 @@
 //! Nothing here depends on tracing, so these run on every platform.
 
 mod common;
+mod support;
 
 use common::*;
 use serde_json::{json, Value};
