@@ -3749,7 +3749,9 @@ mod lookup_seen_tests {
         };
         let hit = legacy_lookup(&cx, "with-marker", false);
         assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
+        assert_eq!(legacy_lookup(&cx, "without-marker", false).hit_idx, None);
         (cx.env_now, cx.env_excluded) = snapshot(&empty, "second-instance-456");
+        assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
         let miss = legacy_lookup(&cx, "without-marker", false);
         assert_eq!(miss.hit_idx, None);
         assert_eq!(miss.why, "env changed");
