@@ -4664,6 +4664,7 @@ for path in sys.argv[1:]:
             footprint_phys: Physical::new(&root, &root),
             ignore: &ignore,
             root: root.clone(),
+            unit_floor: false,
             hashed: 0,
             read_budget: ReadBudget::default(),
             prior_binding: None,
