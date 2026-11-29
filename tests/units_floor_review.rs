@@ -1,0 +1,288 @@
+//! Review controls for outside misses, kernel interpreters, and unnamed datagrams.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+mod support;
+mod units_common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use units_common::*;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const SPLIT: (&str, &str) = ("STOOP_SPLIT", "1");
+
+struct Outside(PathBuf);
+impl Outside {
+    fn new() -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "stoop-review-floor-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(dir.join("pad")).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Outside {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn action(s: &Suite, body: &str) {
+    s.executable("action", &format!("#!/usr/bin/python3\n{body}\n"));
+}
+fn runner(s: &Suite) {
+    let original = include_str!("fixtures/hook/t");
+    let needle = "\tnote \"ran=$1\"\n";
+    assert_eq!(original.matches(needle).count(), 1);
+    s.executable(
+        "t",
+        &original.replace(
+            needle,
+            concat!(
+        "\tnote \"ran=$1\"\n",
+        "\tif [ \"$1\" = tests/b.t ]; then ./action || { note \"failed=$1\"; STATUS=1; }; fi\n",
+    ),
+        ),
+    );
+}
+fn count(s: &Suite, unit: &str) -> usize {
+    s.bundle()
+        .and_then(|v| v["units"][unit].as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+fn ok(out: &std::process::Output) {
+    assert_eq!(code(out), 0, "{}", text(&out.stderr));
+}
+fn check_direct_failure(s: &Suite, env: &[(&str, &str)]) {
+    s.write("tests/a.t", "src/shared.src\n\n");
+    let direct = s.direct(&s.root, &[], env);
+    assert_eq!(code(&direct), 1, "{}", text(&direct.stderr));
+    s.clear_log();
+    let run = s.hook(env);
+    assert_eq!(
+        code(&run),
+        1,
+        "a changed run must not omit the failing unit: {}",
+        text(&run.stderr)
+    );
+}
+
+fn final_only_appearance(kind: &str) {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let candidate = match kind {
+        "ordinary" => {
+            fs::create_dir(outside.0.join("real")).unwrap();
+            std::os::unix::fs::symlink("real", outside.0.join("alias")).unwrap();
+            outside.0.join("alias/item")
+        }
+        "dotdot" => outside.0.join("pad/../item"),
+        "enotdir" => {
+            fs::write(outside.0.join("block"), "not a directory").unwrap();
+            outside.0.join("block/item")
+        }
+        _ => unreachable!(),
+    };
+    runner(&s);
+    action(
+        &s,
+        r#"import os, sys, time
+present=os.path.isfile(os.environ['FLOOR_PATH'])
+if os.environ.get('STOOP_UNITS') == 'tests/b.t':
+ open(os.environ['FLOOR_READY'], 'w').close()
+ for _ in range(1500):
+  if os.path.exists(os.environ['FLOOR_RELEASE']): break
+  time.sleep(.01)
+ else: raise RuntimeError('fixture timed out')
+sys.exit(int(present))"#,
+    );
+    let ready = s.outside.join("ready");
+    let release = s.outside.join("release");
+    let env = [
+        SPLIT,
+        ("FLOOR_PATH", candidate.to_str().unwrap()),
+        ("FLOOR_READY", ready.to_str().unwrap()),
+        ("FLOOR_RELEASE", release.to_str().unwrap()),
+    ];
+    let writer = std::thread::spawn({
+        let ready = ready.clone();
+        let release = release.clone();
+        let path = candidate.clone();
+        let kind = kind.to_owned();
+        move || {
+            for _ in 0..1500 {
+                if ready.exists() {
+                    if kind == "enotdir" {
+                        fs::remove_file(path.parent().unwrap()).unwrap();
+                        fs::create_dir(path.parent().unwrap()).unwrap();
+                    }
+                    fs::write(path, "new").unwrap();
+                    fs::write(release, "ok").unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("unit did not complete its first lookup");
+        }
+    });
+    let warm = s.hook(&env);
+    writer.join().unwrap();
+    ok(&warm);
+    assert!(candidate.exists());
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "a final-only appearance must not leave a proof: {}",
+        text(&warm.stderr)
+    );
+    assert!(
+        text(&warm.stderr).contains("not recorded for tests/b.t"),
+        "{}",
+        text(&warm.stderr)
+    );
+    check_direct_failure(&s, &env);
+}
+
+#[test]
+fn review_ordinary_miss_appears_after_last_lookup() {
+    final_only_appearance("ordinary");
+}
+#[test]
+fn review_dotdot_miss_appears_after_last_lookup() {
+    final_only_appearance("dotdot");
+}
+#[test]
+fn review_enotdir_miss_appears_after_last_lookup() {
+    final_only_appearance("enotdir");
+}
+
+#[test]
+fn review_dangling_outside_link_cannot_leave_a_proof() {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let link = outside.0.join("link");
+    let target = outside.0.join("target");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    runner(&s);
+    action(
+        &s,
+        "import os,sys\nsys.exit(int(os.path.isfile(os.environ['FLOOR_PATH'])))",
+    );
+    let env = [SPLIT, ("FLOOR_PATH", link.to_str().unwrap())];
+    let warm = s.hook(&env);
+    ok(&warm);
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "dangling link must not leave a proof: {}",
+        text(&warm.stderr)
+    );
+    assert!(
+        text(&warm.stderr).contains("not recorded for tests/b.t"),
+        "{}",
+        text(&warm.stderr)
+    );
+    fs::write(target, "created").unwrap();
+    check_direct_failure(&s, &env);
+}
+
+#[test]
+fn review_non_utf8_outside_misses_are_not_recorded() {
+    for dotdot in [false, true] {
+        let s = Suite::new();
+        let outside = Outside::new();
+        runner(&s);
+        action(&s, "import os\np=os.fsencode(os.environ['FLOOR_PATH'])+b'/missing-\\xff'\nassert not os.path.exists(p)");
+        let dir = if dotdot {
+            outside.0.join("pad/..")
+        } else {
+            outside.0.clone()
+        };
+        let env = [SPLIT, ("FLOOR_PATH", dir.to_str().unwrap())];
+        let out = s.hook(&env);
+        ok(&out);
+        assert_eq!(
+            count(&s, "tests/b.t"),
+            0,
+            "non-UTF-8 miss must refuse: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stderr).contains("not valid UTF-8"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn review_kernel_shebang_through_dotdot_cannot_leave_a_proof() {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let source = outside.0.join("loader.c");
+    fs::write(&source, "int main(void) { return FLOOR_CODE; }\n").unwrap();
+    for (name, define) in [
+        ("loader", "-DFLOOR_CODE=0"),
+        ("fail-loader", "-DFLOOR_CODE=1"),
+    ] {
+        let cc = support::command("cc")
+            .args([define, "-o"])
+            .arg(outside.0.join(name))
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(cc.status.success(), "{}", text(&cc.stderr));
+    }
+    let loader = outside.0.join("pad/../loader");
+    runner(&s);
+    s.executable("action", &format!("#!{}\n", loader.display()));
+    let env = [SPLIT];
+    let warm = s.hook(&env);
+    ok(&warm);
+    assert_eq!(
+        count(&s, "tests/b.t"),
+        0,
+        "kernel-loaded dotdot interpreter must not leave a proof: {}",
+        text(&warm.stderr)
+    );
+    assert!(
+        text(&warm.stderr).contains("not recorded for tests/b.t"),
+        "{}",
+        text(&warm.stderr)
+    );
+    fs::rename(outside.0.join("fail-loader"), outside.0.join("loader")).unwrap();
+    check_direct_failure(&s, &env);
+}
+
+#[test]
+fn review_connected_sendmsg_with_zero_name_length_keeps_a_proof() {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let original = include_str!("fixtures/hook/t");
+    let needle = "\tnote \"ran=$1\"\n";
+    s.executable("t", &original.replace(needle, "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/a.t ]; then ./action || STATUS=1; fi\n"));
+    action(
+        &s,
+        r#"import ctypes as c, socket
+class Iov(c.Structure): _fields_=[('base',c.c_void_p),('len',c.c_size_t)]
+class Msg(c.Structure): _fields_=[('name',c.c_void_p),('namelen',c.c_uint),('iov',c.POINTER(Iov)),('iovlen',c.c_size_t),('control',c.c_void_p),('controllen',c.c_size_t),('flags',c.c_int)]
+left,right=socket.socketpair(type=socket.SOCK_DGRAM)
+body=c.create_string_buffer(b'x'); iov=Iov(c.addressof(body),1); name=c.create_string_buffer(b'x')
+msg=Msg(c.addressof(name),0,c.pointer(iov),1,None,0,0)
+assert c.CDLL(None).sendmsg(left.fileno(),c.byref(msg),0)==1
+assert right.recv(1)==b'x'"#,
+    );
+    let out = s.hook(&[SPLIT, ("FLOOR_UNUSED", outside.0.to_str().unwrap())]);
+    ok(&out);
+    assert!(
+        count(&s, "tests/a.t") > 0,
+        "unnamed connected send must retain proof: {}",
+        text(&out.stderr)
+    );
+}
