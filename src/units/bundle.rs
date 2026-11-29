@@ -4739,6 +4739,7 @@ mod settle_tests {
             proofs: Vec::new(),
             hit_idx: None,
             why: String::new(),
+            first_changed_is_input: false,
             seen: Default::default(),
             t0: Instant::now(),
         };
@@ -4874,6 +4875,7 @@ mod settle_tests {
             proofs: vec![proof],
             hit_idx: None,
             why: String::new(),
+            first_changed_is_input: false,
             seen: Default::default(),
             t0: Instant::now(),
         };
@@ -4990,6 +4992,7 @@ mod settle_tests {
                 proofs: lookup.proofs.clone(),
                 hit_idx: None,
                 why: lookup.why.clone(),
+                first_changed_is_input: false,
                 seen: Default::default(),
                 t0: Instant::now(),
             };
@@ -5123,6 +5126,7 @@ mod settle_tests {
                 proofs: lookup.proofs.clone(),
                 hit_idx: None,
                 why: lookup.why.clone(),
+                first_changed_is_input: false,
                 seen: Default::default(),
                 t0: Instant::now(),
             };

@@ -955,7 +955,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
-    first_changed_is_input: bool,
+    pub(crate) first_changed_is_input: bool,
     pub(crate) seen: Seen,
     t0: Instant,
 }
