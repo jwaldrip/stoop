@@ -650,4 +650,35 @@ mod tests {
             ["/stoop-outside-unreadable"]
         );
     }
+
+    #[test]
+    fn non_utf8_miss_is_not_ignored_by_lossy_replacement() {
+        use crate::trace::identity::Observation;
+        use crate::trace::Touch;
+        use std::collections::HashMap;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new("/stoop-root");
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/stoop-invalid-\xff".to_vec(),
+        ));
+        let mut trace = Trace::default();
+        trace.touched.insert(path.clone(), Touch::default());
+        trace.seen = Some(HashMap::from([(
+            path,
+            Observation {
+                seen: Seen::Absent,
+                route_physical: false,
+                appeared: false,
+            },
+        )]));
+        let fake = Ignore::new(&["/stoop-invalid-\u{fffd}".to_owned()], None, &[]);
+        assert_eq!(
+            misses_with(&trace, root, root, &fake, |_| Err(
+                io::ErrorKind::NotFound.into()
+            ))
+            .unwrap_err(),
+            "a traced path is not valid UTF-8"
+        );
+    }
 }

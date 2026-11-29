@@ -156,6 +156,29 @@ fn unit_floor_rejects_non_utf8_dotdot_misses_before_interning() {
 }
 
 #[test]
+fn unit_floor_non_utf8_dotdot_does_not_match_lossy_ignore() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-ignore-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let path = shadow
+        .join("x/..")
+        .join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+    let fake_ignore = path.to_string_lossy().into_owned();
+    let ignore = Ignore::new(&[fake_ignore], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    tracer.record_dotdot_miss(&path, Access::Look);
+    assert_eq!(tracer.t.unit_refusals, ["a traced path is not valid UTF-8"]);
+    assert!(tracer.t.dotdot_misses.is_empty());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn unit_floor_marks_an_unreadable_name_that_later_appears() {
     let root = scratch("unreadable-appeared");
     let path = root.join("input");
