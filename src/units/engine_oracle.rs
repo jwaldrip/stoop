@@ -84,6 +84,7 @@ fn version(guard: &str, inputs: Vec<u32>, outputs: Vec<u32>) -> Version {
         unit_env: None,
         inputs,
         outputs,
+        misses: Vec::new(),
     }
 }
 
@@ -226,6 +227,23 @@ fn judgment_oracle(seeded: bool) {
                 extra.unit_env = Some("old overlay".to_owned());
             }
             v.units.get_mut("tests/b.t").unwrap().push(extra);
+        }
+        if seed >= 32 {
+            let start = u32::try_from(v.table.len()).unwrap();
+            v.table.push(input(&outside, "a"));
+            v.table.push(input(
+                crate::pathutil::to_key(&root, &tree.root.join("not-created")),
+                "a",
+            ));
+            for versions in v.units.values_mut() {
+                for version in versions {
+                    for index in [start, start + 1] {
+                        if rng.next(2) == 0 {
+                            version.misses.push(index);
+                        }
+                    }
+                }
+            }
         }
         if seed >= 32 && rng.next(12) == 0 {
             v.residue = Some((1, vec!["residual".to_owned()]));
@@ -418,6 +436,9 @@ fn judgment_oracle(seeded: bool) {
             Decision::Full(Some(reason)) if reason.contains("its type or its execute bit") => {
                 "type"
             }
+            Decision::Full(Some(reason)) if reason.contains("appeared outside the repository") => {
+                "miss"
+            }
             Decision::Full(Some(reason)) if reason.contains("outside the repository") => "outside",
             Decision::Full(Some(reason)) if reason.contains("stored proof reads it") => {
                 "absent-reader"
@@ -443,6 +464,7 @@ fn judgment_oracle(seeded: bool) {
             "listing",
             "appeared",
             "type",
+            "miss",
             "outside",
             "absent-reader",
         ] {
@@ -455,6 +477,67 @@ fn judgment_oracle(seeded: bool) {
             );
         }
     }
+}
+
+#[test]
+fn an_appeared_miss_takes_the_full_form_before_any_subset() {
+    let tree = Tree::new("appeared-miss-full");
+    let root = tree.reset();
+    let first = tree.root.join("a-tool");
+    let last = tree.root.join("z-tool");
+    fs::write(&first, "first").unwrap();
+    fs::write(&last, "last").unwrap();
+    let p = proof(Vec::new());
+    let guard = whole_guard(&p, None);
+    let mut a = version(&guard, vec![], vec![]);
+    let mut b = version(&guard, vec![], vec![]);
+    a.misses.push(1);
+    b.misses.push(0);
+    let mut v = view(
+        vec![
+            input(crate::pathutil::to_key(&root, &first), "a"),
+            input(crate::pathutil::to_key(&root, &last), "a"),
+        ],
+        vec![("tests/a.t", vec![a]), ("tests/b.t", vec![b])],
+    );
+    v.whole = p.digest();
+    let proofs = [p];
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let c = cx(&root, &roster, &proofs, &env, guard);
+    let outcome = judge(&c, &v);
+    let expected = format!("{} appeared outside the repository", safe(&v.table[0].path));
+    assert!(matches!(outcome.decision, Decision::Full(Some(reason)) if reason == expected));
+}
+
+#[test]
+fn an_appeared_miss_invalidates_the_version_for_holds() {
+    let tree = Tree::new("appeared-miss-holds");
+    let root = tree.reset();
+    let path = tree.root.join("created-later");
+    let roster = vec!["tests/a.t".to_owned()];
+    let env = BTreeMap::new();
+    let mut saved = version("g", vec![], vec![]);
+    saved.misses.push(0);
+    let v = view(
+        vec![input(crate::pathutil::to_key(&root, &path), "a")],
+        vec![("tests/a.t", vec![saved])],
+    );
+    let c = cx(&root, &roster, &[], &env, "g".to_owned());
+    assert!(holds(&c, &v));
+    fs::write(&path, "appeared").unwrap();
+    assert!(!holds(&c, &v));
+    let known = Known::new(&c, &v);
+    assert!(!known.valid[0][0]);
+    let (reasons, changed) = version_reasons(&c, &v, &known.current, &v.units["tests/a.t"][0]);
+    assert_eq!(
+        reasons,
+        [format!(
+            "{} appeared outside the repository",
+            safe(&v.table[0].path)
+        )]
+    );
+    assert!(changed.is_empty());
 }
 
 #[test]

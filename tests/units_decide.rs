@@ -1192,7 +1192,7 @@ fn t_later_generation_is_another_version() {
     success(&passed(&s, &[], &[SPLIT]));
     let path = s.bundle_path().expect("a suite bundle");
     let mut bundle = s.bundle().expect("a suite bundle");
-    bundle["generation"] = Value::from(3);
+    bundle["generation"] = Value::from(4);
     fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     s.write("docs/readme.md", "edited\n");
     let out = split(&s, &[]);

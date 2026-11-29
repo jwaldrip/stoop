@@ -806,6 +806,36 @@ pub fn model_version_holds(
             }
         }
     }
+    if let Some(misses) = version.get("misses") {
+        let Some(entries) = misses.as_array() else {
+            return false;
+        };
+        let mut index = 0u64;
+        for (at, delta) in entries.iter().enumerate() {
+            let Some(delta) = delta.as_u64() else {
+                return false;
+            };
+            let Some(next) = (if at == 0 {
+                Some(delta)
+            } else if delta > 0 {
+                index.checked_add(delta)
+            } else {
+                None
+            }) else {
+                return false;
+            };
+            index = next;
+            let Some(path) = table
+                .get(index as usize)
+                .and_then(|entry| entry["path"].as_str())
+            else {
+                return false;
+            };
+            if fs::symlink_metadata(s.root.join(path)).is_ok() {
+                return false;
+            }
+        }
+    }
     true
 }
 pub type ModelListings = BTreeMap<String, std::collections::BTreeSet<String>>;

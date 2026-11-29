@@ -240,7 +240,7 @@ fn a_passing_hook_records_the_roster_and_saved_whole_proof_digest() {
         )
     );
     assert_eq!(bundle["v"], 1);
-    assert_eq!(bundle["generation"], 2);
+    assert_eq!(bundle["generation"], 3);
     assert_eq!(bundle["suite"], id);
     assert_eq!(
         bundle["roster"]["units"],
@@ -416,7 +416,7 @@ fn a_later_generation_bundle_is_never_overwritten_and_ls_identifies_it() {
     let f = Fixture::new();
     success(&f.run(&[], Some("{changed:*.t}"), &[]));
     let (path, mut bundle) = f.one_bundle();
-    bundle["generation"] = 3.into();
+    bundle["generation"] = 4.into();
     let later = serde_json::to_vec(&bundle).unwrap();
     fs::write(&path, &later).unwrap();
     success(&f.run(&[], Some("{changed:*.t}"), &[]));

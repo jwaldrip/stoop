@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 use super::*;
 
+// This is main's reference judge for trees without misses. The additional miss checks below
+// apply the new outside-lookup rule so the oracle compares both implementations on that rule.
+
 /// Spec 3.10 from step E8 on, over the bundle a view holds. It reads the tree and the proofs and never the store, so
 /// a run judges again under the suite lock before it writes.
 fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
@@ -63,6 +66,24 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             Decision::Full(Some(
                 "the environment changed since the last full run".to_owned(),
             )),
+            shown,
+            clean,
+        );
+    }
+    let appeared = cx
+        .roster
+        .iter()
+        .flat_map(|unit| view.units.get(unit).into_iter().flatten())
+        .flat_map(|version| version.misses.iter())
+        .map(|&index| view.table[index as usize].path.as_str())
+        .filter(|path| fs::symlink_metadata(from_key(cx.root, path)).is_ok())
+        .min();
+    if let Some(path) = appeared {
+        return verdict(
+            Decision::Full(Some(format!(
+                "{} appeared outside the repository",
+                safe(path)
+            ))),
             shown,
             clean,
         );
@@ -1003,6 +1024,12 @@ fn version_reasons(
                 "changed"
             };
             reasons.push(format!("output {} {verb}", safe(&output.path)));
+        }
+    }
+    for &index in &version.misses {
+        let path = &view.table[index as usize].path;
+        if fs::symlink_metadata(from_key(cx.root, path)).is_ok() {
+            reasons.push(format!("{} appeared outside the repository", safe(path)));
         }
     }
     (reasons, changed)
