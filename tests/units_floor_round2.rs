@@ -397,6 +397,69 @@ fn round2_final_link_cannot_cancel_enotdir_with_dotdot() {
     full_failure_after_edit(&s, &env);
 }
 
+fn symlink_target_directory_requirement(suffix: &str, directory: bool) {
+    let s = Suite::new();
+    let outside = Outside::new();
+    let node = outside.0.join("node");
+    if directory {
+        fs::create_dir(&node).unwrap();
+    } else {
+        fs::write(&node, "ordinary file").unwrap();
+    }
+    let link = outside.0.join("link");
+    std::os::unix::fs::symlink(format!("node{suffix}"), &link).unwrap();
+    let requires_directory = !suffix.is_empty();
+    if requires_directory && !directory {
+        assert_eq!(
+            fs::metadata(&link).unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+    } else {
+        assert_eq!(fs::metadata(&link).unwrap().is_dir(), directory);
+    }
+    let action = if directory {
+        "import os\nassert os.path.isdir(os.environ['FLOOR_LINK'])"
+    } else {
+        "import os,sys\nsys.exit(int(os.path.isdir(os.environ['FLOOR_LINK'])))"
+    };
+    runner(&s, action);
+    let env = [SPLIT, ("FLOOR_LINK", link.to_str().unwrap())];
+    let warm = s.hook(&env);
+    ok(&warm);
+    let keeps_proof = count(&s, "tests/b.t") > 0;
+    assert_eq!(
+        keeps_proof,
+        directory || !requires_directory,
+        "directory requirement on symlink target {suffix:?}: {}",
+        text(&warm.stderr)
+    );
+    if requires_directory && !directory {
+        fs::remove_file(&node).unwrap();
+        fs::create_dir(&node).unwrap();
+        full_failure_after_edit(&s, &env);
+    }
+}
+
+#[test]
+fn round3_symlink_target_trailing_slash_requires_directory() {
+    symlink_target_directory_requirement("/", false);
+}
+
+#[test]
+fn round3_symlink_target_final_dot_requires_directory() {
+    symlink_target_directory_requirement("/.", false);
+}
+
+#[test]
+fn round3_plain_file_symlink_target_keeps_proof() {
+    symlink_target_directory_requirement("", false);
+}
+
+#[test]
+fn round3_directory_symlink_target_final_dot_keeps_proof() {
+    symlink_target_directory_requirement("/.", true);
+}
+
 #[test]
 fn round2_five_shebangs_cannot_hide_elf_interpreter() {
     let s = Suite::new();
