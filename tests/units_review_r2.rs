@@ -18,7 +18,10 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
-use units_common::engine_model::{engine_would_decide, model_whole_proof, ModelDecision};
+use units_common::engine_model::{
+    engine_would_decide, model_uncovered_after_launch, model_unread_after_launch,
+    model_whole_proof, ModelDecision,
+};
 use units_common::*;
 
 const SPLIT: (&str, &str) = ("STOOP_SPLIT", "1");
@@ -1017,6 +1020,30 @@ fn e3_valid_flag_reader(
     e3_flag_reader(stored, s, units, flag, content, Some((&guard, previous)))
 }
 
+/// E5 requires a launched, current proof reading the appeared test itself.
+fn e3_appeared_test_read(
+    s: &Suite,
+    stored: &Value,
+    listings: &ModelListings,
+    launches: &[String],
+    test: &str,
+    flag: &str,
+    env: &[(&str, &str)],
+) -> bool {
+    let readers: Vec<String> = launches
+        .iter()
+        .filter(|unit| e3_launched_content_path(listings, std::slice::from_ref(*unit), test))
+        .cloned()
+        .collect();
+    let test_read = fs::read_to_string(s.path(test))
+        .is_ok_and(|content| e3_valid_flag_reader(stored, s, &readers, test, &content, env, None));
+    let flag_read = match fs::read_to_string(s.path(flag)) {
+        Ok(content) => e3_valid_flag_reader(stored, s, &readers, flag, &content, env, None),
+        Err(_) => model_identity(s, flag, false).as_deref() == Some("a"),
+    };
+    test_read && flag_read
+}
+
 #[test]
 fn e3_stored_content_requires_a_content_line_and_matching_proof() {
     let s = Suite::new();
@@ -1500,6 +1527,23 @@ fn r10x_run_e3(
         let mut ops = scripted.unwrap_or_default();
         world.forced = false;
         for op in &ops {
+            if case == Some(R10Case::LateUncovered) {
+                if let Step::Rewrite(unit) = op {
+                    // Pick a reachable listing that drops the changed source.
+                    let seed = (1..=256)
+                        .find(|&seed| {
+                            let body = world.listing(&mut Rng::new(seed), unit);
+                            let lines: Vec<_> = body.lines().collect();
+                            !lines.contains(&"src/s3")
+                                && ["tests/m1.u", "tests/m1.flag"]
+                                    .iter()
+                                    .all(|line| lines.contains(line))
+                        })
+                        .expect("a concrete generated listing");
+                    world.apply(&s, &mut Rng::new(seed), op);
+                    continue;
+                }
+            }
             world.apply(&s, &mut rng, op);
         }
         for _ in 0..count {
@@ -1512,6 +1556,24 @@ fn r10x_run_e3(
             };
             world.apply(&s, &mut rng, &op);
             ops.push(op);
+        }
+        let mut removed_appeared_flag = None;
+        if case == Some(R10Case::AppearedAbsentFlag) && step == 5 {
+            let test = ops
+                .iter()
+                .find_map(|op| match op {
+                    Step::PublishStaged(test) => Some(test.clone()),
+                    _ => None,
+                })
+                .expect("seed 14039 step 5 publishes its staged test");
+            if let Some(at) = ops.iter().position(|op| matches!(op, Step::Noop)) {
+                ops.remove(at);
+            }
+            assert!(ops.len() < 3, "{ops:?}");
+            let op = Step::Flag(test.clone(), "removed");
+            world.apply(&s, &mut rng, &op);
+            ops.push(op);
+            removed_appeared_flag = Some(test);
         }
         log.push(format!("step {step}: {ops:?}"));
         let foo_value = world.foo.to_string();
@@ -1557,6 +1619,28 @@ fn r10x_run_e3(
                     subject.status = std::process::ExitStatus::from_raw(0);
                     launches.clear();
                 }
+                (R10Case::LateUncovered, 12) => {
+                    let ModelDecision::Subset {
+                        units, uncovered, ..
+                    } = &decision
+                    else {
+                        panic!("expected a subset decision, got {decision:?}");
+                    };
+                    assert_eq!(units, &["tests/m3.t".to_owned()]);
+                    assert!(uncovered.iter().any(|path| path == "src/s3"));
+                    assert_eq!(code(&subject), 125, "{}", stderr(&subject));
+                    assert_eq!(launches, ["tests/m3.t"]);
+                    assert_eq!(
+                        no_verdict_changed(&subject).as_deref(),
+                        Some("src/s3"),
+                        "{}",
+                        stderr(&subject)
+                    );
+                    eprintln!("R12 late refusal: actual=125 decision={decision:?} launches={launches:?} exact_path=src/s3");
+                    // Only the exit status is simulated. Keep the actual launches and bundle.
+                    use std::os::unix::process::ExitStatusExt;
+                    subject.status = std::process::ExitStatus::from_raw(0);
+                }
                 (R10Case::UnexplainedSecond, 9) => {
                     assert_eq!(code(&subject), 0, "{}", stderr(&subject));
                     assert_eq!(launches, ["tests/m3.t"]);
@@ -1575,6 +1659,28 @@ fn r10x_run_e3(
         let failed = oracle_failed_tests(&s);
         let policy_failures = oracle_policy_failures(&s);
         s.clear_log();
+        if case == Some(R10Case::LateUncovered) && step == 12 {
+            assert_eq!(failed, ["tests/m0.u"]);
+            assert!(policy_failures.is_empty());
+        }
+        if let Some(test) = removed_appeared_flag {
+            let flag = flag_of(&test);
+            assert_eq!(model_identity(&s, &flag, false).as_deref(), Some("a"));
+            assert_eq!(
+                (code(&subject), code(&oracle)),
+                (0, 1),
+                "{}",
+                stderr(&subject)
+            );
+            assert_eq!(failed.as_slice(), std::slice::from_ref(&test));
+            assert!(policy_failures.is_empty());
+            assert!(e3_launched_content_path(
+                &e3_listings(&s, &world.units),
+                &launched_units,
+                &test
+            ));
+            eprintln!("R12 exact appeared test, absent flag: exit=0 oracle=1 failed={failed:?} decision={decision:?} launches={launches:?}");
+        }
         tally.steps += 1;
         let report = |why: &str| {
             let files: Vec<String> = world
@@ -1696,10 +1802,40 @@ fn r10x_run_e3(
                     "WRONG VERDICT: model requires the full command ({reason})"
                 )));
             }
-            ModelDecision::Subset(units) => {
+            ModelDecision::Subset {
+                units,
+                uncovered,
+                excused,
+            } => {
                 if units != &launched_units {
                     return Err(report(&format!(
                         "WRONG VERDICT: model requires launches {units:?}, observed {launched_units:?}"
+                    )));
+                }
+                if let Some(path) = model_unread_after_launch(
+                    &s,
+                    &stored,
+                    &after_stored,
+                    &launches,
+                    &after,
+                    &env,
+                    excused,
+                ) {
+                    return Err(report(&format!(
+                        "WRONG VERDICT: model requires no verdict: {path} appeared, and no launched excuser's new proof reads it"
+                    )));
+                }
+                if let Some(path) = model_uncovered_after_launch(
+                    &s,
+                    &stored,
+                    &after_stored,
+                    &launches,
+                    &after,
+                    &env,
+                    uncovered,
+                ) {
+                    return Err(report(&format!(
+                        "WRONG VERDICT: model requires no verdict: {path} changed, and no launched unit's new proof reads it"
                     )));
                 }
             }
@@ -1840,26 +1976,15 @@ fn r10x_run_e3(
                     }),
                     sticky_reader_valid: valid_sticky_reader(test),
                     current_content: listed_now(&flag),
-                    appeared_test_content: {
-                        let readers: Vec<String> = launched_units
-                            .iter()
-                            .filter(|unit| {
-                                e3_launched_content_path(&after, std::slice::from_ref(*unit), test)
-                            })
-                            .cloned()
-                            .collect();
-                        fs::read_to_string(s.path(&flag)).is_ok_and(|content| {
-                            e3_valid_flag_reader(
-                                &after_stored,
-                                &s,
-                                &readers,
-                                &flag,
-                                &content,
-                                &env,
-                                None,
-                            )
-                        })
-                    },
+                    appeared_test_content: e3_appeared_test_read(
+                        &s,
+                        &after_stored,
+                        &after,
+                        &launched_units,
+                        test,
+                        &flag,
+                        &env,
+                    ),
                 };
                 match e3_classify_failure(
                     divergence.as_ref(),
@@ -4056,11 +4181,13 @@ enum R10Case {
     HeldRoster,
     HeldForced,
     LaunchedSources,
+    LateUncovered,
+    AppearedAbsentFlag,
     Mixed,
     UnexplainedSecond,
 }
 
-fn r10x_ops(case: R10Case, step: usize, foo: usize) -> Option<Vec<Step>> {
+fn r10x_ops(case: R10Case, step: usize, foo_value: usize) -> Option<Vec<Step>> {
     let flag = |value| Step::Flag("tests/m0.u".to_owned(), value);
     match (case, step) {
         (
@@ -4068,19 +4195,27 @@ fn r10x_ops(case: R10Case, step: usize, foo: usize) -> Option<Vec<Step>> {
             | R10Case::HeldSetup
             | R10Case::HeldRoster
             | R10Case::HeldForced
-            | R10Case::LaunchedSources,
+            | R10Case::LaunchedSources
+            | R10Case::LateUncovered,
             9,
         ) => Some(vec![flag("ok"), Step::Forced]),
         (R10Case::LaunchedSources, 10) => {
             Some(vec![Step::Source(0), Step::Source(2), flag("fail")])
         }
+        (R10Case::LateUncovered, 10) => Some(vec![flag("fail")]),
+        (R10Case::LateUncovered, 11) => Some(vec![flag("ok")]),
+        (R10Case::LateUncovered, 12) => Some(vec![
+            flag("fail"),
+            Step::Rewrite("tests/m3.t".to_owned()),
+            Step::Source(3),
+        ]),
         (R10Case::HeldEnv | R10Case::HeldSetup | R10Case::HeldRoster | R10Case::HeldForced, 10) => {
             Some(vec![flag("fail")])
         }
         (R10Case::HeldEnv | R10Case::HeldSetup | R10Case::HeldRoster | R10Case::HeldForced, 11) => {
             Some(vec![flag("ok")])
         }
-        (R10Case::HeldEnv, 12) => Some(vec![flag("fail"), Step::Env((foo + 1) % 3)]),
+        (R10Case::HeldEnv, 12) => Some(vec![flag("fail"), Step::Env((foo_value + 1) % 3)]),
         (R10Case::HeldSetup, 12) => Some(vec![flag("fail"), Step::Setup]),
         (R10Case::HeldRoster, 12) => {
             Some(vec![flag("fail"), Step::Add("tests/r11-new.t".to_owned())])
@@ -4377,4 +4512,719 @@ fn r11_reader_rejects_a_stale_input_in_every_proof_based_exemption() {
 #[test]
 fn r11_reader_rejects_a_stale_output_in_every_proof_based_exemption() {
     r11_stale_reader_case("output");
+}
+
+#[test]
+fn r12x_held_w22_must_not_excuse_a_late_coverage_refusal() {
+    let mut tally = E3Tally::default();
+    let why = r10x_run_e3(10037, 12, &mut tally, false, Some(R10Case::LateUncovered))
+        .expect_err("a correct launch list did not make the real subset successful");
+    assert!(
+        why.contains("model requires no verdict: src/s3 changed"),
+        "{why}"
+    );
+    assert!(why.contains("seed 10037, step 12"), "{why}");
+    assert_eq!(tally.gap_w22, 2);
+}
+
+#[test]
+fn r12x_e5_accepts_an_appeared_test_with_an_absent_flag() {
+    let mut tally = E3Tally::default();
+    r10x_run_e3(
+        14039,
+        5,
+        &mut tally,
+        false,
+        Some(R10Case::AppearedAbsentFlag),
+    )
+    .unwrap_or_else(|why| {
+        panic!("the exact appeared test was read in the successful subset:\n{why}")
+    });
+    assert_eq!(tally.gap_e5, 1);
+}
+
+#[test]
+fn r12x_uncovered_inputs_require_new_launched_content_proofs() {
+    let flag = "tests/z.flag";
+    for (body, expected) in [
+        ("src/c.src\n", 125),
+        ("src/c.src\nstat:tests/z.flag\n", 125),
+        ("src/c.src\ntests/z.u\ntests/z.flag\n", 0),
+    ] {
+        let s = r7_policy_fixture();
+        let units: Vec<String> = ROSTER.iter().map(|unit| (*unit).to_owned()).collect();
+        let before = bundle(&s);
+        let whole = model_whole_proof(&s, &before).unwrap();
+        s.write("tests/c.t", body);
+        s.write(flag, "fail\n");
+        let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
+        let ModelDecision::Subset {
+            units: planned,
+            uncovered,
+            ..
+        } = decision
+        else {
+            panic!("expected a subset, got {decision:?}");
+        };
+        assert_eq!(planned, ["tests/c.t"]);
+        assert!(uncovered.iter().any(|path| path == flag), "{uncovered:?}");
+        s.clear_log();
+        let subject = split(&s, &TU);
+        let launches = launched(&s);
+        let after = bundle(&s);
+        let listings = e3_listings(&s, &units);
+        assert_eq!(code(&subject), expected, "{}", stderr(&subject));
+        assert_eq!(launches, ["tests/c.t"]);
+        let missing = model_uncovered_after_launch(
+            &s, &before, &after, &launches, &listings, &TU, &uncovered,
+        );
+        if expected == 125 {
+            assert_eq!(no_verdict_changed(&subject).as_deref(), Some(flag));
+            assert_eq!(missing, Some(flag));
+        } else {
+            assert_eq!(missing, None);
+            assert!(
+                model_uncovered_after_launch(&s, &before, &after, &[], &listings, &TU, &uncovered)
+                    .is_some(),
+                "a proof from an unlaunched unit cannot cover a changed input"
+            );
+            assert!(
+                model_uncovered_after_launch(
+                    &s,
+                    &before,
+                    &Value::Null,
+                    &launches,
+                    &listings,
+                    &TU,
+                    &uncovered
+                )
+                .is_some(),
+                "a missing bundle cannot cover a changed input"
+            );
+            let mut stale = after.clone();
+            for version in stale["units"]["tests/c.t"].as_array_mut().unwrap() {
+                version["guard"] = Value::String("not the current guard".to_owned());
+            }
+            assert!(
+                model_uncovered_after_launch(
+                    &s, &before, &stale, &launches, &listings, &TU, &uncovered
+                )
+                .is_some(),
+                "a stale proof cannot cover a changed input"
+            );
+            let grouped = model_launch_units(&["tests/a.t tests/c.t".to_owned()], true);
+            assert_eq!(
+                model_uncovered_after_launch(
+                    &s, &before, &after, &grouped, &listings, &TU, &uncovered
+                ),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn r12x_e5_requires_a_current_launched_content_proof() {
+    let s = r7_policy_fixture();
+    let units: Vec<String> = ROSTER.iter().map(|unit| (*unit).to_owned()).collect();
+    let stored = bundle(&s);
+    let listings = e3_listings(&s, &units);
+    let launched = vec!["tests/c.t".to_owned()];
+    assert!(e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    let mut without_test = stored.clone();
+    let table = without_test["table"].as_array().unwrap().clone();
+    let mut removed = false;
+    for version in without_test["units"]["tests/c.t"].as_array_mut().unwrap() {
+        let deltas: Vec<u64> = version["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|delta| delta.as_u64().unwrap())
+            .collect();
+        let mut index = 0;
+        let mut last = None;
+        let mut kept = Vec::new();
+        for (at, delta) in deltas.into_iter().enumerate() {
+            index = if at == 0 { delta } else { index + delta };
+            if table[index as usize]["path"] == "tests/z.u" {
+                removed = true;
+                continue;
+            }
+            kept.push(last.map_or(index, |previous| index - previous));
+            last = Some(index);
+        }
+        version["inputs"] = serde_json::json!(kept);
+    }
+    assert!(removed, "the original proof must read the test");
+    let flag = fs::read_to_string(s.path("tests/z.flag")).unwrap();
+    assert!(e3_valid_flag_reader(
+        &without_test,
+        &s,
+        &launched,
+        "tests/z.flag",
+        &flag,
+        &TU,
+        None
+    ));
+    assert!(
+        !e3_appeared_test_read(
+            &s,
+            &without_test,
+            &listings,
+            &launched,
+            "tests/z.u",
+            "tests/z.flag",
+            &TU
+        ),
+        "a flag proof cannot replace the appeared test's content proof"
+    );
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &[],
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    assert!(!e3_appeared_test_read(
+        &s,
+        &Value::Null,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    s.write("tests/z.u", "src/shared.src\n");
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &listings,
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+    s.write("tests/z.u", "src/c.src\n");
+    s.write("tests/c.t", "src/c.src\nstat:tests/z.u\ntests/z.flag\n");
+    assert!(!e3_appeared_test_read(
+        &s,
+        &stored,
+        &e3_listings(&s, &units),
+        &launched,
+        "tests/z.u",
+        "tests/z.flag",
+        &TU
+    ));
+}
+
+#[test]
+fn r12x_statted_identity_is_not_launch_content() {
+    let s = Suite::new();
+    let unit = "tests/c.t";
+    let flag = "tests/z.flag";
+    s.write(unit, "stat:tests/z.flag\n");
+    s.write(flag, "fail\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut proof = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": unit, "id": model_identity(&s, unit, false).unwrap()},
+            {"path": flag, "id": model_identity(&s, flag, false).unwrap()}
+        ],
+        "units": {
+            unit: [{"guard": guard, "created": created, "inputs": [0, 1], "outputs": []}]
+        }
+    });
+    let launched = vec![unit.to_owned()];
+    let listings = e3_listings(&s, &launched);
+    let lines = &listings[unit];
+    assert!(model_unit_reads_content(&s, unit, lines, unit));
+    assert!(model_unit_reads_content(&s, unit, lines, "t"));
+    assert!(model_unit_reads_content(&s, unit, lines, "setup.src"));
+    assert!(!model_unit_reads_content(&s, unit, lines, flag));
+    assert!(!model_unit_reads_content(&s, unit, lines, "tests/c.flag"));
+    s.write("tests/c.flag", "ok\n");
+    assert!(model_unit_reads_content(&s, unit, lines, "tests/c.flag"));
+    let uncovered = vec![flag.to_owned()];
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &launched, &listings, &TU, &uncovered),
+        Some(flag),
+        "a stat-only path is not launch content even with a content-looking identity"
+    );
+    assert_eq!(
+        model_uncovered_after_launch(
+            &s,
+            &proof,
+            &proof,
+            &launched,
+            &listings,
+            &TU,
+            &[unit.to_owned()]
+        ),
+        None,
+        "a launched unit reads its own file"
+    );
+    s.write(unit, "tests/z.flag\n");
+    proof["table"][0]["id"] = Value::String(model_identity(&s, unit, false).unwrap());
+    let listings = e3_listings(&s, &launched);
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &launched, &listings, &TU, &uncovered),
+        None,
+        "a valid launched content reader covers the changed input"
+    );
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &proof, &[], &listings, &TU, &uncovered),
+        Some(flag),
+        "a proof from an unlaunched unit cannot cover a changed input"
+    );
+    let mut stale = proof.clone();
+    stale["units"][unit][0]["guard"] = Value::String("stale".to_owned());
+    assert_eq!(
+        model_uncovered_after_launch(&s, &proof, &stale, &launched, &listings, &TU, &uncovered),
+        Some(flag),
+        "a stale proof cannot cover a changed input"
+    );
+}
+
+#[rustfmt::skip]
+fn r106x_drop_recorded_input(stored: &mut Value, unit: &str, key: &str) {
+    let table = stored["table"].as_array().unwrap().clone();
+    let mut removed = false;
+    for version in stored["units"][unit].as_array_mut().unwrap() {
+        let mut index = 0u64;
+        let mut last = 0u64;
+        let inputs = version["inputs"].as_array().unwrap().clone();
+        let filtered: Vec<u64> = inputs.iter().filter_map(|delta| {
+            index += delta.as_u64().unwrap();
+            if table[index as usize]["path"] == key {
+                removed = true;
+                None
+            } else {
+                let delta = index - last;
+                last = index;
+                Some(delta)
+            }
+        }).collect();
+        version["inputs"] = serde_json::json!(filtered);
+    }
+    assert!(removed, "the real trial did record {key} for {unit}");
+}
+
+#[rustfmt::skip]
+fn r106x_held_gap_then_change_unrelated_input(stat_only: bool) -> (Suite, Value, Value, Vec<String>, Vec<String>) {
+    let s = zsuite();
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    s.write("src/a-only.src", "before\n");
+    s.write("tests/a.t", "src/shared.src\nsrc/a-only.src\n");
+    learned(&s, &TU);
+    assert_eq!(known(&s), Some(0));
+    s.write("tests/z.flag", "fail\n");
+    let (_, w22, launched, oracle) = judge("r106-held-origin", &s, &TU, true);
+    assert_eq!((code(&w22), oracle), (0, 1));
+    assert_eq!(launched, ["tests/c.t"]);
+    let roster = ROSTER.map(str::to_owned);
+    let before = bundle(&s);
+    let whole = model_whole_proof(&s, &before).unwrap();
+    s.write("src/a-only.src", "after\n");
+    if stat_only {
+        s.write("tests/a.t", "src/shared.src\nstat:src/a-only.src\n");
+    }
+    let decision = engine_would_decide(&s, &before, Some(&whole), &roster, &TU, false);
+    let ModelDecision::Subset { units, uncovered, .. } = decision else { panic!("{decision:?}") };
+    assert_eq!(units, ["tests/a.t"]);
+    assert!(uncovered.iter().any(|key| key == "src/a-only.src"), "{uncovered:?}");
+    assert!(e3_valid_flag_reader(&before, &s, &roster, "tests/z.flag", "fail\n", &TU, None));
+    let (_, actual, launched, oracle) = judge("r106-held-late", &s, &TU, true);
+    assert_eq!(launched, units);
+    assert_eq!((code(&actual), oracle), (if stat_only { 125 } else { 0 }, 1), "{}", stderr(&actual));
+    if stat_only {
+        assert_eq!(no_verdict_changed(&actual).as_deref(), Some("src/a-only.src"));
+    }
+    assert_eq!(r7_oracle(&s, &TU), (1, vec!["tests/z.u".to_owned()], vec![]));
+    let after = bundle(&s);
+    assert!(stored_reads(&after, &launched).iter().any(|input| input == "src/a-only.src"));
+    (s, before, after, launched, uncovered)
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_held_w22_cannot_excuse_an_unrelated_stat() {
+    let (s, before, after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(true);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    let missing = model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered);
+    eprintln!("R106 separate stat-only reader: real exit 125, held W22 current, missing={missing:?}");
+    assert_eq!(missing, Some("src/a-only.src"));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_an_unlaunched_actual_reader_cannot_cover_a_change() {
+    let (s, before, after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(false);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered), None);
+    let wrong_launches = vec!["tests/b.t".to_owned()];
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &wrong_launches, &listings, &TU, &uncovered), Some("src/a-only.src"));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_a_current_launch_proof_must_name_the_changed_input() {
+    let (s, before, mut after, launched, uncovered) = r106x_held_gap_then_change_unrelated_input(false);
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered), None);
+    r106x_drop_recorded_input(&mut after, "tests/a.t", "src/a-only.src");
+    let missing = model_uncovered_after_launch(&s, &before, &after, &launched, &listings, &TU, &uncovered);
+    eprintln!("R106 missing exact input in simulated replacement: own proof current, listing reads path, model missing={missing:?}");
+    assert_eq!(missing, Some("src/a-only.src"));
+}
+
+#[rustfmt::skip]
+fn r106x_appeared_reader() -> (Suite, Value, Vec<String>) {
+    let s = Suite::new();
+    s.remove("e2e/x.u");
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    s.write("tests/c.t", "src/c.src\nunit-only:tests/appeared.u\nunit-only:tests/appeared.flag\n");
+    learned(&s, &TU);
+    assert_eq!(known(&s), Some(0));
+    s.write("tests/appeared.u", "src/c.src\n");
+    let (_, actual, launched, oracle) = judge("r106-appeared-reader", &s, &TU, true);
+    assert_eq!((code(&actual), oracle), (0, 1), "{}", stderr(&actual));
+    assert_eq!(launched, ["tests/c.t"]);
+    assert_eq!(r7_oracle(&s, &TU), (1, vec!["tests/appeared.u".to_owned()], vec![]));
+    let after = bundle(&s);
+    (s, after, launched)
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_absent_flag_needs_an_exact_appeared_test_proof() {
+    let (s, mut after, launched) = r106x_appeared_reader();
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    let appeared = |proof: &Value, launches: &[String]| {
+        e3_appeared_test_read(&s, proof, &listings, launches, "tests/appeared.u", "tests/appeared.flag", &TU)
+    };
+    assert!(appeared(&after, &launched));
+    assert!(!appeared(&after, &["tests/b.t".to_owned()]));
+    r106x_drop_recorded_input(&mut after, "tests/c.t", "tests/appeared.u");
+    assert!(!appeared(&after, &launched));
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_real_absence_of_the_flag_preserves_e5() {
+    let (s, after, launched) = r106x_appeared_reader();
+    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
+    assert_eq!(model_identity(&s, "tests/appeared.flag", false).as_deref(), Some("a"));
+    assert!(e3_appeared_test_read(&s, &after, &listings, &launched, "tests/appeared.u", "tests/appeared.flag", &TU));
+    eprintln!("R106 actual absent flag E5: only c.t launched, full oracle only appeared.u fails");
+}
+
+#[test]
+#[rustfmt::skip]
+fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
+    const B: &str = "tests/b.t";
+    const C: &str = "tests/c.t";
+    const A: &str = "tests/a.t";
+    const OTHER: &str = "tests/m20.u";
+    const E5: &str = "tests/m21.u";
+    let s = Suite::new();
+    s.remove("e2e/x.u");
+    listed_policy_setup(&s);
+    s.executable("t", &listed_policy_runner(&e3_runner()));
+    for source in 0..4 { s.write(&format!("src/s{source}"), "source\n"); }
+    let units = ROSTER.map(str::to_owned);
+    let mut world = World {
+        units: units.to_vec(), runners: vec![], deleted: vec![], staged: vec![], next: 22,
+        revision: 0, foo: 0, forced: false,
+    };
+    learned(&s, &TU);
+    let original_whole = bundle(&s)["whole"].clone();
+    let mut rng = Rng::new(1);
+    let prepare = |label: &str| {
+        let (_, actual, launched, direct) = judge(label, &s, &TU, true);
+        assert_eq!((code(&actual), direct), (0, 0), "{}", stderr(&actual));
+        assert!(!launched.iter().any(String::is_empty), "must not update whole proof: {launched:?}");
+        assert_eq!(bundle(&s)["whole"], original_whole);
+    };
+    world.apply(&s, &mut rng, &Step::StageRunner(A.to_owned(), OTHER.to_owned()));
+    world.apply(&s, &mut rng, &Step::StageRunner(C.to_owned(), E5.to_owned()));
+    prepare("r106-stage-two");
+    world.apply(&s, &mut rng, &Step::StatStaged(B.to_owned(), OTHER.to_owned()));
+    prepare("r106-stage-stat");
+    world.apply(&s, &mut rng, &Step::Rewrite(A.to_owned()));
+    prepare("r106-drop-early-content-reader");
+    assert_eq!(known(&s), Some(0), "{}", residue(&s));
+    let before = bundle(&s);
+    let whole = model_whole_proof(&s, &before).unwrap();
+    assert!(whole["inputs"].as_array().unwrap().iter().all(|input| {
+        ![OTHER, "tests/m20.flag", E5, "tests/m21.flag"].iter().any(|path| input["path"] == *path)
+    }));
+    assert!(stored_reads(&before, &[B.to_owned()]).iter().any(|key| key == OTHER));
+    assert!(stored_reads(&before, &[C.to_owned()]).iter().any(|key| key == E5));
+    let passing_seed = (1..=64).find(|&seed| { let mut r = Rng::new(seed); r.below(4); r.below(2) == 0 }).unwrap();
+    let mut passing_rng = Rng::new(passing_seed);
+    world.apply(&s, &mut passing_rng, &Step::PublishStaged(OTHER.to_owned()));
+    world.apply(&s, &mut rng, &Step::PublishStaged(E5.to_owned()));
+    world.apply(&s, &mut rng, &Step::Flag(E5.to_owned(), "removed"));
+    assert_eq!(fs::read_to_string(s.path("tests/m20.flag")).unwrap(), "ok\n");
+    let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
+    let ModelDecision::Subset { units: planned, uncovered, excused } = &decision else { panic!("{decision:?}") };
+    assert_eq!(planned, &[B.to_owned(), C.to_owned()]);
+    let (_, actual, launches, oracle) = judge("r106-two-appeared", &s, &TU, true);
+    assert_eq!((code(&actual), oracle), (125, 1), "{}", stderr(&actual));
+    assert_eq!(launches, *planned);
+    let err = stderr(&actual);
+    assert!(err.contains("tests/m20.u appeared, and no unit's new proof reads it; earlier proofs of tests/b.t named it"), "{err}");
+    assert_eq!(r7_oracle(&s, &TU), (1, vec![E5.to_owned()], vec![]));
+    let after = bundle(&s);
+    let listings = e3_listings(&s, &units);
+    assert!(!model_unit_reads_content(&s, B, &listings[B], OTHER));
+    let uncovered_after = model_uncovered_after_launch(&s, &before, &after, &launches, &listings, &TU, uncovered);
+    let other = excused.iter().find(|(key, _)| key == OTHER).expect("the stat-only neighbour has an obligation");
+    assert_eq!(other.1, [B.to_owned()]);
+    assert_eq!(
+        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(other)),
+        Some(OTHER),
+        "each appeared name needs its own eligible launched reader"
+    );
+    let e5 = excused.iter().find(|(key, _)| key == E5).expect("the genuine E5 test has an obligation");
+    assert_eq!(
+        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(e5)),
+        None,
+        "the launched content reader satisfies the genuine E5 test"
+    );
+    let unread_after = model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, excused);
+    let flag = flag_of(E5);
+    let appeared = e3_appeared_test_read(&s, &after, &listings, &launches, E5, &flag, &TU);
+    let classification = e3_classify_failure(
+        None, &[E5.to_owned()], &[], &world.runners, &units, &launches,
+        E3GapEvidence {
+            runner_only: true, appeared_now: true, current_content: !no_content_reader(&s, &listings, &flag),
+            appeared_test_content: appeared, ..E3GapEvidence::default()
+        },
+    );
+    eprintln!("R106 unrelated appeared stat: actual=125 oracle=1 only={E5} launches={launches:?} planned={decision:?} coverage={uncovered_after:?} unread={unread_after:?} E5={classification:?}");
+    assert!(appeared, "the genuine E5 reader must still be accepted");
+    assert!(unread_after.is_some() || uncovered_after.is_some() || classification.is_none(), "a successful E5 reader cannot vouch for the other appeared file");
+}
+
+#[test]
+fn r106x_group_credit_stays_with_eligible_excusers() {
+    let s = Suite::new();
+    let excuser = "tests/a.t";
+    let reader = "tests/c.t";
+    let key = "src/grouped.src";
+    s.write(excuser, "stat:src/grouped.src\n");
+    s.write(reader, "src/grouped.src\n");
+    s.write(key, "data\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": excuser, "id": model_identity(&s, excuser, false).unwrap()},
+            {"path": reader, "id": model_identity(&s, reader, false).unwrap()},
+            {"path": key, "id": model_identity(&s, key, false).unwrap()}
+        ],
+        "units": {
+            excuser: [{"guard": guard, "created": created, "inputs": [0, 1, 1], "outputs": [], "exact": false}],
+            reader: [{"guard": guard, "created": created, "inputs": [0, 1, 1], "outputs": [], "exact": false}]
+        }
+    });
+    let units = vec![excuser.to_owned(), reader.to_owned()];
+    let listings = e3_listings(&s, &units);
+    let excused = vec![(key.to_owned(), vec![excuser.to_owned()])];
+    assert_eq!(
+        model_unread_after_launch(&s, &bundle, &bundle, &units, &listings, &TU, &excused),
+        Some(key),
+        "a separate non-excuser launch cannot satisfy an appeared obligation"
+    );
+    let grouped = vec![format!("{excuser} {reader}")];
+    assert_eq!(
+        model_unread_after_launch(&s, &bundle, &bundle, &grouped, &listings, &TU, &excused),
+        None,
+        "a grouped co-member's content read satisfies the excuser"
+    );
+    let mut missing_key = bundle.clone();
+    r106x_drop_recorded_input(&mut missing_key, excuser, key);
+    assert_eq!(
+        model_unread_after_launch(
+            &s,
+            &bundle,
+            &missing_key,
+            &grouped,
+            &listings,
+            &TU,
+            &excused
+        ),
+        Some(key),
+        "an excuser's replacement must name the appeared input"
+    );
+    let mut missing_reader = bundle.clone();
+    r106x_drop_recorded_input(&mut missing_reader, excuser, reader);
+    assert_eq!(
+        model_unread_after_launch(
+            &s,
+            &bundle,
+            &missing_reader,
+            &grouped,
+            &listings,
+            &TU,
+            &excused
+        ),
+        Some(key),
+        "the replacement must name the grouped reader's own file"
+    );
+}
+
+#[test]
+fn r106x_separate_versions_cannot_combine_changed_input_evidence() {
+    let s = Suite::new();
+    let unit = "tests/a.t";
+    let key = "src/a-only.src";
+    s.write(unit, "src/a-only.src\n");
+    s.write(key, "current\n");
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "table": [
+            {"path": unit, "id": model_identity(&s, unit, false).unwrap()},
+            {"path": key, "id": model_identity(&s, key, false).unwrap()}
+        ],
+        "units": {
+            unit: [
+                {"guard": guard, "created": created, "inputs": [0], "outputs": []},
+                {"guard": guard, "created": created, "inputs": [1], "outputs": []}
+            ]
+        }
+    });
+    let launches = vec![unit.to_owned()];
+    let listings = e3_listings(&s, &launches);
+    let uncovered = vec![key.to_owned()];
+    assert_eq!(
+        model_uncovered_after_launch(&s, &bundle, &bundle, &launches, &listings, &TU, &uncovered),
+        Some(key),
+        "one holding version must name both the unit and the changed input"
+    );
+    bundle["units"][unit][0]["inputs"] = serde_json::json!([0, 1]);
+    assert_eq!(
+        model_uncovered_after_launch(&s, &bundle, &bundle, &launches, &listings, &TU, &uncovered),
+        None,
+        "a single current version naming both paths satisfies the change"
+    );
+}
+
+#[test]
+fn r106x_excused_names_follow_changed_listings_and_held_readers() {
+    let s = Suite::new();
+    let a = "tests/a.t";
+    let b = "tests/b.t";
+    let c = "tests/c.t";
+    let appeared = "tests/new.u";
+    s.write(b, "stat:tests/new.u\n");
+    let table = vec![
+        serde_json::json!({"path": a, "id": model_identity(&s, a, false).unwrap()}),
+        serde_json::json!({"path": b, "id": model_identity(&s, b, false).unwrap()}),
+        serde_json::json!({"path": appeared, "id": "a"}),
+        serde_json::json!({"path": c, "id": model_identity(&s, c, false).unwrap()}),
+    ];
+    let listing = model_identity(&s, "tests", true).unwrap();
+    let template = serde_json::json!({"guard": {"env_excluded": [], "ignore": []}});
+    let guard = model_current_guard(&s, &template, &TU).unwrap();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bundle = serde_json::json!({
+        "guard": {"env_excluded": [], "ignore": []},
+        "guard_digest": guard,
+        "state": {"status": "ready"},
+        "whole": "proof",
+        "residue": {"whole": "proof", "state": "confirmed", "count": 0},
+        "whole_roster": [a, b, c],
+        "table": table,
+        "units": {
+            a: [{"guard": guard, "created": created, "inputs": [0], "outputs": []}],
+            b: [{"guard": guard, "created": created, "inputs": [1, 1], "outputs": []}],
+            c: [{"guard": guard, "created": created, "inputs": [3], "outputs": []}]
+        }
+    });
+    let whole = serde_json::json!({
+        "inputs": [
+            table[0], table[1], table[3], {"path": "tests", "id": listing}
+        ],
+        "outputs": []
+    });
+    let roster = vec![a.to_owned(), b.to_owned(), c.to_owned()];
+    s.write(appeared, "src/c.src\n");
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&whole), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![(appeared.to_owned(), vec![b.to_owned()])],
+        }
+    );
+    let mut held = bundle.clone();
+    held["table"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": appeared,
+            "id": model_identity(&s, appeared, false).unwrap()
+        }));
+    held["units"][c][0]["inputs"] = serde_json::json!([3, 1]);
+    assert_eq!(
+        engine_would_decide(&s, &held, Some(&whole), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![],
+        },
+        "a valid held reader removes the appeared-name obligation"
+    );
+    let mut unchanged = whole.clone();
+    unchanged["inputs"][3]["id"] = Value::String(model_identity(&s, "tests", true).unwrap());
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&unchanged), &roster, &TU, false),
+        ModelDecision::Subset {
+            units: vec![b.to_owned()],
+            uncovered: vec![],
+            excused: vec![],
+        },
+        "an unchanged listing creates no appeared-name obligation"
+    );
+    s.remove(appeared);
+    std::os::unix::fs::symlink("../src/c.src", s.path(appeared)).unwrap();
+    assert_eq!(
+        engine_would_decide(&s, &bundle, Some(&whole), &roster, &TU, false),
+        ModelDecision::Full("listing"),
+        "a newly appeared symlink cannot be excused as a regular file"
+    );
 }

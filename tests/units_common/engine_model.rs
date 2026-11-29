@@ -1,7 +1,10 @@
 //! Independent full/subset/skip prediction for the generated E3 fixture.
-use super::{model_current_guard, model_identity, model_proof_digest, model_version_holds, Suite};
+use super::{
+    model_current_guard, model_identity, model_proof_digest, model_unit_reads_content,
+    model_version_holds, ModelListings, Suite,
+};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -9,7 +12,11 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModelDecision {
     Full(&'static str),
-    Subset(Vec<String>),
+    Subset {
+        units: Vec<String>,
+        uncovered: Vec<String>,
+        excused: Vec<(String, Vec<String>)>,
+    },
     Skip,
 }
 
@@ -60,6 +67,114 @@ fn content_id(id: &str) -> bool {
         || ["f:", "x:", "dl:", "l:"]
             .iter()
             .any(|prefix| id.starts_with(prefix))
+}
+
+/// The current proofs and observed content of each completed fixture launch.
+struct AfterLaunch<'a> {
+    s: &'a Suite,
+    guard: String,
+    table: &'a [Value],
+    units: &'a serde_json::Map<String, Value>,
+    launches: &'a [String],
+    listings: &'a ModelListings,
+}
+
+impl<'a> AfterLaunch<'a> {
+    fn new(
+        s: &'a Suite,
+        before: &Value,
+        after: &'a Value,
+        launches: &'a [String],
+        listings: &'a ModelListings,
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
+        Some(Self {
+            s,
+            guard: model_current_guard(s, before, env)?,
+            table: after["table"].as_array()?,
+            units: after["units"].as_object()?,
+            launches,
+            listings,
+        })
+    }
+
+    fn version_names(&self, owner: &str, reader: &str, key: &str) -> bool {
+        self.units
+            .get(owner)
+            .and_then(Value::as_array)
+            .is_some_and(|versions| {
+                versions.iter().any(|version| {
+                    if !model_version_holds(self.s, self.table, version, &self.guard, None) {
+                        return false;
+                    }
+                    let Some(inputs) = entries(self.table, version, "inputs") else {
+                        return false;
+                    };
+                    let regular = |name: &str| {
+                        inputs.iter().any(|entry| {
+                            path(entry) == Some(name) && id(entry).is_some_and(regular_id)
+                        })
+                    };
+                    let names_key = inputs
+                        .iter()
+                        .any(|entry| path(entry) == Some(key) && id(entry).is_some_and(content_id));
+                    regular(owner) && regular(reader) && names_key
+                })
+            })
+    }
+
+    fn met(&self, key: &str, eligible: Option<&[String]>) -> bool {
+        self.launches.iter().any(|launch| {
+            let members = launch.split_whitespace();
+            members.clone().any(|reader| {
+                self.listings.get(reader).is_some_and(|lines| {
+                    model_unit_reads_content(self.s, reader, lines, key)
+                        && members.clone().any(|owner| {
+                            eligible.is_none_or(|units| units.iter().any(|unit| unit == owner))
+                                && self.version_names(owner, reader, key)
+                        })
+                })
+            })
+        })
+    }
+}
+
+/// Return the first changed whole input not read by a launch with a current proof.
+pub fn model_uncovered_after_launch<'a>(
+    s: &Suite,
+    before: &Value,
+    after: &Value,
+    launches: &[String],
+    listings: &ModelListings,
+    env: &[(&str, &str)],
+    uncovered: &'a [String],
+) -> Option<&'a str> {
+    let Some(evidence) = AfterLaunch::new(s, before, after, launches, listings, env) else {
+        return uncovered.first().map(String::as_str);
+    };
+    uncovered
+        .iter()
+        .find(|key| !evidence.met(key, None))
+        .map(String::as_str)
+}
+
+/// Return the first appeared name not read by a launch that proved one of its original excusers.
+pub fn model_unread_after_launch<'a>(
+    s: &Suite,
+    before: &Value,
+    after: &Value,
+    launches: &[String],
+    listings: &ModelListings,
+    env: &[(&str, &str)],
+    excused: &'a [(String, Vec<String>)],
+) -> Option<&'a str> {
+    let Some(evidence) = AfterLaunch::new(s, before, after, launches, listings, env) else {
+        return excused.first().map(|(key, _)| key.as_str());
+    };
+    excused
+        .iter()
+        .find(|(key, eligible)| !evidence.met(key, Some(eligible)))
+        .map(|(key, _)| key.as_str())
 }
 
 fn listing_holds(
@@ -254,6 +369,8 @@ pub fn engine_would_decide(
     }
     let mut affected = Vec::new();
     let mut by_unit = Vec::new();
+    let mut kept = BTreeSet::new();
+    let mut valid_reads = BTreeSet::new();
     let mut known_outputs = BTreeSet::new();
     for unit in roster {
         let versions = units.get(unit).and_then(Value::as_array);
@@ -261,7 +378,8 @@ pub fn engine_would_decide(
         let mut changed = BTreeSet::new();
         let mut valid = false;
         for version in versions.into_iter().flatten() {
-            valid |= model_version_holds(s, table, version, &guard, None);
+            let holding = model_version_holds(s, table, version, &guard, None);
+            valid |= holding;
             let Some(version_inputs) = entries(table, version, "inputs") else {
                 return ModelDecision::Full("invalid unit inputs");
             };
@@ -269,6 +387,12 @@ pub fn engine_would_decide(
                 let Some(key) = path(entry) else {
                     return ModelDecision::Full("invalid unit input");
                 };
+                if holding && id(entry).is_some_and(content_id) {
+                    kept.insert(key);
+                    if id(entry).is_some_and(regular_id) {
+                        valid_reads.insert(key);
+                    }
+                }
                 reads.insert(key.to_owned());
                 if !holds(s, entry) {
                     changed.insert(key.to_owned());
@@ -416,7 +540,69 @@ pub fn engine_would_decide(
                 }
             }
         }
-        return ModelDecision::Subset(affected);
+        let uncovered: BTreeSet<String> = inputs
+            .iter()
+            .filter_map(|entry| {
+                let key = path(entry)?;
+                let identity = id(entry)?;
+                (content_id(identity)
+                    && !identity.starts_with("dl:")
+                    && !kept.contains(key)
+                    && !holds(s, entry)
+                    && model_identity(s, key, false).as_deref() != Some("a"))
+                .then(|| key.to_owned())
+            })
+            .collect();
+        let recorded: BTreeSet<&str> = inputs
+            .iter()
+            .chain(outputs)
+            .filter(|entry| id(entry) != Some("a"))
+            .filter_map(path)
+            .collect();
+        let changed_dirs: BTreeSet<&str> = inputs
+            .iter()
+            .chain(outputs)
+            .filter(|entry| id(entry).is_some_and(|identity| identity.starts_with("dl:")))
+            .filter(|entry| !holds(s, entry))
+            .filter_map(path)
+            .filter(|dir| !matches!(*dir, "" | "."))
+            .collect();
+        let mut excused = BTreeMap::<String, Vec<String>>::new();
+        for unit in &affected {
+            for version in units
+                .get(unit)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(reads) = entries(table, version, "inputs") else {
+                    return ModelDecision::Full("invalid unit inputs");
+                };
+                for entry in reads {
+                    let (Some(key), Some(_)) = (path(entry), id(entry)) else {
+                        return ModelDecision::Full("invalid unit input");
+                    };
+                    if !recorded.contains(key)
+                        && !valid_reads.contains(key)
+                        && Path::new(key)
+                            .parent()
+                            .and_then(Path::to_str)
+                            .is_some_and(|dir| changed_dirs.contains(dir))
+                        && fs::symlink_metadata(s.path(key)).is_ok_and(|meta| meta.is_file())
+                    {
+                        let readers = excused.entry(key.to_owned()).or_default();
+                        if !readers.contains(unit) {
+                            readers.push(unit.clone());
+                        }
+                    }
+                }
+            }
+        }
+        return ModelDecision::Subset {
+            units: affected,
+            uncovered: uncovered.into_iter().collect(),
+            excused: excused.into_iter().collect(),
+        };
     }
     let mut live = std::collections::BTreeMap::<String, bool>::new();
     let mut departed = std::collections::BTreeMap::<String, bool>::new();
