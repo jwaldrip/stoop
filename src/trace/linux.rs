@@ -786,6 +786,7 @@ pub fn run<'a>(
     cont(pid, 0);
     let mut root_finished = false;
     let mut wait_failed = false;
+    let mut root_execed = false;
 
     loop {
         // A missing parent notification must not leave a child stopped forever.
@@ -860,6 +861,7 @@ pub fn run<'a>(
             tr.live_tasks.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
+                tr.t.exec_failed = !root_execed;
                 root_finished = true;
             }
             tr.cwds.remove(&p);
@@ -937,6 +939,9 @@ pub fn run<'a>(
                 cont(p, 0);
             }
             e if e == libc::PTRACE_EVENT_EXEC => {
+                if p == pid {
+                    root_execed = true;
+                }
                 if let Some(execs) = &mut tr.execs {
                     execs.exec(p);
                 }
@@ -3635,6 +3640,42 @@ mod witness_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_that_never_execs_is_reported_as_never_started() {
+        const CHILD: &str = "STOOP_TEST_ROOT_EXEC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "trace::linux::tests::a_root_that_never_execs_is_reported_as_never_started",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+
+        let cwd = std::env::current_dir().unwrap();
+        for (words, status, exec_failed) in [
+            (vec!["/nonexistent/stoop-exec-probe"], 127, true),
+            (vec!["/bin/sh", "-c", "exit 127"], 127, false),
+            (vec!["/bin/true"], 0, false),
+        ] {
+            let argv: Vec<OsString> = words.iter().copied().map(OsString::from).collect();
+            let trace = run(&argv, &cwd, false, None, false).unwrap();
+            assert_eq!(trace.status, status, "{words:?}");
+            assert_eq!(trace.exec_failed, exec_failed, "{words:?}");
+        }
+    }
+
     #[test]
     fn only_a_relative_source_through_an_explicit_directory_descriptor_is_descriptor_named() {
         assert!(source_named_by_descriptor(Some(3), b"source"));
