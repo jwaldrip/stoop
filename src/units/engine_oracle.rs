@@ -538,6 +538,12 @@ fn an_appeared_miss_invalidates_the_version_for_holds() {
         )]
     );
     assert!(changed.is_empty());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tree.root.join("absent-target"), &path).unwrap();
+        assert!(!holds(&c, &v), "a dangling symlink still appeared");
+    }
 }
 
 #[cfg(unix)]
