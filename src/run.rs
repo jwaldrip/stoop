@@ -1923,19 +1923,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             write_reasons,
             stats,
         }) => {
-            let mut previous = store.stats(&key);
-            if let Some(path) = stale_stat(&stats, &inputs, &previous) {
-                if !o.quiet {
-                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
-                }
-                return Outcome {
-                    status,
-                    key,
-                    how: How::Unrecorded(
-                        "a cache keyed on a file's size and modification time may be stale".into(),
-                    ),
-                };
-            }
             let n = inputs.len();
             let proof = Proof {
                 created: now(),
@@ -1968,45 +1955,79 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     eprintln!("stoop: sync: could not refresh from the remote ({e}); continuing");
                 }
             }
-            let saved = match store.save(&key, proof) {
+            let guard = match store.lock_key(&key) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    eprintln!("stoop: could not lock proof: {e}");
+                    return Outcome {
+                        status,
+                        key,
+                        how: How::Unrecorded("could not lock proof".into()),
+                    };
+                }
+            };
+            let kept = store.load(&key);
+            let mut previous = store.stats(&key);
+            // A witness whose supplying content no longer appears in any retained proof is
+            // not evidence for this key, even if an old stats file survived a failed write.
+            previous.retain(|path, stat| {
+                kept.iter().any(|saved| {
+                    saved.inputs.iter().any(|input| {
+                        input.path == *path && file_hash(&input.id) == Some(stat.hash.as_str())
+                    })
+                })
+            });
+            if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
+                if !o.quiet {
+                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
+                }
+                return Outcome {
+                    status,
+                    key,
+                    how: How::Unrecorded(
+                        "a cache keyed on a file's size and modification time may be stale".into(),
+                    ),
+                };
+            }
+            // Bind observations to this run's own proof, never to a later store reload.
+            for stat in &stats {
+                let Ok(index) = proof.inputs.binary_search_by(|i| i.path.cmp(&stat.key)) else {
+                    continue;
+                };
+                let Some(hash) = file_hash(&proof.inputs[index].id) else {
+                    continue;
+                };
+                let mtime_s = seconds(stat.mtime_ns);
+                let content = stat.content
+                    || previous.get(&stat.key).is_some_and(|old| {
+                        old.content
+                            && old.size == stat.size
+                            && old.mtime_s == mtime_s
+                            && old.hash == hash
+                    });
+                previous.insert(
+                    stat.key.clone(),
+                    SeenStat {
+                        size: stat.size,
+                        mtime_s,
+                        hash: hash.to_owned(),
+                        content,
+                    },
+                );
+            }
+            let saved = match store.save_locked(&key, proof) {
                 Ok(()) => {
                     let saved_proofs = store.load(&key);
-                    if let Some(newest) = saved_proofs.first() {
-                        for stat in &stats {
-                            let Ok(index) =
-                                newest.inputs.binary_search_by(|i| i.path.cmp(&stat.key))
-                            else {
-                                continue;
-                            };
-                            let Some(hash) = file_hash(&newest.inputs[index].id) else {
-                                continue;
-                            };
-                            let mtime_s = seconds(stat.mtime_ns);
-                            let content = stat.content
-                                || previous.get(&stat.key).is_some_and(|old| {
-                                    old.content
-                                        && old.size == stat.size
-                                        && old.mtime_s == mtime_s
-                                        && old.hash == hash
-                                });
-                            previous.insert(
-                                stat.key.clone(),
-                                SeenStat {
-                                    size: stat.size,
-                                    mtime_s,
-                                    hash: hash.to_owned(),
-                                    content,
-                                },
-                            );
-                        }
-                        let paths: BTreeSet<&str> = saved_proofs
-                            .iter()
-                            .flat_map(|proof| proof.inputs.iter().map(|input| input.path.as_str()))
-                            .collect();
-                        previous.retain(|path, _| paths.contains(path.as_str()));
-                        if let Err(e) = store.save_stats(&key, &previous) {
-                            eprintln!("stoop: could not save local cache witnesses: {e}");
-                        }
+                    previous.retain(|path, stat| {
+                        saved_proofs.iter().any(|saved| {
+                            saved.inputs.iter().any(|input| {
+                                input.path == *path
+                                    && file_hash(&input.id) == Some(stat.hash.as_str())
+                            })
+                        })
+                    });
+                    if let Err(e) = store.save_stats(&key, &previous) {
+                        eprintln!("stoop: could not save local cache witnesses: {e}");
                     }
                     if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
@@ -2018,6 +2039,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     false
                 }
             };
+            drop(guard);
             if let Some(r) = remote
                 .as_ref()
                 .filter(|r| saved && r.write && !o.defer_push)

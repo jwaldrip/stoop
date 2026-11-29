@@ -4,7 +4,7 @@ use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
@@ -175,6 +175,24 @@ impl Store {
             .join(format!("{}.json", sanitize(key)))
     }
 
+    /// Every same-key writer shares this lock, which remains in place after forget.
+    pub(crate) fn lock_key(&self, key: &str) -> io::Result<File> {
+        let dir = self.dir.join("locks");
+        fs::create_dir_all(&dir)?;
+        let ignore = self.dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = fs::write(ignore, "*\n");
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{}.lock", sanitize(key))))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     fn stats_file(&self, key: &str) -> PathBuf {
         self.dir
             .join("stats")
@@ -219,6 +237,12 @@ impl Store {
     }
 
     pub fn save(&self, key: &str, proof: Proof) -> io::Result<()> {
+        let _guard = self.lock_key(key)?;
+        self.save_locked(key, proof)
+    }
+
+    /// The caller must hold this key's lock across the full witness transaction.
+    pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
         let mut proofs = self.load(key);
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
@@ -260,6 +284,7 @@ impl Store {
         if theirs.v < PROOF_VERSION {
             return Ok(0);
         }
+        let _guard = self.lock_key(key)?;
         let mut proofs = self.load(key);
         let mut added = 0;
         for p in theirs.proofs {
@@ -287,6 +312,7 @@ impl Store {
     }
 
     pub fn forget(&self, key: &str) -> io::Result<bool> {
+        let _guard = self.lock_key(key)?;
         let removed = match fs::remove_file(self.file(key)) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
