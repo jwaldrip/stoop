@@ -7,12 +7,15 @@ use super::independence::{self, Named, Roster, Violation, Written};
 use crate::ignore::Ignore;
 use crate::pathutil::{from_key, to_key};
 use crate::run::{assemble_with, Assembled, RootListing};
+use crate::trace::identity::Seen;
 use crate::trace::Trace;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
+
+pub(crate) const MAX_MISSES: usize = 1024;
 
 /// The facts about one launch that the checks need, read once from its trace.
 pub(crate) struct Observed {
@@ -60,7 +63,10 @@ pub(crate) struct Context<'a> {
 /// What one launch proves, or what it breaks (spec 3.3).
 pub(crate) enum Verdict {
     /// The launch's proof: its assembled inputs and outputs, exact when it runs one unit.
-    Proven(Assembled),
+    Proven {
+        kept: Assembled,
+        misses: Vec<String>,
+    },
     /// The launch failed, so it keeps no proof. The pass goes on, and the status is the failure's.
     Failed,
     /// The launch cannot be recorded for this reason, which names what changed or could not be listed. No
@@ -103,8 +109,62 @@ pub(crate) fn judge(cx: &Context<'_>, trace: &Trace, observed: &Observed) -> Ver
     if let Some(violation) = independence::read_written(&kept.inputs, cx.written, cx.members) {
         return Verdict::Coupled(violation);
     }
-    // Step 9: the launch's proof.
-    Verdict::Proven(kept)
+    let misses = misses(trace, cx.root, cx.real_root, cx.ignore);
+    if misses.len() > MAX_MISSES {
+        return Verdict::Unrecorded(
+            "it looked for more than 1,024 missing paths outside the repository".to_owned(),
+        );
+    }
+    Verdict::Proven { kept, misses }
+}
+
+/// Missing outside lookups that remain absent and were not made or ignored by the launch.
+pub(crate) fn misses(trace: &Trace, root: &Path, real_root: &Path, ignore: &Ignore) -> Vec<String> {
+    misses_with_dotdot(trace, root, real_root, ignore, &trace.dotdot_misses)
+}
+
+fn misses_with_dotdot(
+    trace: &Trace,
+    root: &Path,
+    real_root: &Path,
+    ignore: &Ignore,
+    dotdot: &[String],
+) -> Vec<String> {
+    let mut missing = BTreeSet::new();
+    let mut add = |path: &Path, outside: bool| {
+        let key = if outside {
+            path.to_string_lossy().into_owned()
+        } else {
+            to_key(root, path)
+        };
+        if (outside || (!path.starts_with(root) && !path.starts_with(real_root)))
+            && !ignore.is_ignored(&key)
+            && !trace.is_output(path)
+            && fs::symlink_metadata(path).is_err()
+        {
+            missing.insert(key);
+        }
+        missing.len() > MAX_MISSES
+    };
+    'collect: {
+        if let Some(seen) = &trace.seen {
+            for path in trace.touched.keys() {
+                if seen.get(path).is_some_and(|observation| {
+                    matches!(observation.seen, Seen::Unreadable)
+                        || (matches!(observation.seen, Seen::Absent) && !observation.appeared)
+                }) && add(path, false)
+                {
+                    break 'collect;
+                }
+            }
+        }
+        for path in dotdot {
+            if add(Path::new(path), true) {
+                break;
+            }
+        }
+    }
+    missing.into_iter().collect()
 }
 
 /// Check 6 (spec 3.5). When the launch listed the root and that listing is recorded, the root's names are the same

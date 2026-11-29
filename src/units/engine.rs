@@ -652,6 +652,16 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    if let Some(path) = known.current.misses.iter().min() {
+        return verdict(
+            Decision::Full(Some(format!(
+                "{} appeared outside the repository",
+                safe(path)
+            ))),
+            shown,
+            clean,
+        );
+    }
     if let Some(path) = global_change(cx, view, proof, &mut known) {
         return verdict(
             Decision::Full(Some(format!(
@@ -1498,6 +1508,8 @@ struct Current<'a> {
     entries: Seen,
     seed: Option<&'a Seen>,
     reused: Option<HashSet<(String, bool)>>,
+    /// Misses that now exist, sampled once per distinct path for this judgment.
+    misses: HashSet<String>,
 }
 
 impl<'a> Current<'a> {
@@ -1506,6 +1518,7 @@ impl<'a> Current<'a> {
             entries: Seen::default(),
             seed,
             reused: (seed.is_some() && profile::enabled()).then(HashSet::new),
+            misses: HashSet::new(),
         }
     }
 
@@ -1607,29 +1620,49 @@ impl<'v, 'seed> Known<'v, 'seed> {
             .iter()
             .map(|unit| view.units.get(unit).map(Vec::as_slice))
             .collect();
-        let mut referenced = vec![false; view.table.len()];
+        let mut referenced = vec![0u8; view.table.len()];
         for version in versions
             .iter()
             .flatten()
             .flat_map(|versions| versions.iter())
         {
             for &index in version.inputs.iter().chain(&version.outputs) {
-                referenced[index as usize] = true;
+                referenced[index as usize] |= 1;
+            }
+            for &index in &version.misses {
+                referenced[index as usize] |= 2;
             }
         }
-        let mut keys: Vec<(&str, bool)> = view
-            .table
-            .iter()
-            .zip(&referenced)
-            .filter(|(_, referenced)| **referenced)
-            .map(|(entry, _)| (entry.path.as_str(), entry.id.starts_with("dl:")))
-            .collect();
+        let mut keys = Vec::new();
+        let mut misses = Vec::new();
+        for (entry, &references) in view.table.iter().zip(&referenced) {
+            if references & 1 != 0 {
+                keys.push((entry.path.as_str(), entry.id.starts_with("dl:")));
+            }
+            if references & 2 != 0 {
+                misses.push(entry.path.as_str());
+            }
+        }
+        if !misses.is_empty() {
+            misses.sort_unstable();
+            misses.dedup();
+            let appeared = par_map(&misses, |path| {
+                fs::symlink_metadata(from_key(cx.root, path)).is_ok()
+            });
+            current.misses.extend(
+                misses
+                    .into_iter()
+                    .zip(appeared)
+                    .filter_map(|(path, exists)| exists.then(|| path.to_owned())),
+            );
+        }
+        // A miss is never an input: it is sampled separately from content identities.
         current.extend_keys(cx.root, &mut keys);
         let holds: Vec<bool> = view
             .table
             .iter()
             .zip(&referenced)
-            .map(|(entry, referenced)| *referenced && current.holds(entry))
+            .map(|(entry, referenced)| referenced & 1 != 0 && current.holds(entry))
             .collect();
         let valid = versions
             .iter()
@@ -1645,6 +1678,9 @@ impl<'v, 'seed> Known<'v, 'seed> {
                                 .iter()
                                 .chain(&version.outputs)
                                 .all(|&index| holds[index as usize])
+                            && version.misses.iter().all(|&index| {
+                                !current.misses.contains(&view.table[index as usize].path)
+                            })
                     })
                     .collect()
             })
@@ -1724,6 +1760,12 @@ fn version_reasons(
                 "changed"
             };
             reasons.push(format!("output {} {verb}", safe(&output.path)));
+        }
+    }
+    for &index in &version.misses {
+        let path = &view.table[index as usize].path;
+        if current.misses.contains(path) {
+            reasons.push(format!("{} appeared outside the repository", safe(path)));
         }
     }
     (reasons, changed)
@@ -2354,6 +2396,7 @@ mod tests {
             unit_env: None,
             inputs,
             outputs: Vec::new(),
+            misses: Vec::new(),
         }
     }
 

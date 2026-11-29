@@ -391,7 +391,7 @@ pub(super) fn launch_each(
                     root_before: &root_before,
                 };
                 match launch::judge(&context, &trace, &observed) {
-                    Verdict::Proven(kept) => {
+                    Verdict::Proven { kept, misses } => {
                         // A stat of a gap path covers it by identity alone. Until the run settles, nothing marks the
                         // residue unknown, so a kill now would leave a known residue beside this proof. Mark it unknown
                         // before the write that stores the proof (spec 3.8, PR 86 review round 3).
@@ -403,7 +403,8 @@ pub(super) fn launch_each(
                         }
                         let olds: Vec<(Vec<Input>, Vec<Input>)> =
                             members.iter().map(|unit| pass.held_of(unit)).collect();
-                        let stored = pass.record(members, &kept.inputs, &kept.outputs, now());
+                        let stored =
+                            pass.record(members, &kept.inputs, &kept.outputs, &misses, now());
                         // A failed write keeps the proof in memory, and the end of the pass writes it (spec 3.11).
                         if matches!(stored, Stored::Stored | Stored::WriteFailed) {
                             ran.stat_gaps.extend(
