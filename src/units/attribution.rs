@@ -1491,6 +1491,111 @@ mod tests {
         missing_member_preempts_later_judgments("missing-assembly", false);
     }
 
+    fn floor_judgment(name: &str, make_trace: impl FnOnce(&std::path::Path) -> Trace) -> Verdict {
+        let (dir, real) = tree(name);
+        let members = vec!["tests/a.t".to_owned()];
+        let roster = Roster::new(&["tests/a.t".to_owned(), "tests/b.t".to_owned()]);
+        let trace = make_trace(&dir);
+        let ignore = Ignore::new(&[], None, &[]);
+        let observed = Observed::of(&trace, &dir, &real, &ignore);
+        let written = Written::default();
+        let named = Named::default();
+        let before = Ok(BTreeSet::new());
+        let context = launch::Context {
+            root: &dir,
+            real_root: &real,
+            ignore: &ignore,
+            roster: &roster,
+            members: &members,
+            written: &written,
+            named: &named,
+            root_before: &before,
+        };
+        let verdict = launch::judge(&context, &trace, &observed);
+        fs::remove_dir_all(dir).unwrap();
+        verdict
+    }
+
+    #[test]
+    fn a_coupling_preempts_a_unit_refusal() {
+        let verdict = floor_judgment("floor-coupling", |dir| {
+            let mut trace = trace(&[(dir.join("tests/a.t"), READ), (dir.join("tests/b.t"), READ)]);
+            trace.unit_refusals.push("unit refusal".to_owned());
+            trace
+        });
+        assert!(matches!(
+            verdict,
+            Verdict::Coupled(Violation::ReadUnit { unit, .. }) if unit == "tests/b.t"
+        ));
+    }
+
+    #[test]
+    fn never_ran_preempts_a_unit_refusal() {
+        let verdict = floor_judgment("floor-never-ran", |_| {
+            let mut trace = Trace::default();
+            trace.unit_refusals.push("unit refusal".to_owned());
+            trace
+        });
+        assert!(matches!(
+            verdict,
+            Verdict::Coupled(Violation::NeverRan { unit }) if unit == "tests/a.t"
+        ));
+    }
+
+    #[test]
+    fn a_skipped_outside_appeared_observation_is_not_recorded() {
+        for (name, route_physical, unknown) in [
+            ("floor-appeared-route", false, false),
+            ("floor-appeared-unknown", true, true),
+        ] {
+            let verdict = floor_judgment(name, |dir| {
+                let outside = PathBuf::from("/stoop-floor-absent-appeared");
+                let mut trace = trace(&[(dir.join("tests/a.t"), READ), (outside.clone(), STAT)]);
+                trace.seen = Some(std::collections::HashMap::from([(
+                    outside,
+                    crate::trace::identity::Observation {
+                        seen: crate::trace::identity::Seen::Absent,
+                        route_physical,
+                        appeared: true,
+                    },
+                )]));
+                trace.footprint.unknown = unknown;
+                trace
+            });
+            assert!(matches!(verdict, Verdict::Unrecorded(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_ignored_or_output_appeared_observation_does_not_refuse() {
+        for (name, path, output) in [
+            ("floor-appeared-ignored", "/tmp/stoop-floor-appeared", false),
+            (
+                "floor-appeared-output",
+                "/stoop-floor-output-appeared",
+                true,
+            ),
+        ] {
+            let verdict = floor_judgment(name, |dir| {
+                let outside = PathBuf::from(path);
+                let mut trace = trace(&[(dir.join("tests/a.t"), READ), (outside.clone(), STAT)]);
+                trace.seen = Some(std::collections::HashMap::from([(
+                    outside.clone(),
+                    crate::trace::identity::Observation {
+                        seen: crate::trace::identity::Seen::Absent,
+                        route_physical: false,
+                        appeared: true,
+                    },
+                )]));
+                if output {
+                    trace.written.insert(outside);
+                }
+                trace
+            });
+            assert!(matches!(verdict, Verdict::Proven { .. }), "{name}");
+        }
+    }
+
     #[test]
     fn a_grouped_final_stop_does_not_mask_a_missing_member() {
         let ran = Ran {
