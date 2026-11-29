@@ -156,6 +156,58 @@ fn unit_floor_rejects_non_utf8_dotdot_misses_before_interning() {
 }
 
 #[test]
+fn unit_floor_marks_an_unreadable_name_that_later_appears() {
+    let root = scratch("unreadable-appeared");
+    let path = root.join("input");
+    fs::write(&path, "now present").unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut trace = Trace {
+        seen: Some(HashMap::from([(
+            path.clone(),
+            identity::Observation {
+                seen: Seen::Unreadable,
+                route_physical: true,
+                appeared: false,
+            },
+        )])),
+        ..Trace::default()
+    };
+    record_touch(
+        &mut trace,
+        Some(&mut rec),
+        path.clone(),
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert!(trace.seen.as_ref().unwrap()[&path].appeared);
+    trace
+        .seen
+        .as_mut()
+        .unwrap()
+        .get_mut(&path)
+        .unwrap()
+        .appeared = false;
+    rec.unit_floor = false;
+    record_touch(
+        &mut trace,
+        Some(&mut rec),
+        path.clone(),
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert!(!trace.seen.as_ref().unwrap()[&path].appeared);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unit_floor_tracks_only_missing_final_link_targets() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/tmp")
