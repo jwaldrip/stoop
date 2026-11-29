@@ -385,13 +385,24 @@ fn a_completion_unit_reading_another_units_output_disables_the_suite() {
 #[test]
 fn a_grouped_launch_reading_a_members_output_is_not_a_breach() {
     let s = suite();
+    let gate = s.outside.join("group-output-gate");
+    let runner = fs::read_to_string(s.path("t")).unwrap();
+    let original = "\tif [ \"${T_WRITE_EACH:-}\" = 1 ]; then\n";
+    assert_eq!(runner.matches(original).count(), 1);
+    let runner = runner.replace(
+        original,
+        "\tif [ \"${T_WRITE_EACH:-}\" = 1 ] && { [ \"$COUNT\" -lt 2 ] || [ ! -e \"$FLOOR_GROUP_NO_OUTPUT\" ]; }; then\n",
+    );
+    s.executable("t", &runner);
     let env = [
         SPLIT,
         ("T_WRITE_EACH", "1"),
         ("T_GROUP_READ", "tests/b.out"),
         ("STOOP_SPLIT_GROUP", "1"),
+        ("FLOOR_GROUP_NO_OUTPUT", gate.to_str().unwrap()),
     ];
     cold(&s, &env);
+    fs::write(&gate, "on").unwrap();
     s.write("tests/a.t", "src/shared.src\n\n");
     s.write("tests/b.t", "src/shared.src\n\n");
     let out = s.hook(&env);
@@ -404,11 +415,24 @@ fn a_grouped_launch_reading_a_members_output_is_not_a_breach() {
         launched(&s),
         text(&out.stderr)
     );
-    assert_eq!(
-        s.bundle().unwrap()["state"]["status"],
-        "ready",
-        "{}",
-        text(&out.stderr)
+    let bundle = s.bundle().unwrap();
+    assert_eq!(bundle["state"]["status"], "ready", "{}", text(&out.stderr));
+    let table = bundle["table"].as_array().unwrap();
+    let grouped = bundle["units"]["tests/a.t"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|version| version["exact"] == false)
+        .any(|version| {
+            let mut index = 0usize;
+            version["inputs"].as_array().unwrap().iter().any(|delta| {
+                index += delta.as_u64().unwrap() as usize;
+                table[index]["path"] == "tests/b.out"
+            })
+        });
+    assert!(
+        grouped,
+        "the grouped proof must retain the member's output as an input: {bundle}"
     );
 }
 
