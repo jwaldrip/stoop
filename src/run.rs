@@ -2209,8 +2209,11 @@ pub(crate) fn assemble_with(
 ) -> Result<Assembled, NotRecorded> {
     let mut phys = Physical::new(root, real_root);
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
-    let (mut inputs, read_reasons, stats) =
-        build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
+    let BuiltInputs {
+        mut inputs,
+        reasons: read_reasons,
+        stats,
+    } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
     let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
     let priors = build_priors(trace);
     if !verified.is_empty() {
@@ -2423,7 +2426,13 @@ pub fn build_inputs(
     written: &BTreeSet<String>,
 ) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
     build_inputs_with(root, phys, trace, ignore, written, RootListing::Drop)
-        .map(|(inputs, reasons, _)| (inputs, reasons))
+        .map(|built| (built.inputs, built.reasons))
+}
+
+struct BuiltInputs {
+    inputs: Vec<Input>,
+    reasons: Vec<String>,
+    stats: Vec<RecordedStat>,
 }
 
 /// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
@@ -2434,7 +2443,7 @@ fn build_inputs_with(
     ignore: &Ignore,
     written: &BTreeSet<String>,
     root_listing: RootListing,
-) -> Result<(Vec<Input>, Vec<String>, Vec<RecordedStat>), NotRecorded> {
+) -> Result<BuiltInputs, NotRecorded> {
     if let Some(u) = trace.unsound.first() {
         return Err(u.clone().into());
     }
@@ -2730,7 +2739,11 @@ fn build_inputs_with(
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((out, reasons, stats.into_values().collect()))
+    Ok(BuiltInputs {
+        inputs: out,
+        reasons,
+        stats: stats.into_values().collect(),
+    })
 }
 
 #[cfg(test)]
