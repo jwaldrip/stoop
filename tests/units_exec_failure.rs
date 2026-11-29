@@ -181,8 +181,8 @@ fn a_subset_launch_that_never_started_has_no_verdict() {
     let out = s.hook(&env);
     let stderr = text(&out.stderr);
     assert_eq!(code(&out), 125, "{stderr}");
+    assert_eq!(launched(s), Vec::<String>::new(), "{stderr}");
     not_launched(&out, B);
-    assert!(s.launches().is_empty(), "{stderr}");
     assert_eq!(f.injections(), 1, "{stderr}");
     let after = s.bundle().unwrap();
     assert_eq!(after["units"][B], before["units"][B], "{stderr}");
