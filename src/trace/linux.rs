@@ -3044,10 +3044,16 @@ impl Tracer<'_> {
             return;
         }
         let key = path.to_string_lossy().into_owned();
-        if self.t.dotdot_misses.len() < MAX_UNIT_DOTDOT_MISSES
-            && !self.t.dotdot_misses.contains(&key)
-        {
-            self.t.dotdot_misses.push(key);
+        if !self.t.dotdot_misses.contains(&key) {
+            if self.t.dotdot_misses.len() < MAX_UNIT_DOTDOT_MISSES {
+                self.t.dotdot_misses.push(key);
+            } else {
+                push_unit_refusal(
+                    &mut self.t.unit_refusals,
+                    "it looked for more than 1,024 missing paths outside the repository"
+                        .to_string(),
+                );
+            }
         }
     }
 

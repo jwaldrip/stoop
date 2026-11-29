@@ -74,6 +74,31 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
     }
 }
 
+#[test]
+fn unit_floor_dotdot_overflow_cannot_be_hidden_by_later_filtering() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("stoop-dotdot-overflow-{}", std::process::id()));
+    let root = base.join("repo");
+    let shadow = base.join("shadow");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(shadow.join("x")).unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    rec.unit_floor = true;
+    let mut tracer = tracer_for(rec);
+    for index in 0..1026 {
+        tracer.record_dotdot_miss(&shadow.join(format!("x/../missing-{index}")), Access::Look);
+    }
+    assert_eq!(tracer.t.dotdot_misses.len(), 1025);
+    // Even if every retained candidate later appears, the unretained candidate refuses the unit.
+    assert_eq!(
+        tracer.t.unit_refusals,
+        ["it looked for more than 1,024 missing paths outside the repository"]
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// Argument registers for a call whose path argument is `path` at index 1 and no dirfd.
 fn path_args(path: &CString) -> [u64; 6] {
     let mut args = [0u64; 6];
