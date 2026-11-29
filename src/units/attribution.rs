@@ -8,6 +8,7 @@ use super::bundle::{self, LaunchGuard, Pass, Pending, Scratch, Start, Stored};
 use super::config::Config;
 use super::engine::Excused;
 use super::expand;
+use super::fds;
 use super::hook::{safe, Base, FileMode, Hook};
 use super::independence::{launch_name, Named, Roster, Violation, Written};
 use super::launch::{self, Observed, SkippedUnit, Verdict};
@@ -794,6 +795,8 @@ pub(crate) enum Refusal {
     NoProof,
     /// A CI job keeps the full command, and a CI reader never writes a suite.
     Ci,
+    /// A descriptor inherited by the command can supply data that a file trace cannot see.
+    Descriptor(fds::Inherited),
     /// Splitting is turned off by `enabled = false`, at the top level or on the suite.
     Disabled,
     /// The hook uses a form one unit cannot stand for: `{changed-inputs}`, or a list with a join.
@@ -832,6 +835,7 @@ impl fmt::Display for Refusal {
                 "no earlier run left a proof for this command, so the first run is the full command"
             }
             Self::Ci => "CI is set, so the run keeps the full command",
+            Self::Descriptor(inherited) => return write!(f, "{inherited}"),
             Self::Disabled => "splitting is turned off by enabled = false",
             Self::Form => {
                 "the hook uses a form a single unit cannot stand for ({changed-inputs}, or a list with a join)"
@@ -890,7 +894,7 @@ pub(crate) fn screen<'p>(
     Ok(pending)
 }
 
-/// Spec 3.1, checks 4 to 7. `screen` runs them for an attribution pass, and a learning run after its full command runs
+/// Spec 3.1, checks 4 to 8. `screen` runs them for an attribution pass, and a learning run after its full command runs
 /// them too (spec 3.10, completion), without the first-run gates that `screen` applies.
 pub(crate) fn roster_screen(
     cx: &RunCx<'_>,
@@ -900,6 +904,9 @@ pub(crate) fn roster_screen(
 ) -> Result<(), Refusal> {
     if policy::ci() {
         return Err(Refusal::Ci);
+    }
+    if let Some(inherited) = fds::inherited() {
+        return Err(Refusal::Descriptor(inherited));
     }
     if config.splitting_disabled(&hook.original, cx.rel_cwd) {
         return Err(Refusal::Disabled);

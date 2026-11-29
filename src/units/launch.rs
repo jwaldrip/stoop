@@ -109,6 +109,32 @@ pub(crate) fn judge(cx: &Context<'_>, trace: &Trace, observed: &Observed) -> Ver
     if let Some(violation) = independence::read_written(&kept.inputs, cx.written, cx.members) {
         return Verdict::Coupled(violation);
     }
+    // A held proof can name an output even when its writer did not run in this subset or completion.
+    if let Some(violation) = independence::read_output(&kept.inputs, cx.named, cx.members) {
+        return Verdict::Coupled(violation);
+    }
+    if let Some(reason) = trace.unit_refusals.first() {
+        return Verdict::Unrecorded(reason.clone());
+    }
+    // Assembly can skip identity comparison when an outside lookup's physical route is unknown.
+    // A transient appearance then cannot be represented by either an input or a persistent miss.
+    if let Some((path, _)) = trace.seen.as_ref().and_then(|seen| {
+        seen.iter()
+            .filter(|(path, observation)| {
+                matches!(observation.seen, Seen::Absent)
+                    && observation.appeared
+                    && !path.starts_with(cx.root)
+                    && !path.starts_with(cx.real_root)
+                    && !trace.is_output(path)
+                    && !cx.ignore.is_ignored(&to_key(cx.root, path))
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+    }) {
+        return Verdict::Unrecorded(format!(
+            "it looked for {}, which appeared while the unit ran",
+            to_key(cx.root, path)
+        ));
+    }
     let misses = misses(trace, cx.root, cx.real_root, cx.ignore);
     if misses.len() > MAX_MISSES {
         return Verdict::Unrecorded(
