@@ -586,13 +586,23 @@ mod tests {
         let target = PathBuf::from("/stoop-outside-target");
         let link = PathBuf::from("/stoop-outside-link");
         let mut trace = Trace::default();
-        trace.link_misses.insert(target.clone(), link);
+        trace.link_misses.insert(target.clone(), link.clone());
         let ignore = Ignore::new(&[], None, &[]);
         assert!(misses_with(&trace, root, root, &ignore, |_| Err(
             io::ErrorKind::NotFound.into()
         ))
         .unwrap_err()
         .contains("which did not exist"));
+        trace.written.insert(link);
+        assert!(
+            misses_with(&trace, root, root, &ignore, |_| Err(
+                io::ErrorKind::NotFound.into()
+            ))
+            .unwrap_err()
+            .contains("which did not exist"),
+            "writing the link does not make its target a unit output"
+        );
+        trace.written.clear();
         trace.written.insert(target.clone());
         assert!(misses_with(&trace, root, root, &ignore, |_| Err(
             io::ErrorKind::NotFound.into()
