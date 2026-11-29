@@ -232,6 +232,27 @@ fn a_proof_with_a_different_hash_cannot_vouch_for_an_old_witness() {
 }
 
 #[test]
+fn witness_hash_belongs_to_the_proof_that_supplied_it() {
+    let w = Ws::new("own-proof-hash");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let script = RUNNER.replace("[ \"$r\" = pass ]", "[ \"$r\" != fail ]");
+    let (_, first) = w.sh(&script);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    w.write("src.txt", "okay");
+    let next_time = original_time + Duration::from_secs(2);
+    w.set_modified("src.txt", next_time);
+    fs::remove_file(w.root.join(".cache/key")).unwrap();
+    let (_, second) = w.sh(&script);
+    assert!(second.contains("stoop: recorded"), "{second}");
+    w.write("src.txt", "pass");
+    w.set_modified("src.txt", next_time);
+    let (status, stale) = w.sh_forced(&script);
+    assert_eq!(status, 0, "{stale}");
+    assert!(stale.contains(REFUSAL), "{stale}");
+}
+
+#[test]
 fn partial_content_read_does_not_exempt_a_stale_cache() {
     let w = Ws::new("partial-consumption");
     w.write("src.txt", "pass");
