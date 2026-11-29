@@ -555,9 +555,18 @@ fn a_named_pipe_under_an_ignored_path_keeps_the_proof() {
 #[test]
 fn an_outside_lookup_that_appeared_then_disappeared_keeps_no_unit_proof() {
     let s = suite();
-    let shadow = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+    let shadow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
         .join(format!("stoop-floor-appeared-{}", std::process::id()));
     fs::create_dir_all(shadow.join("real")).unwrap();
+    let shadow = fs::canonicalize(shadow).unwrap();
+    assert!(
+        !["/tmp", "/var/tmp", "/run", "/proc", "/sys", "/dev"]
+            .iter()
+            .any(|prefix| shadow.starts_with(prefix)),
+        "fixture is ignored: {}",
+        shadow.display()
+    );
     std::os::unix::fs::symlink("real", shadow.join("alias")).unwrap();
     let candidate = shadow.join("alias/new-parent/file");
     let first = s.outside.join("first");
