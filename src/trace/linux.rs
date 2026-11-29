@@ -3861,7 +3861,10 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         fs::write(root.join("input"), b"content").unwrap();
         let ignore = Ignore::new(&[], None, &[]);
-        let argv = ["/bin/sh".into(), "-c".into(), "cat input >/dev/null".into()];
+        let argv = [
+            OsString::from("/bin/cat"),
+            root.join("input").into_os_string(),
+        ];
         let scope = |observe_reads| Scope {
             root: &root,
             real_root: root.clone(),
@@ -3871,6 +3874,8 @@ mod tests {
         };
         let before = run(&argv, &root, false, Some(&scope(false)), false).unwrap();
         let after = run(&argv, &root, false, Some(&scope(true)), false).unwrap();
+        assert_eq!(before.status, 0);
+        assert_eq!(after.status, 0);
         assert_eq!(before.status, after.status);
         assert_eq!(before.unsound, after.unsound);
         let touches = |trace: &Trace| {

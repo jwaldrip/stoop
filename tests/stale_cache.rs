@@ -207,6 +207,31 @@ fn a_witness_without_its_proof_cannot_refuse_a_new_record() {
 }
 
 #[test]
+fn a_proof_with_a_different_hash_cannot_vouch_for_an_old_witness() {
+    let w = Ws::new("orphan-hash");
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let (_, first) = w.sh(RUNNER);
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let proof_path = w.store.join("proofs/t.json");
+    let mut document: serde_json::Value =
+        serde_json::from_reader(File::open(&proof_path).unwrap()).unwrap();
+    let inputs = document["proofs"][0]["inputs"].as_array_mut().unwrap();
+    let source = inputs
+        .iter_mut()
+        .find(|input| input["path"] == "src.txt")
+        .unwrap();
+    source["id"] = "f:no-longer-the-witness".into();
+    fs::write(&proof_path, serde_json::to_vec(&document).unwrap()).unwrap();
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let (status, stderr) = w.sh(RUNNER);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains("stoop: recorded"), "{stderr}");
+    assert!(!stderr.contains(REFUSAL), "{stderr}");
+}
+
+#[test]
 fn partial_content_read_does_not_exempt_a_stale_cache() {
     let w = Ws::new("partial-consumption");
     w.write("src.txt", "pass");
@@ -428,13 +453,7 @@ fn fstat_after_path_open_stays_stat_only() {
     descriptor_only("O_PATH");
 }
 
-#[test]
-fn concurrent_full_record_does_not_erase_earlier_witness() {
-    let w = Ws::new("concurrent-witness");
-    fs::create_dir_all(w.root.join(".cache")).unwrap();
-    w.write("src.txt", "pass");
-    w.write("extra.txt", "extra");
-    let original_time = w.modified("src.txt");
+fn gated_recorder(w: &Ws, script: &str) -> std::process::Child {
     w.write(
         ".cache/gate.c",
         r#"#define _GNU_SOURCE
@@ -478,12 +497,8 @@ int rename(const char *from, const char *to) {
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let script =
-        format!("if [ -e .cache/other ]; then cat extra.txt >/dev/null; exit 0; fi\n{RUNNER}");
     let mut first = Command::new(env!("CARGO_BIN_EXE_stoop"))
-        .args([
-            "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
-        ])
+        .args(["run", "--root", ".", "--key", "t", "--", "sh", "-c", script])
         .current_dir(&w.root)
         .env("STOOP_STORE", &w.store)
         .env("STOOP_FULL", "1")
@@ -508,6 +523,19 @@ int rename(const char *from, const char *to) {
         w.root.join(".cache/arrived").exists(),
         "first recorder did not reach gate"
     );
+    first
+}
+
+#[test]
+fn concurrent_full_record_does_not_erase_earlier_witness() {
+    let w = Ws::new("concurrent-witness");
+    fs::create_dir_all(w.root.join(".cache")).unwrap();
+    w.write("src.txt", "pass");
+    w.write("extra.txt", "extra");
+    let original_time = w.modified("src.txt");
+    let script =
+        format!("if [ -e .cache/other ]; then cat extra.txt >/dev/null; exit 0; fi\n{RUNNER}");
+    let first = gated_recorder(&w, &script);
     w.write(".cache/other", "switch");
     let mut second = Command::new(env!("CARGO_BIN_EXE_stoop"))
         .args([
@@ -558,4 +586,68 @@ int rename(const char *from, const char *to) {
         .status()
         .unwrap();
     assert_eq!(direct.code(), Some(1));
+}
+
+#[test]
+fn concurrent_stale_run_waits_for_the_prior_witness() {
+    let w = Ws::new("concurrent-stale");
+    fs::create_dir_all(w.root.join(".cache")).unwrap();
+    w.write("src.txt", "pass");
+    let original_time = w.modified("src.txt");
+    let script = format!(
+        "{RUNNER}\nstatus=$?\nif [ -n \"${{STOOP_TEST_B:-}}\" ]; then : > .cache/b-finished; fi\nexit \"$status\""
+    );
+    let first = gated_recorder(&w, &script);
+    w.write("src.txt", "fail");
+    w.set_modified("src.txt", original_time);
+    let mut second = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args([
+            "run", "--root", ".", "--key", "t", "--", "sh", "-c", &script,
+        ])
+        .current_dir(&w.root)
+        .env("STOOP_STORE", &w.store)
+        .env("STOOP_FULL", "1")
+        .env("STOOP_TEST_B", "1")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("CI")
+        .env_remove("STOOP_SYNC")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !w.root.join(".cache/b-finished").exists() && Instant::now() < deadline {
+        assert!(
+            second.try_wait().unwrap().is_none(),
+            "second recorder exited before the command"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        w.root.join(".cache/b-finished").exists(),
+        "second command did not finish"
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while second.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    w.write(".cache/release", "");
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains(REFUSAL), "{stderr}");
+    assert_eq!(w.proof_count(), 1);
+    w.set_modified("src.txt", original_time + Duration::from_secs(2));
+    let (status, after) = w.sh(&script);
+    assert_eq!(status, 1, "{after}");
 }
