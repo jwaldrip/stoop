@@ -2918,6 +2918,10 @@ impl Tracer<'_> {
             if from_raw {
                 raw_left -= 1;
             }
+            // An empty marker retains a followed target's trailing directory requirement.
+            if part.is_empty() {
+                continue;
+            }
             if part.as_bytes() == b".." {
                 current.pop();
                 continue;
@@ -3033,6 +3037,17 @@ impl Tracer<'_> {
                 .filter(|part| !part.is_empty() && *part != b".")
                 .map(|part| OsString::from_vec(part.to_vec()))
                 .collect();
+            if unit_link_walk && following_link {
+                let bytes = target.as_os_str().as_bytes();
+                let requires_directory = bytes.ends_with(b"/")
+                    || bytes
+                        .rsplit(|byte| *byte == b'/')
+                        .next()
+                        .is_some_and(|last| last == b".");
+                if requires_directory {
+                    parts.push_front(OsString::new());
+                }
+            }
             for part in expanded.into_iter().rev() {
                 parts.push_front(part);
             }
