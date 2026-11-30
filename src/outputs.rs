@@ -704,9 +704,10 @@ mod unix {
                     }
                     Err(error) => return Err(store_error(error)),
                 };
-                if !explicit
+                if !create
+                    && !explicit
                     && current.starts_with(root)
-                    && current != root
+                    && current == proof_store
                     && !store_metadata_safe(&dir.metadata().map_err(store_error)?)
                 {
                     return Err(store_error(
@@ -2996,6 +2997,46 @@ mod unix {
             planned.restore().unwrap();
             assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
             assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn mutant_requiring_a_private_parent_breaks_capture_and_restore() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"hi").unwrap();
+            let shared = fixture.0.join("shared");
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+            let store_path = shared.join("proofs");
+            let outputs = store_path.join("outputs");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store_path,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: false,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            drop(captured);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let planned = restore_plan(RestoreRequest {
+                root: &fixture.0,
+                proof_store: &store_path,
+                outputs: &outputs,
+                explicit: false,
+                key: "k",
+                proof: &proof,
+            })
+            .unwrap();
+            planned.restore().unwrap();
+            assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
         }
         #[test]
         fn mutant_accepting_overlong_or_overdeep_declarations_is_refused() {
