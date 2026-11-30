@@ -69,6 +69,7 @@ pub struct Opts {
 
 pub(crate) struct ResolvedOutputs {
     path: PathBuf,
+    read_path: PathBuf,
     explicit: bool,
     implicit_proof: bool,
 }
@@ -622,6 +623,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
 pub enum How {
     Skipped {
         proof: String,
+        restored: Option<crate::outputs::Restored>,
     },
     Recorded {
         proof: String,
@@ -991,6 +993,7 @@ pub(crate) struct Lookup {
     pub(crate) why: String,
     pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
+    restore: Option<crate::outputs::RestorePlan>,
     t0: Instant,
 }
 
@@ -1078,23 +1081,18 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             }
         }
         o.resolved_outputs = Some(ResolvedOutputs {
+            read_path: physical_outputs_store.unwrap_or_else(|| outputs_store.clone()),
             path: outputs_store,
             explicit: explicit_outputs,
             implicit_proof: !explicit_proof,
         });
     }
-    for output in &o.restore {
-        if let Err(crate::outputs::PrepareError::Usage(error)) =
-            crate::outputs::prepare(&root, std::slice::from_ref(output))
-        {
-            eprintln!("stoop: {}", safe(&error));
-            return Outcome {
-                status: 2,
-                key: initial_key,
-                how: How::Untraced,
-            };
+    let restore_usage_error = o.restore.iter().find_map(|output| {
+        match crate::outputs::prepare(&root, std::slice::from_ref(output)) {
+            Err(crate::outputs::PrepareError::Usage(error)) => Some(error),
+            _ => None,
         }
-    }
+    });
     if !o.pass_env.is_empty() {
         if explain {
             if !o.quiet {
@@ -1206,6 +1204,25 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 })
                 .unwrap_or_else(|| default_key(&o.argv, &rel_cwd, scope.as_deref()))
         });
+    if let Some(error) = restore_usage_error {
+        let matching_record = Store::new(store_path.clone())
+            .load(&key)
+            .iter()
+            .any(|proof| {
+                proof
+                    .restore
+                    .as_ref()
+                    .is_some_and(|restore| restore.roots == o.restore)
+            });
+        if !matching_record {
+            eprintln!("stoop: {}", safe(&error));
+            return Outcome {
+                status: 2,
+                key,
+                how: How::Untraced,
+            };
+        }
+    }
     // One decision line for an expanded shape, an ambiguous shape or an empty value. Explain
     // prints it in place of the run and runs nothing; a run prints it as its hint.
     let note = if expanded {
@@ -1772,6 +1789,34 @@ fn exclusions_match(
         })
 }
 
+fn verify_outside_restore(
+    root: &Path,
+    outputs: &[Input],
+    plan: &crate::outputs::RestorePlan,
+    explain: bool,
+) -> Vec<(String, &'static str)> {
+    let mut diffs = Vec::new();
+    for output in outputs {
+        if plan.covers(&output.path) {
+            continue;
+        }
+        for mismatch in verify(root, std::slice::from_ref(output), explain) {
+            diffs.push((
+                format!("output {}", mismatch.path),
+                if mismatch.why == "removed" {
+                    "missing"
+                } else {
+                    mismatch.why
+                },
+            ));
+        }
+        if !explain && !diffs.is_empty() {
+            break;
+        }
+    }
+    diffs
+}
+
 fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let o = cx.o;
     let cwd = cx.cwd;
@@ -1785,9 +1830,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let env_now = &cx.env_now;
     let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
-    let excluded_now: std::collections::BTreeSet<&String> = env_excluded.iter().collect();
-
-    // 1. Is there a proof whose inputs all still match?
+    let excluded_now: BTreeSet<&String> = env_excluded.iter().collect();
     let t0 = Instant::now();
     let mut proofs = if bypass { Vec::new() } else { store.load(key) };
     let mut pulled = false;
@@ -1795,6 +1838,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let mut why;
     let mut first_changed_input;
     let mut hit_idx: Option<usize>;
+    let mut restore = None;
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
@@ -1802,6 +1846,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
+            let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
@@ -1830,23 +1875,72 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 }
                 let mut d: Vec<(String, &'static str)> =
                     input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
+                if d.is_empty()
+                    && cx.full_reason.is_none()
+                    && cx.hook.is_none()
+                    && p.restore
+                        .as_ref()
+                        .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
+                    && (!p.probes.is_empty() || !o.probes.is_empty())
+                {
+                    let fresh =
+                        probe_now.get_or_insert_with(|| run_probes(&o.probes, cwd, o.quiet));
+                    match fresh {
+                        None => d.push(("probe".to_string(), "failed")),
+                        Some(values) if *values != p.probes => {
+                            let which = values
+                                .keys()
+                                .chain(p.probes.keys())
+                                .find(|key| values.get(*key) != p.probes.get(*key))
+                                .cloned()
+                                .unwrap_or_else(|| "probe".to_string());
+                            d.push((format!("probe `{which}`"), "changed"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if d.is_empty()
+                    && cx.full_reason.is_none()
+                    && cx.hook.is_none()
+                    && p.restore
+                        .as_ref()
+                        .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
+                {
+                    let output_store = o
+                        .resolved_outputs
+                        .as_ref()
+                        .expect("restore paths selected before lookup");
+                    match crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                        root,
+                        proof_store: store.path(),
+                        outputs: &output_store.read_path,
+                        explicit: output_store.explicit,
+                        key,
+                        proof: p,
+                    }) {
+                        Ok(plan) => candidate = Some(plan),
+                        Err(error) => d.push((error, "")),
+                    }
+                }
                 if d.is_empty() {
-                    // Inputs match, but a skip also needs what the run produced to be in place.
-                    d = verify(root, &p.outputs, explain)
-                        .into_iter()
-                        .map(|m| {
-                            (
-                                format!("output {}", m.path),
-                                if m.why == "removed" { "missing" } else { m.why },
-                            )
-                        })
-                        .collect();
+                    if let Some(plan) = &candidate {
+                        d = verify_outside_restore(root, &p.outputs, plan, explain);
+                    } else {
+                        d = verify(root, &p.outputs, explain)
+                            .into_iter()
+                            .map(|m| {
+                                (
+                                    format!("output {}", m.path),
+                                    if m.why == "removed" { "missing" } else { m.why },
+                                )
+                            })
+                            .collect();
+                    }
                 }
                 d
             };
             let mut diffs = diffs;
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
-                // External state is checked last: it can be slow, and files rule most proofs out first.
                 let fresh = probe_now.get_or_insert_with(|| run_probes(&o.probes, cwd, o.quiet));
                 match fresh {
                     None => diffs.push(("probe".to_string(), "failed")),
@@ -1862,8 +1956,39 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     Some(_) => {}
                 }
             }
+            if explain && !o.quiet {
+                let different = p.restore.as_ref().filter(|r| r.roots != o.restore);
+                if !diffs.is_empty()
+                    || different.is_some()
+                    || candidate.as_ref().is_some_and(|plan| plan.needs_restore())
+                {
+                    eprintln!("proof {} ({}):", i + 1, ago(p.created));
+                    if let Some(r) = different {
+                        eprintln!(
+                            "  roots: the proof restores {}; this run declares {}",
+                            shown_text(&r.roots.join(", ")),
+                            shown_text(&o.restore.join(", "))
+                        );
+                    }
+                    for (path, w) in diffs.iter().take(20) {
+                        if w.is_empty() {
+                            eprintln!("  {}", shown_text(path));
+                        } else {
+                            eprintln!("  {w}: {}", shown_text(path));
+                        }
+                    }
+                    if diffs.is_empty() {
+                        if let Some(plan) = candidate.as_ref().filter(|plan| plan.needs_restore()) {
+                            for (root, entries) in plan.roots() {
+                                eprintln!("  restorable: {} ({entries} outputs)", shown_text(root));
+                            }
+                        }
+                    }
+                }
+            }
             if diffs.is_empty() {
                 hit_idx = Some(i);
+                restore = candidate;
                 break;
             }
             if i == 0 {
@@ -1873,19 +1998,16 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 } else {
                     String::new()
                 };
-                why = format!("{} {}{}", shown_text(&first.0), first.1, more);
-            }
-            if explain {
-                eprintln!("proof {} ({}):", i + 1, ago(p.created));
-                for (path, w) in diffs.iter().take(20) {
-                    eprintln!("  {w}: {}", shown_text(path));
-                }
+                why = if first.1.is_empty() {
+                    format!("{}{more}", shown_text(&first.0))
+                } else {
+                    format!("{} {}{}", shown_text(&first.0), first.1, more)
+                };
             }
             if i == 0 && first_is_changed_input {
                 first_changed_input = Some(std::mem::take(&mut diffs[0].0));
             }
         }
-        // A run may fetch a missing proof; explain inspects only the local store.
         if hit_idx.is_some() || pulled || remote.is_none() || bypass || explain {
             break;
         }
@@ -1905,6 +2027,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         why,
         first_changed_input,
         seen,
+        restore,
         t0,
     }
 }
@@ -1916,6 +2039,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         why,
         first_changed_input,
         seen,
+        restore,
         t0,
     } = lookup;
     let o = cx.o;
@@ -1933,22 +2057,60 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
     if let Some(p) = hit {
         if full_reason.is_none() {
-            if !o.quiet {
-                eprintln!(
-                    "stoop: skip {key}: {} inputs unchanged since {} ({}ms)",
-                    p.inputs.len(),
-                    ago(p.created),
-                    t0.elapsed().as_millis()
-                );
+            let mut restored = None;
+            let mut would_restore = None;
+            let mut failed = false;
+            if let Some(plan) = restore.take().filter(|plan| plan.needs_restore()) {
+                if explain {
+                    would_restore = Some(plan.totals());
+                } else {
+                    match plan.restore() {
+                        Ok(totals) => restored = Some(totals),
+                        Err(error) => {
+                            *why = safe(&error);
+                            *hit_idx = None;
+                            failed = true;
+                        }
+                    }
+                }
             }
-            return Outcome {
-                status: 0,
-                key,
-                how: How::Skipped { proof: p.digest() },
-            };
+            if !failed {
+                if !o.quiet {
+                    let suffix = if let Some(totals) = restored {
+                        format!(
+                            "; restored {} outputs ({} bytes)",
+                            totals.entries, totals.bytes
+                        )
+                    } else if let Some(totals) = would_restore {
+                        format!(
+                            "; would restore {} outputs ({} bytes)",
+                            totals.entries, totals.bytes
+                        )
+                    } else {
+                        String::new()
+                    };
+                    eprintln!(
+                        "stoop: skip {key}: {} inputs unchanged since {} ({}ms){suffix}",
+                        p.inputs.len(),
+                        ago(p.created),
+                        t0.elapsed().as_millis()
+                    );
+                }
+                return Outcome {
+                    status: 0,
+                    key,
+                    how: How::Skipped {
+                        proof: p.digest(),
+                        restored,
+                    },
+                };
+            }
+        } else {
+            *why = full_reason.clone().unwrap_or_else(|| why.clone());
         }
-        *why = full_reason.clone().unwrap_or_else(|| why.clone());
     }
+    // Release the outputs-store lock before the command starts, so no plan outlives the lookup.
+    *restore = None;
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
@@ -2020,12 +2182,21 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             Ok(prepared) => Some(Ok(prepared)),
             Err(crate::outputs::PrepareError::Refusal(reason)) => Some(Err(reason)),
             Err(crate::outputs::PrepareError::Usage(error)) => {
-                eprintln!("stoop: {}", safe(&error));
-                return Outcome {
-                    status: 2,
-                    key,
-                    how: How::Untraced,
-                };
+                if proofs.iter().any(|proof| {
+                    proof
+                        .restore
+                        .as_ref()
+                        .is_some_and(|restore| restore.roots == o.restore)
+                }) {
+                    Some(Err(error))
+                } else {
+                    eprintln!("stoop: {}", safe(&error));
+                    return Outcome {
+                        status: 2,
+                        key,
+                        how: How::Untraced,
+                    };
+                }
             }
         }
     };
@@ -4132,5 +4303,178 @@ mod lookup_seen_tests {
         assert_eq!(without_seen.seen.len(), 0);
         assert_eq!(reads.count(), 17);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod restored_lookup_tests {
+    use super::*;
+    use std::fs;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn no_record_hit_restores_and_a_forced_run_drops_the_plan() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-restored-lookup-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let prepared = crate::outputs::prepare(&root, &["out".into()]).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        fs::write(root.join("out/file"), b"hi").unwrap();
+        fs::write(root.join("outside-output"), b"keep").unwrap();
+        let mut trace = Trace::default();
+        trace.created_dirs.push(root.join("out"));
+        let output = |path: &str| Input {
+            path: path.into(),
+            id: crate::input::identify(&root.join(path), true, false).unwrap(),
+            oid: None,
+            oid_basis: None,
+        };
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
+        }))
+        .unwrap();
+        proof.provenance = Some(trace::Provenance::current());
+        proof.outputs = vec![output("out"), output("out/file"), output("outside-output")];
+        let store_path = root.join(".stoop");
+        let outputs_path = store_path.join("outputs");
+        let captured = crate::outputs::capture(crate::outputs::Capture {
+            root: &root,
+            proof_store: &store_path,
+            outputs: &outputs_path,
+            explicit: false,
+            implicit_proof: true,
+            key: "k",
+            proof: &proof,
+            prepared: &prepared,
+            trace: &trace,
+        })
+        .unwrap();
+        proof.restore = Some(captured.restore.clone());
+        drop(captured);
+        let store = Store::new(store_path.clone());
+        store.save("k", proof.clone()).unwrap();
+        let proof_bytes = fs::read(store_path.join("proofs/k.json")).unwrap();
+        fs::remove_dir_all(root.join("out")).unwrap();
+        let o = Opts {
+            restore: vec!["out".into()],
+            resolved_outputs: Some(ResolvedOutputs {
+                path: outputs_path.clone(),
+                read_path: outputs_path,
+                explicit: false,
+                implicit_proof: true,
+            }),
+            no_record: true,
+            quiet: true,
+            ..Opts::default()
+        };
+        let (rel_cwd, scope, hook, full_reason, salt) = (String::new(), None, None, None, None);
+        let forced = Some("STOOP_FULL is set".to_owned());
+        let mut cx = RunCx {
+            o: &o,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let plan = crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+            root: &root,
+            proof_store: &store_path,
+            outputs: o
+                .resolved_outputs
+                .as_ref()
+                .map(|store| store.read_path.as_path())
+                .unwrap(),
+            explicit: false,
+            key: "k",
+            proof: &proof,
+        })
+        .unwrap();
+        fs::remove_file(root.join("outside-output")).unwrap();
+        let diffs = verify_outside_restore(&root, &proof.outputs, &plan, false);
+        assert_eq!(diffs, [("output outside-output".to_owned(), "missing")]);
+        assert!(!root.join("out").exists());
+        fs::write(root.join("outside-output"), b"keep").unwrap();
+        assert!(verify_outside_restore(&root, &proof.outputs, &plan, false).is_empty());
+        let mut hit = Lookup {
+            proofs: vec![proof],
+            hit_idx: Some(0),
+            why: String::new(),
+            first_changed_input: None,
+            seen: Seen::default(),
+            restore: Some(plan),
+            t0: Instant::now(),
+        };
+        cx.explain = true;
+        let explained = legacy_finish(&cx, "k".into(), &mut hit);
+        assert_eq!(explained.status, 0);
+        assert!(matches!(explained.how, How::Skipped { restored: None, .. }));
+        assert!(!root.join("out").exists());
+        hit.restore = Some(
+            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                explicit: false,
+                key: "k",
+                proof: &hit.proofs[0],
+            })
+            .unwrap(),
+        );
+        cx.full_reason = &forced;
+        let forced_outcome = legacy_finish(&cx, "k".into(), &mut hit);
+        assert_eq!(forced_outcome.status, 1);
+        assert!(!root.join("out").exists());
+        assert!(
+            hit.restore.is_none(),
+            "forced runs must release the store lock"
+        );
+        hit.restore = Some(
+            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                explicit: false,
+                key: "k",
+                proof: &hit.proofs[0],
+            })
+            .unwrap(),
+        );
+        cx.full_reason = &full_reason;
+        cx.explain = false;
+        let outcome = legacy_finish(&cx, "k".into(), &mut hit);
+        match outcome.how {
+            How::Skipped {
+                restored: Some(restored),
+                ..
+            } => {
+                assert_eq!((restored.entries, restored.bytes), (2, 2));
+            }
+            _ => panic!("no-record hit did not restore"),
+        }
+        assert_eq!(fs::read(root.join("out/file")).unwrap(), b"hi");
+        assert_eq!(
+            fs::read(store_path.join("proofs/k.json")).unwrap(),
+            proof_bytes
+        );
     }
 }

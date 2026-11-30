@@ -94,7 +94,7 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 | GitHub event payload and known GitHub variables | Compared with the plan job's values |
 | Probe or unknown setup | The job runs |
 
-The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes.
+The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step recorded with `--restore` is unplannable.
 
 JSON output has schema `stoop.plan/1`: top-level `workflow`, `path`, `rev`, `plan_job`, `full`, `skip` and `jobs`. Each job has `id`, `gated`, `decision`, `code`, `detail` and `legs`. Each leg includes its key, decision, record, checked counts, assumed input counts and the first mismatch when available. In GitHub format, `skip` is a comma-delimited output such as `,test,`; the full JSON is also emitted when it fits the output limit.
 
@@ -146,7 +146,7 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 | A file that was absent and appears | Recorded as absent inside the repository |
 | The environment | Every variable, minus runner bookkeeping, a curated list of per-run and per-commit variables, and any variable learned to change on every run while it holds an identifier; `--ignore-env NAME` exempts one, `--env NAME` counts one back |
 | External state you can check | `--probe CMD`: its output must match for a skip |
-| What the run wrote in the repository | Must still be in place for a skip; throwaway output goes in `.stoopignore` |
+| What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 

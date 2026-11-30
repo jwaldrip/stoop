@@ -1,7 +1,7 @@
 <!--meta {"title": ".stoopignore", "description": "Tell stoop which paths' reads don't count, and which outputs don't need to stay in place.", "lede": "For reads that can't change the result, and output nobody needs to keep. One pattern per line.", "image": "05-fog", "alt": "A peregrine half hidden in valley fog."}-->
 <h2 id="what">What it does</h2>
 <p>A path that matches is left out of the proof entirely. Reading it doesn't count as an input, and writing it doesn't make it an output that must stay in place. Patterns come from <code>.stoopignore</code> at the repository root, from <code>--ignore PATTERN</code>, and from a short built-in list.</p>
-<p>A declared <code>--restore</code> root is captured from the run's observed writes even when an ignore pattern matches it. Ignored paths remain outside the proof's ordinary inputs and outputs. Capture does not yet change skip decisions.</p>
+<p>A declared <code>--restore</code> root is captured from the run's observed writes even when an ignore pattern matches it. Ignored paths remain outside the proof's ordinary inputs and outputs, but a skip compares them against the captured manifest along with every other entry in the root.</p>
 <p>Ignore with care. Every pattern is a promise that changes there can't change the command's result. When in doubt, leave it out: the cost of a pattern you didn't need is a rerun; the cost of one you shouldn't have written is a skip that hides a failure.</p>
 
 <h2 id="syntax">Syntax</h2>

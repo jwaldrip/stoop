@@ -49,7 +49,7 @@ OPTIONS
   --key NAME        name the proof (default: derived from the command)
   --root DIR        repository root (default: nearest directory with .git)
   --store DIR       where proofs live (default: <root>/.stoop, or $STOOP_STORE)
-  --restore PATH    capture a declared output from a successful traced run (repeatable)
+  --restore PATH    capture and restore a declared output on a skip (repeatable)
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --env NAME        also require this variable (the whole environment already counts)
   --ignore-env NAME exempt a variable that changes without mattering
@@ -82,7 +82,7 @@ ENVIRONMENT
                     the process tree, `raw` also prints every tracer line
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
-  STOOP_RESTORE     output paths to capture, one per line
+  STOOP_RESTORE     output paths to capture and restore, one per line
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
 
@@ -106,8 +106,8 @@ BLIND SPOTS
   randomness. Runs that use the network are not recorded (--allow-network
   overrides). Proofs expire (--max-age) and STOOP_FULL=1 re-proves everything,
   which bounds what the clock can hide. Output the command writes inside the
-  repository must still be in place for a skip; list throwaway output in
-  .stoopignore.
+  repository must still be in place for a skip, unless named with --restore
+  and absent. List throwaway output in .stoopignore.
   Variables that change on every run (a timestamp, a per-job id) are learned after four
   runs and ignored while they hold an id, unless the command text names them. A curated
   list covers the common CI and terminal ones; a provider's names are ignored only where its
@@ -656,10 +656,15 @@ fn report_run(o: Opts, fd: i32) -> i32 {
         run::How::Units => ("ran", "units", true),
         run::How::UnitsSkipped => ("skipped", "units", true),
     };
-    emit_decision(
-        fd,
-        serde_json::json!({"decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status}),
-    );
+    let mut status = serde_json::json!({"decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status});
+    if let run::How::Skipped {
+        restored: Some(restored),
+        ..
+    } = &outcome.how
+    {
+        status["restored"] = serde_json::json!(restored);
+    }
+    emit_decision(fd, status);
     outcome.status
 }
 

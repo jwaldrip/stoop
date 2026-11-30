@@ -4890,6 +4890,7 @@ mod settle_tests {
             why: String::new(),
             first_changed_input: None,
             seen: Default::default(),
+            restore: None,
             t0: Instant::now(),
         };
         engine::settle(&cx, pending, &lookup, dir, "key", 0)
@@ -5056,6 +5057,7 @@ mod settle_tests {
             why: String::new(),
             first_changed_input: None,
             seen: Default::default(),
+            restore: None,
             t0: Instant::now(),
         };
         let misses: Vec<Input> = table
@@ -5174,6 +5176,7 @@ mod settle_tests {
                 why: lookup.why.clone(),
                 first_changed_input: None,
                 seen: Default::default(),
+                restore: None,
                 t0: Instant::now(),
             };
             let fresh = engine::decide(
@@ -5308,6 +5311,7 @@ mod settle_tests {
                 why: lookup.why.clone(),
                 first_changed_input: None,
                 seen: Default::default(),
+                restore: None,
                 t0: Instant::now(),
             };
             stale

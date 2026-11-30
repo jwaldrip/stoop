@@ -278,6 +278,7 @@ impl Repo {
             key,
             how: How::Skipped {
                 proof: "p-0000000000000000000000000000000000000000".into(),
+                restored: None,
             },
         };
         let proofs = Store::new(self.root.join("proofs"));

@@ -101,9 +101,9 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dt id="opt-store">--store DIR</dt>
   <dd>Where proofs live. Defaults to <code>&lt;root&gt;/.stoop</code>, or <code>$STOOP_STORE</code>. An external store scopes automatic keys by Git origin, or by the physical root path if there is no origin. See <a href="how-it-works.html#keys">keys</a>.</dd>
   <dt id="opt-restore">--restore PATH</dt>
-  <dd>Capture a declared output root from a successful traced run. Repeat to declare more roots. A root must be inside the repository, absent before the run, and created by that run. A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity. Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. Capturing outputs does not yet restore them or change skip decisions.</dd>
+  <dd>Capture a declared output root from a successful traced run, and restore it when a matching skip finds all declared roots absent. Repeat to declare more roots. A root must be inside the repository, absent before the run, and created by that run. A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity. Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. A different or partly present root makes the command run.</dd>
   <dt id="opt-outputs-store">--outputs-store DIR</dt>
-  <dd>Where captured output bytes and manifests live. Defaults to <code>&lt;store&gt;/outputs</code> or <code>STOOP_OUTPUTS_STORE</code>. At capture, the implicit store inside the repository is opened without resolving links; other outputs-store routes resolve existing links. Declared roots are checked for store overlap before launch and again at capture. Use a private store: output bytes can contain secrets. Owner and write-permission checks cover the outputs store and its contents, plus an implicit proof store inside the repository, not the directories above those stores.</dd>
+  <dd>Where captured output bytes and manifests live. Defaults to <code>&lt;store&gt;/outputs</code> or <code>STOOP_OUTPUTS_STORE</code>. The implicit store inside the repository is opened without resolving links; other outputs-store routes resolve existing links. Declared roots are checked for store overlap before launch and again at capture. Use a private store: output bytes can contain secrets. Owner and write-permission checks cover the outputs store and its contents, plus an implicit proof store inside the repository, not the directories above those stores.</dd>
   <dt id="opt-env">--env NAME</dt>
   <dd>Count this variable too. The environment already counts, minus runner bookkeeping (<code>GITHUB_</code>, <code>RUNNER_</code>, <code>ACTIONS_</code>, <code>INPUT_</code>, <code>STOOP_</code>) and the curated per-run variables; use this to put one back. A name the command text mentions counts anyway. The command text is the argv words and the <code>stoop sh</code> step body, not the files the command runs. Repeatable.</dd>
   <dt id="opt-ignore-env">--ignore-env NAME</dt>
@@ -142,7 +142,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
     <tr><td><code>STOOP_OFF=1</code></td><td>Don't trace or skip; run commands directly.</td></tr>
     <tr><td><code>STOOP_DTRACE_DIAGNOSTIC=1</code></td><td>macOS only, with passwordless <code>sudo</code>: run the command once under DTrace and print a report. Never recorded. <code>list</code> adds the paths and the process tree; <code>raw</code> adds every line the tracer printed.</td></tr>
     <tr><td><code>STOOP_STORE=DIR</code></td><td>Default for <code>--store</code>.</td></tr>
-    <tr><td><code>STOOP_RESTORE</code></td><td>Output roots to capture, one path per line. Combined with <code>--restore</code>.</td></tr>
+    <tr><td><code>STOOP_RESTORE</code></td><td>Output roots to capture and restore, one path per line. Combined with <code>--restore</code>.</td></tr>
     <tr><td><code>STOOP_OUTPUTS_STORE=DIR</code></td><td>Default for <code>--outputs-store</code>.</td></tr>
     <tr><td><code>STOOP_SYNC=git[:REMOTE]</code></td><td>Default for <code>--sync</code>.</td></tr>
     <tr><td><code>STOOP_SYNC_WRITE=1</code></td><td>Same as <code>--sync-write</code>.</td></tr>
@@ -185,6 +185,8 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
 <dl>
   <dt>stoop: skip KEY: N inputs unchanged since T ago (Xms)</dt>
   <dd>A proof matched. The command did not run.</dd>
+  <dt>stoop: skip KEY: ...; restored N outputs (B bytes)</dt>
+  <dd>The proof matched and the absent declared roots were restored. <code>stoop explain</code> says <code>would restore</code> without writing them.</dd>
   <dt>stoop: skip KEY: no tracked input changed (N units, M inputs)</dt>
   <dd>With <code>STOOP_SPLIT=1</code>, no unit is affected, so the command did not run. See <a href="#split">unit skips</a>.</dd>
   <dt>stoop: run KEY: REASON</dt>
