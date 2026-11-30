@@ -1,6 +1,8 @@
 use crate::job::JobRecord;
 use std::collections::BTreeMap;
 
+pub(crate) const MATCHED_INPUTS_DETAIL: &str = "; the record's inputs matched";
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub workflow: String,
@@ -71,6 +73,8 @@ pub struct Decision {
     pub detail: String,
     pub evidence: Option<Evidence>,
     pub mismatches: Vec<(usize, String, String)>,
+    /// Policy refusals of otherwise-proving records, kept outside the plan JSON.
+    pub refusals: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Evidence {

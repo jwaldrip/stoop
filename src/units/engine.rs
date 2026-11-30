@@ -2671,6 +2671,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
             restore: None,
+            env_learned: None,
         }
     }
 
@@ -3266,6 +3267,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
             restore: None,
+            env_learned: None,
         };
         view.whole = proof.digest();
         let proofs = [proof];

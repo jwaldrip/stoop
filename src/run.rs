@@ -883,6 +883,7 @@ pub(crate) struct RunCx<'a> {
     observe_runners: bool,
     pub(crate) env_now: BTreeMap<String, String>,
     pub(crate) env_excluded: Vec<String>,
+    pub(crate) env_learned: Vec<String>,
     salt: &'a Option<Vec<u8>>,
     remote: Option<Remote>,
 }
@@ -1437,6 +1438,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         .map(|(name, _)| name.clone())
         .collect();
     let env_now = env_hashes(&volatile.plan.counted, salt.as_deref());
+    let env_learned = volatile.plan.learned;
 
     let remote = o
         .sync
@@ -1467,6 +1469,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         observe_runners,
         env_now,
         env_excluded,
+        env_learned,
         salt: &salt,
         remote,
     };
@@ -1756,6 +1759,19 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     outcome
 }
 
+fn exclusions_match(
+    proof: &Proof,
+    excluded_now: &BTreeSet<&String>,
+    learned_now: &[String],
+) -> bool {
+    let recorded = proof.env_excluded.iter().collect::<BTreeSet<_>>();
+    &recorded == excluded_now
+        && proof.env_learned.as_ref().is_none_or(|learned| {
+            learned.len() == learned_now.len()
+                && learned_now.iter().all(|name| learned.contains(name))
+        })
+}
+
 fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let o = cx.o;
     let cwd = cx.cwd;
@@ -1799,12 +1815,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 vec![("proof".to_string(), "expired")]
             } else if &p.env != env_now {
                 vec![("env".to_string(), "changed")]
-            } else if p
-                .env_excluded
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                != excluded_now
-            {
+            } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
                 vec![("env exclusions".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
@@ -2112,6 +2123,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 provenance: Some(trace::Provenance::current()),
                 env: cx.env_now.clone(),
                 env_excluded: cx.env_excluded.clone(),
+                env_learned: Some(cx.env_learned.clone()),
                 inputs,
                 outputs,
                 probes,
@@ -3898,6 +3910,29 @@ mod direct_promotion_tests {
     }
 }
 
+#[cfg(test)]
+mod exclusion_cause_tests {
+    use super::*;
+
+    #[test]
+    fn learned_cause_changes_miss_but_legacy_proofs_still_match() {
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [],
+            "env_excluded": ["NSC_VM_ID"]
+        }))
+        .unwrap();
+        let names = vec!["NSC_VM_ID".to_string()];
+        let excluded = names.iter().collect::<BTreeSet<_>>();
+        assert!(exclusions_match(&proof, &excluded, &names));
+        proof.env_learned = Some(vec![]);
+        assert!(exclusions_match(&proof, &excluded, &[]));
+        assert!(!exclusions_match(&proof, &excluded, &names));
+        proof.env_learned = Some(names.clone());
+        assert!(exclusions_match(&proof, &excluded, &names));
+        assert!(!exclusions_match(&proof, &excluded, &[]));
+    }
+}
+
 #[cfg(all(
     test,
     target_os = "linux",
@@ -3947,6 +3982,7 @@ mod lookup_seen_tests {
             probes: BTreeMap::new(),
             env_excluded,
             restore: None,
+            env_learned: Some(Vec::new()),
         };
         store.save("with-marker", proof.clone()).unwrap();
         let (env, env_excluded) = snapshot(&empty, "first-instance-123");
@@ -3982,6 +4018,7 @@ mod lookup_seen_tests {
             observe_runners: true,
             env_now,
             env_excluded,
+            env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };
@@ -4034,6 +4071,7 @@ mod lookup_seen_tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             restore: None,
+            env_learned: None,
         };
         let mut miss1 = hit.clone();
         miss1.inputs = vec![a.clone(), missing("missing1")];
@@ -4069,6 +4107,7 @@ mod lookup_seen_tests {
             observe_runners: true,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
+            env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };

@@ -228,6 +228,21 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
     success(&out);
     assert!(env_has(&out.stdout, TOKEN, TOKEN_VALUE));
     assert!(f.0.join("stoop/journal.blocked").is_file());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "stoop: job record not written: OIDC request credentials passed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line
+            == "::warning::stoop: job record not written: OIDC request credentials passed"),
+        "{stderr}"
+    );
+    let repeated = allowed.output().unwrap();
+    success(&repeated);
+    assert!(!String::from_utf8_lossy(&repeated.stderr).contains("job record not written"));
 
     let bad_temp = f.0.join("not-a-directory");
     fs::write(&bad_temp, "file").unwrap();
@@ -242,6 +257,243 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(!marker.exists());
+}
+
+#[test]
+fn blocked_journal_initialization_warns_once() {
+    let f = Fixture::new();
+    let script = f.0.join("step.sh");
+    fs::write(&script, "true\n").unwrap();
+    let mut errors = String::new();
+    for _ in 0..2 {
+        let out = f
+            .command(&["sh", script.to_str().unwrap()])
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &f.0)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "owner/repo/.github/workflows/ci.yml@refs/heads/main",
+            )
+            .env("STOOP_JOB_WORKFLOW_REF", "different")
+            .output()
+            .unwrap();
+        success(&out);
+        errors.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    let message =
+        "stoop: job record not written: job workflow ref differs from caller workflow ref";
+    assert_eq!(
+        errors.lines().filter(|line| *line == message).count(),
+        1,
+        "{errors}"
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| *line == format!("::warning::{message}"))
+            .count(),
+        1,
+        "{errors}"
+    );
+}
+
+#[test]
+fn missing_runner_temp_warns_each_step_without_creating_a_marker() {
+    let f = Fixture::new();
+    let script = f.0.join("step.sh");
+    fs::write(&script, "true\n").unwrap();
+    for allow_token in [false, true] {
+        let args = if allow_token {
+            vec!["sh", "--allow-id-token", script.to_str().unwrap()]
+        } else {
+            vec!["sh", script.to_str().unwrap()]
+        };
+        let mut command = f.command(&args);
+        command
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("GITHUB_RUN_ID", "123")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_JOB", "test")
+            .env_remove("RUNNER_TEMP");
+        if allow_token {
+            command.env("STOOP_PASS_ENV", TOKEN);
+        }
+        let out = command.output().unwrap();
+        success(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = if allow_token {
+            "OIDC request credentials passed"
+        } else {
+            "missing RUNNER_TEMP"
+        };
+        let message = format!("stoop: job record not written: {reason}");
+        assert_eq!(
+            stderr.lines().filter(|line| *line == message).count(),
+            1,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| *line == format!("::warning::{message}"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    let markers: Vec<_> = fs::read_dir(&f.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("stoop-journal-"))
+        .collect();
+    assert!(
+        markers.is_empty(),
+        "unexpected journal markers: {markers:?}"
+    );
+}
+
+#[test]
+fn blocked_job_spec_warns_once_with_an_annotation() {
+    let f = Fixture::new();
+    let script = f.0.join("step.sh");
+    fs::write(&script, "true\n").unwrap();
+    let workflow = f.0.join(".github/workflows/ci.yml");
+    fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+    fs::write(&workflow, "name: fixture\ndefaults:\n  run:\n    shell: stoop sh {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    outputs:\n      result: value\n    steps:\n      - run: true\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", ".github/workflows/ci.yml"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&f.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut errors = String::new();
+    for _ in 0..2 {
+        let output = f
+            .command(&["sh", script.to_str().unwrap()])
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &f.0)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "owner/repo/.github/workflows/ci.yml@refs/heads/main",
+            )
+            .env("GITHUB_JOB", "test")
+            .output()
+            .unwrap();
+        success(&output);
+        errors.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    let message = "stoop: job record not written: job outputs are not supported";
+    assert_eq!(
+        errors.lines().filter(|line| *line == message).count(),
+        1,
+        "{errors}"
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| *line == format!("::warning::{message}"))
+            .count(),
+        1,
+        "{errors}"
+    );
+}
+
+#[test]
+fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
+    const SECRET: &str = "synthetic-secret-allow-uses";
+    let f = Fixture::new();
+    let script = f.0.join("step.sh");
+    fs::write(&script, "printf ran > executed\n").unwrap();
+    let workflow = f.0.join(".github/workflows/ci.yml");
+    fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+    fs::write(&workflow, "name: fixture\ndefaults:\n  run:\n    shell: stoop sh {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", ".github/workflows/ci.yml"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&f.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = f
+        .command(&["sh", script.to_str().unwrap()])
+        .env("GITHUB_ACTIONS", "true")
+        .env("RUNNER_TEMP", &f.0)
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            "owner/repo/.github/workflows/ci.yml@refs/heads/main",
+        )
+        .env("GITHUB_JOB", "test")
+        .env("STOOP_ALLOW_USES", format!(", example/tool, , \n {SECRET}"))
+        .output()
+        .unwrap();
+    success(&output);
+    assert_eq!(fs::read_to_string(f.0.join("executed")).unwrap(), "ran");
+    assert!(f.0.join("stoop/journal.blocked").is_file());
+    assert!(!f.0.join("stoop/journal.json").exists());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let annotations: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("::warning::"))
+        .collect();
+    assert!(
+        !stderr.contains(SECRET),
+        "secret leaked in stderr: {stderr}"
+    );
+    assert!(
+        annotations.iter().all(|line| !line.contains(SECRET)),
+        "secret leaked in Actions annotations: {annotations:?}"
+    );
+    let message = "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2";
+    assert!(stderr.lines().any(|line| line == message), "{stderr}");
+    assert_eq!(annotations, vec![format!("::warning::{message}")]);
 }
 
 #[test]

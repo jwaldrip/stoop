@@ -3349,6 +3349,7 @@ mod pass_tests {
             observe_runners: true,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
+            env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };
@@ -4093,6 +4094,7 @@ mod pass_tests {
             probes: BTreeMap::new(),
             env_excluded: excluded.iter().map(|name| (*name).to_owned()).collect(),
             restore: None,
+            env_learned: None,
         };
         // record() is best effort. A busy suite lock makes it return without writing, which happens while another
         // test thread's child still holds a copy of this suite's lock descriptor (see start_after_release). So it is
@@ -4138,6 +4140,7 @@ mod pass_tests {
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
             restore: None,
+            env_learned: None,
         }
     }
 
@@ -4877,6 +4880,7 @@ mod settle_tests {
             observe_runners: true,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
+            env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };
@@ -4976,6 +4980,7 @@ mod settle_tests {
             observe_runners: true,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
+            env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };
@@ -5008,6 +5013,7 @@ mod settle_tests {
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
             restore: None,
+            env_learned: None,
         };
         let digest = proof.digest();
         let mut a = version(0);
@@ -5158,6 +5164,7 @@ mod settle_tests {
                 observe_runners: cx.observe_runners,
                 env_now: cx.env_now.clone(),
                 env_excluded: cx.env_excluded.clone(),
+                env_learned: cx.env_learned.clone(),
                 salt: cx.salt,
                 remote: None,
             };
@@ -6071,6 +6078,7 @@ mod keep_tests {
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
             restore: None,
+            env_learned: None,
         }
     }
 

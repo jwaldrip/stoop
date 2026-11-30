@@ -186,6 +186,8 @@ struct SavedProof {
     env: BTreeMap<String, String>,
     probes: BTreeMap<String, String>,
     env_excluded: Vec<String>,
+    #[serde(default)]
+    env_learned: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
     priors: Option<Vec<SavedInput>>,
     unplannable: Vec<String>,
@@ -207,7 +209,7 @@ fn only_file(dir: &Path) -> PathBuf {
 fn digest_saved_proof(path: &Path) -> String {
     let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let proof: SavedProof = serde_json::from_value(file["proofs"][0].clone()).unwrap();
-    let bytes = serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         proof.inputs,
         proof.outputs,
         proof.removed,
@@ -222,6 +224,12 @@ fn digest_saved_proof(path: &Path) -> String {
         proof.provenance,
     ))
     .unwrap();
+    if let Some(learned) = &proof.env_learned {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"env_learned\":");
+        serde_json::to_writer(&mut bytes, learned).unwrap();
+        bytes.extend_from_slice(b"}]");
+    }
     format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
 }
 

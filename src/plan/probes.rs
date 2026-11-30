@@ -2,7 +2,7 @@
 use super::*;
 use crate::attest::tests as a;
 use crate::job::{JobRecord, RecordStatus, StepHow, StepRecord};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -207,6 +207,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 probes: BTreeMap::new(),
                 env_excluded: vec![],
                 restore: None,
+                env_learned: Some(vec![]),
             };
             proof::Store::new(r.store()).save(step, p.clone()).unwrap();
             steps.push(StepRecord {
@@ -280,7 +281,7 @@ fn probe_child() {
     let path = workflow_path(&o).unwrap_or_default();
     let mut plan = json!({"schema":"stoop.plan/1","workflow":"","path":path,"rev":"","plan_job":o.plan_job,"full":run::env_flag("STOOP_FULL"),"skip":[],"jobs":[]});
     if let Ok(warning) = std::env::var("PROBE_WARNING") {
-        output::emit(&plan, &o.format, None, false, Some(&warning)).unwrap();
+        output::emit(&plan, &[], &o.format, None, false, Some(&warning)).unwrap();
         println!(
             "PLANJSON {}",
             serde_json::to_string(&plan)
@@ -314,12 +315,20 @@ fn probe_child() {
             limits.total_bytes = n;
         }
     }
-    let result = build(&o, &root, &path, &mut plan, limits, |policy, now, age| {
-        attest::Verifier::new(policy, a::Fixed(a::published()), now, age)
-    });
+    let mut refusals = Vec::new();
+    let result = build(
+        &o,
+        &root,
+        &path,
+        &mut plan,
+        &mut refusals,
+        limits,
+        |policy, now, age| attest::Verifier::new(policy, a::Fixed(a::published()), now, age),
+    );
     let warning = result.err();
     output::emit(
         &plan,
+        &refusals,
         &o.format,
         o.output.as_deref(),
         o.quiet,
@@ -751,7 +760,10 @@ fn save_self_hosted_custom_record(r: &Repo, spec: &JobSpec, record: &mut JobReco
 }
 
 fn self_hosted_custom_fixture() -> (Repo, JobSpec, JobRecord, u64) {
-    let text = workflow("", "", "").replace("runs-on: ubuntu-latest", "runs-on: custom-runner");
+    let text = workflow("", "", "").replace(
+        "runs-on: ubuntu-latest",
+        "runs-on: nscloud-ubuntu-24.04-amd64-2x4",
+    );
     let r = Repo::new(&[(CI, &text), ("a.txt", "a\n")]);
     let now = proof::now();
     let parsed = gha::workflow::parse(CI, &text).unwrap();
@@ -793,7 +805,7 @@ fn self_hosted_custom_runner_requires_matching_recorded_platform() {
 }
 
 #[test]
-fn self_hosted_custom_runner_namespace_exclusion_is_unplannable() {
+fn self_hosted_namespace_runner_plans_exclusions_with_matching_platform() {
     let (r, spec, mut saved, now) = self_hosted_custom_fixture();
     let baseline = plan(&r, &["--format", "json"], &[]);
     assert_eq!(code(&baseline, "a"), "proved");
@@ -805,18 +817,30 @@ fn self_hosted_custom_runner_namespace_exclusion_is_unplannable() {
         .into_iter()
         .find(|p| p.digest() == step.proof)
         .unwrap();
-    p.env_excluded.push("NSC_VM_ID".into());
+    p.env_excluded.extend(
+        ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
+            .into_iter()
+            .map(String::from),
+    );
     proofs.save(&step.key, p.clone()).unwrap();
     step.proof = p.digest();
     save_self_hosted_custom_record(&r, &spec, &mut saved, now);
     let result = plan(&r, &["--format", "json"], &[]);
-    report("custom runner marker-gated exclusion", &result);
-    assert_eq!(code(&result, "a"), "unplannable");
-    assert_eq!(result.plan["skip"], json!([]));
-    assert!(result.plan["jobs"][0]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("NSC_VM_ID is excluded only where its provider marker is set"));
+    report("Namespace marker-gated exclusions", &result);
+    assert_eq!(code(&result, "a"), "proved");
+    assert_eq!(result.plan["skip"], json!(["a"]));
+    let assumed = result.plan["jobs"][0]["legs"][0]["assumed"]["env"]
+        .as_array()
+        .unwrap();
+    for name in ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"] {
+        assert!(assumed.contains(&json!(name)), "{name}: {assumed:?}");
+    }
+
+    saved.host.insert("arch".into(), "ARM64".into());
+    save_self_hosted_custom_record(&r, &spec, &mut saved, now);
+    let mismatch = plan(&r, &["--format", "json"], &[]);
+    assert_eq!(code(&mismatch, "a"), "proof-platform");
+    assert_eq!(mismatch.plan["skip"], json!([]));
 }
 
 #[test]
@@ -844,6 +868,199 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
     report("self-hosted protected", &protected);
     assert_eq!(code(&protected, "a"), "proved");
     assert_eq!(protected.plan["skip"], json!(["a"]));
+    assert!(
+        !protected
+            .stderr
+            .contains("a record whose inputs matched was refused"),
+        "{}",
+        protected.stderr
+    );
+
+    claims["ref_protected"] = json!("false");
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved.clone()).unwrap();
+    for format in ["json", "github", "human"] {
+        let unprotected = plan(&r, &["--format", format, "--quiet"], &[]);
+        report("self-hosted unprotected", &unprotected);
+        assert_eq!(code(&unprotected, "a"), "unattested");
+        assert_eq!(unprotected.plan["skip"], json!([]));
+        assert!(unprotected.plan["jobs"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("branch is not protected"));
+        let warning = "::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated. Protect the default branch with a ruleset or branch protection.";
+        assert!(
+            unprotected.stderr.contains(warning),
+            "{format}: {}",
+            unprotected.stderr
+        );
+        assert!(
+            unprotected.stderr.contains("Jobs: a."),
+            "{format}: {}",
+            unprotected.stderr
+        );
+    }
+
+    claims["ref_protected"] = json!("true");
+    for (field, value, reason, fix) in [
+        (
+            "ref",
+            "refs/heads/feature",
+            "ref refs/heads/feature is not a trusted branch",
+            "Only records from the default branch are used.",
+        ),
+        (
+            "event_name",
+            "pull_request",
+            "event pull_request may not publish job records",
+            "Only push, schedule and workflow_dispatch runs are used.",
+        ),
+    ] {
+        let mut variant = claims.clone();
+        variant[field] = json!(value);
+        let mut record = saved.clone();
+        record.attest = Some(a::token(
+            &a::header("test-key-1"),
+            &variant,
+            &a::pair(a::KEY_1),
+        ));
+        jobs.save(&key, record).unwrap();
+        let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+        assert_eq!(code(&result, "a"), "unattested");
+        let warning = format!("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: {reason}; its later checks were not evaluated. {fix} Jobs: a.");
+        assert!(result.stderr.contains(&warning), "{}", result.stderr);
+    }
+}
+
+#[test]
+fn older_policy_refusal_is_annotated_when_newer_record_does_not_match() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut older = jobs.load(&key).remove(0);
+    let mut claims = a::claims(&older);
+    claims["aud"] = json!(attest::audience(&key, &older).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["ref_protected"] = json!("false");
+    older.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, older.clone()).unwrap();
+
+    let mut newer = older.clone();
+    newer.run = Some("124/1".into());
+    newer.started += 1;
+    newer.attest = None;
+    let proofs = proof::Store::new(r.store());
+    let step = &mut newer.steps[0];
+    let mut mismatch = proofs
+        .load(&step.key)
+        .into_iter()
+        .find(|p| p.digest() == step.proof)
+        .unwrap();
+    mismatch.inputs[0] = file("a.txt", b"different\n");
+    proofs.save(&step.key, mismatch.clone()).unwrap();
+    step.proof = mismatch.digest();
+    jobs.save(&key, newer).unwrap();
+
+    for format in ["json", "github", "human"] {
+        let result = plan(&r, &["--format", format, "--quiet"], &[]);
+        assert_eq!(code(&result, "a"), "input-changed", "{}", result.plan);
+        assert_eq!(result.plan["skip"], json!([]));
+        if format == "github" {
+            assert!(result.stdout.contains("skip=,\n"), "{}", result.stdout);
+        }
+        assert!(result.stderr.contains("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated. Protect the default branch with a ruleset or branch protection. Jobs: a."), "{}", result.stderr);
+        let job = result.plan["jobs"][0].as_object().unwrap();
+        assert_eq!(
+            job.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["id", "gated", "decision", "code", "detail", "legs"])
+        );
+        let leg = job["legs"][0].as_object().unwrap();
+        assert_eq!(
+            leg.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "matrix", "key", "decision", "code", "detail", "record", "checked", "assumed",
+                "mismatch"
+            ])
+        );
+    }
+
+    let mut fallback = older;
+    fallback.run = Some("122/1".into());
+    fallback.started -= 1;
+    let mut claims = a::claims(&fallback);
+    claims["aud"] = json!(attest::audience(&key, &fallback).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["run_id"] = json!("122");
+    fallback.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, fallback).unwrap();
+    let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&result, "a"), "proved", "{}", result.plan);
+    assert_eq!(result.plan["skip"], json!(["a"]));
+    assert!(
+        !result
+            .stderr
+            .contains("a record whose inputs matched was refused"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn policy_warning_does_not_claim_later_action_checks_passed() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut saved = jobs.load(&key).remove(0);
+    saved.actions.remove(gha::actions::WITNESS_KEY);
+    let mut claims = a::claims(&saved);
+    claims["aud"] = json!(attest::audience(&key, &saved).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved.clone()).unwrap();
+    let protected = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(
+        code(&protected, "a"),
+        "action-unverifiable",
+        "{}",
+        protected.plan
+    );
+
+    let mut unattested = saved.clone();
+    unattested.attest = None;
+    jobs.save(&key, unattested).unwrap();
+    let missing = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&missing, "a"), "unattested", "{}", missing.plan);
+    assert_eq!(
+        missing.plan["jobs"][0]["detail"],
+        "record has no attestation; the record's inputs matched"
+    );
+    assert!(missing.stderr.contains("a record whose inputs matched was refused: record has no attestation; its later checks were not evaluated. Grant `id-token: write` to the job that records. Jobs: a."), "{}", missing.stderr);
 
     claims["ref_protected"] = json!("false");
     saved.attest = Some(a::token(
@@ -852,14 +1069,35 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
         &a::pair(a::KEY_1),
     ));
     jobs.save(&key, saved).unwrap();
-    let unprotected = plan(&r, &["--format", "json"], &[]);
-    report("self-hosted unprotected", &unprotected);
-    assert_eq!(code(&unprotected, "a"), "unattested");
-    assert_eq!(unprotected.plan["skip"], json!([]));
-    assert!(unprotected.plan["jobs"][0]["detail"]
+    let unprotected = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(
+        code(&unprotected, "a"),
+        "unattested",
+        "{}",
+        unprotected.plan
+    );
+    assert_eq!(
+        unprotected.plan["jobs"][0]["detail"],
+        "branch is not protected; the record's inputs matched"
+    );
+    assert!(unprotected.stderr.contains("a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated."), "{}", unprotected.stderr);
+}
+
+#[test]
+fn missing_default_branch_in_plan_event_refuses_the_record_and_warns() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    std::fs::write(&r.event, "{}").unwrap();
+    let now = proof::now();
+    record(&r, rec(&w, now, now)).unwrap();
+    let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&result, "a"), "unattested", "{}", result.plan);
+    assert_eq!(result.plan["skip"], json!([]));
+    assert!(result.plan["jobs"][0]["detail"]
         .as_str()
         .unwrap()
-        .contains("branch is not protected"));
+        .contains("ref refs/heads/main is not a trusted branch"));
+    assert!(result.stderr.contains("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: ref refs/heads/main is not a trusted branch; its later checks were not evaluated. Only records from the default branch are used. Jobs: a."), "{}", result.stderr);
 }
 
 #[test]
@@ -1518,6 +1756,7 @@ fn control_break_it_fixtures_all_run() {
         probes: BTreeMap::new(),
         env_excluded: vec![],
         restore: None,
+        env_learned: None,
     };
     proof::Store::new(r.store())
         .save(&step, weak.clone())

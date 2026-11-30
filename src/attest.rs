@@ -34,6 +34,166 @@ const NO_ATTESTATION: &str = "record has no attestation";
 /// merge commit, and pull_request_target runs with the base branch's write access.
 pub const TRUSTED_EVENTS: [&str; 3] = ["push", "schedule", "workflow_dispatch"];
 
+const PROTECTION_REASON: &str = "branch is not protected";
+const MISSING_REF_REASON: &str = "token has no ref";
+const REF_PREFIX: &str = "ref ";
+const REF_SUFFIX: &str = " is not a trusted branch";
+const MISSING_EVENT_REASON: &str = "token has no event name";
+const EVENT_PREFIX: &str = "event ";
+const EVENT_SUFFIX: &str = " may not publish job records";
+const ATTESTATION_FIX: &str = "Grant `id-token: write` to the job that records.";
+const PROTECTION_FIX: &str = "Protect the default branch with a ruleset or branch protection.";
+const BRANCH_FIX: &str = "Only records from the default branch are used.";
+const EVENT_FIX: &str = "Only push, schedule and workflow_dispatch runs are used.";
+
+fn check_protected(claims: &Value) -> Result<(), String> {
+    if claims.get("ref_protected").and_then(Value::as_str) != Some("true") {
+        return Err(PROTECTION_REASON.into());
+    }
+    Ok(())
+}
+
+fn check_ref(claims: &Value, allowed: impl FnOnce(&str) -> bool) -> Result<&str, String> {
+    let git_ref = claims
+        .get("ref")
+        .and_then(Value::as_str)
+        .ok_or(MISSING_REF_REASON)?;
+    if !allowed(git_ref) {
+        return Err(format!("{REF_PREFIX}{git_ref}{REF_SUFFIX}"));
+    }
+    Ok(git_ref)
+}
+
+fn check_event(claims: &Value, allowed: impl FnOnce(&str) -> bool) -> Result<(), String> {
+    let event = claims
+        .get("event_name")
+        .and_then(Value::as_str)
+        .ok_or(MISSING_EVENT_REASON)?;
+    if !allowed(event) {
+        return Err(format!("{EVENT_PREFIX}{event}{EVENT_SUFFIX}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn refusal_fix(reason: &str) -> Option<&'static str> {
+    if reason == NO_ATTESTATION {
+        Some(ATTESTATION_FIX)
+    } else if reason == PROTECTION_REASON {
+        Some(PROTECTION_FIX)
+    } else if reason == MISSING_REF_REASON
+        || (reason.starts_with(REF_PREFIX) && reason.ends_with(REF_SUFFIX))
+    {
+        Some(BRANCH_FIX)
+    } else if reason == MISSING_EVENT_REASON
+        || (reason.starts_with(EVENT_PREFIX) && reason.ends_with(EVENT_SUFFIX))
+    {
+        Some(EVENT_FIX)
+    } else {
+        None
+    }
+}
+
+/// A token's claims are not verified at publication, and even escaped values may be secrets.
+fn diagnostic_value(value: &str) -> &str {
+    if value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+    {
+        value
+    } else {
+        "[redacted]"
+    }
+}
+
+fn emit_warning(message: &str) {
+    let message = crate::plan::output::escape(message);
+    eprintln!("{message}");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        eprintln!("::warning::{message}");
+    }
+}
+
+fn warn_refusal(reason: &str, fix: &str) {
+    emit_warning(&format!(
+        "stoop: sync: stoop plan will refuse this job record: {reason}. {fix}"
+    ));
+}
+
+fn warn_unusable_record(claims: &Value) {
+    let default_ref = run::env_str("GITHUB_EVENT_PATH")
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|event| {
+            event
+                .pointer("/repository/default_branch")
+                .and_then(Value::as_str)
+                .filter(|branch| !branch.is_empty())
+                .map(|branch| format!("refs/heads/{branch}"))
+        });
+    let token_ref = claims.get("ref").and_then(Value::as_str);
+    let token_event = claims.get("event_name").and_then(Value::as_str);
+    let runner_ref = run::env_str("GITHUB_REF");
+    let runner_event = run::env_str("GITHUB_EVENT_NAME");
+    let display_ref = runner_ref
+        .as_deref()
+        .map(diagnostic_value)
+        .unwrap_or("[unavailable]");
+    let display_event = runner_event
+        .as_deref()
+        .map(diagnostic_value)
+        .unwrap_or("[unavailable]");
+    if runner_ref
+        .as_deref()
+        .is_some_and(|value| token_ref != Some(value))
+    {
+        emit_warning(&format!(
+            "stoop: sync: token ref differs from GITHUB_REF (GITHUB_REF: {display_ref})."
+        ));
+    }
+    if runner_event
+        .as_deref()
+        .is_some_and(|value| token_event != Some(value))
+    {
+        emit_warning(&format!(
+            "stoop: sync: token event differs from GITHUB_EVENT_NAME (GITHUB_EVENT_NAME: {display_event})."
+        ));
+    }
+    if check_protected(claims).is_err() {
+        warn_refusal(PROTECTION_REASON, PROTECTION_FIX);
+    }
+    let ref_check = check_ref(claims, |git_ref| match default_ref.as_deref() {
+        Some(expected) => git_ref == expected,
+        None => git_ref
+            .strip_prefix("refs/heads/")
+            .is_some_and(|branch| !branch.is_empty()),
+    });
+    match ref_check {
+        Err(_) => match token_ref {
+            None => warn_refusal(MISSING_REF_REASON, BRANCH_FIX),
+            Some(git_ref) if git_ref.strip_prefix("refs/heads/").is_some_and(|branch| !branch.is_empty()) && default_ref.is_some() => {
+                emit_warning(&format!(
+                    "stoop: sync: the token indicates the record was made on a branch that was not this repository's default branch in this run; a planner that sees the same default branch refuses it. GITHUB_REF: {display_ref}. {BRANCH_FIX}"
+                ));
+            }
+            Some(_) => warn_refusal(&format!("token ref is not a branch (GITHUB_REF: {display_ref})"), BRANCH_FIX),
+        },
+        Ok(_) if default_ref.is_none() => emit_warning(&format!(
+            "stoop: sync: stoop cannot tell whether records from this branch will be used because this repository's default branch is unavailable. GITHUB_REF: {display_ref}. {BRANCH_FIX}"
+        )),
+        Ok(_) => {}
+    }
+    if check_event(claims, |event| TRUSTED_EVENTS.contains(&event)).is_err() {
+        match token_event {
+            None => warn_refusal(MISSING_EVENT_REASON, EVENT_FIX),
+            Some(_) => warn_refusal(
+                &format!("token event is not trusted (GITHUB_EVENT_NAME: {display_event})"),
+                EVENT_FIX,
+            ),
+        }
+    }
+}
+
 /// `r-` plus 32 hex characters: blake3 over the job key, a NUL byte and the record's
 /// JSON without its `attest` field. serde_json sorts object keys, so the bytes do not
 /// depend on field order.
@@ -65,10 +225,14 @@ pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
     match mint_token(job_key, record) {
         Ok(token) => Some(token),
         Err(reason) => {
-            eprintln!("stoop: sync: job record is unattested: {reason}");
+            warn_unattested(&reason);
             None
         }
     }
+}
+
+fn warn_unattested(reason: &str) {
+    emit_warning(&format!("stoop: sync: job record is unattested: {reason}"));
 }
 
 fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
@@ -90,6 +254,7 @@ fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
     if issued.claims.get("aud").and_then(Value::as_str) != Some(audience.as_str()) {
         return Err("GitHub issued a token for another audience".into());
     }
+    warn_unusable_record(&issued.claims);
     Ok(token.to_string())
 }
 
@@ -328,9 +493,7 @@ impl<S: KeySource> Verifier<S> {
                 return Err(format!("{name} does not match the trusted repository"));
             }
         }
-        if text("ref_protected") != Some("true") {
-            return Err("branch is not protected".into());
-        }
+        check_protected(claims)?;
         let iat = claims
             .get("iat")
             .and_then(Value::as_u64)
@@ -351,14 +514,12 @@ impl<S: KeySource> Verifier<S> {
         if record.started > iat.saturating_add(300).saturating_mul(1000) {
             return Err("record starts after its token was issued".into());
         }
-        let git_ref = text("ref").ok_or("token has no ref")?;
-        if !self.policy.refs.iter().any(|allowed| allowed == git_ref) {
-            return Err(format!("ref {git_ref} is not a trusted branch"));
-        }
-        let event = text("event_name").ok_or("token has no event name")?;
-        if !self.policy.events.iter().any(|allowed| allowed == event) {
-            return Err(format!("event {event} may not publish job records"));
-        }
+        let git_ref = check_ref(claims, |git_ref| {
+            self.policy.refs.iter().any(|allowed| allowed == git_ref)
+        })?;
+        check_event(claims, |event| {
+            self.policy.events.iter().any(|allowed| allowed == event)
+        })?;
         let commit = record.commit.as_deref().ok_or("record has no commit")?;
         if text("sha") != Some(commit) {
             return Err("sha does not match the record's commit".into());
@@ -561,6 +722,12 @@ fn curl(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
     let output = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if output.status.success() {
         return Ok(output.stdout);
+    }
+    if bearer.is_some() {
+        return Err(match output.status.code() {
+            Some(code) => format!("curl request failed (exit status {code})"),
+            None => "curl request failed (terminated without an exit status)".into(),
+        });
     }
     let error = String::from_utf8_lossy(&output.stderr);
     Err(format!(

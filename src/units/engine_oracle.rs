@@ -74,6 +74,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         probes: BTreeMap::new(),
         env_excluded: Vec::new(),
         restore: None,
+        env_learned: None,
     }
 }
 

@@ -40,8 +40,35 @@ pub fn job(id: &str, gated: bool, decision: &Decision, key: Option<&str>) -> Val
     json!({"id":id,"gated":gated,"decision":if decision.skip {"skip"} else {"run"},"code":decision.code,"detail":decision.detail,"legs":[leg]})
 }
 
+fn refusal_warnings(refusals: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut groups: std::collections::BTreeMap<&str, (usize, Vec<&str>)> = Default::default();
+    for (id, reasons) in refusals {
+        for reason in reasons {
+            if crate::attest::refusal_fix(reason).is_none() {
+                continue;
+            }
+            let group = groups.entry(reason).or_default();
+            group.0 += 1;
+            if group.1.len() < 5 {
+                group.1.push(id);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(reason, (count, jobs))| {
+            let fix = crate::attest::refusal_fix(reason)?;
+            Some(format!(
+                "stoop plan: {count} job(s): a record whose inputs matched was refused: {reason}; its later checks were not evaluated. {fix} Jobs: {}.",
+                jobs.join(", ")
+            ))
+        })
+        .collect()
+}
+
 pub fn emit(
     plan: &Value,
+    refusals: &[(String, Vec<String>)],
     format: &str,
     dest: Option<&str>,
     quiet: bool,
@@ -74,6 +101,9 @@ pub fn emit(
                 );
             }
         }
+    }
+    for warning in refusal_warnings(refusals) {
+        eprintln!("::warning::{}", escape(&warning));
     }
     if let Some(warning) = warning {
         eprintln!("::warning::stoop plan: {}; every job runs", escape(warning));
@@ -165,7 +195,7 @@ fn append(path: &str, text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{escape, refusal_warnings};
 
     #[test]
     fn escape_writes_bidi_formatting_characters_as_text() {
@@ -176,5 +206,83 @@ mod tests {
     #[test]
     fn escape_keeps_the_workflow_command_escapes() {
         assert_eq!(escape("##[error]x::y\n"), "#%23[error]x%3A%3Ay%0A");
+    }
+
+    #[test]
+    fn refusal_warnings_group_reasons_and_limit_job_names() {
+        let mut jobs = (0..7)
+            .map(|i| {
+                (
+                    format!("job{i}"),
+                    vec!["branch is not protected".to_string()],
+                )
+            })
+            .collect::<Vec<_>>();
+        jobs.extend([
+            (
+                "other-branch".into(),
+                vec!["ref refs/heads/feature is not a trusted branch".into()],
+            ),
+            (
+                "event".into(),
+                vec!["event pull_request may not publish job records".into()],
+            ),
+            (
+                "missing-token".into(),
+                vec!["record has no attestation".into()],
+            ),
+            (
+                "other".into(),
+                vec!["token signature does not verify".into()],
+            ),
+        ]);
+        let warnings = refusal_warnings(&jobs);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        let protected = warnings
+            .iter()
+            .find(|warning| warning.contains("branch is not protected"))
+            .unwrap();
+        assert!(protected.contains("7 job(s)"), "{protected}");
+        assert!(protected.contains("a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated."), "{protected}");
+        assert!(
+            protected.contains("Jobs: job0, job1, job2, job3, job4."),
+            "{protected}"
+        );
+        assert!(!protected.contains("job5"), "{protected}");
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("Only records from the default branch are used.")));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning
+                .contains("Only push, schedule and workflow_dispatch runs are used.")));
+        assert!(warnings.iter().any(|warning| warning.contains("record has no attestation; its later checks were not evaluated. Grant `id-token: write` to the job that records.")));
+        assert!(warnings
+            .iter()
+            .all(|warning| !warning.contains("token signature does not verify")));
+        let multiple = vec![(
+            "one-job".to_string(),
+            vec![
+                "branch is not protected".into(),
+                "event pull_request may not publish job records".into(),
+            ],
+        )];
+        let multiple = refusal_warnings(&multiple);
+        assert_eq!(multiple.len(), 2, "{multiple:?}");
+        assert!(multiple
+            .iter()
+            .all(|warning| warning.contains("Jobs: one-job.")));
+    }
+
+    #[test]
+    fn refusal_warning_escapes_untrusted_job_and_claim_text() {
+        let refusals = vec![(
+            "job\n::error::bad".to_string(),
+            vec!["event fake\n::error::bad may not publish job records".to_string()],
+        )];
+        let warning = escape(&refusal_warnings(&refusals)[0]);
+        assert!(!warning.contains('\n'), "{warning}");
+        assert!(!warning.contains("::error::"), "{warning}");
+        assert!(warning.contains("%0A%3A%3Aerror%3A%3A"), "{warning}");
     }
 }

@@ -523,6 +523,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
     if !o.pass_env.is_empty() {
         if run::env_switch("GITHUB_ACTIONS", true) {
             if let Some(path) = &blocked {
+                let already_blocked = path.exists();
                 let result =
                     std::fs::create_dir_all(path.parent().expect("journal marker has a parent"))
                         .and_then(|()| std::fs::write(path, b"OIDC request credentials passed"));
@@ -530,6 +531,11 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
                     eprintln!("stoop: cannot block job journal before passing OIDC request credentials: {error}");
                     return 2;
                 }
+                if !already_blocked {
+                    warn_job_record("OIDC request credentials passed");
+                }
+            } else {
+                warn_job_record("OIDC request credentials passed");
             }
         }
         return run::run_outcome(std::mem::take(o), false).status;
@@ -545,7 +551,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
         ) {
             Ok(journal) => journal,
             Err(error) => {
-                eprintln!("stoop: job record not written: {error}");
+                warn_job_record(&error);
                 if let Some(path) = &blocked {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -575,6 +581,14 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
         }
     }
     outcome.status
+}
+
+fn warn_job_record(error: &str) {
+    let message = plan::output::escape(&format!("stoop: job record not written: {error}"));
+    eprintln!("{message}");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        eprintln!("::warning::{message}");
+    }
 }
 
 /// Refuses a `--status-fd` that cannot carry a report, before anything runs. Descriptors 0 to 2 are

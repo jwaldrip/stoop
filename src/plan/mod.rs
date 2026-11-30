@@ -162,6 +162,7 @@ fn run_decision(code: Code, detail: impl Into<String>) -> Decision {
         detail: detail.into(),
         evidence: None,
         mismatches: vec![],
+        refusals: Vec::new(),
     }
 }
 fn show(root: &Path, rev: &str, path: &str) -> Result<String, String> {
@@ -243,17 +244,20 @@ pub fn cmd(args: &[std::ffi::OsString]) -> i32 {
         .unwrap_or_else(|| run::find_root(&std::env::current_dir().unwrap_or_default()));
     let path = workflow_path(&o).unwrap_or_default();
     let mut plan = json!({"schema":"stoop.plan/1","workflow":"","path":path,"rev":"","plan_job":o.plan_job,"full":run::env_switch("STOOP_FULL", true),"skip":[],"jobs":[]});
+    let mut refusals = Vec::new();
     let result = build(
         &o,
         &root,
         &path,
         &mut plan,
+        &mut refusals,
         sync::Limits::PLAN,
         attest::github,
     );
     let warning = result.err();
     if let Err(e) = output::emit(
         &plan,
+        &refusals,
         &o.format,
         o.output.as_deref(),
         o.quiet,
@@ -351,6 +355,7 @@ fn build<S: attest::KeySource>(
     root: &Path,
     path: &str,
     out: &mut Value,
+    refusals: &mut Vec<(String, Vec<String>)>,
     limits: sync::Limits,
     verifier_factory: impl FnOnce(attest::Policy, u64, u64) -> attest::Verifier<S>,
 ) -> Result<(), String> {
@@ -568,6 +573,9 @@ fn build<S: attest::KeySource>(
             &decision,
             spec.key.as_deref(),
         ));
+        if !decision.refusals.is_empty() {
+            refusals.push((spec.job.clone(), decision.refusals));
+        }
     }
     if let Some(tree_elapsed) = tree_elapsed {
         eprintln!(
@@ -613,6 +621,7 @@ mod tests {
                 &root,
                 ".github/workflows/ci.yml",
                 &mut plan,
+                &mut Vec::new(),
                 sync::Limits::PLAN,
                 |policy, now, age| {
                     attest::Verifier::new(policy, a::Fixed(a::published()), now, age)
@@ -758,6 +767,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             restore: None,
+            env_learned: None,
         };
         let store = root.join(".stoop");
         proof::Store::new(store.clone())
