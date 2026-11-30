@@ -45,6 +45,7 @@ struct Manifest<'a> {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
 pub struct Prepared {
     root: String,
     absent_ancestors: Vec<String>,
@@ -63,10 +64,39 @@ pub struct Capture<'a> {
     pub proof_store: &'a Path,
     pub outputs: &'a Path,
     pub explicit: bool,
+    pub implicit_proof: bool,
     pub key: &'a str,
     pub proof: &'a Proof,
     pub prepared: &'a [Prepared],
     pub trace: &'a Trace,
+}
+
+/// Resolve existing symlinks, preserving an absent suffix without creating it.
+pub(crate) fn resolve_route(path: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for component in path.components() {
+        resolved.push(component.as_os_str());
+        if missing || !matches!(component, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                resolved = std::fs::canonicalize(&resolved)?;
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing = true
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved)
 }
 
 /// Resolve declarations lexically. No files are opened or created here.
@@ -81,7 +111,7 @@ pub fn declarations(
     if let Some(raw) = environment {
         let text = raw
             .to_str()
-            .ok_or_else(|| format!("--restore {}: is not valid UTF-8", raw.to_string_lossy()))?;
+            .ok_or_else(|| "STOOP_RESTORE is not valid UTF-8".to_owned())?;
         values.extend(
             text.split('\n')
                 .filter(|line| !line.is_empty())
@@ -91,7 +121,7 @@ pub fn declarations(
     let mut roots = Vec::new();
     for value in values {
         let path = absolutize(cwd, Path::new(&value));
-        let error = |reason: &str| format!("--restore {}: {reason}", crate::run::safe(&value));
+        let error = |reason: &str| format!("--restore {value}: {reason}");
         let rel = path
             .strip_prefix(root)
             .map_err(|_| error("is outside the repository"))?;
@@ -140,39 +170,62 @@ pub fn declarations(
     Ok(roots)
 }
 
-/// Record absence before the command is launched. A pre-existing root is never captured.
-pub fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrepareError {
+    Usage(String),
+    Refusal(String),
+}
+
+/// Record absence before launch without following any component of a declared root.
+#[cfg(unix)]
+pub fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, PrepareError> {
+    unix::prepare(root, roots)
+}
+
+#[cfg(not(unix))]
+pub fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, PrepareError> {
     let mut prepared = Vec::with_capacity(roots.len());
     for name in roots {
         let mut path = PathBuf::new();
         let mut absent_ancestors = Vec::new();
         let parts: Vec<_> = Path::new(name).components().collect();
-        for part in &parts[..parts.len() - 1] {
+        let mut absent = false;
+        for (index, part) in parts.iter().enumerate() {
             path.push(part.as_os_str());
-            match std::fs::symlink_metadata(root.join(&path)) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!("{} is a link", path.display()));
+            let last = index + 1 == parts.len();
+            if !absent {
+                match std::fs::symlink_metadata(root.join(&path)) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(PrepareError::Usage(format!(
+                            "--restore {name}: {} is a link",
+                            path.display()
+                        )));
+                    }
+                    Ok(_) if last => {
+                        return Err(PrepareError::Refusal(format!(
+                            "{name} existed before the run"
+                        )))
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        absent = true
+                    }
+                    Err(error) => {
+                        return Err(PrepareError::Refusal(format!(
+                            "{} could not be read: {error}",
+                            path.display()
+                        )))
+                    }
                 }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    absent_ancestors.push(path.to_string_lossy().into_owned());
-                }
-                Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
             }
-        }
-        match std::fs::symlink_metadata(root.join(name)) {
-            Ok(_) => return Err(format!("{name} existed before the run")),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(error) => return Err(format!("{name} could not be read: {error}")),
+            if absent && !last {
+                absent_ancestors.push(path.to_string_lossy().into_owned());
+            }
         }
         prepared.push(Prepared {
             root: name.clone(),
@@ -205,6 +258,69 @@ mod unix {
     const MAX_LINK: usize = 4096;
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+    struct WalkBudget {
+        used: usize,
+        limit: usize,
+        second: bool,
+        first_names: usize,
+        second_names: usize,
+    }
+
+    impl WalkBudget {
+        fn new(limit: usize) -> Self {
+            Self {
+                used: 0,
+                limit,
+                second: false,
+                first_names: 0,
+                second_names: 0,
+            }
+        }
+
+        fn charge(&mut self, amount: usize, root: &str) -> Result<(), String> {
+            self.used = self.used.saturating_add(amount);
+            if self.used > self.limit {
+                return Err(format!("{root}'s manifest exceeds 67108864 bytes"));
+            }
+            Ok(())
+        }
+
+        fn entry(&mut self, path: &str, id: &str, root: &str) -> Result<(), String> {
+            if !self.second {
+                // Reserve the first snapshot, its map key, and the second walk's matching entry.
+                let cost = path
+                    .len()
+                    .saturating_mul(5)
+                    .saturating_add(id.len().saturating_mul(2))
+                    .saturating_add(std::mem::size_of::<Entry>() * 2 + 128);
+                self.charge(cost, root)?;
+            }
+            Ok(())
+        }
+
+        fn queued_name(&mut self, size: usize) -> io::Result<()> {
+            let cost = size.saturating_add(std::mem::size_of::<OsString>() * 2);
+            let extra = if self.second {
+                let old = self.second_names.saturating_sub(self.first_names);
+                self.second_names = self.second_names.saturating_add(cost);
+                self.second_names
+                    .saturating_sub(self.first_names)
+                    .saturating_sub(old)
+            } else {
+                self.first_names = self.first_names.saturating_add(cost);
+                cost.saturating_mul(2)
+            };
+            self.used = self.used.saturating_add(extra);
+            if self.used > self.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "output metadata limit exceeded",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     fn store_error(error: impl std::fmt::Display) -> String {
         format!("could not write the outputs store: {error}")
     }
@@ -236,19 +352,6 @@ mod unix {
         let name = c_name(name)?;
         // SAFETY: parent is an open descriptor and name is NUL-terminated.
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
-            // SAFETY: the newly created name is resolved relative to the open parent and
-            // no symbolic link is followed, even if another process replaces the name.
-            if unsafe {
-                libc::fchmodat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    0o700,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
             parent.sync_all()?;
             return Ok(true);
         }
@@ -260,6 +363,15 @@ mod unix {
         }
     }
 
+    fn discard_empty_dir(parent: &File, name: &OsStr) {
+        if let Ok(name) = c_name(name) {
+            // SAFETY: the open parent and the NUL-terminated name remain valid for the call.
+            unsafe {
+                libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+            }
+        }
+    }
+
     fn dir_at(parent: &File, name: &OsStr, create: bool, nofollow: bool) -> io::Result<File> {
         let flags =
             libc::O_RDONLY | libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
@@ -267,20 +379,44 @@ mod unix {
             Ok(file) => Ok(file),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                 let made = mkdir_at(parent, name)?;
-                let file = open_at(parent, name, flags, 0)?;
+                let file = match open_at(
+                    parent,
+                    name,
+                    if made {
+                        flags | libc::O_NOFOLLOW
+                    } else {
+                        flags
+                    },
+                    0,
+                ) {
+                    Ok(file) => file,
+                    Err(error) if made && error.kind() == io::ErrorKind::PermissionDenied => {
+                        discard_empty_dir(parent, name);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "umask removed owner permissions from a new outputs store directory",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if made {
                     let metadata = file.metadata()?;
                     // SAFETY: geteuid reads the effective user of this process.
                     let owner = unsafe { libc::geteuid() };
-                    if !metadata.is_dir() || metadata.uid() != owner {
+                    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
-                            "new outputs store directory is not owned by the effective user",
+                            "new outputs store directory is not private and owned by the effective user",
                         ));
                     }
-                    // SAFETY: file is the directory just opened.
-                    if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
-                        return Err(io::Error::last_os_error());
+                    if metadata.mode() & 0o700 != 0o700 {
+                        drop(file);
+                        discard_empty_dir(parent, name);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "umask removed owner permissions from a new outputs store directory",
+                        ));
                     }
                     file.sync_all()?;
                 }
@@ -290,10 +426,25 @@ mod unix {
         }
     }
 
+    fn store_owner_mode_safe(uid: u32, mode: u32, expected_uid: u32) -> bool {
+        uid == expected_uid && mode & 0o022 == 0
+    }
+
+    fn store_metadata_safe(metadata: &fs::Metadata) -> bool {
+        // SAFETY: geteuid reads the effective user of this process.
+        store_owner_mode_safe(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
+    }
+
     fn private_dir(parent: &File, name: &str) -> Result<File, String> {
         let dir = dir_at(parent, OsStr::new(name), true, true).map_err(store_error)?;
-        if dir.metadata().map_err(store_error)?.mode() & 0o022 != 0 {
-            return Err("writable".into());
+        let metadata = dir.metadata().map_err(store_error)?;
+        if !store_metadata_safe(&metadata) {
+            if metadata.mode() & 0o022 != 0 {
+                return Err("writable".into());
+            }
+            return Err(store_error(
+                "outputs store directory is not owned by the effective user",
+            ));
         }
         Ok(dir)
     }
@@ -330,6 +481,17 @@ mod unix {
             ));
         }
         Ok(f)
+    }
+
+    fn store_file(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+        let file = private_file(parent, name, flags)?;
+        if !store_metadata_safe(&file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outputs store file is not owned by the effective user or is writable by other users",
+            ));
+        }
+        Ok(file)
     }
 
     fn new_file(parent: &File, name: &OsStr) -> io::Result<File> {
@@ -421,11 +583,12 @@ mod unix {
                     continue;
                 };
                 current.push(name);
-                let nofollow = !explicit && current.starts_with(root) && current != root;
-                dir = match dir_at(&dir, name, true, nofollow) {
+                dir = match dir_at(&dir, name, true, true) {
                     Ok(next) => next,
                     Err(_error)
-                        if nofollow
+                        if !explicit
+                            && current.starts_with(root)
+                            && current != root
                             && fs::symlink_metadata(&current)
                                 .is_ok_and(|m| m.file_type().is_symlink()) =>
                     {
@@ -443,8 +606,14 @@ mod unix {
                     outputs.display()
                 )
             };
-            if dir.metadata().map_err(store_error)?.mode() & 0o022 != 0 {
+            let metadata = dir.metadata().map_err(store_error)?;
+            if metadata.mode() & 0o022 != 0 {
                 return Err(writable());
+            }
+            if !store_metadata_safe(&metadata) {
+                return Err(store_error(
+                    "the outputs store is not owned by the effective user",
+                ));
             }
             let sub = |parent: &File, name: &str| {
                 private_dir(parent, name).map_err(|error| {
@@ -462,7 +631,7 @@ mod unix {
             let lock_file = match new_file(&v1, OsStr::new("lock")) {
                 Ok(f) => f,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    private_file(&v1, OsStr::new("lock"), libc::O_RDWR).map_err(store_error)?
+                    store_file(&v1, OsStr::new("lock"), libc::O_RDWR).map_err(store_error)?
                 }
                 Err(error) => return Err(store_error(error)),
             };
@@ -470,8 +639,7 @@ mod unix {
                 return Err(writable());
             }
             lock(&lock_file, true).map_err(store_error)?;
-            fs::create_dir_all(proof_store).map_err(store_error)?;
-            let owner = fs::canonicalize(proof_store).map_err(store_error)?;
+            let owner = proof_store;
             match new_file(&v1, OsStr::new("owner")) {
                 Ok(mut file) => {
                     file.write_all(owner.as_os_str().as_bytes())
@@ -480,7 +648,7 @@ mod unix {
                     v1.sync_all().map_err(store_error)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let mut file = private_file(&v1, OsStr::new("owner"), libc::O_RDONLY)
+                    let mut file = store_file(&v1, OsStr::new("owner"), libc::O_RDONLY)
                         .map_err(store_error)?;
                     if file.metadata().map_err(store_error)?.mode() & 0o022 != 0 {
                         return Err(writable());
@@ -528,7 +696,7 @@ mod unix {
             } else {
                 hash[2..].to_owned()
             };
-            match private_file(&shard, OsStr::new(&name), libc::O_RDONLY) {
+            match store_file(&shard, OsStr::new(&name), libc::O_RDONLY) {
                 Ok(mut existing) => {
                     let mut hasher = blake3::Hasher::new();
                     hasher.update_reader(&mut existing).map_err(store_error)?;
@@ -552,7 +720,7 @@ mod unix {
         }
     }
 
-    fn names(dir: &File, remaining: usize) -> io::Result<Vec<OsString>> {
+    fn names(dir: &File, remaining: usize, budget: &mut WalkBudget) -> io::Result<Vec<OsString>> {
         // SAFETY: dup returns an independent descriptor owned by fdopendir.
         let duplicate = unsafe { libc::dup(dir.as_raw_fd()) };
         if duplicate < 0 {
@@ -603,6 +771,13 @@ mod unix {
                         "too many entries",
                     ));
                 }
+                if let Err(error) = budget.queued_name(bytes.len()) {
+                    // SAFETY: stream is open and owned here.
+                    unsafe {
+                        libc::closedir(stream);
+                    }
+                    return Err(error);
+                }
                 result.push(OsString::from_vec(bytes.to_vec()));
             }
         }
@@ -627,6 +802,82 @@ mod unix {
         }
         // SAFETY: fstatat succeeded.
         Ok(unsafe { stat.assume_init() })
+    }
+
+    pub(super) fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, PrepareError> {
+        let root_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|error| {
+                PrepareError::Refusal(format!("{} could not be read: {error}", root.display()))
+            })?;
+        let mut prepared = Vec::with_capacity(roots.len());
+        let mut first_refusal = None;
+        for name in roots {
+            let mut parent = root_fd
+                .try_clone()
+                .map_err(|error| PrepareError::Refusal(error.to_string()))?;
+            let parts: Vec<_> = Path::new(name).components().collect();
+            let mut prefix = PathBuf::new();
+            let mut absent_ancestors = Vec::new();
+            let mut missing = false;
+            let mut refusal = None;
+            for (index, part) in parts.iter().enumerate() {
+                prefix.push(part.as_os_str());
+                let last = index + 1 == parts.len();
+                if !missing && refusal.is_none() {
+                    match stat_at(&parent, part.as_os_str()) {
+                        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+                            return Err(PrepareError::Usage(format!(
+                                "--restore {name}: {} is a link",
+                                prefix.display()
+                            )));
+                        }
+                        Ok(_) if last => refusal = Some(format!("{name} existed before the run")),
+                        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFDIR => {
+                            match dir_at(&parent, part.as_os_str(), false, true) {
+                                Ok(next) => parent = next,
+                                Err(error) => {
+                                    if stat_at(&parent, part.as_os_str()).is_ok_and(|now| {
+                                        now.st_mode & libc::S_IFMT == libc::S_IFLNK
+                                    }) {
+                                        return Err(PrepareError::Usage(format!(
+                                            "--restore {name}: {} is a link",
+                                            prefix.display()
+                                        )));
+                                    }
+                                    refusal = Some(format!(
+                                        "{} could not be read: {error}",
+                                        prefix.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(_) => refusal = Some(format!("the run did not create {name}")),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+                        Err(error) => {
+                            refusal =
+                                Some(format!("{} could not be read: {error}", prefix.display()))
+                        }
+                    }
+                }
+                if missing && !last {
+                    absent_ancestors.push(prefix.to_string_lossy().into_owned());
+                }
+            }
+            if first_refusal.is_none() {
+                first_refusal = refusal;
+            }
+            prepared.push(Prepared {
+                root: name.clone(),
+                absent_ancestors,
+            });
+        }
+        match first_refusal {
+            Some(reason) => Err(PrepareError::Refusal(reason)),
+            None => Ok(prepared),
+        }
     }
 
     fn read_link(parent: &File, name: &OsStr) -> io::Result<Vec<u8>> {
@@ -682,6 +933,7 @@ mod unix {
         entries: Vec<Entry>,
         count: &'a mut u64,
         bytes: &'a mut u64,
+        budget: &'a mut WalkBudget,
     }
     impl Walk<'_> {
         fn visit(&mut self, parent: &File, name: &OsStr, path: String) -> Result<(), String> {
@@ -783,6 +1035,7 @@ mod unix {
             {
                 return Err(changed());
             }
+            self.budget.entry(&entry.path, &entry.id, self.root)?;
             self.entries.push(entry);
             if kind == libc::S_IFDIR {
                 let dir = dir_at(parent, name, false, true)
@@ -793,10 +1046,12 @@ mod unix {
                 {
                     return Err(changed());
                 }
-                let children =
-                    names(&dir, (MAX_ENTRIES - *self.count) as usize).map_err(|error| {
+                let children = names(&dir, (MAX_ENTRIES - *self.count) as usize, self.budget)
+                    .map_err(|error| {
                         if error.kind() == io::ErrorKind::FileTooLarge {
                             format!("{} holds more than 262144 entries", self.root)
+                        } else if error.kind() == io::ErrorKind::OutOfMemory {
+                            format!("{}'s manifest exceeds 67108864 bytes", self.root)
                         } else {
                             output_error(&path, error)
                         }
@@ -810,12 +1065,13 @@ mod unix {
         }
     }
 
-    fn walk(
+    fn walk_budget(
         root: &Path,
         prepared: &[Prepared],
         trace: &Trace,
         expected: Option<&BTreeMap<String, Entry>>,
         store: Option<&Store>,
+        budget: &mut WalkBudget,
     ) -> Result<Vec<Root>, String> {
         let root_fd = OpenOptions::new()
             .read(true)
@@ -824,8 +1080,28 @@ mod unix {
             .map_err(store_error)?;
         let mut count = 0;
         let mut bytes = 0;
+        if !budget.second {
+            let root = prepared.first().map_or("", |item| item.root.as_str());
+            budget.charge(
+                prepared
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Root>() * 2),
+                root,
+            )?;
+        }
         let mut result = Vec::with_capacity(prepared.len());
         for item in prepared {
+            if !budget.second {
+                let ancestors = item.absent_ancestors.iter().fold(0usize, |total, name| {
+                    total.saturating_add(
+                        name.len().saturating_mul(2) + std::mem::size_of::<String>() * 2,
+                    )
+                });
+                budget.charge(
+                    item.root.len().saturating_mul(2).saturating_add(ancestors),
+                    &item.root,
+                )?;
+            }
             let physical = root.join(&item.root);
             let made_dir = trace
                 .created_dirs
@@ -871,6 +1147,9 @@ mod unix {
                     output_error(&item.root, error)
                 }
             })?;
+            if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(format!("{} is a symbolic link", item.root));
+            }
             if if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 !made_dir
             } else {
@@ -885,6 +1164,7 @@ mod unix {
                 entries: Vec::new(),
                 count: &mut count,
                 bytes: &mut bytes,
+                budget,
             };
             walker.visit(&parent, name, item.root.clone())?;
             walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -910,6 +1190,24 @@ mod unix {
             }
         }
         Ok(result)
+    }
+
+    #[cfg(test)]
+    fn walk(
+        root: &Path,
+        prepared: &[Prepared],
+        trace: &Trace,
+        expected: Option<&BTreeMap<String, Entry>>,
+        store: Option<&Store>,
+    ) -> Result<Vec<Root>, String> {
+        walk_budget(
+            root,
+            prepared,
+            trace,
+            expected,
+            store,
+            &mut WalkBudget::new(MAX_MANIFEST),
+        )
     }
 
     struct ManifestWriter<W> {
@@ -958,19 +1256,98 @@ mod unix {
         Ok(writer.hash.finalize().to_hex().to_string())
     }
 
+    fn capture_routes(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+        implicit_proof: bool,
+        prepared: &[Prepared],
+    ) -> Result<PathBuf, String> {
+        if !explicit {
+            if let Ok(relative) = outputs.strip_prefix(root) {
+                let mut current = root.to_path_buf();
+                for component in relative.components() {
+                    current.push(component.as_os_str());
+                    match fs::symlink_metadata(&current) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(format!(
+                                "the outputs store {} is reached through a link inside the repository",
+                                outputs.display()
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(store_error(error)),
+                    }
+                }
+            }
+        }
+        let proof_now = resolve_route(proof_store).map_err(store_error)?;
+        if proof_now != proof_store {
+            return Err(store_error("the proof store route changed during the run"));
+        }
+        let output_now = resolve_route(outputs).map_err(store_error)?;
+        for item in prepared {
+            let declared = root.join(&item.root);
+            for store in [&proof_now, &output_now] {
+                if declared.starts_with(store) {
+                    return Err(format!("{} is inside the stoop store", item.root));
+                }
+                if store.starts_with(&declared) {
+                    return Err(format!("{} contains the stoop store", item.root));
+                }
+            }
+        }
+        if implicit_proof {
+            if proof_store != root.join(".stoop") {
+                return Err(store_error(
+                    "the implicit proof store route is not a directory inside the repository",
+                ));
+            }
+            let repository = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(root)
+                .map_err(store_error)?;
+            let proof_dir =
+                dir_at(&repository, OsStr::new(".stoop"), true, true).map_err(store_error)?;
+            if !store_metadata_safe(&proof_dir.metadata().map_err(store_error)?) {
+                return Err(store_error(
+                    "the implicit proof store is not owned by the effective user or is writable by other users",
+                ));
+            }
+        }
+        Ok(output_now)
+    }
+
     pub(super) fn capture_impl(spec: Capture<'_>) -> Result<Captured, String> {
+        capture_with_limit(spec, MAX_MANIFEST)
+    }
+
+    fn capture_with_limit(spec: Capture<'_>, limit: usize) -> Result<Captured, String> {
         let Capture {
             root,
             proof_store,
             outputs,
             explicit,
+            implicit_proof,
             key,
             proof,
             prepared,
             trace,
         } = spec;
+        let resolved_outputs = capture_routes(
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            implicit_proof,
+            prepared,
+        )?;
         // Snapshot every declared entry, including ignored ones. The latter are not proof outputs.
-        let snapshot = walk(root, prepared, trace, None, None)?;
+        let mut budget = WalkBudget::new(limit);
+        let snapshot = walk_budget(root, prepared, trace, None, None, &mut budget)?;
         let expected: BTreeMap<String, Entry> = snapshot
             .into_iter()
             .flat_map(|r| r.entries)
@@ -987,8 +1364,16 @@ mod unix {
                 return Err(format!("{} changed while stoop stored it", output.path));
             }
         }
-        let store = Store::open(root, proof_store, outputs, explicit)?;
-        let roots = walk(root, prepared, trace, Some(&expected), Some(&store))?;
+        let store = Store::open(root, proof_store, &resolved_outputs, explicit)?;
+        budget.second = true;
+        let roots = walk_budget(
+            root,
+            prepared,
+            trace,
+            Some(&expected),
+            Some(&store),
+            &mut budget,
+        )?;
         let entries = roots.iter().map(|r| r.entries.len() as u64).sum();
         let bytes = roots
             .iter()
@@ -1056,6 +1441,148 @@ mod unix {
         }
 
         #[test]
+        fn mutant_echoing_malformed_restore_environment_leaks_value() {
+            let fixture = Fixture::new();
+            let raw = OsString::from_vec(b"private-value-\xff".to_vec());
+            let error = declarations(&[], Some(&raw), &fixture.0, &fixture.0, &[]).unwrap_err();
+            assert_eq!(error, "STOOP_RESTORE is not valid UTF-8");
+            assert!(!error.contains("private-value"));
+        }
+
+        #[test]
+        fn mutant_accepting_writable_implicit_proof_store_is_refused() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            let proof_store = fixture.0.join(".stoop");
+            fs::create_dir(&proof_store).unwrap();
+            fs::set_permissions(&proof_store, fs::Permissions::from_mode(0o770)).unwrap();
+            let outputs = fixture.0.join("outputs");
+            let result = capture_routes(&fixture.0, &proof_store, &outputs, true, true, &prepared);
+            match result {
+                Err(error) => assert!(error.contains("implicit proof store"), "{error}"),
+                Ok(_) => panic!("a group-writable implicit proof store was accepted"),
+            }
+            assert!(!outputs.exists());
+        }
+
+        #[test]
+        fn mutant_following_absence_ancestor_link_is_a_usage_error() {
+            let fixture = Fixture::new();
+            fs::create_dir(fixture.0.join("existing")).unwrap();
+            fs::write(fixture.0.join("existing/out"), "old").unwrap();
+            std::os::unix::fs::symlink("existing", fixture.0.join("alias")).unwrap();
+            let error = prepare(&fixture.0, &["alias/out".into()]).unwrap_err();
+            assert_eq!(
+                error,
+                PrepareError::Usage("--restore alias/out: alias is a link".into())
+            );
+            std::os::unix::fs::symlink("existing", fixture.0.join("out")).unwrap();
+            assert_eq!(
+                prepare(&fixture.0, &["out".into()]).unwrap_err(),
+                PrepareError::Usage("--restore out: out is a link".into())
+            );
+        }
+
+        #[test]
+        fn mutant_accepting_symlink_as_declared_root_is_refused() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            let path = fixture.0.join("out");
+            std::os::unix::fs::symlink("out", &path).unwrap();
+            let mut trace = Trace::default();
+            trace.written.insert(path);
+            match walk(&fixture.0, &prepared, &trace, None, None) {
+                Err(error) => assert_eq!(error, "out is a symbolic link"),
+                Ok(_) => panic!("a symbolic-link root was captured"),
+            }
+        }
+
+        #[test]
+        fn non_directory_store_route_is_left_for_capture_refusal() {
+            let fixture = Fixture::new();
+            let file = fixture.0.join("file");
+            fs::write(&file, "x").unwrap();
+            let path = file.join("store");
+            assert_eq!(resolve_route(&path).unwrap(), path);
+        }
+
+        #[test]
+        fn mutant_skipping_store_route_recheck_writes_inside_output() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("safe")).unwrap();
+            std::os::unix::fs::symlink("safe", fixture.0.join("alias")).unwrap();
+            let output_store = fixture.0.join("alias/cache");
+            assert_eq!(
+                resolve_route(&output_store).unwrap(),
+                fixture.0.join("safe/cache")
+            );
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::remove_file(fixture.0.join("alias")).unwrap();
+            std::os::unix::fs::symlink("out", fixture.0.join("alias")).unwrap();
+            let proof = Fixture::proof();
+            let result = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &fixture.0.join(".stoop"),
+                outputs: &output_store,
+                explicit: true,
+                implicit_proof: true,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            });
+            match result {
+                Err(error) => assert_eq!(error, "out contains the stoop store"),
+                Ok(_) => panic!("overlapping output store was accepted"),
+            }
+            assert!(!fixture.0.join("out/cache").exists());
+        }
+
+        #[test]
+        fn mutant_reusing_group_writable_store_object_is_refused() {
+            let fixture = Fixture::new();
+            let store_path = fixture.0.join("outputs");
+            let store =
+                Store::open(&fixture.0, &fixture.0.join("proofs"), &store_path, true).unwrap();
+            let hash = blake3::hash(b"bytes").to_hex().to_string();
+            let mut first = temp(&store.tmp).unwrap();
+            first.file.write_all(b"bytes").unwrap();
+            store.install(first, &hash, false).unwrap();
+            let object = store_path
+                .join("v1/objects")
+                .join(&hash[..2])
+                .join(&hash[2..]);
+            fs::set_permissions(&object, fs::Permissions::from_mode(0o666)).unwrap();
+            let mut next = temp(&store.tmp).unwrap();
+            next.file.write_all(b"bytes").unwrap();
+            let error = store.install(next, &hash, false).unwrap_err();
+            assert!(error.contains("writable by other users"), "{error}");
+        }
+
+        #[test]
+        fn mutant_dropping_store_owner_check_accepts_foreign_owner() {
+            assert!(store_owner_mode_safe(100, 0o700, 100));
+            assert!(!store_owner_mode_safe(101, 0o700, 100));
+            assert!(!store_owner_mode_safe(100, 0o720, 100));
+            assert!(!store_owner_mode_safe(100, 0o702, 100));
+        }
+
+        #[test]
+        fn mutant_accepting_group_writable_store_directory_is_refused() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("unsafe");
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).unwrap();
+            let parent = File::open(&fixture.0).unwrap();
+            match private_dir(&parent, "unsafe") {
+                Err(error) => assert_eq!(error, "writable"),
+                Ok(_) => panic!("writable store directory was accepted"),
+            }
+        }
+
+        #[test]
         fn overlapping_roots_are_detected_even_with_an_intervening_name() {
             let fixture = Fixture::new();
             let store = fixture.0.join(".stoop");
@@ -1105,7 +1632,10 @@ mod unix {
             let fixture = Fixture::new();
             fs::create_dir(fixture.0.join("out")).unwrap();
             match prepare(&fixture.0, &["out".into()]) {
-                Err(error) => assert_eq!(error, "out existed before the run"),
+                Err(error) => assert_eq!(
+                    error,
+                    PrepareError::Refusal("out existed before the run".into())
+                ),
                 Ok(_) => panic!("the existing root was accepted"),
             }
         }
@@ -1164,6 +1694,7 @@ mod unix {
             let invalid = OsString::from_vec(vec![b'n', 0xff]);
             let mut count = 0;
             let mut bytes = 0;
+            let mut budget = WalkBudget::new(MAX_MANIFEST);
             let mut walker = Walk {
                 root: "out",
                 expected: None,
@@ -1171,6 +1702,7 @@ mod unix {
                 entries: Vec::new(),
                 count: &mut count,
                 bytes: &mut bytes,
+                budget: &mut budget,
             };
             let error = walker
                 .visit(&parent, &invalid, "out/n�".into())
@@ -1196,6 +1728,7 @@ mod unix {
                 proof_store: &fixture.0.join(".stoop"),
                 outputs: &fixture.0.join(".stoop/outputs"),
                 explicit: false,
+                implicit_proof: true,
                 key: "k",
                 proof: &proof,
                 prepared: &prepared,
@@ -1235,6 +1768,7 @@ mod unix {
             let parent = File::open(&fixture.0).unwrap();
             let mut count = MAX_ENTRIES;
             let mut bytes = 0;
+            let mut budget = WalkBudget::new(MAX_MANIFEST);
             let mut walker = Walk {
                 root: "out",
                 expected: None,
@@ -1242,6 +1776,7 @@ mod unix {
                 entries: Vec::new(),
                 count: &mut count,
                 bytes: &mut bytes,
+                budget: &mut budget,
             };
             assert_eq!(
                 walker.visit(&parent, OsStr::new("out"), "out".into()),
@@ -1251,7 +1786,7 @@ mod unix {
             fs::write(fixture.0.join("out/b"), "").unwrap();
             let directory = File::open(fixture.0.join("out")).unwrap();
             assert_eq!(
-                names(&directory, 1).unwrap_err().kind(),
+                names(&directory, 1, &mut budget).unwrap_err().kind(),
                 io::ErrorKind::FileTooLarge
             );
             let manifest = Manifest {
@@ -1271,7 +1806,42 @@ mod unix {
         }
 
         #[test]
-        fn mutant_removing_preopen_chmod_breaks_strict_umask() {
+        fn mutant_unbounded_walk_retains_many_long_names_before_manifest_limit() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            let root = fixture.0.join("out");
+            fs::create_dir(&root).unwrap();
+            for index in 0..80 {
+                fs::write(root.join(format!("{index:03}{}", "x".repeat(180))), "").unwrap();
+            }
+            let proof = Fixture::proof();
+            let outputs = fixture.0.join(".stoop/outputs");
+            let result = capture_with_limit(
+                Capture {
+                    root: &fixture.0,
+                    proof_store: &fixture.0.join(".stoop"),
+                    outputs: &outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                    key: "k",
+                    proof: &proof,
+                    prepared: &prepared,
+                    trace: &fixture.trace(),
+                },
+                8192,
+            );
+            match result {
+                Err(error) => assert_eq!(error, "out's manifest exceeds 67108864 bytes"),
+                Ok(_) => panic!("an over-budget walk was captured"),
+            }
+            assert!(
+                !outputs.exists(),
+                "capture must refuse before opening the store"
+            );
+        }
+
+        #[test]
+        fn mutant_mode_change_by_name_accepts_hostile_umask() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1303,30 +1873,39 @@ mod unix {
             let proof = Fixture::proof();
             let store = fixture.0.join(".stoop");
             let outputs = store.join("outputs");
-            // SAFETY: this runs in a separate test process with no other test threads.
-            let old = unsafe { libc::umask(0o777) };
-            let result = capture_impl(Capture {
-                root: &fixture.0,
-                proof_store: &store,
-                outputs: &outputs,
-                explicit: false,
-                key: "k",
-                proof: &proof,
-                prepared: &prepared,
-                trace: &fixture.trace(),
-            });
-            // SAFETY: restore this process's own umask after capture.
-            unsafe {
-                libc::umask(old);
+            let sentinel = fixture.0.join("sentinel");
+            fs::write(&sentinel, "untouched").unwrap();
+            fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o640)).unwrap();
+            for mask in [0o777, 0o100] {
+                // SAFETY: this runs in a separate test process with no other test threads.
+                let old = unsafe { libc::umask(mask) };
+                let result = capture_impl(Capture {
+                    root: &fixture.0,
+                    proof_store: &store,
+                    outputs: &outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                    key: "k",
+                    proof: &proof,
+                    prepared: &prepared,
+                    trace: &fixture.trace(),
+                });
+                // SAFETY: restore this process's own umask after capture.
+                unsafe {
+                    libc::umask(old);
+                }
+                match result {
+                    Err(error) => {
+                        assert!(error.contains("umask removed owner permissions"), "{error}")
+                    }
+                    Ok(_) => panic!("hostile umask unexpectedly allowed capture"),
+                }
+                assert!(
+                    !store.exists(),
+                    "new empty store directory should be removed"
+                );
             }
-            let captured = result.unwrap_or_else(|error| panic!("{error}"));
-            let hash = captured.restore.manifest.strip_prefix("m-").unwrap();
-            let manifest = outputs
-                .join("v1/manifests")
-                .join(&hash[..2])
-                .join(format!("{}.json", &hash[2..]));
-            assert_eq!(fs::metadata(&outputs).unwrap().mode() & 0o777, 0o700);
-            assert_eq!(fs::metadata(&manifest).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&sentinel).unwrap().mode() & 0o777, 0o640);
         }
 
         #[test]
@@ -1349,6 +1928,7 @@ mod unix {
                 proof_store: &store,
                 outputs: &outputs,
                 explicit: false,
+                implicit_proof: true,
                 key: "k",
                 proof: &proof,
                 prepared: &prepared,

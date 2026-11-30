@@ -173,12 +173,153 @@ fn uncreated_output_and_symlink_ancestor_are_refused() {
     refusal(&work, ":", "the run did not create out");
     let work = Workspace::new();
     symlink("missing", work.0.join("alias")).unwrap();
-    let result = work.run(&["--restore", "alias/out"], ":");
-    passed(&result);
+    let result = work.run(&["--restore", "alias/out"], "touch ran");
+    assert_eq!(result.status.code(), Some(2), "{}", stderr(&result));
     assert!(
-        stderr(&result).contains("not restorable: alias is a link"),
+        stderr(&result).contains("--restore alias/out: alias is a link"),
         "{}",
         stderr(&result)
+    );
+    assert!(!work.0.join("ran").exists());
+    symlink("missing", work.0.join("out")).unwrap();
+    let result = work.run(&["--restore", "out"], "touch ran");
+    assert_eq!(result.status.code(), Some(2), "{}", stderr(&result));
+    assert!(
+        stderr(&result).contains("--restore out: out is a link"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!work.0.join("ran").exists());
+}
+
+#[test]
+fn mutant_accepting_dangling_explicit_store_runs_command() {
+    let work = Workspace::new();
+    symlink("missing", work.0.join("alias")).unwrap();
+    for option in ["--store", "--outputs-store"] {
+        let output = work.run(&[option, "alias/cache", "--restore", "out"], "touch ran");
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("cannot resolve the store path"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!work.0.join("ran").exists());
+    }
+}
+
+#[test]
+fn mutant_skipping_store_route_recheck_writes_inside_output() {
+    let work = Workspace::new();
+    fs::create_dir(work.0.join("safe")).unwrap();
+    symlink("safe", work.0.join("alias")).unwrap();
+    let output = work.run(
+        &["--restore", "out", "--outputs-store", "alias/cache"],
+        "mkdir out; rm alias; ln -s out alias; printf x > out/a",
+    );
+    passed(&output);
+    assert!(
+        stderr(&output).contains("not restorable: out contains the stoop store"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!work.0.join("out/cache").exists());
+    assert!(work.proof().get("restore").is_none());
+}
+
+#[test]
+fn mutant_recomputing_proof_store_identity_uses_new_alias_target() {
+    let work = Workspace::new();
+    fs::create_dir(work.0.join("safe")).unwrap();
+    fs::create_dir(work.0.join("other")).unwrap();
+    symlink("safe", work.0.join("alias")).unwrap();
+    let output = work.run(
+        &[
+            "--store",
+            "alias",
+            "--outputs-store",
+            "cache",
+            "--restore",
+            "out",
+        ],
+        "mkdir out; printf x > out/a; rm alias; ln -s other alias",
+    );
+    passed(&output);
+    assert!(
+        stderr(&output).contains("stored 2 outputs"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(work.0.join("safe/proofs/capture.json").exists());
+    assert!(!work.0.join("other/proofs/capture.json").exists());
+    assert_eq!(
+        fs::read(work.0.join("cache/v1/owner")).unwrap(),
+        fs::canonicalize(work.0.join("safe"))
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+    );
+}
+
+#[test]
+fn mutant_accepting_symlink_as_declared_root_is_refused() {
+    let work = Workspace::new();
+    refusal(&work, "ln -s out out", "out is a symbolic link");
+}
+
+#[test]
+fn mutant_reusing_group_writable_store_object_is_refused() {
+    let work = Workspace::new();
+    let script = "mkdir out; printf bytes > out/a";
+    passed(&work.run(&["--restore", "out"], script));
+    let hash = blake3::hash(b"bytes").to_hex().to_string();
+    let object = work
+        .0
+        .join(".stoop/outputs/v1/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let output = work.run(&["--restore", "out"], script);
+    passed(&output);
+    assert!(
+        stderr(&output).contains("writable by other users"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(work.proof().get("restore").is_none());
+}
+
+#[test]
+fn mutant_echoing_invalid_restore_environment_leaks_its_value() {
+    use std::os::unix::ffi::OsStringExt;
+    let work = Workspace::new();
+    let secret = std::ffi::OsString::from_vec(b"private-value-\xff".to_vec());
+    let output = support::stoop()
+        .current_dir(&work.0)
+        .args(["run", "--", "sh", "-c", "touch ran"])
+        .env("STOOP_RESTORE", secret)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("STOOP_RESTORE is not valid UTF-8"));
+    assert!(!stderr(&output).contains("private-value"));
+    assert!(!work.0.join("ran").exists());
+}
+
+#[test]
+fn mutant_unescaped_output_path_injects_diagnostic_line() {
+    let work = Workspace::new();
+    let name = "out\n::error::injected";
+    let script = format!("mkdir '{name}'; ln -s /etc '{name}/link'");
+    let output = work.run(&["--restore", name], &script);
+    passed(&output);
+    let message = stderr(&output);
+    assert!(message.contains("not restorable:"), "{message}");
+    assert!(!message.contains("\n::error::injected"), "{message}");
+    assert!(
+        message.contains("out\\u{a}%3A%3Aerror%3A%3Ainjected/link"),
+        "{message}"
     );
 }
 

@@ -200,6 +200,10 @@ impl Store {
         Store { dir }
     }
 
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     fn file(&self, key: &str) -> PathBuf {
         self.dir
             .join("proofs")

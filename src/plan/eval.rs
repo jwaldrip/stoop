@@ -901,6 +901,12 @@ fn evaluate(
                 assumed_env.insert(name.clone());
             }
         }
+        if proof.restore.is_some() {
+            stop!(decision(
+                Code::Unplannable,
+                format!("step {index}: its outputs are restored on a skip, which a planned job skip cannot do")
+            ));
+        }
         if let Some(reason) = proof.unplannable.first() {
             stop!(decision(
                 Code::Unplannable,
@@ -2280,6 +2286,26 @@ mod tests {
             .decide(BTreeMap::new())
             .detail
             .contains("renamed the directory"));
+    }
+    #[test]
+    fn mutant_planner_ignores_restore_field_without_reason() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.restore = Some(crate::outputs::Restore {
+            v: 1,
+            roots: vec!["out".into()],
+            manifest: format!("m-{}", "a".repeat(64)),
+            entries: 1,
+            bytes: 0,
+            mac: None,
+        });
+        assert!(p.unplannable.is_empty());
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(decision
+            .detail
+            .contains("its outputs are restored on a skip, which a planned job skip cannot do"));
     }
     #[test]
     fn record_status_orders_and_retires() {

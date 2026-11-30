@@ -993,12 +993,48 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(&o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
-    let store_path = store_for(&o, &cwd, &root);
+    let mut store_path = store_for(&o, &cwd, &root);
     let env_restore = std::env::var_os("STOOP_RESTORE");
     if !o.restore.is_empty() || env_restore.is_some() {
         let lexical_store = lexical_store_for(&o, &cwd, &root);
-        let (outputs_store, _) = outputs_store_for(&o, &cwd, &root);
-        let physical_outputs_store = canonical_path(&outputs_store);
+        let (outputs_store, explicit_outputs) = outputs_store_for(&o, &cwd, &root);
+        let explicit_proof = o.store.is_some() || env_str("STOOP_STORE").is_some();
+        match crate::outputs::resolve_route(&lexical_store) {
+            Ok(path) => store_path = path,
+            Err(error) if explicit_proof => {
+                eprintln!(
+                    "stoop: {}",
+                    safe(&format!(
+                        "--store {}: cannot resolve the store path: {error}",
+                        lexical_store.display()
+                    ))
+                );
+                return Outcome {
+                    status: 2,
+                    key: initial_key,
+                    how: How::Untraced,
+                };
+            }
+            Err(_) => {}
+        }
+        let physical_outputs_store = match crate::outputs::resolve_route(&outputs_store) {
+            Ok(path) => path,
+            Err(error) if explicit_outputs => {
+                eprintln!(
+                    "stoop: {}",
+                    safe(&format!(
+                        "--outputs-store {}: cannot resolve the store path: {error}",
+                        outputs_store.display()
+                    ))
+                );
+                return Outcome {
+                    status: 2,
+                    key: initial_key,
+                    how: How::Untraced,
+                };
+            }
+            Err(_) => canonical_path(&outputs_store),
+        };
         let stores = [
             store_path.as_path(),
             lexical_store.as_path(),
@@ -1009,13 +1045,25 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         {
             Ok(roots) => o.restore = roots,
             Err(error) => {
-                eprintln!("stoop: {error}");
+                eprintln!("stoop: {}", safe(&error));
                 return Outcome {
                     status: 2,
                     key: initial_key,
                     how: How::Untraced,
                 };
             }
+        }
+    }
+    for output in &o.restore {
+        if let Err(crate::outputs::PrepareError::Usage(error)) =
+            crate::outputs::prepare(&root, std::slice::from_ref(output))
+        {
+            eprintln!("stoop: {}", safe(&error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                how: How::Untraced,
+            };
         }
     }
     if !o.pass_env.is_empty() {
@@ -1929,7 +1977,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             "changed-unit hooks cannot restore outputs yet".to_owned()
         ))
     } else {
-        Some(crate::outputs::prepare(&real_root, &o.restore))
+        match crate::outputs::prepare(&real_root, &o.restore) {
+            Ok(prepared) => Some(Ok(prepared)),
+            Err(crate::outputs::PrepareError::Refusal(reason)) => Some(Err(reason)),
+            Err(crate::outputs::PrepareError::Usage(error)) => {
+                eprintln!("stoop: {}", safe(&error));
+                return Outcome {
+                    status: 2,
+                    key,
+                    how: How::Untraced,
+                };
+            }
+        }
     };
     let trace = match launch_traced(
         cx,
@@ -2046,9 +2105,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 let result = prepared.and_then(|prepared| {
                     crate::outputs::capture(crate::outputs::Capture {
                         root: &real_root,
-                        proof_store: &store_for(o, cwd, root),
+                        proof_store: store.path(),
                         outputs: &outputs_store,
                         explicit,
+                        implicit_proof: o.store.is_none() && env_str("STOOP_STORE").is_none(),
                         key: &key,
                         proof: &proof,
                         prepared: &prepared,
@@ -2063,7 +2123,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     Err(reason) => {
                         proof.unplannable.pop();
                         if !o.quiet {
-                            eprintln!("stoop: not restorable: {reason}");
+                            eprintln!("stoop: not restorable: {}", safe(&reason));
                         }
                     }
                 }
