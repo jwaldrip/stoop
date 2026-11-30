@@ -41,6 +41,7 @@ const REF_SUFFIX: &str = " is not a trusted branch";
 const MISSING_EVENT_REASON: &str = "token has no event name";
 const EVENT_PREFIX: &str = "event ";
 const EVENT_SUFFIX: &str = " may not publish job records";
+const ATTESTATION_FIX: &str = "Grant `id-token: write` to the job that records.";
 const PROTECTION_FIX: &str = "Protect the default branch with a ruleset or branch protection.";
 const BRANCH_FIX: &str = "Only records from the default branch are used.";
 const EVENT_FIX: &str = "Only push, schedule and workflow_dispatch runs are used.";
@@ -75,7 +76,9 @@ fn check_event(claims: &Value, allowed: impl FnOnce(&str) -> bool) -> Result<(),
 }
 
 pub(crate) fn refusal_fix(reason: &str) -> Option<&'static str> {
-    if reason == PROTECTION_REASON {
+    if reason == NO_ATTESTATION {
+        Some(ATTESTATION_FIX)
+    } else if reason == PROTECTION_REASON {
         Some(PROTECTION_FIX)
     } else if reason == MISSING_REF_REASON
         || (reason.starts_with(REF_PREFIX) && reason.ends_with(REF_SUFFIX))

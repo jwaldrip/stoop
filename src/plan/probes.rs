@@ -1050,6 +1050,17 @@ fn policy_warning_does_not_claim_later_action_checks_passed() {
         protected.plan
     );
 
+    let mut unattested = saved.clone();
+    unattested.attest = None;
+    jobs.save(&key, unattested).unwrap();
+    let missing = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&missing, "a"), "unattested", "{}", missing.plan);
+    assert_eq!(
+        missing.plan["jobs"][0]["detail"],
+        "record has no attestation; the record's inputs matched"
+    );
+    assert!(missing.stderr.contains("a record whose inputs matched was refused: record has no attestation; its later checks were not evaluated. Grant `id-token: write` to the job that records. Jobs: a."), "{}", missing.stderr);
+
     claims["ref_protected"] = json!("false");
     saved.attest = Some(a::token(
         &a::header("test-key-1"),

@@ -1126,7 +1126,7 @@ fn blocked_job_reports_initialization_error_only_once() {
 }
 
 #[test]
-fn missing_runner_temp_reports_the_missing_record_only_once() {
+fn missing_runner_temp_reports_each_missing_record() {
     let w = Ws::new("missing-temp", &["true\n", "echo second\n"]);
     let mut errors = String::new();
     for script in ["true\n", "echo second\n"] {
@@ -1144,14 +1144,14 @@ fn missing_runner_temp_reports_the_missing_record_only_once() {
             .lines()
             .filter(|line| *line == "stoop: job record not written: missing RUNNER_TEMP")
             .count(),
-        1
+        2
     );
     assert_eq!(
         errors
             .lines()
             .filter(|line| *line == "::warning::stoop: job record not written: missing RUNNER_TEMP")
             .count(),
-        1
+        2
     );
     assert!(w.records().is_empty());
 }

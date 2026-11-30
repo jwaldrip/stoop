@@ -228,12 +228,16 @@ mod tests {
                 vec!["event pull_request may not publish job records".into()],
             ),
             (
+                "missing-token".into(),
+                vec!["record has no attestation".into()],
+            ),
+            (
                 "other".into(),
                 vec!["token signature does not verify".into()],
             ),
         ]);
         let warnings = refusal_warnings(&jobs);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         let protected = warnings
             .iter()
             .find(|warning| warning.contains("branch is not protected"))
@@ -252,6 +256,10 @@ mod tests {
             .iter()
             .any(|warning| warning
                 .contains("Only push, schedule and workflow_dispatch runs are used.")));
+        assert!(warnings.iter().any(|warning| warning.contains("record has no attestation; its later checks were not evaluated. Grant `id-token: write` to the job that records.")));
+        assert!(warnings
+            .iter()
+            .all(|warning| !warning.contains("token signature does not verify")));
         let multiple = vec![(
             "one-job".to_string(),
             vec![

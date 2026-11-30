@@ -299,37 +299,58 @@ fn blocked_journal_initialization_warns_once() {
 }
 
 #[test]
-fn missing_runner_temp_warns_once() {
+fn missing_runner_temp_warns_each_step_without_creating_a_marker() {
     let f = Fixture::new();
     let script = f.0.join("step.sh");
     fs::write(&script, "true\n").unwrap();
-    let mut errors = String::new();
-    for _ in 0..2 {
-        let out = f
-            .command(&["sh", script.to_str().unwrap()])
+    for allow_token in [false, true] {
+        let args = if allow_token {
+            vec!["sh", "--allow-id-token", script.to_str().unwrap()]
+        } else {
+            vec!["sh", script.to_str().unwrap()]
+        };
+        let mut command = f.command(&args);
+        command
             .env("GITHUB_ACTIONS", "true")
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env("GITHUB_RUN_ID", "123")
             .env("GITHUB_RUN_ATTEMPT", "1")
             .env("GITHUB_JOB", "test")
-            .output()
-            .unwrap();
+            .env_remove("RUNNER_TEMP");
+        if allow_token {
+            command.env("STOOP_PASS_ENV", TOKEN);
+        }
+        let out = command.output().unwrap();
         success(&out);
-        errors.push_str(&String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = if allow_token {
+            "OIDC request credentials passed"
+        } else {
+            "missing RUNNER_TEMP"
+        };
+        let message = format!("stoop: job record not written: {reason}");
+        assert_eq!(
+            stderr.lines().filter(|line| *line == message).count(),
+            1,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| *line == format!("::warning::{message}"))
+                .count(),
+            1,
+            "{stderr}"
+        );
     }
-    let message = "stoop: job record not written: missing RUNNER_TEMP";
-    assert_eq!(
-        errors.lines().filter(|line| *line == message).count(),
-        1,
-        "{errors}"
-    );
-    assert_eq!(
-        errors
-            .lines()
-            .filter(|line| *line == format!("::warning::{message}"))
-            .count(),
-        1,
-        "{errors}"
+    let markers: Vec<_> = fs::read_dir(&f.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("stoop-journal-"))
+        .collect();
+    assert!(
+        markers.is_empty(),
+        "unexpected journal markers: {markers:?}"
     );
 }
 

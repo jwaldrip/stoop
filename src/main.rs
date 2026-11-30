@@ -501,22 +501,8 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
     argv.push(script.to_os_string());
     argv.extend(rest.iter().cloned());
     o.argv = argv;
-    let blocked = run::env_str("RUNNER_TEMP")
-        .map(|t| PathBuf::from(t).join("stoop/journal.blocked"))
-        .or_else(|| {
-            if !run::env_switch("GITHUB_ACTIONS", true) {
-                return None;
-            }
-            let identity = [
-                run::env_str("GITHUB_REPOSITORY")?,
-                run::env_str("GITHUB_RUN_ID")?,
-                run::env_str("GITHUB_RUN_ATTEMPT")?,
-                run::env_str("GITHUB_JOB")?,
-            ]
-            .join("\0");
-            let hash = blake3::hash(identity.as_bytes()).to_hex().to_string();
-            Some(std::env::temp_dir().join(format!("stoop-journal-{}.blocked", &hash[..20])))
-        });
+    let blocked =
+        run::env_str("RUNNER_TEMP").map(|t| PathBuf::from(t).join("stoop/journal.blocked"));
     if !o.pass_env.is_empty() {
         if run::env_switch("GITHUB_ACTIONS", true) {
             if let Some(path) = &blocked {
