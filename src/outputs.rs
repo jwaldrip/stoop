@@ -1,4 +1,4 @@
-//! Capture declared outputs without changing the skip decision.
+//! Capture declared outputs and restore them when a proof permits a skip.
 
 use crate::pathutil::{absolutize, to_key};
 use crate::proof::Proof;
@@ -19,7 +19,7 @@ pub struct Restore {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Entry {
     path: String,
     id: String,
@@ -28,7 +28,7 @@ struct Entry {
 }
 
 #[cfg(unix)]
-#[derive(Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Root {
     root: String,
     ancestors: Vec<String>,
@@ -238,6 +238,85 @@ pub fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, PrepareEr
 #[cfg(not(unix))]
 pub fn capture(_spec: Capture<'_>) -> Result<Captured, String> {
     Err("could not write the outputs store: capture is unavailable on this platform".into())
+}
+/// The paths and proof selected for a read-only restore decision.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RestoreRequest<'a> {
+    pub root: &'a Path,
+    pub proof_store: &'a Path,
+    pub outputs: &'a Path,
+    pub explicit: bool,
+    pub key: &'a str,
+    pub proof: &'a Proof,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Restored {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+pub struct RestorePlan {
+    #[cfg(unix)]
+    inner: unix::RestorePlan,
+}
+
+impl RestorePlan {
+    pub fn needs_restore(&self) -> bool {
+        #[cfg(unix)]
+        return self.inner.needs_restore;
+        #[cfg(not(unix))]
+        false
+    }
+
+    pub fn covers(&self, path: &str) -> bool {
+        #[cfg(unix)]
+        return self.inner.covers(path);
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    pub fn totals(&self) -> Restored {
+        #[cfg(unix)]
+        return self.inner.totals;
+        #[cfg(not(unix))]
+        Restored {
+            entries: 0,
+            bytes: 0,
+        }
+    }
+
+    pub fn roots(&self) -> Vec<(&str, usize)> {
+        #[cfg(unix)]
+        return self
+            .inner
+            .roots
+            .iter()
+            .map(|root| (root.root.as_str(), root.entries.len()))
+            .collect();
+        #[cfg(not(unix))]
+        Vec::new()
+    }
+
+    pub fn restore(self) -> Result<Restored, String> {
+        #[cfg(unix)]
+        return self.inner.restore();
+        #[cfg(not(unix))]
+        Err("restoring outputs is unavailable on this platform".into())
+    }
+}
+
+pub fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> {
+    #[cfg(unix)]
+    return unix::restore_plan(request).map(|inner| RestorePlan { inner });
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        Err("restoring outputs is unavailable on this platform".into())
+    }
 }
 
 #[cfg(unix)]
@@ -577,6 +656,25 @@ mod unix {
             outputs: &Path,
             explicit: bool,
         ) -> Result<Self, String> {
+            Self::open_mode(root, proof_store, outputs, explicit, true)
+        }
+
+        fn open_existing(
+            root: &Path,
+            proof_store: &Path,
+            outputs: &Path,
+            explicit: bool,
+        ) -> Result<Self, String> {
+            Self::open_mode(root, proof_store, outputs, explicit, false)
+        }
+
+        fn open_mode(
+            root: &Path,
+            proof_store: &Path,
+            outputs: &Path,
+            explicit: bool,
+            create: bool,
+        ) -> Result<Self, String> {
             let mut dir = File::open("/").map_err(store_error)?;
             let mut current = PathBuf::from("/");
             for component in outputs.components() {
@@ -587,7 +685,7 @@ mod unix {
                 dir = match dir_at(
                     &dir,
                     name,
-                    true,
+                    create,
                     true,
                     format_args!("{}", current.display()),
                 ) {
@@ -596,8 +694,8 @@ mod unix {
                         if !explicit
                             && current.starts_with(root)
                             && current != root
-                            && fs::symlink_metadata(&current)
-                                .is_ok_and(|m| m.file_type().is_symlink()) =>
+                            && stat_at(&dir, name)
+                                .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK) =>
                     {
                         return Err(format!(
                             "the outputs store {} is reached through a link inside the repository",
@@ -606,6 +704,15 @@ mod unix {
                     }
                     Err(error) => return Err(store_error(error)),
                 };
+                if !explicit
+                    && current.starts_with(root)
+                    && current != root
+                    && !store_metadata_safe(&dir.metadata().map_err(store_error)?)
+                {
+                    return Err(store_error(
+                        "outputs store directory is not owned by the effective user or is writable by other users",
+                    ));
+                }
             }
             let writable = || {
                 format!(
@@ -623,7 +730,17 @@ mod unix {
                 ));
             }
             let sub = |parent: &File, name: &str, display: std::fmt::Arguments<'_>| {
-                private_dir(parent, name, display).map_err(|error| {
+                let result = if create {
+                    private_dir(parent, name, display)
+                } else {
+                    let dir = dir_at(parent, OsStr::new(name), false, true, display)
+                        .map_err(store_error)?;
+                    if !store_metadata_safe(&dir.metadata().map_err(store_error)?) {
+                        return Err(writable());
+                    }
+                    Ok(dir)
+                };
+                result.map_err(|error| {
                     if error == "writable" {
                         writable()
                     } else {
@@ -643,43 +760,48 @@ mod unix {
                 format_args!("{}/v1/manifests", outputs.display()),
             )?;
             let tmp = sub(&v1, "tmp", format_args!("{}/v1/tmp", outputs.display()))?;
-            let lock_file = match new_file(&v1, OsStr::new("lock")) {
-                Ok(f) => f,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    store_file(&v1, OsStr::new("lock"), libc::O_RDWR).map_err(store_error)?
+            let lock_file = if create {
+                match new_file(&v1, OsStr::new("lock")) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        store_file(&v1, OsStr::new("lock"), libc::O_RDWR).map_err(store_error)?
+                    }
+                    Err(error) => return Err(store_error(error)),
                 }
-                Err(error) => return Err(store_error(error)),
+            } else {
+                store_file(&v1, OsStr::new("lock"), libc::O_RDONLY).map_err(store_error)?
             };
-            if lock_file.metadata().map_err(store_error)?.mode() & 0o022 != 0 {
-                return Err(writable());
-            }
-            lock(&lock_file, true).map_err(store_error)?;
-            let owner = proof_store;
-            match new_file(&v1, OsStr::new("owner")) {
-                Ok(mut file) => {
-                    file.write_all(owner.as_os_str().as_bytes())
-                        .map_err(store_error)?;
-                    file.sync_all().map_err(store_error)?;
-                    v1.sync_all().map_err(store_error)?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let mut file = store_file(&v1, OsStr::new("owner"), libc::O_RDONLY)
-                        .map_err(store_error)?;
-                    if file.metadata().map_err(store_error)?.mode() & 0o022 != 0 {
-                        return Err(writable());
+            lock(&lock_file, create).map_err(store_error)?;
+            let new_owner = if create {
+                match new_file(&v1, OsStr::new("owner")) {
+                    Ok(mut file) => {
+                        file.write_all(proof_store.as_os_str().as_bytes())
+                            .map_err(store_error)?;
+                        file.sync_all().map_err(store_error)?;
+                        v1.sync_all().map_err(store_error)?;
+                        true
                     }
-                    let mut bytes = Vec::new();
-                    Read::by_ref(&mut file)
-                        .take(1_048_577)
-                        .read_to_end(&mut bytes)
-                        .map_err(store_error)?;
-                    if bytes != owner.as_os_str().as_bytes() {
-                        return Err("the outputs store belongs to another proof store".into());
-                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(store_error(error)),
                 }
-                Err(error) => return Err(store_error(error)),
+            } else {
+                false
+            };
+            if !new_owner {
+                let mut file =
+                    store_file(&v1, OsStr::new("owner"), libc::O_RDONLY).map_err(store_error)?;
+                let mut bytes = Vec::new();
+                Read::by_ref(&mut file)
+                    .take(1_048_577)
+                    .read_to_end(&mut bytes)
+                    .map_err(store_error)?;
+                if bytes != proof_store.as_os_str().as_bytes() {
+                    return Err("the outputs store belongs to another proof store".into());
+                }
             }
-            lock(&lock_file, false).map_err(store_error)?;
+            if create {
+                lock(&lock_file, false).map_err(store_error)?;
+            }
             Ok(Self {
                 objects,
                 manifests,
@@ -1464,6 +1586,1022 @@ mod unix {
             _lock: store.lock,
         })
     }
+
+    struct LoadedManifest {
+        format: String,
+        key: String,
+        core: String,
+        roots: Vec<Root>,
+    }
+
+    #[derive(Default)]
+    struct ParseBudget {
+        used: std::cell::Cell<usize>,
+        pending: std::cell::Cell<usize>,
+        scratch: std::cell::Cell<usize>,
+        entries: std::cell::Cell<u64>,
+    }
+    impl ParseBudget {
+        fn limit_error() -> io::Error {
+            io::Error::new(io::ErrorKind::OutOfMemory, "manifest memory limit")
+        }
+        fn total(&self) -> usize {
+            self.used
+                .get()
+                .saturating_add(self.scratch.get().max(self.pending.get().saturating_mul(2)))
+                .saturating_add(self.pending.get())
+        }
+        fn charge(&self, amount: usize) -> io::Result<()> {
+            self.used.set(self.used.get().saturating_add(amount));
+            if self.total() > MAX_MANIFEST {
+                return Err(Self::limit_error());
+            }
+            Ok(())
+        }
+        fn consumed(&self, amount: usize) -> io::Result<()> {
+            self.pending.set(self.pending.get().saturating_add(amount));
+            if self.total() > MAX_MANIFEST {
+                return Err(Self::limit_error());
+            }
+            Ok(())
+        }
+        fn retain(&self, amount: usize) -> io::Result<()> {
+            self.scratch
+                .set(self.scratch.get().max(self.pending.get().saturating_mul(2)));
+            self.pending.set(0);
+            self.charge(amount)
+        }
+    }
+
+    struct ManifestReader<'a> {
+        source: io::BufReader<File>,
+        hash: blake3::Hasher,
+        budget: &'a ParseBudget,
+    }
+    impl Read for ManifestReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = MAX_MANIFEST.saturating_sub(self.budget.total()) / 3;
+            if remaining == 0 && !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "manifest memory limit",
+                ));
+            }
+            let length = buf.len().min(remaining);
+            let count = self.source.read(&mut buf[..length])?;
+            self.budget.consumed(count)?;
+            self.hash.update(&buf[..count]);
+            Ok(count)
+        }
+    }
+
+    struct ManifestSeed<'a>(&'a ParseBudget);
+    struct RootsSeed<'a>(&'a ParseBudget);
+    struct RootSeed<'a>(&'a ParseBudget);
+    struct EntriesSeed<'a>(&'a ParseBudget);
+    struct AncestorsSeed<'a>(&'a ParseBudget);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for ManifestSeed<'_> {
+        type Value = LoadedManifest;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct Visitor<'a>(&'a ParseBudget);
+            impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+                type Value = LoadedManifest;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an outputs manifest")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> Result<Self::Value, M::Error> {
+                    use serde::de::Error;
+                    let (mut format, mut key, mut core, mut roots) = (None, None, None, None);
+                    while let Some(field) = map.next_key::<String>()? {
+                        match field.as_str() {
+                            "format" if format.is_none() => {
+                                let value: String = map.next_value()?;
+                                self.0.retain(value.capacity()).map_err(M::Error::custom)?;
+                                format = Some(value);
+                            }
+                            "key" if key.is_none() => {
+                                let value: String = map.next_value()?;
+                                self.0.retain(value.capacity()).map_err(M::Error::custom)?;
+                                key = Some(value);
+                            }
+                            "core" if core.is_none() => {
+                                let value: String = map.next_value()?;
+                                self.0.retain(value.capacity()).map_err(M::Error::custom)?;
+                                core = Some(value);
+                            }
+                            "roots" if roots.is_none() => {
+                                roots = Some(map.next_value_seed(RootsSeed(self.0))?)
+                            }
+                            _ => {
+                                return Err(M::Error::custom("unknown or duplicate manifest field"))
+                            }
+                        }
+                    }
+                    Ok(LoadedManifest {
+                        format: format.ok_or_else(|| M::Error::missing_field("format"))?,
+                        key: key.ok_or_else(|| M::Error::missing_field("key"))?,
+                        core: core.ok_or_else(|| M::Error::missing_field("core"))?,
+                        roots: roots.ok_or_else(|| M::Error::missing_field("roots"))?,
+                    })
+                }
+            }
+            de.deserialize_map(Visitor(self.0))
+        }
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for RootsSeed<'_> {
+        type Value = Vec<Root>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct Visitor<'a>(&'a ParseBudget);
+            impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+                type Value = Vec<Root>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("bounded output roots")
+                }
+                fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: S,
+                ) -> Result<Self::Value, S::Error> {
+                    use serde::de::Error;
+                    let mut roots = Vec::new();
+                    loop {
+                        self.0
+                            .charge(
+                                std::mem::size_of::<Root>() * 2
+                                    + std::mem::size_of::<Entry>() * 2
+                                    + std::mem::size_of::<String>() * 2,
+                            )
+                            .map_err(S::Error::custom)?;
+                        let Some(root) = seq.next_element_seed(RootSeed(self.0))? else {
+                            break;
+                        };
+                        if roots.len() as u64 == MAX_ENTRIES {
+                            return Err(S::Error::custom("too many roots"));
+                        }
+                        roots.push(root);
+                    }
+                    Ok(roots)
+                }
+            }
+            de.deserialize_seq(Visitor(self.0))
+        }
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for RootSeed<'_> {
+        type Value = Root;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct Visitor<'a>(&'a ParseBudget);
+            impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+                type Value = Root;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an output root")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> Result<Self::Value, M::Error> {
+                    use serde::de::Error;
+                    let (mut root, mut ancestors, mut entries) = (None, None, None);
+                    while let Some(field) = map.next_key::<String>()? {
+                        match field.as_str() {
+                            "root" if root.is_none() => {
+                                let value: String = map.next_value()?;
+                                self.0.retain(value.capacity()).map_err(M::Error::custom)?;
+                                root = Some(value);
+                            }
+                            "ancestors" if ancestors.is_none() => {
+                                ancestors = Some(map.next_value_seed(AncestorsSeed(self.0))?)
+                            }
+                            "entries" if entries.is_none() => {
+                                entries = Some(map.next_value_seed(EntriesSeed(self.0))?)
+                            }
+                            _ => return Err(M::Error::custom("unknown or duplicate root field")),
+                        }
+                    }
+                    Ok(Root {
+                        root: root.ok_or_else(|| M::Error::missing_field("root"))?,
+                        ancestors: ancestors.ok_or_else(|| M::Error::missing_field("ancestors"))?,
+                        entries: entries.ok_or_else(|| M::Error::missing_field("entries"))?,
+                    })
+                }
+            }
+            de.deserialize_map(Visitor(self.0))
+        }
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for EntriesSeed<'_> {
+        type Value = Vec<Entry>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct Visitor<'a>(&'a ParseBudget);
+            impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+                type Value = Vec<Entry>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("bounded output entries")
+                }
+                fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: S,
+                ) -> Result<Self::Value, S::Error> {
+                    use serde::de::Error;
+                    let mut entries = Vec::new();
+                    loop {
+                        self.0
+                            .charge(std::mem::size_of::<Entry>() * 2)
+                            .map_err(S::Error::custom)?;
+                        let Some(entry) = seq.next_element::<Entry>()? else {
+                            break;
+                        };
+                        self.0
+                            .retain(entry.path.capacity().saturating_add(entry.id.capacity()))
+                            .map_err(S::Error::custom)?;
+                        let count = self.0.entries.get() + 1;
+                        if count > MAX_ENTRIES {
+                            return Err(S::Error::custom("too many entries"));
+                        }
+                        self.0.entries.set(count);
+                        entries.push(entry);
+                    }
+                    Ok(entries)
+                }
+            }
+            de.deserialize_seq(Visitor(self.0))
+        }
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for AncestorsSeed<'_> {
+        type Value = Vec<String>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct Visitor<'a>(&'a ParseBudget);
+            impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+                type Value = Vec<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("bounded output ancestors")
+                }
+                fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: S,
+                ) -> Result<Self::Value, S::Error> {
+                    use serde::de::Error;
+                    let mut ancestors = Vec::new();
+                    loop {
+                        self.0
+                            .charge(std::mem::size_of::<String>() * 2)
+                            .map_err(S::Error::custom)?;
+                        let Some(ancestor) = seq.next_element::<String>()? else {
+                            break;
+                        };
+                        self.0
+                            .retain(ancestor.capacity())
+                            .map_err(S::Error::custom)?;
+                        if ancestors.len() == 255 {
+                            return Err(S::Error::custom("too many ancestors"));
+                        }
+                        ancestors.push(ancestor);
+                    }
+                    Ok(ancestors)
+                }
+            }
+            de.deserialize_seq(Visitor(self.0))
+        }
+    }
+
+    fn hash_text(value: &str) -> bool {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    fn safe_relative_path(path: &str) -> bool {
+        !path.is_empty()
+            && !path.as_bytes().contains(&0)
+            && path.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && !part.eq_ignore_ascii_case(".git")
+                    && !part.eq_ignore_ascii_case(".stoop")
+            })
+    }
+
+    fn validate_manifest(
+        manifest: &LoadedManifest,
+        restore: &Restore,
+        proof: &Proof,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        if manifest.key != key || manifest.core != proof.core() {
+            return Err("belongs to another proof");
+        }
+        if restore.v != 1
+            || manifest.format != "stoop.outputs/1"
+            || manifest.roots.len() != restore.roots.len()
+            || manifest
+                .roots
+                .iter()
+                .zip(&restore.roots)
+                .any(|(a, b)| a.root != *b)
+        {
+            return Err("is damaged");
+        }
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        for root in &manifest.roots {
+            if !safe_relative_path(&root.root)
+                || root
+                    .entries
+                    .first()
+                    .is_none_or(|entry| entry.path != root.root || entry.id.starts_with("l:"))
+            {
+                return Err("is damaged");
+            }
+            let mut last_ancestor: Option<&str> = None;
+            for ancestor in &root.ancestors {
+                if !safe_relative_path(ancestor)
+                    || !Path::new(&root.root).starts_with(ancestor)
+                    || ancestor == &root.root
+                    || last_ancestor.is_some_and(|previous| previous >= ancestor.as_str())
+                {
+                    return Err("is damaged");
+                }
+                last_ancestor = Some(ancestor);
+            }
+            let mut previous: Option<&str> = None;
+            for entry in &root.entries {
+                if !safe_relative_path(&entry.path)
+                    || !Path::new(&entry.path).starts_with(&root.root)
+                    || previous.is_some_and(|path| path >= entry.path.as_str())
+                {
+                    return Err("is damaged");
+                }
+                previous = Some(&entry.path);
+                if entry.path != root.root {
+                    let Some(parent) = Path::new(&entry.path).parent().and_then(Path::to_str)
+                    else {
+                        return Err("is damaged");
+                    };
+                    let parent_entry = root
+                        .entries
+                        .binary_search_by(|candidate| candidate.path.as_str().cmp(parent))
+                        .ok()
+                        .map(|index| &root.entries[index]);
+                    if !parent_entry.is_some_and(|parent| parent.id == "d") {
+                        return Err("is damaged");
+                    }
+                }
+                if entry.id == "d" {
+                    if entry.size.is_some() {
+                        return Err("is damaged");
+                    }
+                } else if let Some(hash) = entry
+                    .id
+                    .strip_prefix("f:")
+                    .or_else(|| entry.id.strip_prefix("x:"))
+                {
+                    if !hash_text(hash) {
+                        return Err("is damaged");
+                    }
+                    bytes = bytes
+                        .checked_add(entry.size.ok_or("is damaged")?)
+                        .ok_or("is damaged")?;
+                    if bytes > MAX_BYTES {
+                        return Err("is damaged");
+                    }
+                } else if let Some(target) = entry.id.strip_prefix("l:") {
+                    if entry.size.is_some()
+                        || target.is_empty()
+                        || target.len() > MAX_LINK
+                        || target.as_bytes().contains(&0)
+                        || Path::new(target).is_absolute()
+                    {
+                        return Err("is damaged");
+                    }
+                    let base = Path::new("/")
+                        .join(Path::new(&entry.path).parent().unwrap_or(Path::new("")));
+                    if !absolutize(&base, Path::new(target))
+                        .starts_with(Path::new("/").join(&root.root))
+                    {
+                        return Err("is damaged");
+                    }
+                } else {
+                    return Err("is damaged");
+                }
+                count += 1;
+                if count > MAX_ENTRIES {
+                    return Err("is damaged");
+                }
+            }
+        }
+        if count != restore.entries || bytes != restore.bytes {
+            return Err("is damaged");
+        }
+        Ok(())
+    }
+
+    fn store_member(parent: &File, hash: &str, manifest: bool) -> io::Result<File> {
+        let shard = dir_at(
+            parent,
+            OsStr::new(&hash[..2]),
+            false,
+            true,
+            format_args!("store shard"),
+        )?;
+        if !store_metadata_safe(&shard.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe outputs store shard",
+            ));
+        }
+        let name = if manifest {
+            format!("{}.json", &hash[2..])
+        } else {
+            hash[2..].to_owned()
+        };
+        store_file(&shard, OsStr::new(&name), libc::O_RDONLY)
+    }
+
+    fn load_manifest(
+        store: &Store,
+        proof: &Proof,
+        key: &str,
+        budget: &ParseBudget,
+    ) -> Result<LoadedManifest, String> {
+        use serde::de::DeserializeSeed;
+        let restore = proof.restore.as_ref().expect("restore proof");
+        let root = restore.roots.first().map_or("<output>", String::as_str);
+        let damaged = || {
+            format!(
+                "cannot restore {root}: manifest {} is damaged",
+                restore.manifest
+            )
+        };
+        let Some(hash) = restore
+            .manifest
+            .strip_prefix("m-")
+            .filter(|hash| hash_text(hash))
+        else {
+            return Err(damaged());
+        };
+        let file = store_member(&store.manifests, hash, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                format!(
+                    "cannot restore {root}: manifest {} is not in the outputs store",
+                    restore.manifest
+                )
+            } else {
+                format!("cannot restore {root}: {error}")
+            }
+        })?;
+        if file.metadata().map_err(|_| damaged())?.len() > MAX_MANIFEST as u64 {
+            return Err(damaged());
+        }
+        budget.charge(16 * 1024).map_err(|_| damaged())?;
+        let mut reader = ManifestReader {
+            source: io::BufReader::new(file),
+            hash: blake3::Hasher::new(),
+            budget,
+        };
+        let manifest = {
+            let mut decoder = serde_json::Deserializer::from_reader(&mut reader);
+            let value = ManifestSeed(budget)
+                .deserialize(&mut decoder)
+                .map_err(|_| damaged())?;
+            decoder.end().map_err(|_| damaged())?;
+            value
+        };
+        budget.retain(0).map_err(|_| damaged())?;
+        if reader.hash.finalize().to_hex().as_str() != hash {
+            return Err(damaged());
+        }
+        validate_manifest(&manifest, restore, proof, key).map_err(|reason| {
+            format!(
+                "cannot restore {root}: manifest {} {reason}",
+                restore.manifest
+            )
+        })?;
+        Ok(manifest)
+    }
+
+    enum RootState {
+        Absent,
+        Exact,
+        Differs(String),
+    }
+
+    fn root_state(
+        repository: &File,
+        root: &Root,
+        budget: &mut WalkBudget,
+        count: &mut u64,
+        bytes: &mut u64,
+    ) -> RootState {
+        let mut parent = match repository.try_clone() {
+            Ok(parent) => parent,
+            Err(_) => return RootState::Differs(format!("{} changed", root.root)),
+        };
+        let mut parts = Path::new(&root.root).components().peekable();
+        while let Some(part) = parts.next() {
+            let name = part.as_os_str();
+            let stat = match stat_at(&parent, name) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return RootState::Absent,
+                Err(_) => return RootState::Differs(format!("{} changed", root.root)),
+            };
+            if parts.peek().is_some() {
+                if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                    return RootState::Differs(format!("{} changed", root.root));
+                }
+                match dir_at(&parent, name, false, true, format_args!("{}", root.root)) {
+                    Ok(next) => parent = next,
+                    Err(_) => return RootState::Differs(format!("{} changed", root.root)),
+                }
+            } else {
+                if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                    return RootState::Differs(format!("{} changed", root.root));
+                }
+                let mut walk = Walk {
+                    root: &root.root,
+                    root_made_dir: true,
+                    root_written: true,
+                    expected: None,
+                    store: None,
+                    entries: Vec::new(),
+                    count,
+                    bytes,
+                    budget,
+                };
+                if walk.visit(&parent, name, root.root.clone()).is_err() {
+                    return RootState::Differs(format!("{} changed", root.root));
+                }
+                walk.entries.sort_by(|a, b| a.path.cmp(&b.path));
+                let (mut actual, mut recorded) = (
+                    walk.entries.iter().peekable(),
+                    root.entries.iter().peekable(),
+                );
+                loop {
+                    match (actual.peek(), recorded.peek()) {
+                        (None, None) => return RootState::Exact,
+                        (None, Some(expected)) => {
+                            return RootState::Differs(format!("{} missing", expected.path))
+                        }
+                        (Some(found), None) => {
+                            return RootState::Differs(format!("{} appeared", found.path))
+                        }
+                        (Some(found), Some(expected)) if found.path < expected.path => {
+                            return RootState::Differs(format!("{} appeared", found.path));
+                        }
+                        (Some(found), Some(expected)) if found.path > expected.path => {
+                            return RootState::Differs(format!("{} missing", expected.path));
+                        }
+                        (Some(found), Some(expected))
+                            if found.id != expected.id || found.size != expected.size =>
+                        {
+                            return RootState::Differs(format!("{} changed", found.path));
+                        }
+                        _ => {
+                            actual.next();
+                            recorded.next();
+                        }
+                    }
+                }
+            }
+        }
+        RootState::Differs(format!("{} changed", root.root))
+    }
+
+    pub(super) struct RestorePlan {
+        repository: File,
+        store: Store,
+        pub(super) roots: Vec<Root>,
+        pub(super) needs_restore: bool,
+        pub(super) totals: Restored,
+    }
+    impl RestorePlan {
+        pub(super) fn covers(&self, path: &str) -> bool {
+            self.roots.iter().any(|root| {
+                Path::new(path).starts_with(&root.root)
+                    || root.ancestors.iter().any(|ancestor| ancestor == path)
+            })
+        }
+    }
+
+    pub(super) fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> {
+        let RestoreRequest {
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            key,
+            proof,
+        } = request;
+        let restore = proof.restore.as_ref().expect("restore proof");
+        let first = restore.roots.first().map_or("<output>", String::as_str);
+        let repository = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|error| format!("cannot restore {first}: {error}"))?;
+        let store = Store::open_existing(root, proof_store, outputs, explicit)
+            .map_err(|error| format!("cannot restore {first}: {error}"))?;
+        let parse_budget = ParseBudget::default();
+        let manifest = load_manifest(&store, proof, key, &parse_budget)?;
+        let mut budget = WalkBudget::new(MAX_MANIFEST);
+        budget.used = parse_budget.total();
+        budget
+            .charge(128 * 1024, first)
+            .map_err(|error| format!("cannot restore {first}: {error}"))?;
+        let (mut count, mut bytes) = (0, 0);
+        let mut absent: Option<&str> = None;
+        let mut present: Option<&str> = None;
+        for output in &manifest.roots {
+            match root_state(&repository, output, &mut budget, &mut count, &mut bytes) {
+                RootState::Absent => {
+                    absent.get_or_insert(&output.root);
+                }
+                RootState::Exact => {
+                    present.get_or_insert(&output.root);
+                }
+                RootState::Differs(detail) => {
+                    return Err(format!("output {} differs: {detail}", output.root))
+                }
+            }
+        }
+        if let (Some(present), Some(absent)) = (present, absent) {
+            return Err(format!(
+                "outputs are partly in place: {present} is present and {absent} is absent"
+            ));
+        }
+        let needs_restore = absent.is_some();
+        if needs_restore {
+            for output in &manifest.roots {
+                for entry in &output.entries {
+                    if let Some(hash) = entry
+                        .id
+                        .strip_prefix("f:")
+                        .or_else(|| entry.id.strip_prefix("x:"))
+                    {
+                        let file = store_member(&store.objects, hash, false).map_err(|error| {
+                            if error.kind() == io::ErrorKind::NotFound {
+                                format!(
+                                    "cannot restore {}: {} is missing from the outputs store",
+                                    output.root, entry.path
+                                )
+                            } else {
+                                format!("cannot restore {}: {}: {error}", output.root, entry.path)
+                            }
+                        })?;
+                        if file
+                            .metadata()
+                            .map_err(|error| format!("cannot restore {}: {error}", output.root))?
+                            .len()
+                            != entry.size.unwrap_or(0)
+                        {
+                            return Err(format!("cannot restore {}: {} does not match its hash in the outputs store", output.root, entry.path));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(RestorePlan {
+            repository,
+            store,
+            roots: manifest.roots,
+            needs_restore,
+            totals: Restored {
+                entries: restore.entries,
+                bytes: restore.bytes,
+            },
+        })
+    }
+
+    fn mkdir_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
+        let name = c_name(name)?;
+        // SAFETY: parent and name remain valid for the call.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn remove_dir_at(parent: &File, name: &OsStr) -> io::Result<()> {
+        let name = c_name(name)?;
+        // SAFETY: parent and name remain valid for the call.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn rename_noreplace(from: &File, name: &OsStr, to: &File, dest: &OsStr) -> io::Result<()> {
+        let name = c_name(name)?;
+        let dest = c_name(dest)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: the descriptors and names remain valid for the call.
+        let result = unsafe {
+            libc::renameat2(
+                from.as_raw_fd(),
+                name.as_ptr(),
+                to.as_raw_fd(),
+                dest.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: renameatx_np is called with valid descriptors and names. RENAME_EXCL is 4.
+        let result = unsafe {
+            unsafe extern "C" {
+                fn renameatx_np(
+                    fromfd: libc::c_int,
+                    from: *const libc::c_char,
+                    tofd: libc::c_int,
+                    to: *const libc::c_char,
+                    flags: libc::c_uint,
+                ) -> libc::c_int;
+            }
+            renameatx_np(
+                from.as_raw_fd(),
+                name.as_ptr(),
+                to.as_raw_fd(),
+                dest.as_ptr(),
+                4,
+            )
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        {
+            let _ = (from, name, to, dest);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "exclusive rename is unavailable",
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        Ok(())
+    }
+
+    fn fresh_stage(parent: &File) -> io::Result<(OsString, File)> {
+        loop {
+            let number = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let name = OsString::from(format!(
+                ".stoop-restore-{}-{number:016x}",
+                std::process::id()
+            ));
+            match mkdir_mode(parent, &name, 0o700) {
+                Ok(()) => match dir_at(parent, &name, false, true, format_args!("staging")) {
+                    Ok(dir) => return Ok((name, dir)),
+                    Err(error) => {
+                        let _ = remove_dir_at(parent, &name);
+                        return Err(error);
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn remove_owned(parent: &File, name: &OsStr) -> io::Result<()> {
+        let stat = stat_at(parent, name)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return remove_at(parent, name);
+        }
+        let dir = dir_at(parent, name, false, true, format_args!("staging"))?;
+        let mut budget = WalkBudget::new(MAX_MANIFEST);
+        for child in names(&dir, MAX_ENTRIES as usize, &mut budget)? {
+            remove_owned(&dir, &child)?;
+        }
+        remove_dir_at(parent, name)
+    }
+
+    struct CreatedPath {
+        parent: File,
+        name: OsString,
+    }
+
+    fn root_parent(
+        repository: &File,
+        root: &str,
+        created: &mut Vec<CreatedPath>,
+    ) -> Result<(File, OsString), String> {
+        let mut parent = repository.try_clone().map_err(|error| error.to_string())?;
+        let mut path = PathBuf::new();
+        let mut parts = Path::new(root).components().peekable();
+        while let Some(part) = parts.next() {
+            let name = part.as_os_str();
+            path.push(name);
+            if parts.peek().is_none() {
+                return Ok((parent, name.to_os_string()));
+            }
+            match stat_at(&parent, name) {
+                Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFDIR => {}
+                Ok(_) => return Err(format!("{} is not a directory", path.display())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let saved_parent = parent.try_clone().map_err(|error| error.to_string())?;
+                    mkdir_mode(&parent, name, 0o777).map_err(|error| error.to_string())?;
+                    created.push(CreatedPath {
+                        parent: saved_parent,
+                        name: name.to_os_string(),
+                    });
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            parent = dir_at(
+                &parent,
+                name,
+                false,
+                true,
+                format_args!("{}", path.display()),
+            )
+            .map_err(|_| format!("{} is not a directory", path.display()))?;
+        }
+        Err("invalid output root".into())
+    }
+
+    fn entry_parent(stage: &File, root: &str, entry: &Entry) -> io::Result<(File, OsString)> {
+        const PAYLOAD: &str = "root";
+        let relative = Path::new(&entry.path)
+            .strip_prefix(root)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "entry is outside its root"))?;
+        if relative.as_os_str().is_empty() {
+            return Ok((stage.try_clone()?, OsString::from(PAYLOAD)));
+        }
+        let mut parent = dir_at(
+            stage,
+            OsStr::new(PAYLOAD),
+            false,
+            true,
+            format_args!("output root"),
+        )?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                return Ok((parent, part.as_os_str().to_os_string()));
+            }
+            parent = dir_at(
+                &parent,
+                part.as_os_str(),
+                false,
+                true,
+                format_args!("output directory"),
+            )?;
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, "empty entry"))
+    }
+
+    fn build_entry(stage: &File, root: &Root, entry: &Entry, store: &Store) -> Result<(), String> {
+        let (parent, name) =
+            entry_parent(stage, &root.root, entry).map_err(|error| error.to_string())?;
+        if entry.id == "d" {
+            mkdir_mode(&parent, &name, 0o777).map_err(|error| error.to_string())?;
+            let opened = dir_at(&parent, &name, false, true, format_args!("{}", entry.path))
+                .and_then(|dir| {
+                    if dir.metadata()?.mode() & 0o700 != 0o700 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "umask removed owner permissions",
+                        ));
+                    }
+                    Ok(())
+                });
+            if let Err(error) = opened {
+                let _ = remove_dir_at(&parent, &name);
+                return Err(error.to_string());
+            }
+            return Ok(());
+        }
+        if let Some(target) = entry.id.strip_prefix("l:") {
+            let target = c_name(OsStr::new(target)).map_err(|error| error.to_string())?;
+            let name = c_name(&name).map_err(|error| error.to_string())?;
+            // SAFETY: the target and name are valid C strings and parent is open.
+            if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            return Ok(());
+        }
+        let executable = entry.id.starts_with("x:");
+        let hash = &entry.id[2..];
+        let mut source = store_member(&store.objects, hash, false).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                format!("{} is missing from the outputs store", entry.path)
+            } else {
+                format!("{}: {error}", entry.path)
+            }
+        })?;
+        let mut output = open_at(
+            &parent,
+            &name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            if executable { 0o777 } else { 0o666 },
+        )
+        .map_err(|error| error.to_string())?;
+        if (output.metadata().map_err(|error| error.to_string())?.mode() & 0o111 != 0) != executable
+        {
+            return Err(format!(
+                "{} cannot be restored with its executable bit",
+                entry.path
+            ));
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = source
+                .read(&mut buffer)
+                .map_err(|error| error.to_string())?;
+            if n == 0 {
+                break;
+            }
+            copied = copied.checked_add(n as u64).ok_or("output is too large")?;
+            if copied > entry.size.unwrap_or(0) {
+                return Err(format!(
+                    "{} does not match its hash in the outputs store",
+                    entry.path
+                ));
+            }
+            hasher.update(&buffer[..n]);
+            output
+                .write_all(&buffer[..n])
+                .map_err(|error| error.to_string())?;
+        }
+        if copied != entry.size.unwrap_or(0) || hasher.finalize().to_hex().as_str() != hash {
+            return Err(format!(
+                "{} does not match its hash in the outputs store",
+                entry.path
+            ));
+        }
+        Ok(())
+    }
+
+    fn rollback(installed: &mut Vec<CreatedPath>, ancestors: &mut Vec<CreatedPath>) {
+        for path in installed.drain(..).rev() {
+            loop {
+                let number = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let aside = OsString::from(format!(
+                    ".stoop-restore-{}-{number:016x}",
+                    std::process::id()
+                ));
+                match rename_noreplace(&path.parent, &path.name, &path.parent, &aside) {
+                    Ok(()) => {
+                        let _ = remove_owned(&path.parent, &aside);
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        for path in ancestors.drain(..).rev() {
+            let _ = remove_dir_at(&path.parent, &path.name);
+        }
+    }
+
+    impl RestorePlan {
+        pub(super) fn restore(self) -> Result<Restored, String> {
+            if !self.needs_restore {
+                return Ok(self.totals);
+            }
+            let (mut installed, mut ancestors) = (Vec::new(), Vec::new());
+            for root in &self.roots {
+                let result = (|| {
+                    let (parent, name) = root_parent(&self.repository, &root.root, &mut ancestors)?;
+                    let tracked_parent = parent.try_clone().map_err(|error| error.to_string())?;
+                    let (stage_name, stage) =
+                        fresh_stage(&parent).map_err(|error| error.to_string())?;
+                    let result = (|| {
+                        for entry in &root.entries {
+                            build_entry(&stage, root, entry, &self.store)?;
+                        }
+                        rename_noreplace(&stage, OsStr::new("root"), &parent, &name).map_err(
+                            |error| {
+                                if error.kind() == io::ErrorKind::AlreadyExists {
+                                    format!("{} appeared while stoop restored it", root.root)
+                                } else {
+                                    error.to_string()
+                                }
+                            },
+                        )?;
+                        installed.push(CreatedPath {
+                            parent: tracked_parent,
+                            name,
+                        });
+                        Ok::<(), String>(())
+                    })();
+                    drop(stage);
+                    let cleanup =
+                        remove_owned(&parent, &stage_name).map_err(|error| error.to_string());
+                    result.and(cleanup)
+                })();
+                if let Err(error) = result {
+                    rollback(&mut installed, &mut ancestors);
+                    return Err(format!("cannot restore {}: {error}", root.root));
+                }
+            }
+            Ok(self.totals)
+        }
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1496,6 +2634,368 @@ mod unix {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+        fn captured_roots(fixture: &Fixture, roots: &[(&str, &[u8])]) -> Proof {
+            let names: Vec<String> = roots.iter().map(|(name, _)| (*name).to_owned()).collect();
+            let prepared = prepare(&fixture.0, &names).unwrap();
+            let mut trace = Trace::default();
+            for (name, bytes) in roots {
+                let root = fixture.0.join(name);
+                fs::create_dir_all(&root).unwrap();
+                fs::write(root.join("file"), bytes).unwrap();
+                trace.created_dirs.push(root);
+            }
+            let store = fixture.0.join(".stoop");
+            let outputs = store.join("outputs");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: true,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &trace,
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            drop(captured);
+            proof
+        }
+
+        fn plan(fixture: &Fixture, proof: &Proof) -> Result<RestorePlan, String> {
+            restore_plan(RestoreRequest {
+                root: &fixture.0,
+                proof_store: &fixture.0.join(".stoop"),
+                outputs: &fixture.0.join(".stoop/outputs"),
+                explicit: false,
+                key: "k",
+                proof,
+            })
+        }
+
+        fn object(fixture: &Fixture, bytes: &[u8]) -> PathBuf {
+            let hash = blake3::hash(bytes).to_hex().to_string();
+            fixture
+                .0
+                .join(".stoop/outputs/v1/objects")
+                .join(&hash[..2])
+                .join(&hash[2..])
+        }
+
+        #[test]
+        fn restored_roots_match_bytes_modes_links_and_exact_state() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::create_dir(fixture.0.join("out/nested")).unwrap();
+            fs::write(fixture.0.join("out/nested/run"), b"run").unwrap();
+            fs::set_permissions(
+                fixture.0.join("out/nested/run"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("nested/run", fixture.0.join("out/link")).unwrap();
+            let store = fixture.0.join(".stoop");
+            let outputs = store.join("outputs");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: true,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            drop(captured);
+            assert!(!plan(&fixture, &proof).unwrap().needs_restore);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            assert!(planned.needs_restore);
+            let restored = planned.restore().unwrap();
+            assert_eq!((restored.entries, restored.bytes), (4, 3));
+            assert_eq!(fs::read(fixture.0.join("out/nested/run")).unwrap(), b"run");
+            assert_ne!(
+                fs::metadata(fixture.0.join("out/nested/run"))
+                    .unwrap()
+                    .mode()
+                    & 0o111,
+                0
+            );
+            assert_eq!(
+                fs::read_link(fixture.0.join("out/link")).unwrap(),
+                Path::new("nested/run")
+            );
+            assert!(!plan(&fixture, &proof).unwrap().needs_restore);
+        }
+
+        #[test]
+        fn mutant_accepting_mixed_root_states_must_run() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("a", b"a"), ("b", b"b")]);
+            fs::remove_dir_all(fixture.0.join("b")).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("mixed roots accepted"),
+            };
+            assert!(error.contains("a is present and b is absent"), "{error}");
+            assert_eq!(fs::read(fixture.0.join("a/file")).unwrap(), b"a");
+            assert!(!fixture.0.join("b").exists());
+        }
+
+        #[test]
+        fn mutant_skipping_blob_hash_verification_installs_changed_bytes() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            fs::write(object(&fixture, b"hi"), b"no").unwrap();
+            let error = plan(&fixture, &proof).unwrap().restore().unwrap_err();
+            assert!(error.contains("does not match its hash"), "{error}");
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn mutant_dropping_rename_noreplace_overwrites_an_appeared_root() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            let error = planned.restore().unwrap_err();
+            assert!(
+                error.contains("appeared while stoop restored it"),
+                "{error}"
+            );
+            assert_eq!(fs::read_dir(fixture.0.join("out")).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn mutant_skipping_core_check_accepts_a_forged_proof() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            proof.env.insert("forged".into(), "value".into());
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("forged proof accepted"),
+            };
+            assert!(error.contains("belongs to another proof"), "{error}");
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn mutant_following_a_root_link_accepts_an_outside_tree() {
+            let fixture = Fixture::new();
+            let outside = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::rename(fixture.0.join("out"), outside.0.join("tree")).unwrap();
+            std::os::unix::fs::symlink(outside.0.join("tree"), fixture.0.join("out")).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("root link followed"),
+            };
+            assert!(error.contains("output out differs"), "{error}");
+            assert_eq!(fs::read(outside.0.join("tree/file")).unwrap(), b"hi");
+        }
+
+        #[test]
+        fn mutant_following_a_nested_link_while_walking_a_root_skips() {
+            let fixture = Fixture::new();
+            let outside = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::rename(fixture.0.join("out/file"), outside.0.join("file")).unwrap();
+            std::os::unix::fs::symlink(outside.0.join("file"), fixture.0.join("out/file")).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("nested link followed"),
+            };
+            assert!(error.contains("output out differs"), "{error}");
+            assert_eq!(fs::read(outside.0.join("file")).unwrap(), b"hi");
+        }
+
+        #[test]
+        fn restores_a_file_root_and_missing_ancestors() {
+            let fixture = Fixture::new();
+            let roots = vec!["build/bin".to_owned()];
+            let prepared = prepare(&fixture.0, &roots).unwrap();
+            fs::create_dir(fixture.0.join("build")).unwrap();
+            fs::write(fixture.0.join("build/bin"), b"binary").unwrap();
+            let mut trace = Trace::default();
+            trace.created_dirs.push(fixture.0.join("build"));
+            trace.written.insert(fixture.0.join("build/bin"));
+            let store = fixture.0.join(".stoop");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &store.join("outputs"),
+                explicit: false,
+                implicit_proof: true,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &trace,
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            drop(captured);
+            fs::remove_dir_all(fixture.0.join("build")).unwrap();
+            plan(&fixture, &proof).unwrap().restore().unwrap();
+            assert_eq!(fs::read(fixture.0.join("build/bin")).unwrap(), b"binary");
+            assert!(!plan(&fixture, &proof).unwrap().needs_restore);
+        }
+
+        #[test]
+        fn mutant_skipping_rollback_leaves_first_root_installed() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("a", b"aa"), ("b", b"bb")]);
+            fs::remove_dir_all(fixture.0.join("a")).unwrap();
+            fs::remove_dir_all(fixture.0.join("b")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            fs::write(object(&fixture, b"bb"), b"xx").unwrap();
+            let error = planned.restore().unwrap_err();
+            assert!(error.contains("cannot restore b:"), "{error}");
+            assert!(!fixture.0.join("a").exists());
+            assert!(!fixture.0.join("b").exists());
+        }
+
+        #[test]
+        fn rollback_removes_new_empty_ancestors() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("build/a", b"aa"), ("build/b", b"bb")]);
+            fs::remove_dir_all(fixture.0.join("build")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            fs::write(object(&fixture, b"bb"), b"xx").unwrap();
+            assert!(planned.restore().is_err());
+            assert!(!fixture.0.join("build").exists());
+        }
+
+        #[test]
+        fn manifest_budget_counts_retained_strings_scratch_and_walk_memory() {
+            let budget = ParseBudget::default();
+            budget.charge(MAX_MANIFEST - 16).unwrap();
+            assert!(budget.consumed(6).is_err());
+            let budget = ParseBudget::default();
+            budget.consumed(8).unwrap();
+            budget.retain(8).unwrap();
+            assert_eq!(budget.total(), 24);
+            assert!(budget.charge(MAX_MANIFEST - 23).is_err());
+        }
+
+        #[test]
+        fn missing_extra_and_changed_entries_are_distinct_misses() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_file(fixture.0.join("out/file")).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("missing accepted"),
+            };
+            assert!(error.contains("out/file missing"), "{error}");
+            fs::write(fixture.0.join("out/file"), b"hi").unwrap();
+            fs::write(fixture.0.join("out/extra"), b"other").unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("extra accepted"),
+            };
+            assert!(error.contains("out/extra appeared"), "{error}");
+            fs::remove_file(fixture.0.join("out/extra")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"no").unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("changed accepted"),
+            };
+            assert!(error.contains("out/file changed"), "{error}");
+        }
+
+        #[test]
+        fn corrupt_manifest_paths_are_rejected_even_when_rehashed() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let hash = proof
+                .restore
+                .as_ref()
+                .unwrap()
+                .manifest
+                .strip_prefix("m-")
+                .unwrap();
+            let dir = fixture.0.join(".stoop/outputs/v1/manifests");
+            let original =
+                fs::read(dir.join(&hash[..2]).join(format!("{}.json", &hash[2..]))).unwrap();
+            for bad in ["../escape", "out/.GiT/config", "out/.STOOP/item"] {
+                let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+                manifest["roots"][0]["entries"][1]["path"] = bad.into();
+                let bytes = serde_json::to_vec(&manifest).unwrap();
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                fs::create_dir_all(dir.join(&hash[..2])).unwrap();
+                fs::set_permissions(dir.join(&hash[..2]), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                fs::write(
+                    dir.join(&hash[..2]).join(format!("{}.json", &hash[2..])),
+                    bytes,
+                )
+                .unwrap();
+                proof.restore.as_mut().unwrap().manifest = format!("m-{hash}");
+                let error = match plan(&fixture, &proof) {
+                    Err(error) => error,
+                    Ok(_) => panic!("corrupt path accepted"),
+                };
+                assert!(error.contains("is damaged"), "{bad}: {error}");
+                assert!(!fixture.0.join("out").exists());
+            }
+        }
+
+        #[test]
+        fn missing_and_linked_blobs_are_refused() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let path = object(&fixture, b"hi");
+            fs::remove_file(&path).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("missing blob accepted"),
+            };
+            assert!(error.contains("missing from the outputs store"), "{error}");
+            std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+            assert!(plan(&fixture, &proof).is_err());
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn store_objects_are_checked_again_when_copied() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            let blob = object(&fixture, b"hi");
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o666)).unwrap();
+            let error = planned.restore().unwrap_err();
+            assert!(error.contains("writable by other users"), "{error}");
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn planned_restore_uses_the_open_store_descriptor() {
+            let fixture = Fixture::new();
+            let outside = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let planned = plan(&fixture, &proof).unwrap();
+            let base = fixture.0.join(".stoop/outputs/v1");
+            fs::rename(base.join("objects"), base.join("objects-original")).unwrap();
+            std::os::unix::fs::symlink(&outside.0, base.join("objects")).unwrap();
+            planned.restore().unwrap();
+            assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
+            assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
         }
         #[test]
         fn mutant_accepting_overlong_or_overdeep_declarations_is_refused() {

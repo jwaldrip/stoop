@@ -1,4 +1,4 @@
-<!--meta {"title": "Roadmap", "description": "Where stoop is going: equal artifacts, normalized source, coverage granularity, determinism checks, static vetoes, restored outputs. None of it shipped yet.", "lede": "Where it's going. Nothing on this page is built yet; the shipped behavior is everything else in this guide.", "image": "08-eyas", "alt": "A young peregrine at the edge of its cliff nest, wings half open."}-->
+<!--meta {"title": "Roadmap", "description": "Where stoop is going: equal artifacts, normalized source, coverage granularity, determinism checks, static vetoes and remote output stores.", "lede": "Where it's going, and what has shipped.", "image": "08-eyas", "alt": "A young peregrine at the edge of its cliff nest, wings half open."}-->
 <h2 id="direction">The direction</h2>
 <p>Today stoop skips when every input is byte-equal to last time. The goal is to skip when the <em>effective</em> input is equal, loosening the rule only where it can be shown not to hide a change. Each step below either lets stoop skip more safely or makes it run more when it should.</p>
 
@@ -14,12 +14,13 @@
   <dd>Run a step twice when recording and refuse to record one that disagrees with itself. Aimed at flaky tests and hidden clock or random reads.</dd>
   <dt>Static vetoes</dt>
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
-  <dt>Restored outputs</dt>
-  <dd>Let a skip also put back what the command produced, so a build skipped on a fresh runner leaves its artifacts in place.</dd>
+  <dt>Remote output stores</dt>
+  <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
 <h2 id="shipped">Recently shipped</h2>
 <ul>
+  <li>Restored outputs on Linux, using a local directory store and roots named with <code>--restore</code>.</li>
   <li>Probes for external state (<code>--probe</code>).</li>
   <li>Hashing every byte of every input, with no sampling.</li>
   <li>Naming the destination when a run is refused for using the network.</li>

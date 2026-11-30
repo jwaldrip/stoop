@@ -197,7 +197,7 @@ impl Journal {
             return self.save();
         }
         let publish_proof = match &outcome.how {
-            How::Skipped { proof } | How::Recorded { proof } => {
+            How::Skipped { proof, .. } | How::Recorded { proof } => {
                 self.record.steps.push(StepRecord {
                     key: outcome.key.clone(),
                     proof: proof.clone(),

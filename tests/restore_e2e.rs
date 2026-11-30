@@ -1,4 +1,4 @@
-//! Capture uses real recorder observations; skip-time restoration belongs to a later change.
+//! Capture and restore through the real recorder.
 #![cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -26,11 +26,11 @@ impl Workspace {
         fs::create_dir_all(&root).unwrap();
         Self(root)
     }
-    fn run(&self, opts: &[&str], script: &str) -> Output {
+    fn invoke(&self, verb: &str, opts: &[&str], script: &str, env: &[(&str, &str)]) -> Output {
         let mut command = support::stoop();
         command
             .current_dir(&self.0)
-            .args(["run", "--key", "capture"])
+            .args([verb, "--key", "capture"])
             .args(opts)
             .args(["--", "sh", "-c", script])
             .env_remove("STOOP_RESTORE")
@@ -39,7 +39,13 @@ impl Workspace {
             .env_remove("STOOP_FULL")
             .env_remove("STOOP_OFF")
             .env("STOOP_LEARN_VOLATILE", "0");
+        for (name, value) in env {
+            command.env(name, value);
+        }
         command.output().unwrap()
+    }
+    fn run(&self, opts: &[&str], script: &str) -> Output {
+        self.invoke("run", opts, script, &[])
     }
     fn proof(&self) -> Value {
         let bytes = fs::read(self.0.join(".stoop/proofs/capture.json")).unwrap();
@@ -726,4 +732,385 @@ fn mutant_recomputing_default_store_after_launch_follows_retargeted_alias() {
     assert!(proof["proofs"][0]["restore"].is_object());
     assert!(original.join("outputs/v1/manifests").is_dir());
     assert!(!replacement.join("outputs").exists());
+}
+
+const RESTORE_SCRIPT: &str = "mkdir -p counter; if test -e counter/runs; then printf x >> counter/runs; exit 0; fi; printf x > counter/runs; mkdir -p out/s; printf hi > out/a; printf x > out/s/b; chmod +x out/s/b; ln -s a out/l";
+const TWO_ROOTS_SCRIPT: &str = "mkdir -p counter; if test -e counter/runs; then printf x >> counter/runs; exit 0; fi; printf x > counter/runs; mkdir a b; printf aa > a/file; printf bb > b/file";
+
+fn restore_fixture(script: &str, roots: &[&str]) -> Workspace {
+    let work = Workspace::new();
+    fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+    let mut flags = Vec::new();
+    for root in roots {
+        flags.extend(["--restore", *root]);
+    }
+    let output = work.run(&flags, script);
+    passed(&output);
+    assert!(stderr(&output).contains("stored "), "{}", stderr(&output));
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+    work
+}
+
+fn object_path(work: &Workspace, bytes: &[u8]) -> PathBuf {
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    work.0
+        .join(".stoop/outputs/v1/objects")
+        .join(&hash[..2])
+        .join(&hash[2..])
+}
+
+fn expect_run(work: &Workspace, opts: &[&str], script: &str, reason: &str) {
+    let result = work.run(opts, script);
+    passed(&result);
+    assert!(
+        stderr(&result).contains("stoop: run capture"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(stderr(&result).contains(reason), "{}", stderr(&result));
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+}
+
+fn rewrite_manifest_path(work: &Workspace, bad: &str) {
+    let proof_path = work.0.join(".stoop/proofs/capture.json");
+    let mut proofs: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
+    let mut manifest = work.manifest(&proofs["proofs"][0]);
+    manifest["roots"][0]["entries"][1]["path"] = bad.into();
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let shard = work.0.join(".stoop/outputs/v1/manifests").join(&hash[..2]);
+    fs::create_dir_all(&shard).unwrap();
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(shard.join(format!("{}.json", &hash[2..])), bytes).unwrap();
+    proofs["proofs"][0]["restore"]["manifest"] = format!("m-{hash}").into();
+    fs::write(proof_path, serde_json::to_vec(&proofs).unwrap()).unwrap();
+}
+
+#[test]
+fn restores_a_fresh_checkout_and_skips_in_place() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    let in_place = work.run(&["--restore", "out"], RESTORE_SCRIPT);
+    passed(&in_place);
+    assert!(
+        stderr(&in_place).contains("stoop: skip capture"),
+        "{}",
+        stderr(&in_place)
+    );
+    assert!(
+        !stderr(&in_place).contains("; restored"),
+        "{}",
+        stderr(&in_place)
+    );
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let restored = work.run(&["--restore", "out"], RESTORE_SCRIPT);
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("; restored 5 outputs (3 bytes)"),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+    assert_eq!(fs::read(work.0.join("out/s/b")).unwrap(), b"x");
+    assert_ne!(
+        fs::metadata(work.0.join("out/s/b"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    assert_eq!(
+        fs::read_link(work.0.join("out/l")).unwrap(),
+        PathBuf::from("a")
+    );
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+}
+
+#[test]
+fn explain_plans_a_restore_without_writing() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let explained = work.invoke("explain", &["--restore", "out"], RESTORE_SCRIPT, &[]);
+    passed(&explained);
+    assert!(
+        stderr(&explained).contains("restorable: out (5 outputs)"),
+        "{}",
+        stderr(&explained)
+    );
+    assert!(
+        stderr(&explained).contains("would restore 5 outputs (3 bytes)"),
+        "{}",
+        stderr(&explained)
+    );
+    assert!(!work.0.join("out").exists());
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+}
+
+#[test]
+fn no_record_can_restore_and_changed_roots_cannot() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let result = work.run(&["--no-record", "--restore", "out"], RESTORE_SCRIPT);
+    passed(&result);
+    assert!(
+        stderr(&result).contains("restored 5 outputs"),
+        "{}",
+        stderr(&result)
+    );
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let explained = work.invoke("explain", &["--restore", "other"], RESTORE_SCRIPT, &[]);
+    assert_eq!(explained.status.code(), Some(1), "{}", stderr(&explained));
+    assert!(
+        stderr(&explained).contains("roots: the proof restores out; this run declares other"),
+        "{}",
+        stderr(&explained)
+    );
+    expect_run(&work, &["--restore", "other"], RESTORE_SCRIPT, "output out");
+    assert!(!work.0.join("out").exists());
+    assert!(!work.0.join("other").exists());
+}
+
+#[test]
+fn mutant_accepting_missing_output_entry_skips() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_file(work.0.join("out/a")).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "out/a missing",
+    );
+    assert!(!work.0.join("out/a").exists());
+    assert_eq!(fs::read(work.0.join("out/s/b")).unwrap(), b"x");
+}
+
+#[test]
+fn mutant_accepting_extra_output_entry_skips() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::write(work.0.join("out/extra"), b"extra").unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "out/extra appeared",
+    );
+    assert_eq!(fs::read(work.0.join("out/extra")).unwrap(), b"extra");
+}
+
+#[test]
+fn mutant_accepting_mixed_roots_skips() {
+    let work = restore_fixture(TWO_ROOTS_SCRIPT, &["a", "b"]);
+    fs::remove_dir_all(work.0.join("b")).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "a", "--restore", "b"],
+        TWO_ROOTS_SCRIPT,
+        "outputs are partly in place",
+    );
+    assert_eq!(fs::read(work.0.join("a/file")).unwrap(), b"aa");
+    assert!(!work.0.join("b").exists());
+}
+
+#[test]
+fn missing_blob_runs_without_restoring() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    fs::remove_file(object_path(&work, b"hi")).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "missing from the outputs store",
+    );
+    assert!(!work.0.join("out").exists());
+}
+
+#[test]
+fn mutant_skipping_blob_hash_check_restores_corruption() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    fs::write(object_path(&work, b"hi"), b"ho").unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "does not match its hash",
+    );
+    assert!(!work.0.join("out").exists());
+}
+
+#[test]
+fn mutant_accepting_traversal_in_manifest_runs_instead() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    rewrite_manifest_path(&work, "../escape");
+    expect_run(&work, &["--restore", "out"], RESTORE_SCRIPT, "manifest");
+    assert!(!work.0.join("out").exists());
+    assert!(!work.0.join("escape").exists());
+}
+
+#[test]
+fn mutant_accepting_reserved_component_in_manifest_runs_instead() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    rewrite_manifest_path(&work, "out/.GiT/config");
+    expect_run(&work, &["--restore", "out"], RESTORE_SCRIPT, "manifest");
+    assert!(!work.0.join("out").exists());
+}
+
+#[test]
+fn blob_symlink_is_never_followed() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let object = object_path(&work, b"hi");
+    fs::remove_file(&object).unwrap();
+    symlink("/etc/passwd", object).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "cannot restore",
+    );
+    assert!(!work.0.join("out").exists());
+}
+
+#[test]
+fn mutant_following_output_root_link_skips() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    let outside = Workspace::new();
+    fs::rename(work.0.join("out"), outside.0.join("tree")).unwrap();
+    symlink(outside.0.join("tree"), work.0.join("out")).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "output out differs",
+    );
+    assert_eq!(fs::read(outside.0.join("tree/a")).unwrap(), b"hi");
+    assert!(fs::symlink_metadata(work.0.join("out"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn missing_second_blob_leaves_both_roots_absent() {
+    let work = restore_fixture(TWO_ROOTS_SCRIPT, &["a", "b"]);
+    fs::remove_dir_all(work.0.join("a")).unwrap();
+    fs::remove_dir_all(work.0.join("b")).unwrap();
+    fs::remove_file(object_path(&work, b"bb")).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "a", "--restore", "b"],
+        TWO_ROOTS_SCRIPT,
+        "missing from the outputs store",
+    );
+    assert!(!work.0.join("a").exists());
+    assert!(!work.0.join("b").exists());
+}
+
+#[test]
+fn full_and_off_never_restore() {
+    for flag in ["STOOP_FULL", "STOOP_OFF"] {
+        let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+        fs::remove_dir_all(work.0.join("out")).unwrap();
+        let result = work.invoke("run", &["--restore", "out"], RESTORE_SCRIPT, &[(flag, "1")]);
+        passed(&result);
+        assert!(
+            !stderr(&result).contains("; restored"),
+            "{}",
+            stderr(&result)
+        );
+        assert!(!work.0.join("out").exists());
+        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+    }
+}
+
+#[test]
+fn mutant_skipping_core_check_accepts_forged_proof() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let proof_path = work.0.join(".stoop/proofs/capture.json");
+    let mut proofs: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
+    proofs["proofs"][0]["unplannable"]
+        .as_array_mut()
+        .unwrap()
+        .push("forged".into());
+    fs::write(proof_path, serde_json::to_vec(&proofs).unwrap()).unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "belongs to another proof",
+    );
+    assert!(!work.0.join("out").exists());
+}
+
+#[test]
+fn ignored_entries_under_a_declared_root_are_compared() {
+    let work = Workspace::new();
+    fs::write(work.0.join(".stoopignore"), "counter\nout\n").unwrap();
+    let recorded = work.run(&["--restore", "out"], RESTORE_SCRIPT);
+    passed(&recorded);
+    assert!(
+        stderr(&recorded).contains("stored 5 outputs"),
+        "{}",
+        stderr(&recorded)
+    );
+    fs::write(work.0.join("out/a"), b"changed").unwrap();
+    expect_run(
+        &work,
+        &["--restore", "out"],
+        RESTORE_SCRIPT,
+        "out/a changed",
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"changed");
+}
+
+#[test]
+fn status_fd_reports_restored_counts() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let status_path = work.0.join("counter/status");
+    let status_file = fs::File::create(&status_path).unwrap();
+    let source = status_file.as_raw_fd();
+    let mut command = support::stoop();
+    command
+        .current_dir(&work.0)
+        .args([
+            "run",
+            "--key",
+            "capture",
+            "--restore",
+            "out",
+            "--status-fd",
+            "9",
+            "--",
+            "sh",
+            "-c",
+            RESTORE_SCRIPT,
+        ])
+        .env_remove("STOOP_RESTORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_FULL")
+        .env_remove("STOOP_OFF")
+        .env("STOOP_LEARN_VOLATILE", "0");
+    // SAFETY: dup2 and fcntl are async-signal-safe and use the inherited descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(source, 9) < 0 || libc::fcntl(9, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = command.output().unwrap();
+    passed(&result);
+    let status: Value = serde_json::from_slice(&fs::read(status_path).unwrap()).unwrap();
+    assert_eq!(status["decision"], "skipped");
+    assert_eq!(status["restored"], json!({"entries": 5, "bytes": 3}));
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
 }

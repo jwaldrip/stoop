@@ -88,6 +88,7 @@
         <span class="k">with</span>:
           <span class="k">path</span>: .stoop
           <span class="k">key</span>: stoop-${{ github.job }}-${{ github.run_id }}</code></pre>
+<p>For a build whose output is absent before it runs, name that path with <code>stoop run --restore out -- your-build-command</code>. Cache <code>.stoop/</code> as above to carry the proof, manifest and output bytes together. Git sync carries proofs only. Restore reads plaintext bytes from the cache, so do not put secrets in captured outputs or let untrusted jobs write the cache that trusted jobs restore.</p>
 
 <h3 id="namespace">Namespace runners</h3>
 <p>Use the GitHub Actions recipe with your Namespace runner label. Apply the same recording-runner isolation: use clean single-use runners without untrusted imported state, or a persistent pool separated from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config, and startup environment. A clean planner cannot repair a compromised recording, and platform checks do not authenticate which machine ran the job.</p>

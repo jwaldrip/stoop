@@ -81,7 +81,7 @@
     <ol class="beats">
       <li><strong>Watch.</strong> The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</li>
       <li><strong>Record.</strong> When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.</li>
-      <li><strong>Compare.</strong> Next time it hashes the same paths. If all of them match, the environment matches, and the outputs are still in place, the command is skipped in the time it takes to hash them.</li>
+      <li><strong>Compare.</strong> Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped.</li>
       <li><strong>When unsure, run.</strong> No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</li>
     </ol>
     <p><a href="docs/how-it-works.html">How it works, in full</a></p>
@@ -111,7 +111,7 @@
         <tr><th scope="row">Files read, executed, looked up or listed</th><td>Traced. Every byte hashed, inside the repository and out, so a changed compiler or lockfile counts.</td></tr>
         <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
         <tr><th scope="row">The environment</th><td>Every variable, minus the runner's per-run bookkeeping. <code>--ignore-env NAME</code> exempts one that changes without mattering.</td></tr>
-        <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there, unchanged, for a skip. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
+        <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>
     </table>
@@ -135,7 +135,7 @@
 <section class="against" id="compared">
   <div class="intro">
     <h2>Declared inputs, observed inputs.</h2>
-    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. The other tools do things stoop doesn't, like task graphs, restoring cached outputs and, in Bazel's case, remote execution. stoop is one binary around one command, and it sits happily inside any of them.</p>
+    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. Other tools offer task graphs and, in Bazel's case, remote execution. stoop restores only outputs a command names with <code>--restore</code>. It is one binary around one command, and it sits happily inside any of them.</p>
   </div>
   <table>
     <thead><tr><th scope="col">Tool</th><th scope="col">How it learns what a task depends on</th><th scope="col">What you keep current</th></tr></thead>
@@ -179,7 +179,7 @@
       <li><strong>Finer grain.</strong> Use coverage to tie a test to the code it actually ran.</li>
       <li><strong>A determinism check.</strong> Run twice at record time and refuse to record a step that disagrees with itself.</li>
       <li><strong>Static vetoes.</strong> Refuse to skip a step whose code calls the clock or a random source. This can only make stoop run more, never less.</li>
-      <li><strong>Restored outputs.</strong> Let a skip also put back what the command produced.</li>
+      <li><strong>Remote output stores.</strong> Share captured outputs without a local directory or CI cache.</li>
     </ol>
     <p><a href="docs/roadmap.html">The roadmap, with the reasoning</a></p>
   </div>
