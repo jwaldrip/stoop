@@ -1064,6 +1064,10 @@ fn policy_warning_does_not_claim_later_action_checks_passed() {
         "{}",
         unprotected.plan
     );
+    assert_eq!(
+        unprotected.plan["jobs"][0]["detail"],
+        "branch is not protected; the record's inputs matched"
+    );
     assert!(unprotected.stderr.contains("a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated."), "{}", unprotected.stderr);
 }
 

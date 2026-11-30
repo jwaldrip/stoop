@@ -546,7 +546,10 @@ fn decide_records(
                             {
                                 refusals.insert(reason.clone());
                             }
-                            decision(code, format!("{reason}{}", super::spec::OTHERWISE_PROVES))
+                            decision(
+                                code,
+                                format!("{reason}{}", super::spec::MATCHED_INPUTS_DETAIL),
+                            )
                         }
                     }
                 } else {
@@ -3095,7 +3098,7 @@ mod tests {
         }
     }
     #[test]
-    fn unverified_detail_reports_would_otherwise_prove() {
+    fn unverified_detail_reports_matched_inputs() {
         let mut f = Fixture::new();
         f.install(vec![proof(vec![])]);
         let mut ctx = PlanCtx {
@@ -3114,7 +3117,7 @@ mod tests {
         };
         let d = decide(&f.spec, &mut ctx);
         assert_eq!(d.code, Code::Unattested);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         ctx.max_age = 0;
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::Error);
     }
@@ -3476,7 +3479,7 @@ mod tests {
         };
         let d = evaluate(&mut f, &record, &resolver);
         assert_eq!(d.code, Code::Unattested);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         assert_eq!(
             resolver.1.get(),
             0,
@@ -3487,7 +3490,7 @@ mod tests {
         *resolver.0.borrow_mut() = "2222222222222222222222222222222222222222".into();
         let d = evaluate(&mut f, &record, &resolver);
         assert_eq!(d.code, Code::ActionMoved);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         *resolver.0.borrow_mut() = "1111111111111111111111111111111111111111".into();
         assert_eq!(evaluate(&mut f, &record, &resolver).code, Code::Proved);
         if let StepSpec::Traced { max_age, .. } = &mut f.spec.steps[1] {

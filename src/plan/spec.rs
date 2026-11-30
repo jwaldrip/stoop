@@ -1,7 +1,7 @@
 use crate::job::JobRecord;
 use std::collections::BTreeMap;
 
-pub(crate) const OTHERWISE_PROVES: &str = "; the record would otherwise prove";
+pub(crate) const MATCHED_INPUTS_DETAIL: &str = "; the record's inputs matched";
 
 #[derive(Clone, Debug)]
 pub struct JobSpec {
