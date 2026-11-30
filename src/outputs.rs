@@ -48,7 +48,7 @@ struct Manifest<'a> {
 #[derive(Debug)]
 pub struct Prepared {
     root: String,
-    absent_ancestors: Vec<String>,
+    first_missing_ancestor: Option<usize>,
 }
 
 pub struct Captured {
@@ -107,26 +107,31 @@ pub fn declarations(
     root: &Path,
     stores: &[&Path],
 ) -> Result<Vec<String>, String> {
-    let mut values = flags.to_vec();
+    let mut values: Vec<&str> = flags.iter().map(String::as_str).collect();
     if let Some(raw) = environment {
         let text = raw
             .to_str()
             .ok_or_else(|| "STOOP_RESTORE is not valid UTF-8".to_owned())?;
-        values.extend(
-            text.split('\n')
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned),
-        );
+        values.extend(text.split('\n').filter(|line| !line.is_empty()));
     }
     let mut roots = Vec::new();
     for value in values {
-        let path = absolutize(cwd, Path::new(&value));
         let error = |reason: &str| format!("--restore {value}: {reason}");
+        if value.len() > 4_096 {
+            return Err(error("exceeds 4096 UTF-8 bytes"));
+        }
+        let path = absolutize(cwd, Path::new(value));
         let rel = path
             .strip_prefix(root)
             .map_err(|_| error("is outside the repository"))?;
         if rel.as_os_str().is_empty() {
             return Err(error("is the repository root"));
+        }
+        if rel.as_os_str().as_encoded_bytes().len() > 4_096 {
+            return Err(error("exceeds 4096 UTF-8 bytes"));
+        }
+        if rel.components().count() > 255 {
+            return Err(error("exceeds 255 path components"));
         }
         if rel
             .components()
@@ -187,49 +192,44 @@ pub fn prepare(root: &Path, roots: &[String]) -> Result<Vec<Prepared>, PrepareEr
     let mut prepared = Vec::with_capacity(roots.len());
     for name in roots {
         let mut path = PathBuf::new();
-        let mut absent_ancestors = Vec::new();
-        let parts: Vec<_> = Path::new(name).components().collect();
-        let mut absent = false;
-        for (index, part) in parts.iter().enumerate() {
+        let mut first_missing_ancestor = None;
+        let mut parts = Path::new(name).components().enumerate().peekable();
+        while let Some((index, part)) = parts.next() {
             path.push(part.as_os_str());
-            let last = index + 1 == parts.len();
-            if !absent {
-                match std::fs::symlink_metadata(root.join(&path)) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(PrepareError::Usage(format!(
-                            "--restore {name}: {} is a link",
-                            path.display()
-                        )));
-                    }
-                    Ok(_) if last => {
-                        return Err(PrepareError::Refusal(format!(
-                            "{name} existed before the run"
-                        )))
-                    }
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        absent = true
-                    }
-                    Err(error) => {
-                        return Err(PrepareError::Refusal(format!(
-                            "{} could not be read: {error}",
-                            path.display()
-                        )))
-                    }
+            let last = parts.peek().is_none();
+            match std::fs::symlink_metadata(root.join(&path)) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(PrepareError::Usage(format!(
+                        "--restore {name}: {} is a link",
+                        path.display()
+                    )));
                 }
-            }
-            if absent && !last {
-                absent_ancestors.push(path.to_string_lossy().into_owned());
+                Ok(_) if last => {
+                    return Err(PrepareError::Refusal(format!(
+                        "{name} existed before the run"
+                    )))
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    first_missing_ancestor = (!last).then_some(index);
+                    break;
+                }
+                Err(error) => {
+                    return Err(PrepareError::Refusal(format!(
+                        "{} could not be read: {error}",
+                        path.display()
+                    )))
+                }
             }
         }
         prepared.push(Prepared {
             root: name.clone(),
-            absent_ancestors,
+            first_missing_ancestor,
         });
     }
     Ok(prepared)
@@ -363,18 +363,24 @@ mod unix {
         }
     }
 
-    fn discard_empty_dir(parent: &File, name: &OsStr) {
-        if let Ok(name) = c_name(name) {
-            // SAFETY: the open parent and the NUL-terminated name remain valid for the call.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
-            }
-        }
-    }
-
-    fn dir_at(parent: &File, name: &OsStr, create: bool, nofollow: bool) -> io::Result<File> {
+    fn dir_at(
+        parent: &File,
+        name: &OsStr,
+        create: bool,
+        nofollow: bool,
+        display: std::fmt::Arguments<'_>,
+    ) -> io::Result<File> {
         let flags =
             libc::O_RDONLY | libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+        let umask_error = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "umask removed owner permissions; an empty directory was left at {}",
+                    display
+                ),
+            )
+        };
         match open_at(parent, name, flags, 0) {
             Ok(file) => Ok(file),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
@@ -391,11 +397,7 @@ mod unix {
                 ) {
                     Ok(file) => file,
                     Err(error) if made && error.kind() == io::ErrorKind::PermissionDenied => {
-                        discard_empty_dir(parent, name);
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "umask removed owner permissions from a new outputs store directory",
-                        ));
+                        return Err(umask_error());
                     }
                     Err(error) => return Err(error),
                 };
@@ -411,12 +413,7 @@ mod unix {
                         ));
                     }
                     if metadata.mode() & 0o700 != 0o700 {
-                        drop(file);
-                        discard_empty_dir(parent, name);
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "umask removed owner permissions from a new outputs store directory",
-                        ));
+                        return Err(umask_error());
                     }
                     file.sync_all()?;
                 }
@@ -435,8 +432,12 @@ mod unix {
         store_owner_mode_safe(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
     }
 
-    fn private_dir(parent: &File, name: &str) -> Result<File, String> {
-        let dir = dir_at(parent, OsStr::new(name), true, true).map_err(store_error)?;
+    fn private_dir(
+        parent: &File,
+        name: &str,
+        display: std::fmt::Arguments<'_>,
+    ) -> Result<File, String> {
+        let dir = dir_at(parent, OsStr::new(name), true, true, display).map_err(store_error)?;
         let metadata = dir.metadata().map_err(store_error)?;
         if !store_metadata_safe(&metadata) {
             if metadata.mode() & 0o022 != 0 {
@@ -583,7 +584,13 @@ mod unix {
                     continue;
                 };
                 current.push(name);
-                dir = match dir_at(&dir, name, true, true) {
+                dir = match dir_at(
+                    &dir,
+                    name,
+                    true,
+                    true,
+                    format_args!("{}", current.display()),
+                ) {
                     Ok(next) => next,
                     Err(_error)
                         if !explicit
@@ -615,8 +622,8 @@ mod unix {
                     "the outputs store is not owned by the effective user",
                 ));
             }
-            let sub = |parent: &File, name: &str| {
-                private_dir(parent, name).map_err(|error| {
+            let sub = |parent: &File, name: &str, display: std::fmt::Arguments<'_>| {
+                private_dir(parent, name, display).map_err(|error| {
                     if error == "writable" {
                         writable()
                     } else {
@@ -624,10 +631,18 @@ mod unix {
                     }
                 })
             };
-            let v1 = sub(&dir, "v1")?;
-            let objects = sub(&v1, "objects")?;
-            let manifests = sub(&v1, "manifests")?;
-            let tmp = sub(&v1, "tmp")?;
+            let v1 = sub(&dir, "v1", format_args!("{}/v1", outputs.display()))?;
+            let objects = sub(
+                &v1,
+                "objects",
+                format_args!("{}/v1/objects", outputs.display()),
+            )?;
+            let manifests = sub(
+                &v1,
+                "manifests",
+                format_args!("{}/v1/manifests", outputs.display()),
+            )?;
+            let tmp = sub(&v1, "tmp", format_args!("{}/v1/tmp", outputs.display()))?;
             let lock_file = match new_file(&v1, OsStr::new("lock")) {
                 Ok(f) => f,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -681,7 +696,13 @@ mod unix {
             } else {
                 &self.objects
             };
-            let shard = private_dir(parent, &hash[..2]).map_err(|error| {
+            let kind = if manifest { "manifests" } else { "objects" };
+            let shard = private_dir(
+                parent,
+                &hash[..2],
+                format_args!("{}/v1/{kind}/{}", self.path.display(), &hash[..2]),
+            )
+            .map_err(|error| {
                 if error == "writable" {
                     format!(
                         "the outputs store {} is writable by other users",
@@ -818,52 +839,62 @@ mod unix {
             let mut parent = root_fd
                 .try_clone()
                 .map_err(|error| PrepareError::Refusal(error.to_string()))?;
-            let parts: Vec<_> = Path::new(name).components().collect();
+            let mut parts = Path::new(name).components().enumerate().peekable();
             let mut prefix = PathBuf::new();
-            let mut absent_ancestors = Vec::new();
-            let mut missing = false;
+            let mut first_missing_ancestor = None;
             let mut refusal = None;
-            for (index, part) in parts.iter().enumerate() {
+            while let Some((index, part)) = parts.next() {
                 prefix.push(part.as_os_str());
-                let last = index + 1 == parts.len();
-                if !missing && refusal.is_none() {
-                    match stat_at(&parent, part.as_os_str()) {
-                        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
-                            return Err(PrepareError::Usage(format!(
-                                "--restore {name}: {} is a link",
-                                prefix.display()
-                            )));
-                        }
-                        Ok(_) if last => refusal = Some(format!("{name} existed before the run")),
-                        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFDIR => {
-                            match dir_at(&parent, part.as_os_str(), false, true) {
-                                Ok(next) => parent = next,
-                                Err(error) => {
-                                    if stat_at(&parent, part.as_os_str()).is_ok_and(|now| {
-                                        now.st_mode & libc::S_IFMT == libc::S_IFLNK
-                                    }) {
-                                        return Err(PrepareError::Usage(format!(
-                                            "--restore {name}: {} is a link",
-                                            prefix.display()
-                                        )));
-                                    }
-                                    refusal = Some(format!(
-                                        "{} could not be read: {error}",
+                let last = parts.peek().is_none();
+                match stat_at(&parent, part.as_os_str()) {
+                    Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+                        return Err(PrepareError::Usage(format!(
+                            "--restore {name}: {} is a link",
+                            prefix.display()
+                        )));
+                    }
+                    Ok(_) if last => {
+                        refusal = Some(format!("{name} existed before the run"));
+                        break;
+                    }
+                    Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFDIR => {
+                        match dir_at(
+                            &parent,
+                            part.as_os_str(),
+                            false,
+                            true,
+                            format_args!("{}", prefix.display()),
+                        ) {
+                            Ok(next) => parent = next,
+                            Err(error) => {
+                                if stat_at(&parent, part.as_os_str())
+                                    .is_ok_and(|now| now.st_mode & libc::S_IFMT == libc::S_IFLNK)
+                                {
+                                    return Err(PrepareError::Usage(format!(
+                                        "--restore {name}: {} is a link",
                                         prefix.display()
-                                    ));
+                                    )));
                                 }
+                                refusal = Some(format!(
+                                    "{} could not be read: {error}",
+                                    prefix.display()
+                                ));
+                                break;
                             }
                         }
-                        Ok(_) => refusal = Some(format!("the run did not create {name}")),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
-                        Err(error) => {
-                            refusal =
-                                Some(format!("{} could not be read: {error}", prefix.display()))
-                        }
                     }
-                }
-                if missing && !last {
-                    absent_ancestors.push(prefix.to_string_lossy().into_owned());
+                    Ok(_) => {
+                        refusal = Some(format!("the run did not create {name}"));
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        first_missing_ancestor = (!last).then_some(index);
+                        break;
+                    }
+                    Err(error) => {
+                        refusal = Some(format!("{} could not be read: {error}", prefix.display()));
+                        break;
+                    }
                 }
             }
             if first_refusal.is_none() {
@@ -871,7 +902,7 @@ mod unix {
             }
             prepared.push(Prepared {
                 root: name.clone(),
-                absent_ancestors,
+                first_missing_ancestor,
             });
         }
         match first_refusal {
@@ -928,6 +959,8 @@ mod unix {
 
     struct Walk<'a> {
         root: &'a str,
+        root_made_dir: bool,
+        root_written: bool,
         expected: Option<&'a BTreeMap<String, Entry>>,
         store: Option<&'a Store>,
         entries: Vec<Entry>,
@@ -948,8 +981,31 @@ mod unix {
                 return Err(format!("{} holds more than 262144 entries", self.root));
             }
             let changed = || format!("{path} changed while stoop stored it");
-            let stat = stat_at(parent, name).map_err(|error| output_error(&path, error))?;
+            let stat = stat_at(parent, name).map_err(|error| {
+                if path == self.root
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                {
+                    format!("the run did not create {}", self.root)
+                } else {
+                    output_error(&path, error)
+                }
+            })?;
             let kind = stat.st_mode & libc::S_IFMT;
+            if path == self.root {
+                if kind == libc::S_IFLNK {
+                    return Err(format!("{} is a symbolic link", self.root));
+                }
+                if if kind == libc::S_IFDIR {
+                    !self.root_made_dir
+                } else {
+                    !self.root_written
+                } {
+                    return Err(format!("the run did not create {}", self.root));
+                }
+            }
             let entry = if kind == libc::S_IFDIR {
                 Entry {
                     path: path.clone(),
@@ -1038,7 +1094,7 @@ mod unix {
             self.budget.entry(&entry.path, &entry.id, self.root)?;
             self.entries.push(entry);
             if kind == libc::S_IFDIR {
-                let dir = dir_at(parent, name, false, true)
+                let dir = dir_at(parent, name, false, true, format_args!("{path}"))
                     .map_err(|error| output_error(&path, error))?;
                 let meta = dir.metadata().map_err(|error| output_error(&path, error))?;
                 if meta.dev() as u128 != stat.st_dev as u128
@@ -1092,17 +1148,35 @@ mod unix {
         let mut result = Vec::with_capacity(prepared.len());
         for item in prepared {
             if !budget.second {
-                let ancestors = item.absent_ancestors.iter().fold(0usize, |total, name| {
-                    total.saturating_add(
-                        name.len().saturating_mul(2) + std::mem::size_of::<String>() * 2,
-                    )
-                });
-                budget.charge(
-                    item.root.len().saturating_mul(2).saturating_add(ancestors),
-                    &item.root,
-                )?;
+                budget.charge(item.root.len().saturating_mul(2), &item.root)?;
             }
             let physical = root.join(&item.root);
+            let mut ancestors = Vec::new();
+            if let Some(first_missing) = item.first_missing_ancestor {
+                let mut prefix = PathBuf::new();
+                let mut physical_prefix = root.to_path_buf();
+                for (index, component) in Path::new(&item.root)
+                    .parent()
+                    .into_iter()
+                    .flat_map(Path::components)
+                    .enumerate()
+                {
+                    prefix.push(component.as_os_str());
+                    physical_prefix.push(component.as_os_str());
+                    if index >= first_missing && trace.created_dirs.contains(&physical_prefix) {
+                        let name = prefix.to_str().expect("validated root is UTF-8");
+                        if !budget.second {
+                            budget.charge(
+                                name.len()
+                                    .saturating_mul(2)
+                                    .saturating_add(std::mem::size_of::<String>() * 2),
+                                &item.root,
+                            )?;
+                        }
+                        ancestors.push(name.to_owned());
+                    }
+                }
+            }
             let made_dir = trace
                 .created_dirs
                 .iter()
@@ -1118,7 +1192,13 @@ mod unix {
                 let mut prefix = PathBuf::new();
                 for part in ancestors.components() {
                     prefix.push(part.as_os_str());
-                    parent = match dir_at(&parent, part.as_os_str(), false, true) {
+                    parent = match dir_at(
+                        &parent,
+                        part.as_os_str(),
+                        false,
+                        true,
+                        format_args!("{}", prefix.display()),
+                    ) {
                         Ok(dir) => dir,
                         Err(error) => {
                             if fs::symlink_metadata(root.join(&prefix))
@@ -1137,28 +1217,10 @@ mod unix {
                 }
             }
             let name = path.file_name().expect("validated root has a name");
-            let stat = stat_at(&parent, name).map_err(|error| {
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) {
-                    format!("the run did not create {}", item.root)
-                } else {
-                    output_error(&item.root, error)
-                }
-            })?;
-            if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                return Err(format!("{} is a symbolic link", item.root));
-            }
-            if if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                !made_dir
-            } else {
-                !written
-            } {
-                return Err(format!("the run did not create {}", item.root));
-            }
             let mut walker = Walk {
                 root: &item.root,
+                root_made_dir: made_dir,
+                root_written: written,
                 expected,
                 store,
                 entries: Vec::new(),
@@ -1168,12 +1230,7 @@ mod unix {
             };
             walker.visit(&parent, name, item.root.clone())?;
             walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
-            let ancestors = item
-                .absent_ancestors
-                .iter()
-                .filter(|name| trace.created_dirs.contains(&root.join(name)))
-                .cloned()
-                .collect();
+            // The first walk charged each retained ancestor before allocating it.
             result.push(Root {
                 root: item.root.clone(),
                 ancestors,
@@ -1264,30 +1321,15 @@ mod unix {
         implicit_proof: bool,
         prepared: &[Prepared],
     ) -> Result<PathBuf, String> {
-        if !explicit {
-            if let Ok(relative) = outputs.strip_prefix(root) {
-                let mut current = root.to_path_buf();
-                for component in relative.components() {
-                    current.push(component.as_os_str());
-                    match fs::symlink_metadata(&current) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(format!(
-                                "the outputs store {} is reached through a link inside the repository",
-                                outputs.display()
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                        Err(error) => return Err(store_error(error)),
-                    }
-                }
-            }
-        }
         let proof_now = resolve_route(proof_store).map_err(store_error)?;
         if proof_now != proof_store {
             return Err(store_error("the proof store route changed during the run"));
         }
-        let output_now = resolve_route(outputs).map_err(store_error)?;
+        let output_now = if !explicit && outputs.starts_with(root) {
+            outputs.to_path_buf()
+        } else {
+            resolve_route(outputs).map_err(store_error)?
+        };
         for item in prepared {
             let declared = root.join(&item.root);
             for store in [&proof_now, &output_now] {
@@ -1310,8 +1352,14 @@ mod unix {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(root)
                 .map_err(store_error)?;
-            let proof_dir =
-                dir_at(&repository, OsStr::new(".stoop"), true, true).map_err(store_error)?;
+            let proof_dir = dir_at(
+                &repository,
+                OsStr::new(".stoop"),
+                true,
+                true,
+                format_args!("{}", proof_store.display()),
+            )
+            .map_err(store_error)?;
             if !store_metadata_safe(&proof_dir.metadata().map_err(store_error)?) {
                 return Err(store_error(
                     "the implicit proof store is not owned by the effective user or is writable by other users",
@@ -1438,6 +1486,124 @@ mod unix {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+        #[test]
+        fn mutant_accepting_overlong_or_overdeep_declarations_is_refused() {
+            let fixture = Fixture::new();
+            let long = "x".repeat(4097);
+            let error = declarations(&[long], None, &fixture.0, &fixture.0, &[]).unwrap_err();
+            assert!(error.ends_with("exceeds 4096 UTF-8 bytes"), "{error}");
+            let deep = vec!["x"; 256].join("/");
+            let error = declarations(&[deep], None, &fixture.0, &fixture.0, &[]).unwrap_err();
+            assert!(error.ends_with("exceeds 255 path components"), "{error}");
+            let at_length = "x".repeat(4096);
+            assert_eq!(
+                declarations(
+                    std::slice::from_ref(&at_length),
+                    None,
+                    &fixture.0,
+                    &fixture.0,
+                    &[]
+                )
+                .unwrap(),
+                vec![at_length]
+            );
+            let at_depth = vec!["x"; 255].join("/");
+            assert_eq!(
+                declarations(
+                    std::slice::from_ref(&at_depth),
+                    None,
+                    &fixture.0,
+                    &fixture.0,
+                    &[]
+                )
+                .unwrap(),
+                vec![at_depth]
+            );
+        }
+
+        #[test]
+        fn mutant_materializing_missing_prefixes_before_budget_loses_bound() {
+            let fixture = Fixture::new();
+            fs::create_dir(fixture.0.join("existing")).unwrap();
+            let name = "existing/a/b/out";
+            let prepared = prepare(&fixture.0, &[name.into()]).unwrap();
+            assert_eq!(prepared[0].first_missing_ancestor, Some(1));
+            fs::create_dir_all(fixture.0.join(name)).unwrap();
+            let mut trace = Trace::default();
+            for dir in ["existing/a", "existing/a/b", name] {
+                trace.created_dirs.push(fixture.0.join(dir));
+            }
+            let roots = walk(&fixture.0, &prepared, &trace, None, None).unwrap();
+            assert_eq!(roots[0].ancestors, ["existing/a", "existing/a/b"]);
+            let base = std::mem::size_of::<Root>() * 2
+                + name.len() * 2
+                + name.len() * 5
+                + 2
+                + std::mem::size_of::<Entry>() * 2
+                + 128;
+            let ancestor_cost: usize = ["existing/a", "existing/a/b"]
+                .iter()
+                .map(|path| path.len() * 2 + std::mem::size_of::<String>() * 2)
+                .sum();
+            let mut budget = WalkBudget::new(base + ancestor_cost - 1);
+            match walk_budget(&fixture.0, &prepared, &trace, None, None, &mut budget) {
+                Err(error) => {
+                    assert_eq!(error, format!("{name}'s manifest exceeds 67108864 bytes"))
+                }
+                Ok(_) => panic!("ancestor prefixes exceeded the budget"),
+            }
+        }
+
+        #[test]
+        fn mutant_resolving_implicit_store_components_follows_a_link() {
+            let fixture = Fixture::new();
+            let outside = Fixture::new();
+            let prepared = fixture.prepared();
+            let proof_store = fixture.0.join("proofs");
+            let alias = fixture.0.join("alias");
+            std::os::unix::fs::symlink(&outside.0, &alias).unwrap();
+            let outputs = alias.join("outputs");
+            let route = capture_routes(&fixture.0, &proof_store, &outputs, false, false, &prepared)
+                .unwrap();
+            assert_eq!(route, outputs);
+            match Store::open(&fixture.0, &proof_store, &route, false) {
+                Err(error) => assert!(error.contains("link"), "{error}"),
+                Ok(_) => panic!("implicit output store followed a link"),
+            }
+            assert!(!outside.0.join("outputs").exists());
+        }
+
+        #[test]
+        fn mutant_checking_root_type_only_before_walker_accepts_wrong_type() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("out");
+            std::os::unix::fs::symlink("out", &path).unwrap();
+            let parent = File::open(&fixture.0).unwrap();
+            let mut count = 0;
+            let mut bytes = 0;
+            let mut budget = WalkBudget::new(MAX_MANIFEST);
+            let mut walker = Walk {
+                root: "out",
+                root_made_dir: true,
+                root_written: false,
+                expected: None,
+                store: None,
+                entries: Vec::new(),
+                count: &mut count,
+                bytes: &mut bytes,
+                budget: &mut budget,
+            };
+            assert_eq!(
+                walker.visit(&parent, OsStr::new("out"), "out".into()),
+                Err("out is a symbolic link".into())
+            );
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"not a created directory").unwrap();
+            assert_eq!(
+                walker.visit(&parent, OsStr::new("out"), "out".into()),
+                Err("the run did not create out".into())
+            );
         }
 
         #[test]
@@ -1576,7 +1742,7 @@ mod unix {
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).unwrap();
             let parent = File::open(&fixture.0).unwrap();
-            match private_dir(&parent, "unsafe") {
+            match private_dir(&parent, "unsafe", format_args!("{}", path.display())) {
                 Err(error) => assert_eq!(error, "writable"),
                 Ok(_) => panic!("writable store directory was accepted"),
             }
@@ -1697,6 +1863,8 @@ mod unix {
             let mut budget = WalkBudget::new(MAX_MANIFEST);
             let mut walker = Walk {
                 root: "out",
+                root_made_dir: true,
+                root_written: true,
                 expected: None,
                 store: None,
                 entries: Vec::new(),
@@ -1771,6 +1939,8 @@ mod unix {
             let mut budget = WalkBudget::new(MAX_MANIFEST);
             let mut walker = Walk {
                 root: "out",
+                root_made_dir: true,
+                root_written: true,
                 expected: None,
                 store: None,
                 entries: Vec::new(),
@@ -1841,7 +2011,7 @@ mod unix {
         }
 
         #[test]
-        fn mutant_mode_change_by_name_accepts_hostile_umask() {
+        fn mutant_removing_or_changing_new_directory_after_hostile_umask() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1896,14 +2066,23 @@ mod unix {
                 }
                 match result {
                     Err(error) => {
-                        assert!(error.contains("umask removed owner permissions"), "{error}")
+                        assert!(error.contains("umask removed owner permissions"), "{error}");
+                        assert!(
+                            error.contains(&format!(
+                                "an empty directory was left at {}",
+                                store.display()
+                            )),
+                            "{error}"
+                        );
                     }
                     Ok(_) => panic!("hostile umask unexpectedly allowed capture"),
                 }
-                assert!(
-                    !store.exists(),
-                    "new empty store directory should be removed"
+                assert_eq!(
+                    u64::from(fs::metadata(&store).unwrap().mode() & 0o777),
+                    0o700u64 & !u64::from(mask)
                 );
+                fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::remove_dir(&store).unwrap();
             }
             assert_eq!(fs::metadata(&sentinel).unwrap().mode() & 0o777, 0o640);
         }

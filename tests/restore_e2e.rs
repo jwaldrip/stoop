@@ -618,6 +618,20 @@ fn outside_and_reserved_declarations_fail_before_the_command() {
 }
 
 #[test]
+fn oversized_and_overdeep_roots_are_usage_errors_before_launch() {
+    let work = Workspace::new();
+    for (path, reason) in [
+        ("x".repeat(4097), "exceeds 4096 UTF-8 bytes"),
+        (vec!["x"; 256].join("/"), "exceeds 255 path components"),
+    ] {
+        let output = work.run(&["--restore", &path], "touch ran");
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+        assert!(!work.0.join("ran").exists());
+    }
+}
+
+#[test]
 fn mutant_dropping_reverse_store_check_refuses_both_store_directions() {
     let work = Workspace::new();
     for option in ["--store", "--outputs-store"] {
@@ -668,4 +682,48 @@ fn recorder_refuses_invalid_utf8_before_capture() {
         stderr(&output)
     );
     assert!(!work.0.join(".stoop/proofs/capture.json").exists());
+}
+
+#[test]
+fn mutant_recomputing_default_store_after_launch_follows_retargeted_alias() {
+    let work = Workspace::new();
+    let outside = Workspace::new();
+    let original = outside.0.join("original");
+    let replacement = outside.0.join("replacement");
+    let alias = outside.0.join("store-link");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    symlink(&original, &alias).unwrap();
+    let output = support::stoop()
+        .current_dir(&work.0)
+        .args(["run", "--key", "capture", "--restore", "out", "--store"])
+        .arg(&alias)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "mkdir out; printf hi > out/a; rm \"$1\"; ln -s \"$2\" \"$1\"",
+            "stoop-test",
+        ])
+        .arg(&alias)
+        .arg(&replacement)
+        .env_remove("STOOP_RESTORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_FULL")
+        .env_remove("STOOP_OFF")
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .output()
+        .unwrap();
+    passed(&output);
+    assert!(
+        stderr(&output).contains("stored 2 outputs (2 bytes)"),
+        "{}",
+        stderr(&output)
+    );
+    let proof: Value =
+        serde_json::from_slice(&fs::read(original.join("proofs/capture.json")).unwrap()).unwrap();
+    assert!(proof["proofs"][0]["restore"].is_object());
+    assert!(original.join("outputs/v1/manifests").is_dir());
+    assert!(!replacement.join("outputs").exists());
 }

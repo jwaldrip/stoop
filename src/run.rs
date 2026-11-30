@@ -29,6 +29,7 @@ pub struct Opts {
     /// Repository-relative output roots to capture on a successful traced run.
     pub restore: Vec<String>,
     pub outputs_store: Option<PathBuf>,
+    pub(crate) resolved_outputs: Option<ResolvedOutputs>,
     pub env: Vec<String>,
     pub ignore: Vec<String>,
     /// Patterns for paths that exist for one run only, such as a CI step's script file. They
@@ -64,6 +65,12 @@ pub struct Opts {
     pub allow_id_token: bool,
     /// The descriptor `stoop run` reports its decision on, set only by the MCP server.
     pub status_fd: Option<i32>,
+}
+
+pub(crate) struct ResolvedOutputs {
+    path: PathBuf,
+    explicit: bool,
+    implicit_proof: bool,
 }
 
 pub const ID_TOKEN_VARS: [&str; 2] = [
@@ -169,16 +176,23 @@ pub fn store_for(o: &Opts, cwd: &Path, root: &Path) -> PathBuf {
     canonical_path(&lexical_store_for(o, cwd, root))
 }
 
-/// The outputs store keeps the user's path spelling until capture can check for links.
-fn outputs_store_for(o: &Opts, cwd: &Path, root: &Path) -> (PathBuf, bool) {
-    let selected = o
-        .outputs_store
-        .clone()
-        .or_else(|| env_str("STOOP_OUTPUTS_STORE").map(PathBuf::from));
+/// Preserve in-repository components for no-follow opens; freeze other defaults to the selected proof store.
+fn outputs_store_for(
+    selected: Option<PathBuf>,
+    cwd: &Path,
+    root: &Path,
+    lexical_store: &Path,
+    proof_store: &Path,
+) -> (PathBuf, bool) {
     if let Some(path) = selected {
         return (absolutize(cwd, &path), true);
     }
-    (lexical_store_for(o, cwd, root).join("outputs"), false)
+    let base = if lexical_store.starts_with(root) {
+        lexical_store
+    } else {
+        proof_store
+    };
+    (base.join("outputs"), false)
 }
 
 /// The path with symlinks resolved. A path that does not exist yet resolves through its parent,
@@ -997,7 +1011,6 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let env_restore = std::env::var_os("STOOP_RESTORE");
     if !o.restore.is_empty() || env_restore.is_some() {
         let lexical_store = lexical_store_for(&o, &cwd, &root);
-        let (outputs_store, explicit_outputs) = outputs_store_for(&o, &cwd, &root);
         let explicit_proof = o.store.is_some() || env_str("STOOP_STORE").is_some();
         match crate::outputs::resolve_route(&lexical_store) {
             Ok(path) => store_path = path,
@@ -1017,29 +1030,39 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             }
             Err(_) => {}
         }
-        let physical_outputs_store = match crate::outputs::resolve_route(&outputs_store) {
-            Ok(path) => path,
-            Err(error) if explicit_outputs => {
-                eprintln!(
-                    "stoop: {}",
-                    safe(&format!(
-                        "--outputs-store {}: cannot resolve the store path: {error}",
-                        outputs_store.display()
-                    ))
-                );
-                return Outcome {
-                    status: 2,
-                    key: initial_key,
-                    how: How::Untraced,
-                };
-            }
-            Err(_) => canonical_path(&outputs_store),
+        let selected = o
+            .outputs_store
+            .clone()
+            .or_else(|| env_str("STOOP_OUTPUTS_STORE").map(PathBuf::from));
+        let (outputs_store, explicit_outputs) =
+            outputs_store_for(selected, &cwd, &root, &lexical_store, &store_path);
+        let physical_outputs_store = if !explicit_outputs && outputs_store.starts_with(&root) {
+            None
+        } else {
+            Some(match crate::outputs::resolve_route(&outputs_store) {
+                Ok(path) => path,
+                Err(error) if explicit_outputs => {
+                    eprintln!(
+                        "stoop: {}",
+                        safe(&format!(
+                            "--outputs-store {}: cannot resolve the store path: {error}",
+                            outputs_store.display()
+                        ))
+                    );
+                    return Outcome {
+                        status: 2,
+                        key: initial_key,
+                        how: How::Untraced,
+                    };
+                }
+                Err(_) => canonical_path(&outputs_store),
+            })
         };
         let stores = [
             store_path.as_path(),
             lexical_store.as_path(),
             outputs_store.as_path(),
-            physical_outputs_store.as_path(),
+            physical_outputs_store.as_deref().unwrap_or(&outputs_store),
         ];
         match crate::outputs::declarations(&o.restore, env_restore.as_deref(), &cwd, &root, &stores)
         {
@@ -1053,6 +1076,11 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 };
             }
         }
+        o.resolved_outputs = Some(ResolvedOutputs {
+            path: outputs_store,
+            explicit: explicit_outputs,
+            implicit_proof: !explicit_proof,
+        });
     }
     for output in &o.restore {
         if let Err(crate::outputs::PrepareError::Usage(error)) =
@@ -2101,14 +2129,17 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 let reason =
                     "its outputs are restored on a skip, which a planned job skip cannot do";
                 proof.unplannable.push(reason.to_owned());
-                let (outputs_store, explicit) = outputs_store_for(o, cwd, root);
+                let outputs_store = o
+                    .resolved_outputs
+                    .as_ref()
+                    .expect("restore paths selected before launch");
                 let result = prepared.and_then(|prepared| {
                     crate::outputs::capture(crate::outputs::Capture {
                         root: &real_root,
                         proof_store: store.path(),
-                        outputs: &outputs_store,
-                        explicit,
-                        implicit_proof: o.store.is_none() && env_str("STOOP_STORE").is_none(),
+                        outputs: &outputs_store.path,
+                        explicit: outputs_store.explicit,
+                        implicit_proof: outputs_store.implicit_proof,
                         key: &key,
                         proof: &proof,
                         prepared: &prepared,
@@ -3395,7 +3426,7 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod canonical_tests {
-    use super::canonical_path;
+    use super::{canonical_path, outputs_store_for};
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -3413,6 +3444,37 @@ mod canonical_tests {
         std::fs::create_dir_all(&store).unwrap();
         assert_eq!(canonical_path(&store), expected);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mutant_rederiving_default_outputs_from_retargeted_store_alias() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "stoop-frozen-store-{}-{unique}",
+            std::process::id()
+        ));
+        let root = base.join("repo");
+        let original = base.join("original");
+        let replacement = base.join("replacement");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let selected = canonical_path(&alias);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let (outputs, explicit) = outputs_store_for(None, &root, &root, &alias, &selected);
+        assert!(!explicit);
+        assert_eq!(outputs, selected.join("outputs"));
+        assert_ne!(outputs, canonical_path(&alias).join("outputs"));
+        let in_repo = root.join("alias");
+        let (outputs, _) = outputs_store_for(None, &root, &root, &in_repo, &selected);
+        assert_eq!(outputs, in_repo.join("outputs"));
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
 
