@@ -281,6 +281,68 @@ fn rejects_unprotected_self_hosted_record() {
 }
 
 #[test]
+fn self_hosted_token_rejects_each_untrusted_claim() {
+    let record = record();
+    let valid = signed(
+        &record,
+        |c| c["runner_environment"] = json!("self-hosted"),
+        "test-key-1",
+        KEY_1,
+    );
+    assert_eq!(verdict(&verifier(), &attested(&record, valid)), Ok(()));
+    for (name, value, reason) in [
+        (
+            "repository",
+            json!("fork/repo"),
+            "repository fork/repo is not owner/repo",
+        ),
+        (
+            "repository_id",
+            json!("999"),
+            "repository_id does not match",
+        ),
+        (
+            "repository_owner_id",
+            json!("999"),
+            "repository_owner_id does not match",
+        ),
+        ("ref", json!("refs/heads/feature"), "not a trusted branch"),
+        ("ref", json!("refs/pull/7/merge"), "not a trusted branch"),
+        (
+            "event_name",
+            json!("pull_request"),
+            "may not publish job records",
+        ),
+        (
+            "workflow_ref",
+            json!("owner/repo/.github/workflows/other.yml@refs/heads/main"),
+            "not the planned job's workflow",
+        ),
+        (
+            "job_workflow_ref",
+            json!("owner/repo/.github/workflows/other.yml@refs/heads/main"),
+            "reusable workflow",
+        ),
+        ("aud", json!("another-record"), "audience does not match"),
+        ("iat", json!(NOW - CEILING - 1), "outside the plan window"),
+    ] {
+        let label = format!("{name}={value}");
+        let token = signed(
+            &record,
+            |c| {
+                c["runner_environment"] = json!("self-hosted");
+                c[name] = value;
+            },
+            "test-key-1",
+            KEY_1,
+        );
+        let actual = verdict(&verifier(), &attested(&record, token)).expect_err(&label);
+        assert!(actual.contains(reason), "{label}: {actual}");
+        eprintln!("{label}: {actual}");
+    }
+}
+
+#[test]
 fn accepts_job_workflow_ref_equal_to_the_caller_workflow() {
     let mut record = record();
     record.job_workflow_ref = Some(WORKFLOW.into());
