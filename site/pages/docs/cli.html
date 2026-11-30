@@ -93,6 +93,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
 <p>Hooked commands run fully on a default-branch push, an explicitly enabled sync writer, and every <code>verify_every</code>th positive run ordinal. Missing or invalid ordinals force a full run when sampling is configured. GitHub uses its event payload and push ref; a pull request merge ref is not a default-branch push. Unavailable or conflicting CI branch context forces a full run. Branch data never grants permission to publish proofs.</p>
 <h2 id="options">Options</h2>
 <p>Options go before <code>--</code>. Everything after it is the command.</p>
+<p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
 <dl>
   <dt id="opt-key">--key NAME</dt>
   <dd>Name the proof yourself. The default is the program name plus a hash of the arguments and the working directory, like <code>cargo-46fcb2881638d3cc</code>. A named proof must still match the working directory and repository identity.</dd>

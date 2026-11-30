@@ -10,6 +10,7 @@
 
 <h2 id="vs-cache">How is this different from a build cache?</h2>
 <p>A build cache needs to be told what a task depends on, through declared inputs, globs, or a key you compose. stoop watches the command and finds out. Build caches also model task graphs, which stoop doesn't; stoop restores only outputs a command names with <code>--restore</code>. They combine fine: wrap the cache's command in stoop and both do their job. The <a href="../index.html#compared">comparison on the home page</a> has sources.</p>
+<p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
 
 <h2 id="outputs">Why did a reverted change rebuild?</h2>
 <p>Because the build's earlier proof requires its outputs in place, and the build in between rewrote them. A path named with <code>--restore</code> can instead be restored when it is absent; an existing different path makes the build run. Steps with no outputs in the repository, like tests, lint and type checks, do skip after a revert.</p>
