@@ -57,6 +57,7 @@ fn decision(code: Code, detail: String) -> Decision {
         detail,
         evidence: None,
         mismatches: Vec::new(),
+        refusals: Vec::new(),
     }
 }
 
@@ -471,6 +472,19 @@ fn sort_records(records: &mut [JobRecord]) {
 }
 
 pub fn decide(spec: &JobSpec, ctx: &mut PlanCtx<'_>) -> Decision {
+    let mut refusals = BTreeSet::new();
+    let mut result = decide_records(spec, ctx, &mut refusals);
+    if !result.skip {
+        result.refusals = refusals.into_iter().collect();
+    }
+    result
+}
+
+fn decide_records(
+    spec: &JobSpec,
+    ctx: &mut PlanCtx<'_>,
+    refusals: &mut BTreeSet<String>,
+) -> Decision {
     if let Some(blocked) = &spec.blocked {
         return decision(Code::Blocked, blocked.detail.clone());
     }
@@ -527,7 +541,15 @@ pub fn decide(spec: &JobSpec, ctx: &mut PlanCtx<'_>) -> Decision {
                     match ctx.check.check(spec, record) {
                         Ok(()) => result,
                         Err((code, reason)) => {
-                            decision(code, format!("{reason}; the record would otherwise prove"))
+                            if code == Code::Unattested
+                                && crate::attest::refusal_fix(&reason).is_some()
+                            {
+                                refusals.insert(reason.clone());
+                            }
+                            decision(
+                                code,
+                                format!("{reason}{}", super::spec::MATCHED_INPUTS_DETAIL),
+                            )
                         }
                     }
                 } else {
@@ -863,16 +885,28 @@ fn evaluate(
                 format!("step {index}: {name} is both counted and excluded in its proof"),
             ));
         }
-        // The planner cannot verify a learned exclusion or a provider marker. Only names
-        // curated without a marker requirement can be replayed without checking a value.
+        // Marker-gated names outside the verified GitHub set are assumed whether they were
+        // counted or excluded. Learned exclusions and verified names still cannot be replayed.
         for name in &proof.env_excluded {
+            if proof
+                .env_learned
+                .as_ref()
+                .is_some_and(|learned| learned.contains(name))
+            {
+                stop!(decision(
+                    Code::Unplannable,
+                    format!("step {index}: {name} was learned, so the planner cannot check its exclusion"),
+                ));
+            }
             if crate::volatile::curated_reason(name, &BTreeSet::new()).is_none() {
-                let detail = if crate::volatile::curated_reason(
-                    name,
-                    &crate::volatile::all_markers(),
-                )
-                .is_some()
-                {
+                let marker_gated =
+                    crate::volatile::curated_reason(name, &crate::volatile::all_markers())
+                        .is_some();
+                if marker_gated && !known_github(name) && proof.env_learned.is_some() {
+                    assumed_env.insert(name.clone());
+                    continue;
+                }
+                let detail = if marker_gated {
                     format!(
                         "step {index}: {name} is excluded only where its provider marker is set, which the planner cannot check"
                     )
@@ -1097,6 +1131,7 @@ fn evaluate(
         detail: "repository inputs match; outside inputs and environment are assumed".into(),
         evidence: None,
         mismatches: Vec::new(),
+        refusals: Vec::new(),
     }
 }
 
@@ -1361,6 +1396,7 @@ mod tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            env_learned: Some(vec![]),
         }
     }
 
@@ -2401,13 +2437,66 @@ mod tests {
         );
     }
     #[test]
-    fn planner_refuses_namespace_marker_gated_exclusion() {
+    fn planner_assumes_namespace_marker_gated_exclusion() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
         p.env_excluded = vec!["NSC_VM_ID".into()];
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision
+            .evidence
+            .unwrap()
+            .assumed_env
+            .contains(&"NSC_VM_ID".into()));
+    }
+
+    #[test]
+    fn planner_assumes_jenkins_marker_gated_exclusion() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded = vec!["EXECUTOR_NUMBER".into()];
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision
+            .evidence
+            .unwrap()
+            .assumed_env
+            .contains(&"EXECUTOR_NUMBER".into()));
+    }
+
+    #[test]
+    fn planner_distinguishes_learned_marker_and_legacy_exclusions() {
+        let names = vec!["NSC_VM_ID".to_string()];
+        let active = BTreeMap::from([("NSC_VM_ID".to_string(), 4)]);
+        let learned = crate::volatile::plan(&names, "", &[], &active, &BTreeSet::new());
+        let mut p = proof(vec![]);
+        p.env_excluded = learned.excluded.into_iter().map(|(name, _)| name).collect();
+        p.env_learned = Some(learned.learned);
+        let mut f = Fixture::new();
+        f.install(vec![p.clone()]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("was learned"),
+            "{}",
+            decision.detail
+        );
+
+        let markers = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
+        let curated = crate::volatile::plan(&names, "", &[], &active, &markers);
+        p.env_excluded = curated.excluded.into_iter().map(|(name, _)| name).collect();
+        p.env_learned = Some(curated.learned);
+        replace_first(&mut f, p.clone());
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision.evidence.unwrap().assumed_env.contains(&names[0]));
+
+        p.env_learned = None;
+        replace_first(&mut f, p);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
         assert!(
             decision.detail.contains("provider marker"),
             "{}",
@@ -2416,18 +2505,109 @@ mod tests {
     }
 
     #[test]
-    fn planner_refuses_jenkins_marker_gated_exclusion() {
+    fn old_marker_exclusion_without_cause_evidence_remains_unplannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
-        p.env_excluded = vec!["EXECUTOR_NUMBER".into()];
+        p.env_excluded.push("NSC_VM_ID".into());
+        p.env_learned = None;
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
+        assert_eq!(decision.code, Code::Unplannable);
         assert!(
             decision.detail.contains("provider marker"),
             "{}",
             decision.detail
         );
+    }
+
+    #[test]
+    fn learned_provider_exclusion_is_unplannable_even_with_cause_evidence() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded.push("NSC_VM_ID".into());
+        p.env_learned = Some(vec!["NSC_VM_ID".into()]);
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("was learned"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
+    fn marker_gated_names_are_assumed_whether_excluded_or_counted() {
+        let mut f = Fixture::new();
+        f.install(vec![proof(vec![])]);
+        for group in crate::volatile::GROUPS
+            .iter()
+            .filter(|group| !group.requires.is_empty())
+        {
+            let names = group.names.iter().map(|name| (*name).to_string()).chain(
+                group
+                    .prefixes
+                    .iter()
+                    .map(|prefix| format!("{prefix}EXAMPLE")),
+            );
+            for name in names {
+                let mut excluded = proof(vec![]);
+                excluded.env_excluded.push(name.clone());
+                replace_first(&mut f, excluded);
+                let excluded_decision = f.decide(BTreeMap::new());
+
+                let mut counted = proof(vec![]);
+                counted.env.insert(name.clone(), "recorded-hash".into());
+                replace_first(&mut f, counted);
+                let counted_decision = f.decide(BTreeMap::new());
+
+                assert_eq!(
+                    excluded_decision.code,
+                    Code::Proved,
+                    "{name}: {}",
+                    excluded_decision.detail
+                );
+                assert_eq!(excluded_decision.code, counted_decision.code, "{name}");
+                assert_eq!(excluded_decision.skip, counted_decision.skip, "{name}");
+                assert!(
+                    excluded_decision
+                        .evidence
+                        .unwrap()
+                        .assumed_env
+                        .contains(&name),
+                    "{name}"
+                );
+                assert!(
+                    counted_decision
+                        .evidence
+                        .unwrap()
+                        .assumed_env
+                        .contains(&name),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marker_gated_groups_never_cover_verified_names() {
+        for group in crate::volatile::GROUPS
+            .iter()
+            .filter(|group| !group.requires.is_empty())
+        {
+            for name in crate::gha::context::VERIFIED_VARS
+                .iter()
+                .copied()
+                .chain(["GITHUB_JOB"])
+            {
+                assert!(!group.names.contains(&name), "{}: {name}", group.why);
+                assert!(
+                    !group.prefixes.iter().any(|prefix| name.starts_with(prefix)),
+                    "{}: {name}",
+                    group.why
+                );
+            }
+        }
     }
 
     #[test]
@@ -2918,7 +3098,7 @@ mod tests {
         }
     }
     #[test]
-    fn unverified_detail_reports_would_otherwise_prove() {
+    fn unverified_detail_reports_matched_inputs() {
         let mut f = Fixture::new();
         f.install(vec![proof(vec![])]);
         let mut ctx = PlanCtx {
@@ -2937,7 +3117,7 @@ mod tests {
         };
         let d = decide(&f.spec, &mut ctx);
         assert_eq!(d.code, Code::Unattested);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         ctx.max_age = 0;
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::Error);
     }
@@ -3299,7 +3479,7 @@ mod tests {
         };
         let d = evaluate(&mut f, &record, &resolver);
         assert_eq!(d.code, Code::Unattested);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         assert_eq!(
             resolver.1.get(),
             0,
@@ -3310,7 +3490,7 @@ mod tests {
         *resolver.0.borrow_mut() = "2222222222222222222222222222222222222222".into();
         let d = evaluate(&mut f, &record, &resolver);
         assert_eq!(d.code, Code::ActionMoved);
-        assert!(d.detail.contains("would otherwise prove"));
+        assert!(d.detail.contains("the record's inputs matched"));
         *resolver.0.borrow_mut() = "1111111111111111111111111111111111111111".into();
         assert_eq!(evaluate(&mut f, &record, &resolver).code, Code::Proved);
         if let StepSpec::Traced { max_age, .. } = &mut f.spec.steps[1] {

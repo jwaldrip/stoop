@@ -737,6 +737,8 @@ pub struct Plan {
     pub counted: Vec<String>,
     /// Names the policy excludes, each with the reason it is excluded.
     pub excluded: Vec<(String, String)>,
+    /// Excluded names whose exclusion came from the learner, not the curated table.
+    pub learned: Vec<String>,
 }
 
 /// Split candidate environment keys into counted and excluded names. A name the command text
@@ -758,6 +760,7 @@ pub fn plan(
         } else if let Some(why) = curated_reason(key, markers) {
             out.excluded.push((key.clone(), why.to_string()));
         } else if let Some(runs) = active.get(key) {
+            out.learned.push(key.clone());
             out.excluded.push((
                 key.clone(),
                 format!("changes on every run (learned after {runs} runs)"),
@@ -770,6 +773,8 @@ pub fn plan(
     out.counted.dedup();
     out.excluded.sort();
     out.excluded.dedup_by(|a, b| a.0 == b.0);
+    out.learned.sort();
+    out.learned.dedup();
     out
 }
 
@@ -1658,6 +1663,22 @@ mod tests {
         assert_eq!(explicit.counted, vec!["NSC_INSTANCE_ID", "NSC_VM_ID"]);
         assert_eq!(explicit.excluded.len(), 1);
         assert!(curated_reason("NSC_INSTANCE_SHAPE", &marker).is_none());
+    }
+
+    #[test]
+    fn marker_and_learner_record_distinct_exclusion_causes() {
+        let names = vec!["NSC_VM_ID".to_string(), "NSC_INSTANCE_URL".to_string()];
+        let active = BTreeMap::from([
+            ("NSC_VM_ID".to_string(), 4),
+            ("NSC_INSTANCE_URL".to_string(), 4),
+        ]);
+        let learned = plan(&names, "", &[], &active, &BTreeSet::new());
+        assert_eq!(learned.learned, ["NSC_INSTANCE_URL", "NSC_VM_ID"]);
+        assert_eq!(learned.excluded.len(), 2);
+        let marker = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
+        let curated = plan(&names, "", &[], &active, &marker);
+        assert!(curated.learned.is_empty());
+        assert_eq!(curated.excluded.len(), 2);
     }
 
     #[test]

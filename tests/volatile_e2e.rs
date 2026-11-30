@@ -57,7 +57,11 @@ impl Ws {
             .env_remove("TF_BUILD")
             .env_remove("STY")
             .env_remove("BUILD_NUMBER")
-            .env_remove("SOURCE_DATE_EPOCH");
+            .env_remove("SOURCE_DATE_EPOCH")
+            .env_remove("NAMESPACE_GITHUB_RUNTIME")
+            .env_remove("NSC_VM_ID")
+            .env_remove("NSC_INSTANCE_ID")
+            .env_remove("NSC_INSTANCE_URL");
         for (name, value) in env {
             command.env(name, value);
         }
@@ -100,6 +104,70 @@ fn skipped(stderr: &str) -> bool {
 /// A value that is opaque (it mixes letters and digits) and different for each `i`.
 fn opaque(i: u64) -> String {
     format!("c0ffee{i:08x}")
+}
+
+#[test]
+fn learned_overlap_rerecords_after_a_marker_curated_proof() {
+    let w = Ws::new("marker-learned-transition");
+    let run = |i, marker, full| {
+        let id = opaque(i);
+        let mut env = vec![("NSC_VM_ID", id.as_str())];
+        if marker {
+            env.push(("NAMESPACE_GITHUB_RUNTIME", "1"));
+        }
+        if full {
+            env.push(("STOOP_FULL", "1"));
+        }
+        let (status, stderr) = w.stoop(
+            &env,
+            &[
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "v",
+                "--ignore-env",
+                "NAMESPACE_GITHUB_RUNTIME",
+                "--",
+                "sh",
+                "-c",
+                SCRIPT,
+            ],
+        );
+        assert_eq!(status, 0, "{stderr}");
+        stderr
+    };
+    for i in 0..4 {
+        let output = run(i, false, false);
+        assert!(!skipped(&output), "{output}");
+    }
+    // Keep the learned state, but make the marker-curated proof the only candidate.
+    fs::remove_file(w.store().join("proofs/v.json")).unwrap();
+
+    let marker = run(4, true, true);
+    assert!(marker.contains("recorded"), "{marker}");
+    let read_proof = || {
+        let bytes = fs::read(w.store().join("proofs/v.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        file["proofs"][0].clone()
+    };
+    let curated = read_proof();
+    assert!(curated["env_excluded"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("NSC_VM_ID")));
+    assert_eq!(curated["env_learned"], serde_json::json!([]));
+
+    let learned = run(5, false, false);
+    assert!(!skipped(&learned), "{learned}");
+    assert!(learned.contains("env exclusions changed"), "{learned}");
+    assert!(learned.contains("recorded"), "{learned}");
+    let proof = read_proof();
+    assert!(proof["env_excluded"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("NSC_VM_ID")));
+    assert_eq!(proof["env_learned"], serde_json::json!(["NSC_VM_ID"]));
 }
 
 #[test]

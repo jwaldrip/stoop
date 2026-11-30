@@ -904,6 +904,8 @@ struct ModelStoredProof {
     #[serde(default)]
     env_excluded: Vec<String>,
     #[serde(default)]
+    env_learned: Option<Vec<String>>,
+    #[serde(default)]
     ignore: Option<Vec<String>>,
     #[serde(default)]
     priors: Option<Vec<ModelProofInput>>,
@@ -920,7 +922,7 @@ struct ModelStoredProof {
 fn model_proof_digest(value: &Value) -> String {
     let proof: ModelStoredProof =
         serde_json::from_value(value.clone()).expect("a stored proof must match the model");
-    let bytes = serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         &proof.inputs,
         &proof.outputs,
         &proof.removed,
@@ -935,6 +937,12 @@ fn model_proof_digest(value: &Value) -> String {
         &proof.provenance,
     ))
     .expect("model proof fields serialize");
+    if let Some(learned) = &proof.env_learned {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"env_learned\":");
+        serde_json::to_writer(&mut bytes, learned).expect("learned names serialize");
+        bytes.extend_from_slice(b"}]");
+    }
     format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
 }
 
