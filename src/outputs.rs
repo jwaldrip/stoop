@@ -404,6 +404,15 @@ mod unix {
         format!("could not write the outputs store: {error}")
     }
 
+    const MISSING_STORE: &str = "outputs store missing";
+    fn store_open_error(error: io::Error, create: bool) -> String {
+        if !create && error.kind() == io::ErrorKind::NotFound {
+            MISSING_STORE.into()
+        } else {
+            store_error(error)
+        }
+    }
+
     fn c_name(name: &OsStr) -> io::Result<CString> {
         CString::new(name.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))
@@ -702,7 +711,7 @@ mod unix {
                             outputs.display()
                         ));
                     }
-                    Err(error) => return Err(store_error(error)),
+                    Err(error) => return Err(store_open_error(error, create)),
                 };
                 if !create
                     && !explicit
@@ -735,7 +744,7 @@ mod unix {
                     private_dir(parent, name, display)
                 } else {
                     let dir = dir_at(parent, OsStr::new(name), false, true, display)
-                        .map_err(store_error)?;
+                        .map_err(|error| store_open_error(error, false))?;
                     if !store_metadata_safe(&dir.metadata().map_err(store_error)?) {
                         return Err(writable());
                     }
@@ -770,7 +779,8 @@ mod unix {
                     Err(error) => return Err(store_error(error)),
                 }
             } else {
-                store_file(&v1, OsStr::new("lock"), libc::O_RDONLY).map_err(store_error)?
+                store_file(&v1, OsStr::new("lock"), libc::O_RDONLY)
+                    .map_err(|error| store_open_error(error, false))?
             };
             lock(&lock_file, create).map_err(store_error)?;
             let new_owner = if create {
@@ -789,8 +799,8 @@ mod unix {
                 false
             };
             if !new_owner {
-                let mut file =
-                    store_file(&v1, OsStr::new("owner"), libc::O_RDONLY).map_err(store_error)?;
+                let mut file = store_file(&v1, OsStr::new("owner"), libc::O_RDONLY)
+                    .map_err(|error| store_open_error(error, create))?;
                 let mut bytes = Vec::new();
                 Read::by_ref(&mut file)
                     .take(1_048_577)
@@ -1072,9 +1082,7 @@ mod unix {
             return Err(invalid());
         }
         let target = std::str::from_utf8(&target).map_err(|_| invalid())?;
-        let base = Path::new("/").join(Path::new(path).parent().unwrap_or(Path::new("")));
-        let resolved = absolutize(&base, Path::new(target));
-        if Path::new(target).is_absolute() || !resolved.starts_with(Path::new("/").join(root)) {
+        if target.is_empty() || Path::new(target).is_absolute() {
             return Err(invalid());
         }
         Ok(format!("l:{target}"))
@@ -1090,9 +1098,53 @@ mod unix {
         count: &'a mut u64,
         bytes: &'a mut u64,
         budget: &'a mut WalkBudget,
+        buffer: &'a mut [u8],
+    }
+    struct WalkFrame {
+        dir: File,
+        path: String,
+        children: std::vec::IntoIter<OsString>,
+        depth: usize,
     }
     impl Walk<'_> {
         fn visit(&mut self, parent: &File, name: &OsStr, path: String) -> Result<(), String> {
+            let Some((dir, children, path)) = self.visit_one(parent, name, path, 0)? else {
+                return Ok(());
+            };
+            let mut stack = vec![WalkFrame {
+                dir,
+                path,
+                children: children.into_iter(),
+                depth: 0,
+            }];
+            while let Some(frame) = stack.last_mut() {
+                let Some(child) = frame.children.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let path = format!("{}/{}", frame.path, child.to_string_lossy());
+                let depth = frame.depth + 1;
+                if let Some((dir, children, path)) =
+                    self.visit_one(&frame.dir, &child, path, depth)?
+                {
+                    stack.push(WalkFrame {
+                        dir,
+                        path,
+                        children: children.into_iter(),
+                        depth,
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_one(
+            &mut self,
+            parent: &File,
+            name: &OsStr,
+            path: String,
+            depth: usize,
+        ) -> Result<Option<(File, Vec<OsString>, String)>, String> {
             if name.to_str().is_none() {
                 return Err(format!("{} is not valid UTF-8", path));
             }
@@ -1117,6 +1169,9 @@ mod unix {
                 }
             })?;
             let kind = stat.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFDIR && depth > 255 {
+                return Err(format!("{} exceeds 255 directory levels", self.root));
+            }
             if path == self.root {
                 if kind == libc::S_IFLNK {
                     return Err(format!("{} is a symbolic link", self.root));
@@ -1167,11 +1222,10 @@ mod unix {
                     .map(|s| temp(&s.tmp))
                     .transpose()
                     .map_err(store_error)?;
-                let mut buffer = [0u8; 64 * 1024];
                 let mut read = 0u64;
                 loop {
                     let n = source
-                        .read(&mut buffer)
+                        .read(self.buffer)
                         .map_err(|error| output_error(&path, error))?;
                     if n == 0 {
                         break;
@@ -1180,9 +1234,11 @@ mod unix {
                     if read > size {
                         return Err(changed());
                     }
-                    hasher.update(&buffer[..n]);
+                    hasher.update(&self.buffer[..n]);
                     if let Some(temp) = &mut temp {
-                        temp.file.write_all(&buffer[..n]).map_err(store_error)?;
+                        temp.file
+                            .write_all(&self.buffer[..n])
+                            .map_err(store_error)?;
                     }
                 }
                 if read != size {
@@ -1235,12 +1291,9 @@ mod unix {
                             output_error(&path, error)
                         }
                     })?;
-                for child in children {
-                    let child_path = format!("{path}/{}", child.to_string_lossy());
-                    self.visit(&dir, &child, child_path)?;
-                }
+                return Ok(Some((dir, children, path)));
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -1261,6 +1314,7 @@ mod unix {
         let mut bytes = 0;
         if !budget.second {
             let root = prepared.first().map_or("", |item| item.root.as_str());
+            budget.charge(64 * 1024, root)?;
             budget.charge(
                 prepared
                     .len()
@@ -1268,6 +1322,7 @@ mod unix {
                 root,
             )?;
         }
+        let mut buffer = vec![0u8; 64 * 1024];
         let mut result = Vec::with_capacity(prepared.len());
         for item in prepared {
             if !budget.second {
@@ -1350,6 +1405,7 @@ mod unix {
                 count: &mut count,
                 bytes: &mut bytes,
                 budget,
+                buffer: &mut buffer,
             };
             walker.visit(&parent, name, item.root.clone())?;
             walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1359,6 +1415,9 @@ mod unix {
                 ancestors,
                 entries: walker.entries,
             });
+        }
+        for output in &result {
+            validate_root_links(output, MAX_MANIFEST.saturating_sub(budget.used))?;
         }
         if let Some(expected) = expected {
             let actual: BTreeSet<&str> = result
@@ -1885,11 +1944,107 @@ mod unix {
             })
     }
 
+    fn validate_root_links(root: &Root, available: usize) -> Result<(), String> {
+        for entry in &root.entries {
+            let Some(target) = entry.id.strip_prefix("l:") else {
+                continue;
+            };
+            let invalid = || format!("{} is a link that leaves {}", entry.path, root.root);
+            let parent = entry.path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            let relative = if parent == root.root {
+                ""
+            } else {
+                parent
+                    .strip_prefix(&root.root)
+                    .and_then(|p| p.strip_prefix('/'))
+                    .ok_or_else(invalid)?
+            };
+            let initial_cost = root
+                .root
+                .len()
+                .saturating_add(relative.len())
+                .saturating_mul(2)
+                .saturating_add(
+                    relative
+                        .split('/')
+                        .count()
+                        .saturating_mul(2 * std::mem::size_of::<usize>()),
+                )
+                .saturating_add(1024);
+            if initial_cost > available {
+                return Err(format!("{}'s manifest exceeds 67108864 bytes", root.root));
+            }
+            let mut resolved = root.root.clone();
+            let mut positions = Vec::new();
+            for part in relative.split('/').filter(|part| !part.is_empty()) {
+                positions.push(resolved.len());
+                resolved.push('/');
+                resolved.push_str(part);
+            }
+            let mut frames = vec![target.split('/')];
+            let mut hops = 0;
+            while let Some(frame) = frames.last_mut() {
+                let Some(part) = frame.next() else {
+                    frames.pop();
+                    continue;
+                };
+                match part {
+                    "" | "." => continue,
+                    ".." => {
+                        let previous = positions.pop().ok_or_else(invalid)?;
+                        resolved.truncate(previous);
+                        continue;
+                    }
+                    _ if part.eq_ignore_ascii_case(".git")
+                        || part.eq_ignore_ascii_case(".stoop") =>
+                    {
+                        return Err(format!("{} is a reserved name", entry.path));
+                    }
+                    _ => {}
+                }
+                let cost = resolved
+                    .len()
+                    .saturating_add(part.len())
+                    .saturating_add(1)
+                    .saturating_mul(2)
+                    .saturating_add(
+                        (positions.len() + 1).saturating_mul(2 * std::mem::size_of::<usize>()),
+                    )
+                    .saturating_add(
+                        (frames.len() + 1)
+                            .saturating_mul(2 * std::mem::size_of::<std::str::Split<'_, char>>()),
+                    )
+                    .saturating_add(1024);
+                if cost > available {
+                    return Err(format!("{}'s manifest exceeds 67108864 bytes", root.root));
+                }
+                positions.push(resolved.len());
+                resolved.push('/');
+                resolved.push_str(part);
+                if let Ok(index) = root
+                    .entries
+                    .binary_search_by(|candidate| candidate.path.as_str().cmp(&resolved))
+                {
+                    if let Some(next) = root.entries[index].id.strip_prefix("l:") {
+                        hops += 1;
+                        if hops > 40 || next.is_empty() || Path::new(next).is_absolute() {
+                            return Err(invalid());
+                        }
+                        resolved.truncate(positions.pop().expect("link component was pushed"));
+                        frames.push(next.split('/'));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_manifest(
         manifest: &LoadedManifest,
         restore: &Restore,
         proof: &Proof,
         key: &str,
+        available: usize,
     ) -> Result<(), &'static str> {
         if manifest.key != key || manifest.core != proof.core() {
             return Err("belongs to another proof");
@@ -1935,6 +2090,13 @@ mod unix {
                 {
                     return Err("is damaged");
                 }
+                if entry.id == "d"
+                    && Path::new(&entry.path)
+                        .strip_prefix(&root.root)
+                        .map_or(true, |relative| relative.components().count() > 255)
+                {
+                    return Err("is damaged");
+                }
                 previous = Some(&entry.path);
                 if entry.path != root.root {
                     let Some(parent) = Path::new(&entry.path).parent().and_then(Path::to_str)
@@ -1977,13 +2139,6 @@ mod unix {
                     {
                         return Err("is damaged");
                     }
-                    let base = Path::new("/")
-                        .join(Path::new(&entry.path).parent().unwrap_or(Path::new("")));
-                    if !absolutize(&base, Path::new(target))
-                        .starts_with(Path::new("/").join(&root.root))
-                    {
-                        return Err("is damaged");
-                    }
                 } else {
                     return Err("is damaged");
                 }
@@ -1992,6 +2147,7 @@ mod unix {
                     return Err("is damaged");
                 }
             }
+            validate_root_links(root, available).map_err(|_| "is damaged")?;
         }
         if count != restore.entries || bytes != restore.bytes {
             return Err("is damaged");
@@ -2050,7 +2206,7 @@ mod unix {
                     restore.manifest
                 )
             } else {
-                format!("cannot restore {root}: {error}")
+                format!("cannot restore {root}: could not read the outputs store: {error}")
             }
         })?;
         if file.metadata().map_err(|_| damaged())?.len() > MAX_MANIFEST as u64 {
@@ -2074,7 +2230,14 @@ mod unix {
         if reader.hash.finalize().to_hex().as_str() != hash {
             return Err(damaged());
         }
-        validate_manifest(&manifest, restore, proof, key).map_err(|reason| {
+        validate_manifest(
+            &manifest,
+            restore,
+            proof,
+            key,
+            MAX_MANIFEST.saturating_sub(budget.total()),
+        )
+        .map_err(|reason| {
             format!(
                 "cannot restore {root}: manifest {} {reason}",
                 restore.manifest
@@ -2087,6 +2250,7 @@ mod unix {
         Absent,
         Exact,
         Differs(String),
+        TooLarge,
     }
 
     fn root_state(
@@ -2095,6 +2259,7 @@ mod unix {
         budget: &mut WalkBudget,
         count: &mut u64,
         bytes: &mut u64,
+        buffer: &mut [u8],
     ) -> RootState {
         let mut parent = match repository.try_clone() {
             Ok(parent) => parent,
@@ -2130,8 +2295,15 @@ mod unix {
                     count,
                     bytes,
                     budget,
+                    buffer,
                 };
-                if walk.visit(&parent, name, root.root.clone()).is_err() {
+                if let Err(error) = walk.visit(&parent, name, root.root.clone()) {
+                    if error.contains("manifest exceeds")
+                        || error.contains("holds more than")
+                        || error.contains("outputs exceed")
+                    {
+                        return RootState::TooLarge;
+                    }
                     return RootState::Differs(format!("{} changed", root.root));
                 }
                 walk.entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2187,6 +2359,13 @@ mod unix {
     }
 
     pub(super) fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> {
+        restore_plan_with_limit(request, MAX_MANIFEST)
+    }
+
+    fn restore_plan_with_limit(
+        request: RestoreRequest<'_>,
+        limit: usize,
+    ) -> Result<RestorePlan, String> {
         let RestoreRequest {
             root,
             proof_store,
@@ -2202,25 +2381,58 @@ mod unix {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(root)
             .map_err(|error| format!("cannot restore {first}: {error}"))?;
-        let store = Store::open_existing(root, proof_store, outputs, explicit)
-            .map_err(|error| format!("cannot restore {first}: {error}"))?;
+        let store =
+            Store::open_existing(root, proof_store, outputs, explicit).map_err(|error| {
+                if error == MISSING_STORE {
+                    format!(
+                        "cannot restore {first}: manifest {} is not in the outputs store",
+                        restore.manifest
+                    )
+                } else {
+                    let detail = error
+                        .strip_prefix("could not write the outputs store: ")
+                        .unwrap_or(&error);
+                    format!("cannot restore {first}: could not read the outputs store: {detail}")
+                }
+            })?;
         let parse_budget = ParseBudget::default();
         let manifest = load_manifest(&store, proof, key, &parse_budget)?;
-        let mut budget = WalkBudget::new(MAX_MANIFEST);
-        budget.used = parse_budget.total();
+        let mut budget = WalkBudget::new(limit);
+        let fixed = 64 * 1024 + manifest.roots.len() * std::mem::size_of::<Root>() * 2;
         budget
-            .charge(128 * 1024, first)
-            .map_err(|error| format!("cannot restore {first}: {error}"))?;
+            .charge(fixed, first)
+            .map_err(|_| format!("{first} is too large to compare"))?;
+        for output in &manifest.roots {
+            let ancestors = output
+                .ancestors
+                .iter()
+                .map(|name| name.len() * 2 + std::mem::size_of::<String>() * 2)
+                .sum::<usize>();
+            budget
+                .charge(output.root.len() * 2 + ancestors, &output.root)
+                .map_err(|_| format!("{} is too large to compare", output.root))?;
+        }
+        let mut buffer = vec![0u8; 64 * 1024];
         let (mut count, mut bytes) = (0, 0);
         let mut absent: Option<&str> = None;
         let mut present: Option<&str> = None;
         for output in &manifest.roots {
-            match root_state(&repository, output, &mut budget, &mut count, &mut bytes) {
+            match root_state(
+                &repository,
+                output,
+                &mut budget,
+                &mut count,
+                &mut bytes,
+                &mut buffer,
+            ) {
                 RootState::Absent => {
                     absent.get_or_insert(&output.root);
                 }
                 RootState::Exact => {
                     present.get_or_insert(&output.root);
+                }
+                RootState::TooLarge => {
+                    return Err(format!("{} is too large to compare", output.root))
                 }
                 RootState::Differs(detail) => {
                     return Err(format!("output {} differs: {detail}", output.root))
@@ -2248,12 +2460,17 @@ mod unix {
                                     output.root, entry.path
                                 )
                             } else {
-                                format!("cannot restore {}: {}: {error}", output.root, entry.path)
+                                format!("cannot restore {}: could not read the outputs store: {}: {error}", output.root, entry.path)
                             }
                         })?;
                         if file
                             .metadata()
-                            .map_err(|error| format!("cannot restore {}: {error}", output.root))?
+                            .map_err(|error| {
+                                format!(
+                                    "cannot restore {}: could not read the outputs store: {error}",
+                                    output.root
+                                )
+                            })?
                             .len()
                             != entry.size.unwrap_or(0)
                         {
@@ -2297,9 +2514,12 @@ mod unix {
         let name = c_name(name)?;
         let dest = c_name(dest)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: the descriptors and names remain valid for the call.
+        // SAFETY: the descriptors and names remain valid for the call. The system call is made
+        // directly because the musl C library has no renameat2 wrapper. The kernel refuses an
+        // existing destination with EEXIST; there is no fallback that replaces it.
         let result = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 from.as_raw_fd(),
                 name.as_ptr(),
                 to.as_raw_fd(),
@@ -2488,7 +2708,7 @@ mod unix {
             if error.kind() == io::ErrorKind::NotFound {
                 format!("{} is missing from the outputs store", entry.path)
             } else {
-                format!("{}: {error}", entry.path)
+                format!("could not read the outputs store: {}: {error}", entry.path)
             }
         })?;
         let mut output = open_at(
@@ -2684,6 +2904,131 @@ mod unix {
                 .join(".stoop/outputs/v1/objects")
                 .join(&hash[..2])
                 .join(&hash[2..])
+        }
+
+        #[test]
+        fn mutant_lexical_link_containment_accepts_chains_reserved_names_and_loops() {
+            for links in [
+                vec![
+                    ("b", "."),
+                    ("z", "b/b/b/b/b/b/b/b/../../../../../../../../etc/passwd"),
+                ],
+                vec![("b", "."), ("z", "b/../.git")],
+                vec![("a", "b"), ("b", "a")],
+            ] {
+                let fixture = Fixture::new();
+                let prepared = fixture.prepared();
+                fs::create_dir(fixture.0.join("out")).unwrap();
+                let mut entries = vec![Entry {
+                    path: "out".into(),
+                    id: "d".into(),
+                    size: None,
+                }];
+                for (name, target) in &links {
+                    std::os::unix::fs::symlink(target, fixture.0.join("out").join(name)).unwrap();
+                    entries.push(Entry {
+                        path: format!("out/{name}"),
+                        id: format!("l:{target}"),
+                        size: None,
+                    });
+                }
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                let error = match walk(&fixture.0, &prepared, &fixture.trace(), None, None) {
+                    Err(error) => error,
+                    Ok(_) => panic!("capture accepted {links:?}"),
+                };
+                assert!(
+                    error.contains("link that leaves") || error.contains("reserved name"),
+                    "{error}"
+                );
+                let proof = Fixture::proof();
+                let restore = Restore {
+                    v: 1,
+                    roots: vec!["out".into()],
+                    manifest: String::new(),
+                    entries: entries.len() as u64,
+                    bytes: 0,
+                    mac: None,
+                };
+                let manifest = LoadedManifest {
+                    format: "stoop.outputs/1".into(),
+                    key: "k".into(),
+                    core: proof.core(),
+                    roots: vec![Root {
+                        root: "out".into(),
+                        ancestors: vec![],
+                        entries,
+                    }],
+                };
+                assert_eq!(
+                    validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                    Err("is damaged")
+                );
+            }
+        }
+
+        #[test]
+        fn mutant_removing_walk_depth_limit_accepts_a_300_directory_tree() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            let mut path = fixture.0.join("out");
+            for _ in 0..300 {
+                path.push("d");
+                fs::create_dir(&path).unwrap();
+            }
+            let prepared = vec![Prepared {
+                root: "out".into(),
+                first_missing_ancestor: None,
+            }];
+            let error = match walk(&fixture.0, &prepared, &fixture.trace(), None, None) {
+                Err(error) => error,
+                Ok(_) => panic!("overdeep tree accepted"),
+            };
+            assert!(
+                error.contains("out exceeds 255 directory levels"),
+                "{error}"
+            );
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("overdeep root skipped"),
+            };
+            assert!(error.contains("output out differs"), "{error}");
+        }
+
+        #[test]
+        fn mutant_reporting_missing_store_as_write_error_uses_read_reasons() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            fs::remove_dir_all(fixture.0.join(".stoop/outputs")).unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("missing store accepted"),
+            };
+            assert_eq!(
+                error,
+                format!(
+                    "cannot restore out: manifest {} is not in the outputs store",
+                    proof.restore.as_ref().unwrap().manifest
+                )
+            );
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            fs::set_permissions(
+                fixture.0.join(".stoop/outputs/v1"),
+                fs::Permissions::from_mode(0o777),
+            )
+            .unwrap();
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("unsafe store accepted"),
+            };
+            assert!(
+                error.contains("could not read the outputs store"),
+                "{error}"
+            );
+            assert!(!error.contains("could not write"), "{error}");
         }
 
         #[test]
@@ -2934,6 +3279,16 @@ mod unix {
             for bad in ["../escape", "out/.GiT/config", "out/.STOOP/item"] {
                 let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
                 manifest["roots"][0]["entries"][1]["path"] = bad.into();
+                if let Some((parent, _)) = bad.rsplit_once('/') {
+                    if parent.starts_with("out/.") {
+                        let entries = manifest["roots"][0]["entries"].as_array_mut().unwrap();
+                        entries.push(serde_json::json!({"path": parent, "id": "d"}));
+                        entries.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+                        proof.restore.as_mut().unwrap().entries = entries.len() as u64;
+                    }
+                } else {
+                    proof.restore.as_mut().unwrap().entries = 2;
+                }
                 let bytes = serde_json::to_vec(&manifest).unwrap();
                 let hash = blake3::hash(&bytes).to_hex().to_string();
                 fs::create_dir_all(dir.join(&hash[..2])).unwrap();
@@ -2952,6 +3307,128 @@ mod unix {
                 assert!(error.contains("is damaged"), "{bad}: {error}");
                 assert!(!fixture.0.join("out").exists());
             }
+        }
+
+        fn forged_link(target: &str) -> (LoadedManifest, Restore, Proof) {
+            let proof = Fixture::proof();
+            let entries = vec![
+                Entry {
+                    path: "out".into(),
+                    id: "d".into(),
+                    size: None,
+                },
+                Entry {
+                    path: "out/link".into(),
+                    id: format!("l:{target}"),
+                    size: None,
+                },
+            ];
+            let manifest = LoadedManifest {
+                format: "stoop.outputs/1".into(),
+                key: "k".into(),
+                core: proof.core(),
+                roots: vec![Root {
+                    root: "out".into(),
+                    ancestors: vec![],
+                    entries,
+                }],
+            };
+            let restore = Restore {
+                v: 1,
+                roots: vec!["out".into()],
+                manifest: String::new(),
+                entries: 2,
+                bytes: 0,
+                mac: None,
+            };
+            (manifest, restore, proof)
+        }
+
+        #[test]
+        fn mutant_accepting_absolute_manifest_links_is_refused() {
+            let (manifest, restore, proof) = forged_link("/etc/passwd");
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Err("is damaged")
+            );
+        }
+
+        #[test]
+        fn mutant_accepting_escaping_manifest_links_is_refused() {
+            let (manifest, restore, proof) = forged_link("../../escape");
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Err("is damaged")
+            );
+        }
+
+        #[test]
+        fn mutant_sharing_parse_and_walk_budget_rejects_a_captured_root() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            for n in 0..48 {
+                fs::write(
+                    fixture
+                        .0
+                        .join("out")
+                        .join(format!("{n:03}{}", "x".repeat(120))),
+                    b"x",
+                )
+                .unwrap();
+            }
+            let trace = fixture.trace();
+            let mut walk_limit = WalkBudget::new(MAX_MANIFEST);
+            walk_budget(&fixture.0, &prepared, &trace, None, None, &mut walk_limit).unwrap();
+            let store = fixture.0.join(".stoop");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &store.join("outputs"),
+                explicit: false,
+                implicit_proof: true,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &trace,
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            drop(captured);
+            let outputs = store.join("outputs");
+            let request = || RestoreRequest {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &outputs,
+                explicit: false,
+                key: "k",
+                proof: &proof,
+            };
+            let plan = restore_plan_with_limit(request(), walk_limit.used).unwrap();
+            assert!(!plan.needs_restore);
+            drop(plan);
+            let error = match restore_plan_with_limit(request(), walk_limit.used - 1) {
+                Err(error) => error,
+                Ok(_) => panic!("undersized walk budget accepted"),
+            };
+            assert_eq!(error, "out is too large to compare");
+        }
+
+        #[test]
+        fn overdeep_present_root_differs_without_recursing() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"hi")]);
+            let mut path = fixture.0.join("out");
+            for _ in 0..300 {
+                path.push("d");
+                fs::create_dir(&path).unwrap();
+            }
+            let error = match plan(&fixture, &proof) {
+                Err(error) => error,
+                Ok(_) => panic!("overdeep root accepted"),
+            };
+            assert!(error.contains("out differs"), "{error}");
         }
 
         #[test]
@@ -3097,7 +3574,7 @@ mod unix {
                 .iter()
                 .map(|path| path.len() * 2 + std::mem::size_of::<String>() * 2)
                 .sum();
-            let mut budget = WalkBudget::new(base + ancestor_cost - 1);
+            let mut budget = WalkBudget::new(64 * 1024 + base + ancestor_cost - 1);
             match walk_budget(&fixture.0, &prepared, &trace, None, None, &mut budget) {
                 Err(error) => {
                     assert_eq!(error, format!("{name}'s manifest exceeds 67108864 bytes"))
@@ -3177,6 +3654,7 @@ mod unix {
                 count: &mut count,
                 bytes: &mut bytes,
                 budget: &mut budget,
+                buffer: &mut [0; 64 * 1024],
             };
             assert_eq!(
                 walker.visit(&parent, OsStr::new("out"), "out".into()),
@@ -3455,6 +3933,7 @@ mod unix {
                 count: &mut count,
                 bytes: &mut bytes,
                 budget: &mut budget,
+                buffer: &mut [0; 64 * 1024],
             };
             let error = walker
                 .visit(&parent, &invalid, "out/n�".into())
@@ -3531,6 +4010,7 @@ mod unix {
                 count: &mut count,
                 bytes: &mut bytes,
                 budget: &mut budget,
+                buffer: &mut [0; 64 * 1024],
             };
             assert_eq!(
                 walker.visit(&parent, OsStr::new("out"), "out".into()),

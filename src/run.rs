@@ -1876,6 +1876,32 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 let mut d: Vec<(String, &'static str)> =
                     input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
                 if d.is_empty()
+                    && cx.full_reason.is_none()
+                    && cx.hook.is_none()
+                    && p.restore
+                        .as_ref()
+                        .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
+                    && (!p.probes.is_empty() || !o.probes.is_empty())
+                {
+                    let fresh =
+                        probe_now.get_or_insert_with(|| run_probes(&o.probes, cwd, o.quiet));
+                    match fresh {
+                        None => d.push(("probe".to_string(), "failed")),
+                        Some(values) if *values != p.probes => {
+                            let which = values
+                                .keys()
+                                .chain(p.probes.keys())
+                                .find(|key| values.get(*key) != p.probes.get(*key))
+                                .cloned()
+                                .unwrap_or_else(|| "probe".to_string());
+                            d.push((format!("probe `{which}`"), "changed"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if d.is_empty()
+                    && cx.full_reason.is_none()
+                    && cx.hook.is_none()
                     && p.restore
                         .as_ref()
                         .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
@@ -2083,6 +2109,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             *why = full_reason.clone().unwrap_or_else(|| why.clone());
         }
     }
+    drop(restore.take());
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
@@ -4291,7 +4318,7 @@ mod restored_lookup_tests {
     }
 
     #[test]
-    fn no_record_hit_restores_and_checks_outputs_outside_roots() {
+    fn mutant_retaining_restore_plan_holds_lock_during_forced_run() {
         let root =
             std::env::temp_dir().join(format!("stoop-restored-lookup-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -4416,6 +4443,21 @@ mod restored_lookup_tests {
         let forced_outcome = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(forced_outcome.status, 1);
         assert!(!root.join("out").exists());
+        assert!(
+            hit.restore.is_none(),
+            "forced runs must release the store lock"
+        );
+        hit.restore = Some(
+            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                explicit: false,
+                key: "k",
+                proof: &hit.proofs[0],
+            })
+            .unwrap(),
+        );
         cx.full_reason = &full_reason;
         cx.explain = false;
         let outcome = legacy_finish(&cx, "k".into(), &mut hit);
