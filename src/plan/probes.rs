@@ -868,7 +868,9 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
     assert_eq!(code(&protected, "a"), "proved");
     assert_eq!(protected.plan["skip"], json!(["a"]));
     assert!(
-        !protected.stderr.contains("records the planner refused"),
+        !protected
+            .stderr
+            .contains("a record whose inputs matched was refused"),
         "{}",
         protected.stderr
     );
@@ -889,7 +891,7 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
             .as_str()
             .unwrap()
             .contains("branch is not protected"));
-        let warning = "::warning::stoop plan: 1 job(s) have records the planner refused: branch is not protected. Protect the default branch with a ruleset or branch protection.";
+        let warning = "::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated. Protect the default branch with a ruleset or branch protection.";
         assert!(
             unprotected.stderr.contains(warning),
             "{format}: {}",
@@ -928,7 +930,7 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
         jobs.save(&key, record).unwrap();
         let result = plan(&r, &["--format", "json", "--quiet"], &[]);
         assert_eq!(code(&result, "a"), "unattested");
-        let warning = format!("::warning::stoop plan: 1 job(s) have records the planner refused: {reason}. {fix} Jobs: a.");
+        let warning = format!("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: {reason}; its later checks were not evaluated. {fix} Jobs: a.");
         assert!(result.stderr.contains(&warning), "{}", result.stderr);
     }
 }
@@ -977,7 +979,7 @@ fn older_policy_refusal_is_annotated_when_newer_record_does_not_match() {
         if format == "github" {
             assert!(result.stdout.contains("skip=,\n"), "{}", result.stdout);
         }
-        assert!(result.stderr.contains("::warning::stoop plan: 1 job(s) have records the planner refused: branch is not protected. Protect the default branch with a ruleset or branch protection. Jobs: a."), "{}", result.stderr);
+        assert!(result.stderr.contains("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated. Protect the default branch with a ruleset or branch protection. Jobs: a."), "{}", result.stderr);
         let job = result.plan["jobs"][0].as_object().unwrap();
         assert_eq!(
             job.keys().map(String::as_str).collect::<BTreeSet<_>>(),
@@ -1012,10 +1014,57 @@ fn older_policy_refusal_is_annotated_when_newer_record_does_not_match() {
     assert_eq!(code(&result, "a"), "proved", "{}", result.plan);
     assert_eq!(result.plan["skip"], json!(["a"]));
     assert!(
-        !result.stderr.contains("records the planner refused"),
+        !result
+            .stderr
+            .contains("a record whose inputs matched was refused"),
         "{}",
         result.stderr
     );
+}
+
+#[test]
+fn policy_warning_does_not_claim_later_action_checks_passed() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut saved = jobs.load(&key).remove(0);
+    saved.actions.remove(gha::actions::WITNESS_KEY);
+    let mut claims = a::claims(&saved);
+    claims["aud"] = json!(attest::audience(&key, &saved).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved.clone()).unwrap();
+    let protected = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(
+        code(&protected, "a"),
+        "action-unverifiable",
+        "{}",
+        protected.plan
+    );
+
+    claims["ref_protected"] = json!("false");
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved).unwrap();
+    let unprotected = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(
+        code(&unprotected, "a"),
+        "unattested",
+        "{}",
+        unprotected.plan
+    );
+    assert!(unprotected.stderr.contains("a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated."), "{}", unprotected.stderr);
 }
 
 #[test]
@@ -1032,7 +1081,7 @@ fn missing_default_branch_in_plan_event_refuses_the_record_and_warns() {
         .as_str()
         .unwrap()
         .contains("ref refs/heads/main is not a trusted branch"));
-    assert!(result.stderr.contains("::warning::stoop plan: 1 job(s) have records the planner refused: ref refs/heads/main is not a trusted branch. Only records from the default branch are used. Jobs: a."), "{}", result.stderr);
+    assert!(result.stderr.contains("::warning::stoop plan: 1 job(s): a record whose inputs matched was refused: ref refs/heads/main is not a trusted branch; its later checks were not evaluated. Only records from the default branch are used. Jobs: a."), "{}", result.stderr);
 }
 
 #[test]

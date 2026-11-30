@@ -128,6 +128,34 @@ fn warn_unusable_record(claims: &Value) {
                 .filter(|branch| !branch.is_empty())
                 .map(|branch| format!("refs/heads/{branch}"))
         });
+    let token_ref = claims.get("ref").and_then(Value::as_str);
+    let token_event = claims.get("event_name").and_then(Value::as_str);
+    let runner_ref = run::env_str("GITHUB_REF");
+    let runner_event = run::env_str("GITHUB_EVENT_NAME");
+    let display_ref = runner_ref
+        .as_deref()
+        .map(diagnostic_value)
+        .unwrap_or("[unavailable]");
+    let display_event = runner_event
+        .as_deref()
+        .map(diagnostic_value)
+        .unwrap_or("[unavailable]");
+    if runner_ref
+        .as_deref()
+        .is_some_and(|value| token_ref != Some(value))
+    {
+        emit_warning(&format!(
+            "stoop: sync: token ref differs from GITHUB_REF (GITHUB_REF: {display_ref})."
+        ));
+    }
+    if runner_event
+        .as_deref()
+        .is_some_and(|value| token_event != Some(value))
+    {
+        emit_warning(&format!(
+            "stoop: sync: token event differs from GITHUB_EVENT_NAME (GITHUB_EVENT_NAME: {display_event})."
+        ));
+    }
     if check_protected(claims).is_err() {
         warn_refusal(PROTECTION_REASON, PROTECTION_FIX);
     }
@@ -138,35 +166,25 @@ fn warn_unusable_record(claims: &Value) {
             .is_some_and(|branch| !branch.is_empty()),
     });
     match ref_check {
-        Err(_) => match claims.get("ref").and_then(Value::as_str) {
+        Err(_) => match token_ref {
             None => warn_refusal(MISSING_REF_REASON, BRANCH_FIX),
-            Some(git_ref) => {
-                let mut reason = format!("{REF_PREFIX}{}{REF_SUFFIX}", diagnostic_value(git_ref));
-                if git_ref
-                    .strip_prefix("refs/heads/")
-                    .is_some_and(|branch| !branch.is_empty())
-                {
-                    if let Some(expected) = default_ref.as_deref() {
-                        reason.push_str(&format!(
-                            " (event default branch: {})",
-                            diagnostic_value(expected)
-                        ));
-                    }
-                }
-                warn_refusal(&reason, BRANCH_FIX);
+            Some(git_ref) if git_ref.strip_prefix("refs/heads/").is_some_and(|branch| !branch.is_empty()) && default_ref.is_some() => {
+                emit_warning(&format!(
+                    "stoop: sync: the token indicates the record was made on a branch that was not this repository's default branch in this run; a planner that sees the same default branch refuses it. GITHUB_REF: {display_ref}. {BRANCH_FIX}"
+                ));
             }
+            Some(_) => warn_refusal(&format!("token ref is not a branch (GITHUB_REF: {display_ref})"), BRANCH_FIX),
         },
-        Ok(git_ref) if default_ref.is_none() => emit_warning(&format!(
-            "stoop: sync: stoop cannot tell whether records from branch {} will be used because the default branch is unavailable. {BRANCH_FIX}",
-            diagnostic_value(git_ref)
+        Ok(_) if default_ref.is_none() => emit_warning(&format!(
+            "stoop: sync: stoop cannot tell whether records from this branch will be used because this repository's default branch is unavailable. GITHUB_REF: {display_ref}. {BRANCH_FIX}"
         )),
         Ok(_) => {}
     }
     if check_event(claims, |event| TRUSTED_EVENTS.contains(&event)).is_err() {
-        match claims.get("event_name").and_then(Value::as_str) {
+        match token_event {
             None => warn_refusal(MISSING_EVENT_REASON, EVENT_FIX),
-            Some(event) => warn_refusal(
-                &format!("{EVENT_PREFIX}{}{EVENT_SUFFIX}", diagnostic_value(event)),
+            Some(_) => warn_refusal(
+                &format!("token event is not trusted (GITHUB_EVENT_NAME: {display_event})"),
                 EVENT_FIX,
             ),
         }

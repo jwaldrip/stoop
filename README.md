@@ -78,7 +78,7 @@ The action check is a snapshot. It covers committed files, including committed `
 
 The planner requires a record addressed to the planned job and attested by the same top-level workflow on the protected default branch, with the same repository and owner IDs. The whole eligible workflow is the trust domain, not an individual job: any code with OIDC request credentials can attest records for another job in that workflow. Publishing jobs need `id-token: write` and access to the shared git proof store. The planner fails wide when it cannot establish a match and rejects records whose signing key is no longer published.
 
-When attempting to publish, stoop warns if the token shows an unprotected branch, a known non-default branch, or an untrusted event. The planner also annotates these three claim refusals and runs the affected jobs.
+When publishing, stoop warns if a token reports an unprotected or non-branch ref, an untrusted event, a branch different from this run's default, or an unknown default. A later default-branch change can alter the branch decision; planner annotations identify refused records whose inputs matched and note that later checks were not evaluated.
 
 Use single-use recording runners with clean state and no untrusted caches or other imported state, or a persistent pool kept apart from untrusted jobs. Keep the pool's workspaces, runner home, tools, caches, `.stoop`, git config, and startup environment separate too. A clean planner cannot repair a record made on a compromised runner, and its platform checks do not authenticate which machine ran the job. See [runner trust limits](https://stoop.build/docs/blind-spots.html#actions).
 

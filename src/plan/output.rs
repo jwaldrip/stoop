@@ -59,7 +59,7 @@ fn refusal_warnings(refusals: &[(String, Vec<String>)]) -> Vec<String> {
         .filter_map(|(reason, (count, jobs))| {
             let fix = crate::attest::refusal_fix(reason)?;
             Some(format!(
-                "stoop plan: {count} job(s) have records the planner refused: {reason}. {fix} Jobs: {}.",
+                "stoop plan: {count} job(s): a record whose inputs matched was refused: {reason}; its later checks were not evaluated. {fix} Jobs: {}.",
                 jobs.join(", ")
             ))
         })
@@ -239,6 +239,7 @@ mod tests {
             .find(|warning| warning.contains("branch is not protected"))
             .unwrap();
         assert!(protected.contains("7 job(s)"), "{protected}");
+        assert!(protected.contains("a record whose inputs matched was refused: branch is not protected; its later checks were not evaluated."), "{protected}");
         assert!(
             protected.contains("Jobs: job0, job1, job2, job3, job4."),
             "{protected}"

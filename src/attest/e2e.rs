@@ -641,14 +641,39 @@ fn record_warning_child() {
             issued["event_name"] =
                 json!("pull_request?token=SYNTHETIC_EVENT_SECRET\n::warning::injected");
         }
+        "allowed-secret" => {
+            issued["ref"] = json!("refs/heads/SYNTHETICREFSECRET01");
+            issued["event_name"] = json!("SYNTHETICEVENTSECRET01");
+        }
         "multiple" => {
             issued["ref_protected"] = json!("false");
             issued["ref"] = json!("refs/heads/feature");
             issued["event_name"] = json!("pull_request");
         }
-        "protected" | "no-token" | "unknown-default-main" | "curl-failure" => {}
+        "protected"
+        | "no-token"
+        | "unknown-default-main"
+        | "curl-failure"
+        | "trusted-env-mismatch"
+        | "unsafe-env" => {}
         _ => panic!("unknown warning case"),
     }
+    let runner_ref = match case.as_str() {
+        "branch" | "unknown-default" | "multiple" | "trusted-env-mismatch" => "refs/heads/feature",
+        "tag-unknown" => "refs/tags/v1",
+        "pull-unknown" => "refs/pull/17/merge",
+        "empty-branch-unknown" => "refs/heads/",
+        "unsafe-env" => "refs/heads/SYNTHETICENVSECRET?private",
+        _ => "refs/heads/main",
+    };
+    let runner_event = match case.as_str() {
+        "event" | "multiple" => "pull_request",
+        "trusted-env-mismatch" => "workflow_dispatch",
+        "unsafe-env" => "SYNTHETICEVENTENV?private",
+        _ => "push",
+    };
+    std::env::set_var("GITHUB_REF", runner_ref);
+    std::env::set_var("GITHUB_EVENT_NAME", runner_event);
     let github = Arc::new(Mutex::new(Github {
         claims: issued,
         jwks: JWKS.to_vec(),
@@ -666,6 +691,7 @@ fn record_warning_child() {
         | "missing-ref-unknown"
         | "malformed-unknown" => "{}",
         "malformed" => r#"{"repository":{"default_branch":"main?token=SYNTHETIC_DEFAULT_SECRET"}}"#,
+        "allowed-secret" => r#"{"repository":{"default_branch":"SYNTHETICDEFAULTSECRET01"}}"#,
         _ => r#"{"repository":{"default_branch":"main"}}"#,
     };
     #[cfg(unix)]
@@ -730,7 +756,7 @@ fn record_warning_child() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn record_warning(case: &str, expected: Option<&str>) -> String {
+fn record_warning_output(case: &str) -> String {
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args([
@@ -758,12 +784,17 @@ fn record_warning(case: &str, expected: Option<&str>) -> String {
         "{}\n{stderr}",
         String::from_utf8_lossy(&output.stdout)
     );
+    stderr.into_owned()
+}
+
+fn record_warning(case: &str, expected: Option<&str>) -> String {
+    let stderr = record_warning_output(case);
     if let Some(expected) = expected {
         assert_record_warning(&stderr, expected);
     } else {
         assert!(!stderr.contains("stoop: sync:"), "{stderr}");
     }
-    stderr.into_owned()
+    stderr
 }
 
 fn assert_record_warning(stderr: &str, expected: &str) {
@@ -783,13 +814,14 @@ fn record_warning_unprotected_branch() {
 }
 
 #[test]
-fn record_warning_non_default_branch_names_event_default() {
-    record_warning("branch", Some("stoop plan will refuse this job record: ref refs/heads/feature is not a trusted branch (event default branch: refs/heads/main). Only records from the default branch are used."));
+fn record_warning_non_default_branch_is_conditioned_on_the_same_default() {
+    let stderr = record_warning("branch", Some("the token indicates the record was made on a branch that was not this repository's default branch in this run; a planner that sees the same default branch refuses it. GITHUB_REF: refs/heads/feature. Only records from the default branch are used."));
+    assert!(!stderr.contains("will refuse this job record"), "{stderr}");
 }
 
 #[test]
 fn record_warning_untrusted_event() {
-    record_warning("event", Some("stoop plan will refuse this job record: event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used."));
+    record_warning("event", Some("stoop plan will refuse this job record: token event is not trusted (GITHUB_EVENT_NAME: pull_request). Only push, schedule and workflow_dispatch runs are used."));
     record_warning("missing-event", Some("stoop plan will refuse this job record: token has no event name. Only push, schedule and workflow_dispatch runs are used."));
 }
 
@@ -805,7 +837,7 @@ fn record_warning_unknown_default_does_not_predict_refusal() {
         ("unknown-default", "refs/heads/feature"),
         ("unknown-default-main", "refs/heads/main"),
     ] {
-        let message = format!("stoop cannot tell whether records from branch {branch} will be used because the default branch is unavailable. Only records from the default branch are used.");
+        let message = format!("stoop cannot tell whether records from this branch will be used because this repository's default branch is unavailable. GITHUB_REF: {branch}. Only records from the default branch are used.");
         let stderr = record_warning(case, Some(&message));
         assert!(!stderr.contains("will refuse this job record"), "{stderr}");
     }
@@ -814,14 +846,17 @@ fn record_warning_unknown_default_does_not_predict_refusal() {
 #[test]
 fn record_warning_non_branch_and_missing_ref_are_refused_without_default() {
     for (case, reason) in [
-        ("tag-unknown", "ref refs/tags/v1 is not a trusted branch"),
+        (
+            "tag-unknown",
+            "token ref is not a branch (GITHUB_REF: refs/tags/v1)",
+        ),
         (
             "pull-unknown",
-            "ref refs/pull/17/merge is not a trusted branch",
+            "token ref is not a branch (GITHUB_REF: refs/pull/17/merge)",
         ),
         (
             "empty-branch-unknown",
-            "ref refs/heads/ is not a trusted branch",
+            "token ref is not a branch (GITHUB_REF: refs/heads/)",
         ),
         ("missing-ref-unknown", "token has no ref"),
     ] {
@@ -832,15 +867,64 @@ fn record_warning_non_branch_and_missing_ref_are_refused_without_default() {
 
 #[test]
 fn record_warning_redacts_unverified_claims_and_event_default() {
-    let stderr = record_warning("malformed", Some("stoop plan will refuse this job record: ref [redacted] is not a trusted branch (event default branch: [redacted]). Only records from the default branch are used."));
-    assert_record_warning(&stderr, "stoop plan will refuse this job record: event [redacted] may not publish job records. Only push, schedule and workflow_dispatch runs are used.");
+    let stderr = record_warning("malformed", Some("the token indicates the record was made on a branch that was not this repository's default branch in this run; a planner that sees the same default branch refuses it. GITHUB_REF: refs/heads/main. Only records from the default branch are used."));
+    assert_record_warning(&stderr, "stoop plan will refuse this job record: token event is not trusted (GITHUB_EVENT_NAME: push). Only push, schedule and workflow_dispatch runs are used.");
     assert!(!stderr.contains("SYNTHETIC_"), "{stderr}");
     assert!(!stderr.contains("::error::injected"), "{stderr}");
     assert!(!stderr.contains("::warning::injected"), "{stderr}");
 
-    let stderr = record_warning("malformed-unknown", Some("stoop cannot tell whether records from branch [redacted] will be used because the default branch is unavailable. Only records from the default branch are used."));
-    assert_record_warning(&stderr, "stoop plan will refuse this job record: event [redacted] may not publish job records. Only push, schedule and workflow_dispatch runs are used.");
+    let stderr = record_warning("malformed-unknown", Some("stoop cannot tell whether records from this branch will be used because this repository's default branch is unavailable. GITHUB_REF: refs/heads/main. Only records from the default branch are used."));
+    assert_record_warning(&stderr, "stoop plan will refuse this job record: token event is not trusted (GITHUB_EVENT_NAME: push). Only push, schedule and workflow_dispatch runs are used.");
     assert!(!stderr.contains("SYNTHETIC_"), "{stderr}");
+}
+
+#[test]
+fn record_warning_never_prints_allowed_alphabet_token_or_event_secrets() {
+    let stderr = record_warning_output("allowed-secret");
+    for secret in [
+        "SYNTHETICREFSECRET01",
+        "SYNTHETICEVENTSECRET01",
+        "SYNTHETICDEFAULTSECRET01",
+    ] {
+        assert!(!stderr.contains(secret), "secret leaked: {stderr}");
+    }
+    assert!(
+        stderr.contains("token ref differs from GITHUB_REF"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("token event differs from GITHUB_EVENT_NAME"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn record_warning_reports_runner_mismatches_even_for_trusted_claims() {
+    let stderr = record_warning_output("trusted-env-mismatch");
+    assert_record_warning(
+        &stderr,
+        "token ref differs from GITHUB_REF (GITHUB_REF: refs/heads/feature).",
+    );
+    assert_record_warning(
+        &stderr,
+        "token event differs from GITHUB_EVENT_NAME (GITHUB_EVENT_NAME: workflow_dispatch).",
+    );
+    assert!(!stderr.contains("will refuse this job record"), "{stderr}");
+}
+
+#[test]
+fn record_warning_redacts_unsafe_runner_values() {
+    let stderr = record_warning_output("unsafe-env");
+    assert_record_warning(
+        &stderr,
+        "token ref differs from GITHUB_REF (GITHUB_REF: [redacted]).",
+    );
+    assert_record_warning(
+        &stderr,
+        "token event differs from GITHUB_EVENT_NAME (GITHUB_EVENT_NAME: [redacted]).",
+    );
+    assert!(!stderr.contains("SYNTHETICENVSECRET"), "{stderr}");
+    assert!(!stderr.contains("SYNTHETICEVENTENV"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -858,8 +942,8 @@ fn record_warning_curl_error_uses_exit_status_not_stderr() {
 fn record_warning_reports_every_failed_claim() {
     let stderr = record_warning("multiple", Some("stoop plan will refuse this job record: branch is not protected. Protect the default branch with a ruleset or branch protection."));
     for message in [
-        "stoop plan will refuse this job record: ref refs/heads/feature is not a trusted branch (event default branch: refs/heads/main). Only records from the default branch are used.",
-        "stoop plan will refuse this job record: event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used.",
+        "the token indicates the record was made on a branch that was not this repository's default branch in this run; a planner that sees the same default branch refuses it. GITHUB_REF: refs/heads/feature. Only records from the default branch are used.",
+        "stoop plan will refuse this job record: token event is not trusted (GITHUB_EVENT_NAME: pull_request). Only push, schedule and workflow_dispatch runs are used.",
     ] {
         assert_record_warning(&stderr, message);
     }
