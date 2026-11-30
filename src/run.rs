@@ -1924,7 +1924,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let observe_reads = (!candidates.is_empty()).then_some(&candidates);
     let prepared = if o.restore.is_empty() {
         None
-    } else if hook.is_some() && o.literal {
+    } else if hook.is_some() {
         Some(Err(
             "changed-unit hooks cannot restore outputs yet".to_owned()
         ))
