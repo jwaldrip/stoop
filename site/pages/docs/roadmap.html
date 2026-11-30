@@ -18,9 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Recently shipped</h2>
+<h2>On main, not yet released</h2>
 <ul>
   <li>Restored outputs on Linux, using a local directory store and roots named with <code>--restore</code>.</li>
+</ul>
+<p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
+
+<h2 id="shipped">Recently shipped</h2>
+<ul>
   <li>Probes for external state (<code>--probe</code>).</li>
   <li>Hashing every byte of every input, with no sampling.</li>
   <li>Naming the destination when a run is refused for using the network.</li>
