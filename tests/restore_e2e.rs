@@ -335,12 +335,23 @@ fn changed_unit_hooks_do_not_capture_outputs() {
         .output()
         .unwrap();
     passed(&output);
+    let message = stderr(&output);
     assert!(
-        stderr(&output).contains("not restorable: changed-unit hooks cannot restore outputs yet"),
-        "{}",
-        stderr(&output)
+        message.contains("not restorable: changed-unit hooks cannot restore outputs yet"),
+        "{message}"
     );
-    assert!(work.proof().get("restore").is_none());
+    let key = message
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("stoop: recorded ")
+                .and_then(|line| line.split_once(" inputs for "))
+                .map(|(_, key)| key)
+        })
+        .unwrap_or_else(|| panic!("no hook proof was recorded: {message}"));
+    assert!(key.starts_with("hook-capture-"), "{key}");
+    let proof_path = work.0.join(".stoop/proofs").join(format!("{key}.json"));
+    let proof = serde_json::from_slice::<Value>(&fs::read(proof_path).unwrap()).unwrap();
+    assert!(proof["proofs"][0].get("restore").is_none());
 }
 
 #[test]
