@@ -41,7 +41,7 @@ stoop: skip sh-c98f8f9c8fef6d65: 71 inputs unchanged since 0s ago (100ms)</code>
 
 <h2 id="restored-outputs">Restored outputs</h2>
 <p>From the lookup's root-state check until the restore has finished, stoop assumes no other process changes the repository tree or the route to the store. A concurrent writer can invalidate the comparison or interfere with cleanup.</p>
-<p>The order of a lookup is fixed: the inputs are checked first, then every <code>--probe</code> runs, then the root states are read, then the restore happens. A probe that creates a declared root is therefore seen as a root that differs, and the command runs.</p>
+<p>The order of a lookup is fixed: the inputs are checked first, then every <code>--probe</code> runs, then the root states are read, then the restore happens. A probe that leaves a declared root in a state that does not match the record is therefore seen as a root that differs, and the command runs.</p>
 <p>stoop trusts a probe not to change the repository or the route to it. A probe that does can invalidate the checks made before it ran.</p>
 <p>Restore reproduces file bytes, executable state, directories and safe relative links. It does not reproduce owners, other mode bits, timestamps, ACLs, extended attributes or hard links. Captured outputs are stored in plaintext. Anyone who can read the store can read them.</p>
 <p>Restore creates every missing directory on the way to a restored root, including directories that the recorded command did not create.</p>
