@@ -724,6 +724,143 @@ fn rec<'a>(text: &'a str, created: u64, iat: u64) -> Rec<'a> {
     }
 }
 
+fn save_self_hosted_custom_record(r: &Repo, spec: &JobSpec, record: &mut JobRecord, now: u64) {
+    let key = spec.key.as_deref().unwrap();
+    let mut claims = a::claims(record);
+    claims["aud"] = json!(attest::audience(key, record).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["runner_environment"] = json!("self-hosted");
+    record.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    let verifier = attest::Verifier::new(
+        attest::Policy::default_branch(a::REPO, a::REPO_ID, a::OWNER_ID, "main"),
+        a::Fixed(a::published()),
+        now,
+        a::CEILING,
+    );
+    assert_eq!(verifier.verify(spec, record).unwrap().iat(), now);
+    job::JobStore::new(r.store())
+        .save(key, record.clone())
+        .unwrap();
+}
+
+fn self_hosted_custom_fixture() -> (Repo, JobSpec, JobRecord, u64) {
+    let text = workflow("", "", "").replace("runs-on: ubuntu-latest", "runs-on: custom-runner");
+    let r = Repo::new(&[(CI, &text), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let parsed = gha::workflow::parse(CI, &text).unwrap();
+    let context = gha::context::GhCtx::from_parts(BTreeMap::new(), Value::Null);
+    let spec = gha::workflow::job_specs(&parsed, &context, "stoop-plan")
+        .into_iter()
+        .find(|spec| spec.job == "a")
+        .unwrap();
+    let key = record(&r, rec(&text, now, now)).unwrap();
+    assert_eq!(spec.key.as_deref(), Some(key.as_str()));
+    let mut saved = job::JobStore::new(r.store()).load(&key).remove(0);
+    saved.host.insert("os".into(), "Linux".into());
+    saved.host.insert("arch".into(), "X64".into());
+    save_self_hosted_custom_record(&r, &spec, &mut saved, now);
+    (r, spec, saved, now)
+}
+
+#[test]
+fn self_hosted_custom_runner_requires_matching_recorded_platform() {
+    let (r, spec, saved, now) = self_hosted_custom_fixture();
+    let matched = plan(&r, &["--format", "json"], &[]);
+    report("custom runner matching host", &matched);
+    assert_eq!(code(&matched, "a"), "proved");
+    assert_eq!(matched.plan["skip"], json!(["a"]));
+
+    for (name, value) in [("os", "Windows"), ("arch", "ARM64")] {
+        let mut mismatch = saved.clone();
+        mismatch.host.insert(name.into(), value.into());
+        save_self_hosted_custom_record(&r, &spec, &mut mismatch, now);
+        let result = plan(&r, &["--format", "json"], &[]);
+        report(&format!("custom runner {name} mismatch"), &result);
+        assert_eq!(code(&result, "a"), "proof-platform");
+        assert_eq!(result.plan["skip"], json!([]));
+        assert!(result.plan["jobs"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("proof platform differs from recorded runner"));
+    }
+}
+
+#[test]
+fn self_hosted_custom_runner_namespace_exclusion_is_unplannable() {
+    let (r, spec, mut saved, now) = self_hosted_custom_fixture();
+    let baseline = plan(&r, &["--format", "json"], &[]);
+    assert_eq!(code(&baseline, "a"), "proved");
+
+    let proofs = proof::Store::new(r.store());
+    let step = &mut saved.steps[0];
+    let mut p = proofs
+        .load(&step.key)
+        .into_iter()
+        .find(|p| p.digest() == step.proof)
+        .unwrap();
+    p.env_excluded.push("NSC_VM_ID".into());
+    proofs.save(&step.key, p.clone()).unwrap();
+    step.proof = p.digest();
+    save_self_hosted_custom_record(&r, &spec, &mut saved, now);
+    let result = plan(&r, &["--format", "json"], &[]);
+    report("custom runner marker-gated exclusion", &result);
+    assert_eq!(code(&result, "a"), "unplannable");
+    assert_eq!(result.plan["skip"], json!([]));
+    assert!(result.plan["jobs"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("NSC_VM_ID is excluded only where its provider marker is set"));
+}
+
+#[test]
+fn self_hosted_record_plans_only_when_ref_is_protected() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut saved = jobs.load(&key).remove(0);
+    let mut claims = a::claims(&saved);
+    claims["aud"] = json!(attest::audience(&key, &saved).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["runner_environment"] = json!("self-hosted");
+
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved.clone()).unwrap();
+    let protected = plan(&r, &["--format", "json"], &[]);
+    report("self-hosted protected", &protected);
+    assert_eq!(code(&protected, "a"), "proved");
+    assert_eq!(protected.plan["skip"], json!(["a"]));
+
+    claims["ref_protected"] = json!("false");
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved).unwrap();
+    let unprotected = plan(&r, &["--format", "json"], &[]);
+    report("self-hosted unprotected", &unprotected);
+    assert_eq!(code(&unprotected, "a"), "unattested");
+    assert_eq!(unprotected.plan["skip"], json!([]));
+    assert!(unprotected.plan["jobs"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("branch is not protected"));
+}
+
 #[test]
 fn control_baseline_proves() {
     let w = workflow("", "", "");
