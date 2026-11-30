@@ -43,6 +43,7 @@ stoop: skip sh-c98f8f9c8fef6d65: 71 inputs unchanged since 0s ago (100ms)</code>
 <p>From the lookup's root-state check until the restore has finished, stoop assumes no other process changes the repository tree or the route to the store. A concurrent writer can invalidate the comparison or interfere with cleanup.</p>
 <p>The order of a lookup is fixed: every <code>--probe</code> runs first, then the root states are read, then the restore. A probe that creates a declared root is therefore seen as a root that differs, and the command runs.</p>
 <p>Restore reproduces file bytes, executable state, directories and safe relative links. It does not reproduce owners, other mode bits, timestamps, ACLs, extended attributes or hard links. Captured outputs are stored in plaintext. Anyone who can read the store can read them.</p>
+<p>Restore creates every missing directory on the way to a restored root, including directories that the recorded command did not create.</p>
 <p>A writer who can change both proofs and the outputs store can make a trusted run restore their bytes within the roots that run declares. Keep both stores writable only by trusted jobs. Git sync shares proofs, not output bytes.</p>
 <p>Someone who can write the outputs store but not the proofs can force a refusal or rollback, or hold the store lock. A committed real <code>.stoop</code> directory is used as the store.</p>
 

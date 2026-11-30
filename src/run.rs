@@ -4318,7 +4318,7 @@ mod restored_lookup_tests {
     }
 
     #[test]
-    fn mutant_retaining_restore_plan_holds_lock_during_forced_run() {
+    fn no_record_hit_restores_and_a_forced_run_drops_the_plan() {
         let root =
             std::env::temp_dir().join(format!("stoop-restored-lookup-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();

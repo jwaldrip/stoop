@@ -343,6 +343,7 @@ mod unix {
         second: bool,
         first_names: usize,
         second_names: usize,
+        refused: bool,
     }
 
     impl WalkBudget {
@@ -353,12 +354,14 @@ mod unix {
                 second: false,
                 first_names: 0,
                 second_names: 0,
+                refused: false,
             }
         }
 
         fn charge(&mut self, amount: usize, root: &str) -> Result<(), String> {
             self.used = self.used.saturating_add(amount);
             if self.used > self.limit {
+                self.refused = true;
                 return Err(format!("{root}'s manifest exceeds 67108864 bytes"));
             }
             Ok(())
@@ -391,6 +394,7 @@ mod unix {
             };
             self.used = self.used.saturating_add(extra);
             if self.used > self.limit {
+                self.refused = true;
                 return Err(io::Error::new(
                     io::ErrorKind::OutOfMemory,
                     "output metadata limit exceeded",
@@ -2297,11 +2301,9 @@ mod unix {
                     budget,
                     buffer,
                 };
-                if let Err(error) = walk.visit(&parent, name, root.root.clone()) {
-                    if error.contains("manifest exceeds")
-                        || error.contains("holds more than")
-                        || error.contains("outputs exceed")
-                    {
+                // Only the budget's own refusal means too large; any other walk error is a change.
+                if walk.visit(&parent, name, root.root.clone()).is_err() {
+                    if walk.budget.refused {
                         return RootState::TooLarge;
                     }
                     return RootState::Differs(format!("{} changed", root.root));

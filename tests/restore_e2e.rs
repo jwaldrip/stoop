@@ -1292,7 +1292,9 @@ fn probe_that_starts_a_restoring_stoop_returns() {
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
     let program = support::stoop();
     let binary = program.get_program().to_str().unwrap();
-    let probe = "\"$STOOP_TEST_BIN\" run --key inner --restore inner -- sh -c 'mkdir -p inner; printf p > inner/a' >/dev/null 2>&1; printf stable";
+    // The inner run is forced, so it always captures, and a capture opens the store with an
+    // exclusive lock. A probe that ran while this run held its shared lock would block there.
+    let probe = "rm -rf inner; STOOP_FULL=1 \"$STOOP_TEST_BIN\" run --key inner --restore inner -- sh -c 'mkdir inner; printf p > inner/a' >/dev/null 2>&1; printf stable";
     let flags = ["--restore", "out", "--probe", probe];
     let environment = [("STOOP_TEST_BIN", binary)];
     let first = bounded_with(&work, &flags, RESTORE_SCRIPT, &environment);
@@ -1311,6 +1313,10 @@ fn probe_that_starts_a_restoring_stoop_returns() {
         stderr(&second)
     );
     assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+    let inner: Value =
+        serde_json::from_slice(&fs::read(work.0.join(".stoop/proofs/inner.json")).unwrap())
+            .unwrap();
+    assert!(inner["proofs"][0]["restore"].is_object(), "{inner}");
 }
 
 #[test]
