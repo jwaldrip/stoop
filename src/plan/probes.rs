@@ -750,7 +750,10 @@ fn save_self_hosted_custom_record(r: &Repo, spec: &JobSpec, record: &mut JobReco
 }
 
 fn self_hosted_custom_fixture() -> (Repo, JobSpec, JobRecord, u64) {
-    let text = workflow("", "", "").replace("runs-on: ubuntu-latest", "runs-on: custom-runner");
+    let text = workflow("", "", "").replace(
+        "runs-on: ubuntu-latest",
+        "runs-on: nscloud-ubuntu-24.04-amd64-2x4",
+    );
     let r = Repo::new(&[(CI, &text), ("a.txt", "a\n")]);
     let now = proof::now();
     let parsed = gha::workflow::parse(CI, &text).unwrap();
@@ -792,7 +795,7 @@ fn self_hosted_custom_runner_requires_matching_recorded_platform() {
 }
 
 #[test]
-fn self_hosted_custom_runner_namespace_exclusion_is_unplannable() {
+fn self_hosted_namespace_runner_plans_exclusions_with_matching_platform() {
     let (r, spec, mut saved, now) = self_hosted_custom_fixture();
     let baseline = plan(&r, &["--format", "json"], &[]);
     assert_eq!(code(&baseline, "a"), "proved");
@@ -804,18 +807,30 @@ fn self_hosted_custom_runner_namespace_exclusion_is_unplannable() {
         .into_iter()
         .find(|p| p.digest() == step.proof)
         .unwrap();
-    p.env_excluded.push("NSC_VM_ID".into());
+    p.env_excluded.extend(
+        ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
+            .into_iter()
+            .map(String::from),
+    );
     proofs.save(&step.key, p.clone()).unwrap();
     step.proof = p.digest();
     save_self_hosted_custom_record(&r, &spec, &mut saved, now);
     let result = plan(&r, &["--format", "json"], &[]);
-    report("custom runner marker-gated exclusion", &result);
-    assert_eq!(code(&result, "a"), "unplannable");
-    assert_eq!(result.plan["skip"], json!([]));
-    assert!(result.plan["jobs"][0]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("NSC_VM_ID is excluded only where its provider marker is set"));
+    report("Namespace marker-gated exclusions", &result);
+    assert_eq!(code(&result, "a"), "proved");
+    assert_eq!(result.plan["skip"], json!(["a"]));
+    let assumed = result.plan["jobs"][0]["legs"][0]["assumed"]["env"]
+        .as_array()
+        .unwrap();
+    for name in ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"] {
+        assert!(assumed.contains(&json!(name)), "{name}: {assumed:?}");
+    }
+
+    saved.host.insert("arch".into(), "ARM64".into());
+    save_self_hosted_custom_record(&r, &spec, &mut saved, now);
+    let mismatch = plan(&r, &["--format", "json"], &[]);
+    assert_eq!(code(&mismatch, "a"), "proof-platform");
+    assert_eq!(mismatch.plan["skip"], json!([]));
 }
 
 #[test]

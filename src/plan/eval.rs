@@ -863,16 +863,18 @@ fn evaluate(
                 format!("step {index}: {name} is both counted and excluded in its proof"),
             ));
         }
-        // The planner cannot verify a learned exclusion or a provider marker. Only names
-        // curated without a marker requirement can be replayed without checking a value.
+        // Marker-gated names outside the verified GitHub set are assumed whether they were
+        // counted or excluded. Learned exclusions and verified names still cannot be replayed.
         for name in &proof.env_excluded {
             if crate::volatile::curated_reason(name, &BTreeSet::new()).is_none() {
-                let detail = if crate::volatile::curated_reason(
-                    name,
-                    &crate::volatile::all_markers(),
-                )
-                .is_some()
-                {
+                let marker_gated =
+                    crate::volatile::curated_reason(name, &crate::volatile::all_markers())
+                        .is_some();
+                if marker_gated && !known_github(name) {
+                    assumed_env.insert(name.clone());
+                    continue;
+                }
+                let detail = if marker_gated {
                     format!(
                         "step {index}: {name} is excluded only where its provider marker is set, which the planner cannot check"
                     )
@@ -2401,33 +2403,107 @@ mod tests {
         );
     }
     #[test]
-    fn planner_refuses_namespace_marker_gated_exclusion() {
+    fn planner_assumes_namespace_marker_gated_exclusion() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
         p.env_excluded = vec!["NSC_VM_ID".into()];
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
-        assert!(
-            decision.detail.contains("provider marker"),
-            "{}",
-            decision.detail
-        );
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision
+            .evidence
+            .unwrap()
+            .assumed_env
+            .contains(&"NSC_VM_ID".into()));
     }
 
     #[test]
-    fn planner_refuses_jenkins_marker_gated_exclusion() {
+    fn planner_assumes_jenkins_marker_gated_exclusion() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
         p.env_excluded = vec!["EXECUTOR_NUMBER".into()];
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable, "{}", decision.detail);
-        assert!(
-            decision.detail.contains("provider marker"),
-            "{}",
-            decision.detail
-        );
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision
+            .evidence
+            .unwrap()
+            .assumed_env
+            .contains(&"EXECUTOR_NUMBER".into()));
+    }
+
+    #[test]
+    fn marker_gated_names_are_assumed_whether_excluded_or_counted() {
+        let mut f = Fixture::new();
+        f.install(vec![proof(vec![])]);
+        for group in crate::volatile::GROUPS
+            .iter()
+            .filter(|group| !group.requires.is_empty())
+        {
+            let names = group.names.iter().map(|name| (*name).to_string()).chain(
+                group
+                    .prefixes
+                    .iter()
+                    .map(|prefix| format!("{prefix}EXAMPLE")),
+            );
+            for name in names {
+                let mut excluded = proof(vec![]);
+                excluded.env_excluded.push(name.clone());
+                replace_first(&mut f, excluded);
+                let excluded_decision = f.decide(BTreeMap::new());
+
+                let mut counted = proof(vec![]);
+                counted.env.insert(name.clone(), "recorded-hash".into());
+                replace_first(&mut f, counted);
+                let counted_decision = f.decide(BTreeMap::new());
+
+                assert_eq!(
+                    excluded_decision.code,
+                    Code::Proved,
+                    "{name}: {}",
+                    excluded_decision.detail
+                );
+                assert_eq!(excluded_decision.code, counted_decision.code, "{name}");
+                assert_eq!(excluded_decision.skip, counted_decision.skip, "{name}");
+                assert!(
+                    excluded_decision
+                        .evidence
+                        .unwrap()
+                        .assumed_env
+                        .contains(&name),
+                    "{name}"
+                );
+                assert!(
+                    counted_decision
+                        .evidence
+                        .unwrap()
+                        .assumed_env
+                        .contains(&name),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marker_gated_groups_never_cover_verified_names() {
+        for group in crate::volatile::GROUPS
+            .iter()
+            .filter(|group| !group.requires.is_empty())
+        {
+            for name in crate::gha::context::VERIFIED_VARS
+                .iter()
+                .copied()
+                .chain(["GITHUB_JOB"])
+            {
+                assert!(!group.names.contains(&name), "{}: {name}", group.why);
+                assert!(
+                    !group.prefixes.iter().any(|prefix| name.starts_with(prefix)),
+                    "{}: {name}",
+                    group.why
+                );
+            }
+        }
     }
 
     #[test]
