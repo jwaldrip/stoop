@@ -328,9 +328,6 @@ impl<S: KeySource> Verifier<S> {
                 return Err(format!("{name} does not match the trusted repository"));
             }
         }
-        if text("runner_environment") != Some("github-hosted") {
-            return Err("runner is not GitHub-hosted".into());
-        }
         if text("ref_protected") != Some("true") {
             return Err("branch is not protected".into());
         }
