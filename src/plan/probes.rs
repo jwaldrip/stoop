@@ -725,6 +725,49 @@ fn rec<'a>(text: &'a str, created: u64, iat: u64) -> Rec<'a> {
 }
 
 #[test]
+fn self_hosted_record_plans_only_when_ref_is_protected() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut saved = jobs.load(&key).remove(0);
+    let mut claims = a::claims(&saved);
+    claims["aud"] = json!(attest::audience(&key, &saved).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["runner_environment"] = json!("self-hosted");
+
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved.clone()).unwrap();
+    let protected = plan(&r, &["--format", "json"], &[]);
+    report("self-hosted protected", &protected);
+    assert_eq!(code(&protected, "a"), "proved");
+    assert_eq!(protected.plan["skip"], json!(["a"]));
+
+    claims["ref_protected"] = json!("false");
+    saved.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, saved).unwrap();
+    let unprotected = plan(&r, &["--format", "json"], &[]);
+    report("self-hosted unprotected", &unprotected);
+    assert_eq!(code(&unprotected, "a"), "unattested");
+    assert_eq!(unprotected.plan["skip"], json!([]));
+    assert!(unprotected.plan["jobs"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("branch is not protected"));
+}
+
+#[test]
 fn control_baseline_proves() {
     let w = workflow("", "", "");
     let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);

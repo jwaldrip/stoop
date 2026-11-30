@@ -1132,6 +1132,14 @@ struct TokenApi {
 
 impl TokenApi {
     fn new(sha: String) -> Self {
+        Self::with_runner(sha, "github-hosted", "true")
+    }
+
+    fn with_runner(
+        sha: String,
+        runner_environment: &'static str,
+        ref_protected: &'static str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
@@ -1177,8 +1185,8 @@ impl TokenApi {
                                 "repository": "owner/repo",
                                 "repository_id": "12345",
                                 "repository_owner_id": "6789",
-                                "runner_environment": "github-hosted",
-                                "ref_protected": "true",
+                                "runner_environment": runner_environment,
+                                "ref_protected": ref_protected,
                                 "ref": "refs/heads/main",
                                 "event_name": "push",
                                 "sha": sha,
@@ -1422,6 +1430,16 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
 /// Record one step through the real Linux recorder, attest it, and plan the job with the
 /// planner's verifier. `files` are committed beside the workflow. Returns the plan JSON.
 fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value {
+    plan_recorded_step_with_runner(name, script, files, "github-hosted", "true")
+}
+
+fn plan_recorded_step_with_runner(
+    name: &str,
+    script: &str,
+    files: &[(&str, &str)],
+    runner_environment: &'static str,
+    ref_protected: &'static str,
+) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let mut w = Ws::new(name, &[script]);
     for (path, contents) in files {
@@ -1462,7 +1480,7 @@ fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value
         r#"{"repository":{"default_branch":"main"}}"#,
     )
     .unwrap();
-    let token = TokenApi::new(w.sha.clone());
+    let token = TokenApi::with_runner(w.sha.clone(), runner_environment, ref_protected);
     let bin = w.temp.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let curl = bin.join("curl");
@@ -1547,6 +1565,41 @@ fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn plan_proves_self_hosted_record_from_protected_branch() {
+    let result = plan_recorded_step_with_runner(
+        "self-hosted-protected",
+        "cat a.txt\n",
+        &[("a.txt", "a\n")],
+        "self-hosted",
+        "true",
+    );
+    assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
+    assert_eq!(result["jobs"][0]["decision"], "skip", "{result}");
+    assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
+}
+
+#[test]
+fn plan_runs_self_hosted_record_from_unprotected_branch() {
+    let result = plan_recorded_step_with_runner(
+        "self-hosted-unprotected",
+        "cat a.txt\n",
+        &[("a.txt", "a\n")],
+        "self-hosted",
+        "false",
+    );
+    assert_eq!(result["jobs"][0]["code"], "unattested", "{result}");
+    assert_eq!(result["jobs"][0]["decision"], "run", "{result}");
+    assert!(
+        result["jobs"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("branch is not protected"),
+        "{result}"
+    );
+    assert_eq!(result["skip"], serde_json::json!([]), "{result}");
 }
 
 /// The clean step of the attested planner test. Its one input is `a.txt`, recorded by the real

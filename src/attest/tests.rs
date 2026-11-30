@@ -210,6 +210,77 @@ fn accepts_a_valid_token_whose_exp_has_passed() {
 }
 
 #[test]
+fn accepts_signed_token_from_self_hosted_runner() {
+    let record = record();
+    let token = signed(
+        &record,
+        |c| c["runner_environment"] = json!("self-hosted"),
+        "test-key-1",
+        KEY_1,
+    );
+    assert_eq!(verdict(&verifier(), &attested(&record, token)), Ok(()));
+}
+
+#[test]
+fn accepts_signed_token_from_unknown_runner() {
+    let record = record();
+    let token = signed(
+        &record,
+        |c| c["runner_environment"] = json!("unknown-runner"),
+        "test-key-1",
+        KEY_1,
+    );
+    assert_eq!(verdict(&verifier(), &attested(&record, token)), Ok(()));
+}
+
+#[test]
+fn accepts_signed_token_without_runner_environment() {
+    let record = record();
+    let token = signed(
+        &record,
+        |c| {
+            c.as_object_mut().unwrap().remove("runner_environment");
+        },
+        "test-key-1",
+        KEY_1,
+    );
+    assert_eq!(verdict(&verifier(), &attested(&record, token)), Ok(()));
+}
+
+#[test]
+fn accepts_signed_token_with_non_string_runner_environment() {
+    let record = record();
+    for value in [Value::Null, json!(false), json!({"type": "runner"})] {
+        let token = signed(
+            &record,
+            |c| c["runner_environment"] = value,
+            "test-key-1",
+            KEY_1,
+        );
+        assert_eq!(verdict(&verifier(), &attested(&record, token)), Ok(()));
+    }
+}
+
+#[test]
+fn rejects_unprotected_self_hosted_record() {
+    let record = record();
+    let token = signed(
+        &record,
+        |c| {
+            c["runner_environment"] = json!("self-hosted");
+            c["ref_protected"] = json!("false");
+        },
+        "test-key-1",
+        KEY_1,
+    );
+    refused_with(
+        &verifier(),
+        &attested(&record, token),
+        "branch is not protected",
+    );
+}
+
+#[test]
 fn accepts_job_workflow_ref_equal_to_the_caller_workflow() {
     let mut record = record();
     record.job_workflow_ref = Some(WORKFLOW.into());
@@ -828,12 +899,11 @@ fn authenticated_time_limits_records_and_exposes_verified_iat() {
 }
 
 #[test]
-fn rejects_untrusted_ids_runner_and_unprotected_ref() {
+fn rejects_untrusted_ids_and_unprotected_ref() {
     let record = record();
     for (name, value, reason) in [
         ("repository_id", json!("999"), "repository_id"),
         ("repository_owner_id", json!("999"), "repository_owner_id"),
-        ("runner_environment", json!("self-hosted"), "GitHub-hosted"),
         ("ref_protected", json!("false"), "not protected"),
     ] {
         let token = signed(&record, |c| c[name] = value, "test-key-1", KEY_1);
