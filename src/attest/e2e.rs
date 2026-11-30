@@ -685,11 +685,7 @@ fn record_warning(case: &str, expected: Option<&str>) -> String {
         String::from_utf8_lossy(&output.stdout)
     );
     if let Some(expected) = expected {
-        let warning = if case == "no-token" {
-            expected.to_string()
-        } else {
-            format!("stoop: sync: stoop plan will refuse this job record: {expected}")
-        };
+        let warning = format!("stoop: sync: stoop plan will refuse this job record: {expected}");
         assert!(stderr.lines().any(|line| line == warning), "{stderr}");
         assert!(
             stderr
@@ -725,11 +721,11 @@ fn record_warning_untrusted_event() {
 fn record_warning_protected_default_branch_push_is_silent() {
     record_warning("protected", None);
     record_warning("unknown-default", None);
-}
-
-#[test]
-fn record_warning_missing_token_still_publishes() {
-    record_warning("no-token", Some("stoop: sync: job record is unattested: this job has no OIDC token request URL (grant `id-token: write`)"));
+    let no_token = record_warning("no-token", None);
+    assert!(
+        !no_token.contains("stoop: sync: job record is unattested:"),
+        "{no_token}"
+    );
 }
 
 #[test]
