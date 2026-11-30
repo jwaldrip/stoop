@@ -54,12 +54,25 @@ pub struct Proof {
     /// run, excluded by the curated table or by what was learned. A name is never in both lists.
     #[serde(default)]
     pub env_excluded: Vec<String>,
+    /// Captured output metadata, absent from proofs made without capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<crate::outputs::Restore>,
 }
 
 impl Proof {
     #[allow(dead_code)]
     pub fn digest(&self) -> String {
-        let bytes = serde_json::to_vec(&(
+        self.digest_with_restore(self.restore.as_ref())
+    }
+
+    /// Identity of the proof before the manifest was attached.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn core(&self) -> String {
+        self.digest_with_restore(None)
+    }
+
+    fn digest_with_restore(&self, restore: Option<&crate::outputs::Restore>) -> String {
+        let mut bytes = serde_json::to_vec(&(
             &self.inputs,
             &self.outputs,
             &self.removed,
@@ -74,6 +87,12 @@ impl Proof {
             &self.provenance,
         ))
         .expect("proof fields serialize");
+        if let Some(restore) = restore {
+            bytes.pop();
+            bytes.push(b',');
+            serde_json::to_writer(&mut bytes, restore).expect("restore fields serialize");
+            bytes.push(b']');
+        }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
     }
 }
@@ -155,6 +174,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.ignore == b.ignore
         && a.priors == b.priors
         && a.unplannable == b.unplannable
+        && a.restore == b.restore
 }
 
 /// The existing proofs that a save of `added` will keep, in current order.
@@ -421,6 +441,7 @@ mod tests {
             ignore: None,
             priors: None,
             unplannable: vec![],
+            restore: None,
         }
     }
 
@@ -679,6 +700,22 @@ mod tests {
         variants.push(v);
         let mut v = base.clone();
         v.provenance = None;
+        variants.push(v);
+        let mut v = base.clone();
+        v.restore = Some(crate::outputs::Restore {
+            v: 1,
+            roots: vec!["out".into()],
+            manifest: format!("m-{}", "a".repeat(64)),
+            entries: 1,
+            bytes: 2,
+            mac: None,
+        });
+        assert_eq!(base.core(), v.core());
+        assert_ne!(
+            base.digest(),
+            v.digest(),
+            "mutant: restore omitted from digest"
+        );
         variants.push(v);
         let mut v = base;
         v.ignore = Some(vec!["x".into()]);

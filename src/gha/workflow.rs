@@ -1531,6 +1531,7 @@ mod tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            restore: None,
         };
         store.save(keys[0], proof).unwrap();
         assert_eq!(store.load(keys[0]).len(), 1);

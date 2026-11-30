@@ -13,6 +13,7 @@ mod journal;
 #[cfg(unix)]
 mod mcp;
 mod oid_attrs;
+mod outputs;
 mod pathutil;
 #[allow(dead_code)]
 mod plan;
@@ -48,6 +49,8 @@ OPTIONS
   --key NAME        name the proof (default: derived from the command)
   --root DIR        repository root (default: nearest directory with .git)
   --store DIR       where proofs live (default: <root>/.stoop, or $STOOP_STORE)
+  --restore PATH    capture a declared output from a successful traced run (repeatable)
+  --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --env NAME        also require this variable (the whole environment already counts)
   --ignore-env NAME exempt a variable that changes without mattering
   --no-learn-volatile  do not learn variables that change on every run (see BLIND SPOTS)
@@ -79,6 +82,8 @@ ENVIRONMENT
                     the process tree, `raw` also prints every tracer line
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
+  STOOP_RESTORE     output paths to capture, one per line
+  STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
 
 GITHUB ACTIONS
@@ -426,6 +431,18 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--key" => o.key = Some(val("--key")?),
             "--root" => o.root = Some(PathBuf::from(val("--root")?)),
             "--store" => o.store = Some(PathBuf::from(val("--store")?)),
+            "--restore" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--restore needs a value")?;
+                let value = raw.to_str().ok_or_else(|| {
+                    format!(
+                        "--restore {}: is not valid UTF-8",
+                        run::safe(&raw.to_string_lossy())
+                    )
+                })?;
+                o.restore.push(value.to_owned());
+            }
+            "--outputs-store" => o.outputs_store = Some(PathBuf::from(val("--outputs-store")?)),
             "--env" => o.env.push(val("--env")?),
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,

@@ -249,6 +249,8 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    command.env_remove("STOOP_RESTORE");
+    command.env_remove("STOOP_OUTPUTS_STORE");
     for name in limits.drop_env {
         command.env_remove(name);
     }

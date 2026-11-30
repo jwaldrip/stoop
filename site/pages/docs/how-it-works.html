@@ -19,7 +19,7 @@
   <tbody>
     <tr><td>Inputs</td><td>Each path with an id: a hash of every byte for a file, prefixed <code>x:</code> when any execute bit is set and <code>f:</code> when none is, a hash of the entry list for a listed directory, the target for a symlink, and "absent" for a path inside the repository that was looked for and not found.</td></tr>
     <tr><td>Environment</td><td>A hash of each variable's value. See <a href="#env">the environment</a> below.</td></tr>
-    <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them still in place. Paths the run created and then removed again are listed as removed.</td></tr>
+    <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them still in place. Paths the run created and then removed again are listed as removed. <code>--restore</code> also captures declared outputs from a successful traced run, but does not yet restore them on a skip.</td></tr>
     <tr><td>Probes</td><td>For each <code>--probe</code> command, a hash of what it printed.</td></tr>
     <tr><td>Directory and repository</td><td>The working directory relative to the root and, for an external store, a repository identity.</td></tr>
     <tr><td>Platform</td><td>The operating system, architecture, tracer and tracer version that observed the command.</td></tr>
