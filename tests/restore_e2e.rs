@@ -148,14 +148,13 @@ fn records_manifest_and_bytes_without_changing_skip() {
         stderr(&with)
     );
     let decision = |output: &Output| {
-        stderr(output)
+        let text = stderr(output);
+        let line = text
             .lines()
             .find(|line| line.starts_with("stoop: skip capture:"))
-            .unwrap()
-            .split(" (")
-            .next()
-            .unwrap()
-            .to_owned()
+            .unwrap();
+        assert!(line.ends_with("ms)"), "{line}");
+        line.split_once(" since ").unwrap().0.to_owned()
     };
     assert_eq!(decision(&without), decision(&with));
     assert_eq!(without.stdout, with.stdout);

@@ -236,6 +236,19 @@ mod unix {
         let name = c_name(name)?;
         // SAFETY: parent is an open descriptor and name is NUL-terminated.
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+            // SAFETY: the newly created name is resolved relative to the open parent and
+            // no symbolic link is followed, even if another process replaces the name.
+            if unsafe {
+                libc::fchmodat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    0o700,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             parent.sync_all()?;
             return Ok(true);
         }
@@ -256,6 +269,15 @@ mod unix {
                 let made = mkdir_at(parent, name)?;
                 let file = open_at(parent, name, flags, 0)?;
                 if made {
+                    let metadata = file.metadata()?;
+                    // SAFETY: geteuid reads the effective user of this process.
+                    let owner = unsafe { libc::geteuid() };
+                    if !metadata.is_dir() || metadata.uid() != owner {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "new outputs store directory is not owned by the effective user",
+                        ));
+                    }
                     // SAFETY: file is the directory just opened.
                     if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
                         return Err(io::Error::last_os_error());
@@ -1100,7 +1122,7 @@ mod unix {
                 } else {
                     fs::write(&path, "x").unwrap();
                 }
-                fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
                 let result = walk(&fixture.0, &prepared, &fixture.trace(), None, None);
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
                 match result {
@@ -1246,6 +1268,65 @@ mod unix {
                 write_manifest(Vec::new(), &manifest, "out", 8),
                 Err("out's manifest exceeds 67108864 bytes".into())
             );
+        }
+
+        #[test]
+        fn mutant_removing_preopen_chmod_breaks_strict_umask() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "outputs::unix::tests::strict_umask_helper",
+                    "--ignored",
+                ])
+                .env("STOOP_TEST_STRICT_UMASK_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        #[test]
+        #[ignore = "run in an isolated child process"]
+        fn strict_umask_helper() {
+            assert_eq!(
+                std::env::var("STOOP_TEST_STRICT_UMASK_CHILD").as_deref(),
+                Ok("1")
+            );
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/a"), b"hi").unwrap();
+            let proof = Fixture::proof();
+            let store = fixture.0.join(".stoop");
+            let outputs = store.join("outputs");
+            // SAFETY: this runs in a separate test process with no other test threads.
+            let old = unsafe { libc::umask(0o777) };
+            let result = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &store,
+                outputs: &outputs,
+                explicit: false,
+                key: "k",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            });
+            // SAFETY: restore this process's own umask after capture.
+            unsafe {
+                libc::umask(old);
+            }
+            let captured = result.unwrap_or_else(|error| panic!("{error}"));
+            let hash = captured.restore.manifest.strip_prefix("m-").unwrap();
+            let manifest = outputs
+                .join("v1/manifests")
+                .join(&hash[..2])
+                .join(format!("{}.json", &hash[2..]));
+            assert_eq!(fs::metadata(&outputs).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&manifest).unwrap().mode() & 0o777, 0o600);
         }
 
         #[test]
