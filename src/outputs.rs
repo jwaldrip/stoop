@@ -1948,6 +1948,13 @@ mod unix {
             })
     }
 
+    fn exact_entry<'a>(root: &'a Root, path: &str) -> Option<&'a Entry> {
+        root.entries
+            .binary_search_by(|candidate| candidate.path.as_str().cmp(path))
+            .ok()
+            .map(|index| &root.entries[index])
+    }
+
     fn validate_root_links(root: &Root, available: usize) -> Result<(), String> {
         for entry in &root.entries {
             let Some(target) = entry.id.strip_prefix("l:") else {
@@ -1979,11 +1986,13 @@ mod unix {
                 return Err(format!("{}'s manifest exceeds 67108864 bytes", root.root));
             }
             let mut resolved = root.root.clone();
-            let mut positions = Vec::new();
+            let mut positions: Vec<(usize, bool)> = Vec::new();
             for part in relative.split('/').filter(|part| !part.is_empty()) {
-                positions.push(resolved.len());
+                let position = resolved.len();
                 resolved.push('/');
                 resolved.push_str(part);
+                let directory = exact_entry(root, &resolved).is_some_and(|entry| entry.id == "d");
+                positions.push((position, directory));
             }
             let mut frames = vec![target.split('/')];
             let mut hops = 0;
@@ -1995,7 +2004,13 @@ mod unix {
                 match part {
                     "" | "." => continue,
                     ".." => {
-                        let previous = positions.pop().ok_or_else(invalid)?;
+                        let (previous, directory) = positions.pop().ok_or_else(invalid)?;
+                        if !directory {
+                            return Err(format!(
+                                "{} is a link whose target backs out of a name that is not a directory in {}",
+                                entry.path, root.root
+                            ));
+                        }
                         resolved.truncate(previous);
                         continue;
                     }
@@ -2022,21 +2037,19 @@ mod unix {
                 if cost > available {
                     return Err(format!("{}'s manifest exceeds 67108864 bytes", root.root));
                 }
-                positions.push(resolved.len());
+                let position = resolved.len();
                 resolved.push('/');
                 resolved.push_str(part);
-                if let Ok(index) = root
-                    .entries
-                    .binary_search_by(|candidate| candidate.path.as_str().cmp(&resolved))
-                {
-                    if let Some(next) = root.entries[index].id.strip_prefix("l:") {
-                        hops += 1;
-                        if hops > 40 || next.is_empty() || Path::new(next).is_absolute() {
-                            return Err(invalid());
-                        }
-                        resolved.truncate(positions.pop().expect("link component was pushed"));
-                        frames.push(next.split('/'));
+                let found = exact_entry(root, &resolved);
+                if let Some(next) = found.and_then(|entry| entry.id.strip_prefix("l:")) {
+                    hops += 1;
+                    if hops > 40 || next.is_empty() || Path::new(next).is_absolute() {
+                        return Err(invalid());
                     }
+                    resolved.truncate(position);
+                    frames.push(next.split('/'));
+                } else {
+                    positions.push((position, found.is_some_and(|entry| entry.id == "d")));
                 }
             }
         }
@@ -2224,10 +2237,16 @@ mod unix {
         };
         let manifest = {
             let mut decoder = serde_json::Deserializer::from_reader(&mut reader);
+            let classify = |error: serde_json::Error| match error.io_error_kind() {
+                Some(io::ErrorKind::OutOfMemory) | None => damaged(),
+                Some(_) => {
+                    format!("cannot restore {root}: could not read the outputs store: {error}")
+                }
+            };
             let value = ManifestSeed(budget)
                 .deserialize(&mut decoder)
-                .map_err(|_| damaged())?;
-            decoder.end().map_err(|_| damaged())?;
+                .map_err(&classify)?;
+            decoder.end().map_err(&classify)?;
             value
         };
         budget.retain(0).map_err(|_| damaged())?;
@@ -2731,9 +2750,9 @@ mod unix {
         let mut buffer = [0u8; 64 * 1024];
         let mut copied = 0u64;
         loop {
-            let n = source
-                .read(&mut buffer)
-                .map_err(|error| error.to_string())?;
+            let n = source.read(&mut buffer).map_err(|error| {
+                format!("could not read the outputs store: {}: {error}", entry.path)
+            })?;
             if n == 0 {
                 break;
             }
@@ -2967,6 +2986,93 @@ mod unix {
                     Err("is damaged")
                 );
             }
+        }
+
+        fn capture_links(links: &[(&str, &str)], files: &[(&str, &[u8])]) -> Result<(), String> {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            for (path, bytes) in files {
+                let path = fixture.0.join("out").join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+            for (path, target) in links {
+                let path = fixture.0.join("out").join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(target, path).unwrap();
+            }
+            walk(&fixture.0, &prepared, &fixture.trace(), None, None).map(|_| ())
+        }
+
+        #[test]
+        fn alias_link_through_a_name_that_is_not_a_directory_is_refused() {
+            let error = capture_links(&[("b", "."), ("z", "B/B/B/../../../x")], &[]).unwrap_err();
+            assert!(
+                error.contains(
+                    "out/z is a link whose target backs out of a name that is not a directory in out"
+                ),
+                "{error}"
+            );
+            let (manifest, restore, proof) = forged_entries(&[
+                ("out", "d"),
+                ("out/b", "l:."),
+                ("out/z", "l:B/B/B/../../../x"),
+            ]);
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Err("is damaged")
+            );
+        }
+
+        #[test]
+        fn links_through_directories_and_missing_names_follow_the_rule() {
+            let file = format!("f:{}", "0".repeat(64));
+            capture_links(
+                &[
+                    ("node_modules/.bin/cli", "../pkg/bin/cli.js"),
+                    ("l", "missing/x"),
+                ],
+                &[("node_modules/pkg/bin/cli.js", b"cli")],
+            )
+            .unwrap();
+            let error = capture_links(&[("l", "missing/../x")], &[]).unwrap_err();
+            assert!(
+                error.contains(
+                    "out/l is a link whose target backs out of a name that is not a directory in out"
+                ),
+                "{error}"
+            );
+            let (manifest, restore, proof) = forged_entries(&[
+                ("out", "d"),
+                ("out/l", "l:missing/x"),
+                ("out/node_modules", "d"),
+                ("out/node_modules/.bin", "d"),
+                ("out/node_modules/.bin/cli", "l:../pkg/bin/cli.js"),
+                ("out/node_modules/pkg", "d"),
+                ("out/node_modules/pkg/bin", "d"),
+                ("out/node_modules/pkg/bin/cli.js", file.as_str()),
+            ]);
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Ok(())
+            );
+            let (manifest, restore, proof) = forged_link("missing/../x");
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Err("is damaged")
+            );
+        }
+
+        #[test]
+        fn reserved_name_in_a_link_target_is_refused_at_capture_and_manifest() {
+            let error = capture_links(&[("b", "."), ("z", "b/.GiT")], &[]).unwrap_err();
+            assert!(error.contains("out/z is a reserved name"), "{error}");
+            let (manifest, restore, proof) = forged_link(".GiT/config");
+            assert_eq!(
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                Err("is damaged")
+            );
         }
 
         #[test]
@@ -3311,20 +3417,17 @@ mod unix {
             }
         }
 
-        fn forged_link(target: &str) -> (LoadedManifest, Restore, Proof) {
+        fn forged_entries(entries: &[(&str, &str)]) -> (LoadedManifest, Restore, Proof) {
             let proof = Fixture::proof();
-            let entries = vec![
-                Entry {
-                    path: "out".into(),
-                    id: "d".into(),
-                    size: None,
-                },
-                Entry {
-                    path: "out/link".into(),
-                    id: format!("l:{target}"),
-                    size: None,
-                },
-            ];
+            let count = entries.len() as u64;
+            let entries: Vec<Entry> = entries
+                .iter()
+                .map(|(path, id)| Entry {
+                    path: (*path).into(),
+                    id: (*id).into(),
+                    size: id.starts_with("f:").then_some(0),
+                })
+                .collect();
             let manifest = LoadedManifest {
                 format: "stoop.outputs/1".into(),
                 key: "k".into(),
@@ -3339,11 +3442,16 @@ mod unix {
                 v: 1,
                 roots: vec!["out".into()],
                 manifest: String::new(),
-                entries: 2,
+                entries: count,
                 bytes: 0,
                 mac: None,
             };
             (manifest, restore, proof)
+        }
+
+        fn forged_link(target: &str) -> (LoadedManifest, Restore, Proof) {
+            let id = format!("l:{target}");
+            forged_entries(&[("out", "d"), ("out/link", id.as_str())])
         }
 
         #[test]

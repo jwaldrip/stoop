@@ -1370,6 +1370,7 @@ fn capture_refuses_links_that_escape_through_a_chain_or_loop() {
         ("mkdir out; ln -s . out/b; ln -s 'b/b/b/b/b/b/b/b/../../../../../../../../etc/passwd' out/z", "out/z is a link that leaves out"),
         ("mkdir out; ln -s . out/b; ln -s 'b/../.git' out/z", "out/z is a link that leaves out"),
         ("mkdir out; ln -s b out/a; ln -s a out/b", "out/a is a link that leaves out"),
+        ("mkdir out; ln -s . out/b; ln -s 'B/B/B/../../../x' out/z", "out/z is a link whose target backs out of a name that is not a directory in out"),
     ] {
         let work = Workspace::new();
         refusal(&work, script, reason);
@@ -1388,6 +1389,7 @@ fn rehashed_manifest_with_escaping_link_chain_is_refused() {
         ],
         vec![("q", "."), ("z", "q/../.git")],
         vec![("q", "z"), ("z", "q")],
+        vec![("b", "."), ("z", "B/B/B/../../../x")],
     ] {
         let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
         fs::remove_dir_all(work.0.join("out")).unwrap();
