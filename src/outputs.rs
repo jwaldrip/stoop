@@ -1342,16 +1342,26 @@ mod unix {
             }
         }
         if implicit_proof {
-            if proof_store != root.join(".stoop") {
-                return Err(store_error(
-                    "the implicit proof store route is not a directory inside the repository",
-                ));
-            }
             let repository = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(root)
                 .map_err(store_error)?;
+            if proof_store != root.join(".stoop") {
+                if !explicit
+                    && outputs.starts_with(root)
+                    && stat_at(&repository, OsStr::new(".stoop"))
+                        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK)
+                {
+                    return Err(format!(
+                        "the outputs store {} is reached through a link inside the repository",
+                        outputs.display()
+                    ));
+                }
+                return Err(store_error(
+                    "the implicit proof store route is not a directory inside the repository",
+                ));
+            }
             let proof_dir = dir_at(
                 &repository,
                 OsStr::new(".stoop"),
@@ -1570,6 +1580,39 @@ mod unix {
             match Store::open(&fixture.0, &proof_store, &route, false) {
                 Err(error) => assert!(error.contains("link"), "{error}"),
                 Ok(_) => panic!("implicit output store followed a link"),
+            }
+            assert!(!outside.0.join("outputs").exists());
+        }
+
+        #[test]
+        fn linked_default_proof_store_reports_link_and_stores_no_outputs() {
+            let fixture = Fixture::new();
+            let outside = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            let link = fixture.0.join(".stoop");
+            std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+            let outputs = link.join("outputs");
+            let result = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &outside.0,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: true,
+                key: "k",
+                proof: &Fixture::proof(),
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            });
+            match result {
+                Err(error) => assert_eq!(
+                    error,
+                    format!(
+                        "the outputs store {} is reached through a link inside the repository",
+                        outputs.display()
+                    )
+                ),
+                Ok(_) => panic!("a linked default proof store was accepted"),
             }
             assert!(!outside.0.join("outputs").exists());
         }
