@@ -2670,6 +2670,7 @@ mod tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
+            restore: None,
             env_learned: None,
         }
     }
@@ -3265,6 +3266,7 @@ mod tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
+            restore: None,
             env_learned: None,
         };
         view.whole = proof.digest();

@@ -206,6 +206,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 unplannable: vec![],
                 probes: BTreeMap::new(),
                 env_excluded: vec![],
+                restore: None,
                 env_learned: Some(vec![]),
             };
             proof::Store::new(r.store()).save(step, p.clone()).unwrap();
@@ -1754,6 +1755,7 @@ fn control_break_it_fixtures_all_run() {
         unplannable: vec![],
         probes: BTreeMap::new(),
         env_excluded: vec![],
+        restore: None,
         env_learned: None,
     };
     proof::Store::new(r.store())

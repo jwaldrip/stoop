@@ -4093,6 +4093,7 @@ mod pass_tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: excluded.iter().map(|name| (*name).to_owned()).collect(),
+            restore: None,
             env_learned: None,
         };
         // record() is best effort. A busy suite lock makes it return without writing, which happens while another
@@ -4138,6 +4139,7 @@ mod pass_tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
+            restore: None,
             env_learned: None,
         }
     }
@@ -5010,6 +5012,7 @@ mod settle_tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
+            restore: None,
             env_learned: None,
         };
         let digest = proof.digest();
@@ -6074,6 +6077,7 @@ mod keep_tests {
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
             env_excluded: Vec::new(),
+            restore: None,
             env_learned: None,
         }
     }

@@ -26,6 +26,10 @@ pub struct Opts {
     pub shell_key: bool,
     pub root: Option<PathBuf>,
     pub store: Option<PathBuf>,
+    /// Repository-relative output roots to capture on a successful traced run.
+    pub restore: Vec<String>,
+    pub outputs_store: Option<PathBuf>,
+    pub(crate) resolved_outputs: Option<ResolvedOutputs>,
     pub env: Vec<String>,
     pub ignore: Vec<String>,
     /// Patterns for paths that exist for one run only, such as a CI step's script file. They
@@ -61,6 +65,12 @@ pub struct Opts {
     pub allow_id_token: bool,
     /// The descriptor `stoop run` reports its decision on, set only by the MCP server.
     pub status_fd: Option<i32>,
+}
+
+pub(crate) struct ResolvedOutputs {
+    path: PathBuf,
+    explicit: bool,
+    implicit_proof: bool,
 }
 
 pub const ID_TOKEN_VARS: [&str; 2] = [
@@ -153,13 +163,36 @@ pub fn root_for(o: &Opts, cwd: &Path) -> PathBuf {
     }
 }
 
-pub fn store_for(o: &Opts, cwd: &Path, root: &Path) -> PathBuf {
+fn lexical_store_for(o: &Opts, cwd: &Path, root: &Path) -> PathBuf {
     let path = o
         .store
         .clone()
         .or_else(|| env_str("STOOP_STORE").map(PathBuf::from))
         .unwrap_or_else(|| root.join(".stoop"));
-    canonical_path(&absolutize(cwd, &path))
+    absolutize(cwd, &path)
+}
+
+pub fn store_for(o: &Opts, cwd: &Path, root: &Path) -> PathBuf {
+    canonical_path(&lexical_store_for(o, cwd, root))
+}
+
+/// Preserve in-repository components for no-follow opens; freeze other defaults to the selected proof store.
+fn outputs_store_for(
+    selected: Option<PathBuf>,
+    cwd: &Path,
+    root: &Path,
+    lexical_store: &Path,
+    proof_store: &Path,
+) -> (PathBuf, bool) {
+    if let Some(path) = selected {
+        return (absolutize(cwd, &path), true);
+    }
+    let base = if lexical_store.starts_with(root) {
+        lexical_store
+    } else {
+        proof_store
+    };
+    (base.join("outputs"), false)
 }
 
 /// The path with symlinks resolved. A path that does not exist yet resolves through its parent,
@@ -972,6 +1005,96 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Untraced,
         };
     }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = root_for(&o, &cwd);
+    let rel_cwd = cwd_key(&root, &cwd);
+    let mut store_path = store_for(&o, &cwd, &root);
+    let env_restore = std::env::var_os("STOOP_RESTORE");
+    if !o.restore.is_empty() || env_restore.is_some() {
+        let lexical_store = lexical_store_for(&o, &cwd, &root);
+        let explicit_proof = o.store.is_some() || env_str("STOOP_STORE").is_some();
+        match crate::outputs::resolve_route(&lexical_store) {
+            Ok(path) => store_path = path,
+            Err(error) if explicit_proof => {
+                eprintln!(
+                    "stoop: {}",
+                    safe(&format!(
+                        "--store {}: cannot resolve the store path: {error}",
+                        lexical_store.display()
+                    ))
+                );
+                return Outcome {
+                    status: 2,
+                    key: initial_key,
+                    how: How::Untraced,
+                };
+            }
+            Err(_) => {}
+        }
+        let selected = o
+            .outputs_store
+            .clone()
+            .or_else(|| env_str("STOOP_OUTPUTS_STORE").map(PathBuf::from));
+        let (outputs_store, explicit_outputs) =
+            outputs_store_for(selected, &cwd, &root, &lexical_store, &store_path);
+        let physical_outputs_store = if !explicit_outputs && outputs_store.starts_with(&root) {
+            None
+        } else {
+            Some(match crate::outputs::resolve_route(&outputs_store) {
+                Ok(path) => path,
+                Err(error) if explicit_outputs => {
+                    eprintln!(
+                        "stoop: {}",
+                        safe(&format!(
+                            "--outputs-store {}: cannot resolve the store path: {error}",
+                            outputs_store.display()
+                        ))
+                    );
+                    return Outcome {
+                        status: 2,
+                        key: initial_key,
+                        how: How::Untraced,
+                    };
+                }
+                Err(_) => canonical_path(&outputs_store),
+            })
+        };
+        let stores = [
+            store_path.as_path(),
+            lexical_store.as_path(),
+            outputs_store.as_path(),
+            physical_outputs_store.as_deref().unwrap_or(&outputs_store),
+        ];
+        match crate::outputs::declarations(&o.restore, env_restore.as_deref(), &cwd, &root, &stores)
+        {
+            Ok(roots) => o.restore = roots,
+            Err(error) => {
+                eprintln!("stoop: {}", safe(&error));
+                return Outcome {
+                    status: 2,
+                    key: initial_key,
+                    how: How::Untraced,
+                };
+            }
+        }
+        o.resolved_outputs = Some(ResolvedOutputs {
+            path: outputs_store,
+            explicit: explicit_outputs,
+            implicit_proof: !explicit_proof,
+        });
+    }
+    for output in &o.restore {
+        if let Err(crate::outputs::PrepareError::Usage(error)) =
+            crate::outputs::prepare(&root, std::slice::from_ref(output))
+        {
+            eprintln!("stoop: {}", safe(&error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                how: How::Untraced,
+            };
+        }
+    }
     if !o.pass_env.is_empty() {
         if explain {
             if !o.quiet {
@@ -992,10 +1115,6 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Unrecorded("OIDC request credentials passed".into()),
         };
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let root = root_for(&o, &cwd);
-    let rel_cwd = cwd_key(&root, &cwd);
-    let store_path = store_for(&o, &cwd, &root);
     let scope = shared_scope(&root, &store_path);
     let literal = o.literal || !observe_runners;
     let (warning, prepared) = units::config::prepare(&root, &rel_cwd, &o.argv, literal);
@@ -1890,6 +2009,26 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             .collect()
     };
     let observe_reads = (!candidates.is_empty()).then_some(&candidates);
+    let prepared = if o.restore.is_empty() {
+        None
+    } else if hook.is_some() {
+        Some(Err(
+            "changed-unit hooks cannot restore outputs yet".to_owned()
+        ))
+    } else {
+        match crate::outputs::prepare(&real_root, &o.restore) {
+            Ok(prepared) => Some(Ok(prepared)),
+            Err(crate::outputs::PrepareError::Refusal(reason)) => Some(Err(reason)),
+            Err(crate::outputs::PrepareError::Usage(error)) => {
+                eprintln!("stoop: {}", safe(&error));
+                return Outcome {
+                    status: 2,
+                    key,
+                    how: How::Untraced,
+                };
+            }
+        }
+    };
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -1972,7 +2111,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 stat.consumed &= candidates.contains(&stat.key);
             }
             let n = inputs.len();
-            let proof = Proof {
+            let mut proof = Proof {
                 created: now(),
                 argv: o
                     .argv
@@ -1995,7 +2134,43 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &trace.unplannable,
                     read_reasons.into_iter().chain(write_reasons).collect(),
                 ),
+                restore: None,
             };
+            let mut captured = None;
+            if let Some(prepared) = prepared {
+                let reason =
+                    "its outputs are restored on a skip, which a planned job skip cannot do";
+                proof.unplannable.push(reason.to_owned());
+                let outputs_store = o
+                    .resolved_outputs
+                    .as_ref()
+                    .expect("restore paths selected before launch");
+                let result = prepared.and_then(|prepared| {
+                    crate::outputs::capture(crate::outputs::Capture {
+                        root: &real_root,
+                        proof_store: store.path(),
+                        outputs: &outputs_store.path,
+                        explicit: outputs_store.explicit,
+                        implicit_proof: outputs_store.implicit_proof,
+                        key: &key,
+                        proof: &proof,
+                        prepared: &prepared,
+                        trace: &trace,
+                    })
+                });
+                match result {
+                    Ok(value) => {
+                        proof.restore = Some(value.restore.clone());
+                        captured = Some(value);
+                    }
+                    Err(reason) => {
+                        proof.unplannable.pop();
+                        if !o.quiet {
+                            eprintln!("stoop: not restorable: {}", safe(&reason));
+                        }
+                    }
+                }
+            }
             let digest = proof.digest();
             if let Some(r) = remote.as_ref().filter(|r| r.write) {
                 // Fold in anything other runs published since we looked, so a push never
@@ -2098,6 +2273,12 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     }
                     if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
+                        if let Some(captured) = &captured {
+                            eprintln!(
+                                "stoop: stored {} outputs ({} bytes) for {key}",
+                                captured.restore.entries, captured.restore.bytes
+                            );
+                        }
                     }
                     true
                 }
@@ -3257,7 +3438,7 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod canonical_tests {
-    use super::canonical_path;
+    use super::{canonical_path, outputs_store_for};
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -3275,6 +3456,37 @@ mod canonical_tests {
         std::fs::create_dir_all(&store).unwrap();
         assert_eq!(canonical_path(&store), expected);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mutant_rederiving_default_outputs_from_retargeted_store_alias() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "stoop-frozen-store-{}-{unique}",
+            std::process::id()
+        ));
+        let root = base.join("repo");
+        let original = base.join("original");
+        let replacement = base.join("replacement");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let selected = canonical_path(&alias);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let (outputs, explicit) = outputs_store_for(None, &root, &root, &alias, &selected);
+        assert!(!explicit);
+        assert_eq!(outputs, selected.join("outputs"));
+        assert_ne!(outputs, canonical_path(&alias).join("outputs"));
+        let in_repo = root.join("alias");
+        let (outputs, _) = outputs_store_for(None, &root, &root, &in_repo, &selected);
+        assert_eq!(outputs, in_repo.join("outputs"));
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
 
@@ -3769,6 +3981,7 @@ mod lookup_seen_tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded,
+            restore: None,
             env_learned: Some(Vec::new()),
         };
         store.save("with-marker", proof.clone()).unwrap();
@@ -3857,6 +4070,7 @@ mod lookup_seen_tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            restore: None,
             env_learned: None,
         };
         let mut miss1 = hit.clone();
