@@ -78,6 +78,8 @@ The action check is a snapshot. It covers committed files, including committed `
 
 The planner requires a record addressed to the planned job and attested by the same top-level workflow on the protected default branch, with the same repository and owner IDs. The whole eligible workflow is the trust domain, not an individual job: any code with OIDC request credentials can attest records for another job in that workflow. Publishing jobs need `id-token: write` and access to the shared git proof store. The planner fails wide when it cannot establish a match and rejects records whose signing key is no longer published.
 
+When attempting to publish, stoop warns if the attestation is missing or its token shows an unprotected branch, a known non-default branch, or an untrusted event. The planner also annotates these three claim refusals and runs the affected jobs.
+
 Use single-use recording runners with clean state and no untrusted caches or other imported state, or a persistent pool kept apart from untrusted jobs. Keep the pool's workspaces, runner home, tools, caches, `.stoop`, git config, and startup environment separate too. A clean planner cannot repair a record made on a compromised runner, and its platform checks do not authenticate which machine ran the job. See [runner trust limits](https://stoop.build/docs/blind-spots.html#actions).
 
 The plan job must be in the top-level workflow. Set `STOOP_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}` on the plan step; the planner refuses a missing or mismatched value in Actions. Container image `ENV` must not set `STOOP_*` controls, and neutral setup must not change them through `GITHUB_ENV`. These are assumptions, not checks. Jobs with nonempty `container.options` are unplannable.

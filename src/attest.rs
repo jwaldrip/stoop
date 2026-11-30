@@ -34,6 +34,94 @@ const NO_ATTESTATION: &str = "record has no attestation";
 /// merge commit, and pull_request_target runs with the base branch's write access.
 pub const TRUSTED_EVENTS: [&str; 3] = ["push", "schedule", "workflow_dispatch"];
 
+const PROTECTION_REASON: &str = "branch is not protected";
+const MISSING_REF_REASON: &str = "token has no ref";
+const REF_PREFIX: &str = "ref ";
+const REF_SUFFIX: &str = " is not a trusted branch";
+const MISSING_EVENT_REASON: &str = "token has no event name";
+const EVENT_PREFIX: &str = "event ";
+const EVENT_SUFFIX: &str = " may not publish job records";
+const PROTECTION_FIX: &str = "Protect the default branch with a ruleset or branch protection.";
+const BRANCH_FIX: &str = "Only records from the default branch are used.";
+const EVENT_FIX: &str = "Only push, schedule and workflow_dispatch runs are used.";
+
+fn check_protected(claims: &Value) -> Result<(), String> {
+    if claims.get("ref_protected").and_then(Value::as_str) != Some("true") {
+        return Err(PROTECTION_REASON.into());
+    }
+    Ok(())
+}
+
+fn check_ref(claims: &Value, allowed: impl FnOnce(&str) -> bool) -> Result<&str, String> {
+    let git_ref = claims
+        .get("ref")
+        .and_then(Value::as_str)
+        .ok_or(MISSING_REF_REASON)?;
+    if !allowed(git_ref) {
+        return Err(format!("{REF_PREFIX}{git_ref}{REF_SUFFIX}"));
+    }
+    Ok(git_ref)
+}
+
+fn check_event(claims: &Value, allowed: impl FnOnce(&str) -> bool) -> Result<(), String> {
+    let event = claims
+        .get("event_name")
+        .and_then(Value::as_str)
+        .ok_or(MISSING_EVENT_REASON)?;
+    if !allowed(event) {
+        return Err(format!("{EVENT_PREFIX}{event}{EVENT_SUFFIX}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn refusal_fix(reason: &str) -> Option<&'static str> {
+    if reason == PROTECTION_REASON {
+        Some(PROTECTION_FIX)
+    } else if reason == MISSING_REF_REASON
+        || (reason.starts_with(REF_PREFIX) && reason.ends_with(REF_SUFFIX))
+    {
+        Some(BRANCH_FIX)
+    } else if reason == MISSING_EVENT_REASON
+        || (reason.starts_with(EVENT_PREFIX) && reason.ends_with(EVENT_SUFFIX))
+    {
+        Some(EVENT_FIX)
+    } else {
+        None
+    }
+}
+
+fn warn_unusable_record(claims: &Value) {
+    let default_ref = run::env_str("GITHUB_EVENT_PATH")
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|event| {
+            event
+                .pointer("/repository/default_branch")
+                .and_then(Value::as_str)
+                .filter(|branch| !branch.is_empty())
+                .map(|branch| format!("refs/heads/{branch}"))
+        });
+    let checks = [
+        check_protected(claims),
+        default_ref.as_deref().map_or(Ok(()), |expected| {
+            check_ref(claims, |git_ref| git_ref == expected).map(|_| ())
+        }),
+        check_event(claims, |event| TRUSTED_EVENTS.contains(&event)),
+    ];
+    for reason in checks.into_iter().filter_map(Result::err) {
+        let Some(fix) = refusal_fix(&reason) else {
+            continue;
+        };
+        let message = crate::plan::output::escape(&format!(
+            "stoop: sync: stoop plan will refuse this job record: {reason}. {fix}"
+        ));
+        eprintln!("{message}");
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            eprintln!("::warning::{message}");
+        }
+    }
+}
+
 /// `r-` plus 32 hex characters: blake3 over the job key, a NUL byte and the record's
 /// JSON without its `attest` field. serde_json sorts object keys, so the bytes do not
 /// depend on field order.
@@ -59,15 +147,25 @@ pub fn audience(job_key: &str, record: &JobRecord) -> Result<String, String> {
 /// OIDC endpoint. Without one the record is published unattested, which planning refuses,
 /// so a missing token never fails the step.
 pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
-    // A job without `id-token: write` has no request URL. That is the normal case for a
-    // job that does not attest, so it says nothing on every publication.
-    run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL")?;
+    if run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL").is_none() {
+        warn_unattested("this job has no OIDC token request URL (grant `id-token: write`)");
+        return None;
+    }
     match mint_token(job_key, record) {
         Ok(token) => Some(token),
         Err(reason) => {
-            eprintln!("stoop: sync: job record is unattested: {reason}");
+            warn_unattested(&reason);
             None
         }
+    }
+}
+
+fn warn_unattested(reason: &str) {
+    let message =
+        crate::plan::output::escape(&format!("stoop: sync: job record is unattested: {reason}"));
+    eprintln!("{message}");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        eprintln!("::warning::{message}");
     }
 }
 
@@ -90,6 +188,7 @@ fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
     if issued.claims.get("aud").and_then(Value::as_str) != Some(audience.as_str()) {
         return Err("GitHub issued a token for another audience".into());
     }
+    warn_unusable_record(&issued.claims);
     Ok(token.to_string())
 }
 
@@ -328,9 +427,7 @@ impl<S: KeySource> Verifier<S> {
                 return Err(format!("{name} does not match the trusted repository"));
             }
         }
-        if text("ref_protected") != Some("true") {
-            return Err("branch is not protected".into());
-        }
+        check_protected(claims)?;
         let iat = claims
             .get("iat")
             .and_then(Value::as_u64)
@@ -351,14 +448,12 @@ impl<S: KeySource> Verifier<S> {
         if record.started > iat.saturating_add(300).saturating_mul(1000) {
             return Err("record starts after its token was issued".into());
         }
-        let git_ref = text("ref").ok_or("token has no ref")?;
-        if !self.policy.refs.iter().any(|allowed| allowed == git_ref) {
-            return Err(format!("ref {git_ref} is not a trusted branch"));
-        }
-        let event = text("event_name").ok_or("token has no event name")?;
-        if !self.policy.events.iter().any(|allowed| allowed == event) {
-            return Err(format!("event {event} may not publish job records"));
-        }
+        let git_ref = check_ref(claims, |git_ref| {
+            self.policy.refs.iter().any(|allowed| allowed == git_ref)
+        })?;
+        check_event(claims, |event| {
+            self.policy.events.iter().any(|allowed| allowed == event)
+        })?;
         let commit = record.commit.as_deref().ok_or("record has no commit")?;
         if text("sha") != Some(commit) {
             return Err("sha does not match the record's commit".into());

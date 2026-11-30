@@ -34,9 +34,7 @@ impl Journal {
         if !run::env_switch("GITHUB_ACTIONS", true) {
             return Ok(None);
         }
-        let Some(temp) = run::env_str("RUNNER_TEMP") else {
-            return Ok(None);
-        };
+        let temp = run::env_str("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?;
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)

@@ -527,7 +527,7 @@ pub fn decide(spec: &JobSpec, ctx: &mut PlanCtx<'_>) -> Decision {
                     match ctx.check.check(spec, record) {
                         Ok(()) => result,
                         Err((code, reason)) => {
-                            decision(code, format!("{reason}; the record would otherwise prove"))
+                            decision(code, format!("{reason}{}", super::spec::OTHERWISE_PROVES))
                         }
                     }
                 } else {

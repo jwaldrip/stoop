@@ -858,6 +858,11 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
     report("self-hosted protected", &protected);
     assert_eq!(code(&protected, "a"), "proved");
     assert_eq!(protected.plan["skip"], json!(["a"]));
+    assert!(
+        !protected.stderr.contains("records the planner refused"),
+        "{}",
+        protected.stderr
+    );
 
     claims["ref_protected"] = json!("false");
     saved.attest = Some(a::token(
@@ -865,15 +870,58 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
         &claims,
         &a::pair(a::KEY_1),
     ));
-    jobs.save(&key, saved).unwrap();
-    let unprotected = plan(&r, &["--format", "json"], &[]);
-    report("self-hosted unprotected", &unprotected);
-    assert_eq!(code(&unprotected, "a"), "unattested");
-    assert_eq!(unprotected.plan["skip"], json!([]));
-    assert!(unprotected.plan["jobs"][0]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("branch is not protected"));
+    jobs.save(&key, saved.clone()).unwrap();
+    for format in ["json", "github", "human"] {
+        let unprotected = plan(&r, &["--format", format, "--quiet"], &[]);
+        report("self-hosted unprotected", &unprotected);
+        assert_eq!(code(&unprotected, "a"), "unattested");
+        assert_eq!(unprotected.plan["skip"], json!([]));
+        assert!(unprotected.plan["jobs"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("branch is not protected"));
+        let warning = "::warning::stoop plan: 1 job(s) have records the planner refused: branch is not protected. Protect the default branch with a ruleset or branch protection.";
+        assert!(
+            unprotected.stderr.contains(warning),
+            "{format}: {}",
+            unprotected.stderr
+        );
+        assert!(
+            unprotected.stderr.contains("Jobs: a."),
+            "{format}: {}",
+            unprotected.stderr
+        );
+    }
+
+    claims["ref_protected"] = json!("true");
+    for (field, value, reason, fix) in [
+        (
+            "ref",
+            "refs/heads/feature",
+            "ref refs/heads/feature is not a trusted branch",
+            "Only records from the default branch are used.",
+        ),
+        (
+            "event_name",
+            "pull_request",
+            "event pull_request may not publish job records",
+            "Only push, schedule and workflow_dispatch runs are used.",
+        ),
+    ] {
+        let mut variant = claims.clone();
+        variant[field] = json!(value);
+        let mut record = saved.clone();
+        record.attest = Some(a::token(
+            &a::header("test-key-1"),
+            &variant,
+            &a::pair(a::KEY_1),
+        ));
+        jobs.save(&key, record).unwrap();
+        let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+        assert_eq!(code(&result, "a"), "unattested");
+        let warning = format!("::warning::stoop plan: 1 job(s) have records the planner refused: {reason}. {fix} Jobs: a.");
+        assert!(result.stderr.contains(&warning), "{}", result.stderr);
+    }
 }
 
 #[test]

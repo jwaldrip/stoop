@@ -235,9 +235,18 @@ impl Repo {
     /// `token_url` is the OIDC token request URL, or None for a job without
     /// `id-token: write`.
     fn publish(&self, run_id: &str, token_url: Option<&str>) -> Result<(), String> {
+        self.publish_with_event(run_id, token_url, "{}")
+    }
+
+    fn publish_with_event(
+        &self,
+        run_id: &str,
+        token_url: Option<&str>,
+        event: &str,
+    ) -> Result<(), String> {
         let temp = self.root.join(format!("runner-{run_id}"));
         fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-        fs::write(temp.join("event.json"), "{}").map_err(|e| e.to_string())?;
+        fs::write(temp.join("event.json"), event).map_err(|e| e.to_string())?;
         let copy =
             temp.join("work/_actions/actions/checkout/1111111111111111111111111111111111111111");
         fs::create_dir_all(&copy).map_err(|e| e.to_string())?;
@@ -602,4 +611,136 @@ fn captured_request_credentials_still_attest_a_job_for_the_verifier() {
         String::from_utf8_lossy(&out.stderr)
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn record_warning_child() {
+    let Ok(case) = std::env::var("STOOP_WARNING_CASE") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("stoop-warning-e2e-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repo::new(&root);
+    let mut issued = claims(&repo.sha, "123", "refs/heads/main", "push", WORKFLOW);
+    match case.as_str() {
+        "unprotected" => issued["ref_protected"] = json!("false"),
+        "branch" => issued["ref"] = json!("refs/heads/feature"),
+        "event" => issued["event_name"] = json!("pull_request"),
+        "multiple" => {
+            issued["ref_protected"] = json!("false");
+            issued["ref"] = json!("refs/heads/feature");
+            issued["event_name"] = json!("pull_request");
+        }
+        "unknown-default" => issued["ref"] = json!("refs/heads/feature"),
+        "protected" | "no-token" => {}
+        _ => panic!("unknown warning case"),
+    }
+    let github = Arc::new(Mutex::new(Github {
+        claims: issued,
+        jwks: JWKS.to_vec(),
+        failing: false,
+    }));
+    let base = serve(github);
+    std::env::set_var("GITHUB_API_URL", &base);
+    std::env::set_var("GITHUB_SERVER_URL", &base);
+    let event = if case == "unknown-default" {
+        "{}"
+    } else {
+        r#"{"repository":{"default_branch":"main"}}"#
+    };
+    let token_url = format!("{base}/token");
+    repo.publish_with_event(
+        "123",
+        (case != "no-token").then_some(token_url.as_str()),
+        event,
+    )
+    .unwrap();
+    let key = planned(&runner_env(&root.join("runner-123"), &repo.sha, "123"))
+        .key
+        .unwrap();
+    let (_, records) = repo.read(&key);
+    assert_eq!(find(&records, "123/1").attest.is_some(), case != "no-token");
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn record_warning(case: &str, expected: Option<&str>) -> String {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "attest::e2e::record_warning_child",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", std::env::temp_dir())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("STOOP_WARNING_CASE", case)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if let Some(expected) = expected {
+        let warning = if case == "no-token" {
+            expected.to_string()
+        } else {
+            format!("stoop: sync: stoop plan will refuse this job record: {expected}")
+        };
+        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("::warning::{warning}")),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            !stderr.contains("stoop plan will refuse this job record"),
+            "{stderr}"
+        );
+    }
+    stderr.into_owned()
+}
+
+#[test]
+fn record_warning_unprotected_branch() {
+    record_warning("unprotected", Some("branch is not protected. Protect the default branch with a ruleset or branch protection."));
+}
+
+#[test]
+fn record_warning_non_default_branch() {
+    record_warning("branch", Some("ref refs/heads/feature is not a trusted branch. Only records from the default branch are used."));
+}
+
+#[test]
+fn record_warning_untrusted_event() {
+    record_warning("event", Some("event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used."));
+}
+
+#[test]
+fn record_warning_protected_default_branch_push_is_silent() {
+    record_warning("protected", None);
+    record_warning("unknown-default", None);
+}
+
+#[test]
+fn record_warning_missing_token_still_publishes() {
+    record_warning("no-token", Some("stoop: sync: job record is unattested: this job has no OIDC token request URL (grant `id-token: write`)"));
+}
+
+#[test]
+fn record_warning_reports_every_failed_claim() {
+    let stderr = record_warning("multiple", Some("branch is not protected. Protect the default branch with a ruleset or branch protection."));
+    for reason in [
+        "ref refs/heads/feature is not a trusted branch. Only records from the default branch are used.",
+        "event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used.",
+    ] {
+        let warning = format!("stoop: sync: stoop plan will refuse this job record: {reason}");
+        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
+        assert!(stderr.lines().any(|line| line == format!("::warning::{warning}")), "{stderr}");
+    }
 }

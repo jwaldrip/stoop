@@ -1093,7 +1093,51 @@ fn blocked_job_reports_initialization_error_only_once() {
         assert!(out.status.success());
         errors.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    assert_eq!(errors.matches("job record not written").count(), 1);
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| line.starts_with("stoop: job record not written:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| line.starts_with("::warning::stoop: job record not written:"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn missing_runner_temp_reports_the_missing_record_only_once() {
+    let w = Ws::new("missing-temp", &["true\n", "echo second\n"]);
+    let mut errors = String::new();
+    for script in ["true\n", "echo second\n"] {
+        let out = w
+            .command(script, "1")
+            .env_remove("RUNNER_TEMP")
+            .env("TMPDIR", &w.temp)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        errors.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| *line == "stoop: job record not written: missing RUNNER_TEMP")
+            .count(),
+        1
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| *line == "::warning::stoop: job record not written: missing RUNNER_TEMP")
+            .count(),
+        1
+    );
+    assert!(w.records().is_empty());
 }
 
 #[test]
@@ -1139,6 +1183,22 @@ impl TokenApi {
         sha: String,
         runner_environment: &'static str,
         ref_protected: &'static str,
+    ) -> Self {
+        Self::with_claims(
+            sha,
+            runner_environment,
+            ref_protected,
+            "refs/heads/main",
+            "push",
+        )
+    }
+
+    fn with_claims(
+        sha: String,
+        runner_environment: &'static str,
+        ref_protected: &'static str,
+        git_ref: &'static str,
+        event: &'static str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1187,8 +1247,8 @@ impl TokenApi {
                                 "repository_owner_id": "6789",
                                 "runner_environment": runner_environment,
                                 "ref_protected": ref_protected,
-                                "ref": "refs/heads/main",
-                                "event_name": "push",
+                                "ref": git_ref,
+                                "event_name": event,
                                 "sha": sha,
                                 "run_id": "123",
                                 "run_attempt": "1",
@@ -1236,6 +1296,83 @@ impl TokenApi {
             thread: Some(thread),
         }
     }
+}
+
+fn record_publication_warning(
+    name: &str,
+    protected: &'static str,
+    git_ref: &'static str,
+    event: &'static str,
+    expected: Option<&str>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let w = Ws::new(name, &["true\n"]);
+    fs::write(
+        w.temp.join("event.json"),
+        r#"{"repository":{"default_branch":"main"}}"#,
+    )
+    .unwrap();
+    let token = TokenApi::with_claims(w.sha.clone(), "github-hosted", protected, git_ref, event);
+    let bin = w.temp.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(&curl, "#!/bin/sh\nif [ \"$1\" = -q ]; then\n  config=$(cat)\n  case \"$config\" in\n    *\"$STOOP_TEST_TOKEN_URL\"*) printf '%s\\n' \"$config\" | /usr/bin/curl \"$@\" --noproxy '*' --proto '=http,https' ;;\n    *) exit 81 ;;\n  esac\nelse\n  case \"$*\" in\n    *\"$STOOP_TEST_ACTION_API/repos/actions/checkout/tarball/\"*) exec /usr/bin/curl \"$@\" --noproxy '*' ;;\n    *) exit 82 ;;\n  esac\nfi\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = w
+        .command("true\n", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", &token.url)
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-bearer")
+        .env("STOOP_TEST_TOKEN_URL", &token.url)
+        .env("STOOP_TEST_ACTION_API", &w.api.url)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let records = w.records();
+    assert!(
+        records[0]["records"][0]["attest"].as_str().is_some(),
+        "{records:?}"
+    );
+    assert!(token.requests.load(Ordering::Relaxed) > 0);
+    if let Some(reason) = expected {
+        let warning = format!("stoop: sync: stoop plan will refuse this job record: {reason}");
+        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("::warning::{warning}")),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            !stderr.contains("stoop plan will refuse this job record"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn publication_warns_for_unprotected_branch_and_keeps_record() {
+    record_publication_warning("warn-unprotected", "false", "refs/heads/main", "push",
+        Some("branch is not protected. Protect the default branch with a ruleset or branch protection."));
+}
+
+#[test]
+fn publication_warns_for_non_default_branch_and_keeps_record() {
+    record_publication_warning("warn-branch", "true", "refs/heads/feature", "push",
+        Some("ref refs/heads/feature is not a trusted branch. Only records from the default branch are used."));
+}
+
+#[test]
+fn publication_warns_for_untrusted_event_and_keeps_record() {
+    record_publication_warning("warn-event", "true", "refs/heads/main", "pull_request",
+        Some("event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used."));
+}
+
+#[test]
+fn publication_on_protected_default_branch_push_does_not_warn() {
+    record_publication_warning("warn-clean", "true", "refs/heads/main", "push", None);
 }
 
 impl Drop for TokenApi {

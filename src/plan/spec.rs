@@ -1,6 +1,8 @@
 use crate::job::JobRecord;
 use std::collections::BTreeMap;
 
+pub(crate) const OTHERWISE_PROVES: &str = "; the record would otherwise prove";
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub workflow: String,
