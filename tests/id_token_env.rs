@@ -403,6 +403,79 @@ fn blocked_job_spec_warns_once_with_an_annotation() {
 }
 
 #[test]
+fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
+    const SECRET: &str = "synthetic-secret-allow-uses";
+    let f = Fixture::new();
+    let script = f.0.join("step.sh");
+    fs::write(&script, "printf ran > executed\n").unwrap();
+    let workflow = f.0.join(".github/workflows/ci.yml");
+    fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+    fs::write(&workflow, "name: fixture\ndefaults:\n  run:\n    shell: stoop sh {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", ".github/workflows/ci.yml"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&f.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = f
+        .command(&["sh", script.to_str().unwrap()])
+        .env("GITHUB_ACTIONS", "true")
+        .env("RUNNER_TEMP", &f.0)
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            "owner/repo/.github/workflows/ci.yml@refs/heads/main",
+        )
+        .env("GITHUB_JOB", "test")
+        .env("STOOP_ALLOW_USES", format!(", example/tool, , \n {SECRET}"))
+        .output()
+        .unwrap();
+    success(&output);
+    assert_eq!(fs::read_to_string(f.0.join("executed")).unwrap(), "ran");
+    assert!(f.0.join("stoop/journal.blocked").is_file());
+    assert!(!f.0.join("stoop/journal.json").exists());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let annotations: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("::warning::"))
+        .collect();
+    assert!(
+        !stderr.contains(SECRET),
+        "secret leaked in stderr: {stderr}"
+    );
+    assert!(
+        annotations.iter().all(|line| !line.contains(SECRET)),
+        "secret leaked in Actions annotations: {annotations:?}"
+    );
+    let message = "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2";
+    assert!(stderr.lines().any(|line| line == message), "{stderr}");
+    assert_eq!(annotations, vec![format!("::warning::{message}")]);
+}
+
+#[test]
 fn invalid_passthrough_is_rejected_before_running_or_opening_the_journal() {
     let f = Fixture::new();
     let marker = f.0.join("marker");

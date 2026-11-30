@@ -201,6 +201,57 @@ fn unsigned(header: &Value, claims: &Value) -> String {
         b64_encode(&serde_json::to_vec(claims).unwrap())
     )
 }
+#[test]
+fn publisher_diagnostic_values_require_the_full_ascii_allowlist_and_length() {
+    let boundary = format!("refs/heads/{}", "a".repeat(245));
+    assert_eq!(boundary.len(), 256);
+    assert_eq!(diagnostic_value(&boundary), boundary);
+    assert_eq!(diagnostic_value("refs/heads/A-z_0.1"), "refs/heads/A-z_0.1");
+    assert_eq!(diagnostic_value(""), "");
+
+    let too_long = format!("{boundary}a");
+    assert_eq!(diagnostic_value(&too_long), "[redacted]");
+    for invalid in [
+        "branch?token=SYNTHETIC_SECRET",
+        "branch\n::warning::injected",
+        "branch%25secret",
+        "branch with spaces",
+        "branch@secret",
+        "branch\u{202e}secret",
+        "branché",
+        "branch\0secret",
+    ] {
+        assert_eq!(diagnostic_value(invalid), "[redacted]", "{invalid:?}");
+    }
+}
+
+#[test]
+fn verified_claim_refusal_reasons_remain_unchanged() {
+    let record = record();
+    for (claim, value, expected) in [
+        (
+            "ref",
+            "refs/heads/feature",
+            "ref refs/heads/feature is not a trusted branch",
+        ),
+        (
+            "event_name",
+            "pull_request",
+            "event pull_request may not publish job records",
+        ),
+    ] {
+        let token = signed(
+            &record,
+            |claims| claims[claim] = json!(value),
+            "test-key-1",
+            KEY_1,
+        );
+        assert_eq!(
+            verdict(&verifier(), &attested(&record, token)),
+            Err(expected.to_string())
+        );
+    }
+}
 
 #[test]
 fn accepts_a_valid_token_whose_exp_has_passed() {

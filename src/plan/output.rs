@@ -40,25 +40,18 @@ pub fn job(id: &str, gated: bool, decision: &Decision, key: Option<&str>) -> Val
     json!({"id":id,"gated":gated,"decision":if decision.skip {"skip"} else {"run"},"code":decision.code,"detail":decision.detail,"legs":[leg]})
 }
 
-fn refusal_warnings(plan: &Value) -> Vec<String> {
+fn refusal_warnings(refusals: &[(String, Vec<String>)]) -> Vec<String> {
     let mut groups: std::collections::BTreeMap<&str, (usize, Vec<&str>)> = Default::default();
-    for job in plan["jobs"].as_array().into_iter().flatten() {
-        if job["code"] != "unattested" {
-            continue;
-        }
-        let Some(reason) = job["detail"]
-            .as_str()
-            .and_then(|detail| detail.strip_suffix(super::spec::OTHERWISE_PROVES))
-        else {
-            continue;
-        };
-        if crate::attest::refusal_fix(reason).is_none() {
-            continue;
-        }
-        let group = groups.entry(reason).or_default();
-        group.0 += 1;
-        if group.1.len() < 5 {
-            group.1.push(job["id"].as_str().unwrap_or("?"));
+    for (id, reasons) in refusals {
+        for reason in reasons {
+            if crate::attest::refusal_fix(reason).is_none() {
+                continue;
+            }
+            let group = groups.entry(reason).or_default();
+            group.0 += 1;
+            if group.1.len() < 5 {
+                group.1.push(id);
+            }
         }
     }
     groups
@@ -75,6 +68,7 @@ fn refusal_warnings(plan: &Value) -> Vec<String> {
 
 pub fn emit(
     plan: &Value,
+    refusals: &[(String, Vec<String>)],
     format: &str,
     dest: Option<&str>,
     quiet: bool,
@@ -108,7 +102,7 @@ pub fn emit(
             }
         }
     }
-    for warning in refusal_warnings(plan) {
+    for warning in refusal_warnings(refusals) {
         eprintln!("::warning::{}", escape(&warning));
     }
     if let Some(warning) = warning {
@@ -218,22 +212,27 @@ mod tests {
     fn refusal_warnings_group_reasons_and_limit_job_names() {
         let mut jobs = (0..7)
             .map(|i| {
-                serde_json::json!({
-                    "id": format!("job{i}"), "code": "unattested",
-                    "detail": "branch is not protected; the record would otherwise prove"
-                })
+                (
+                    format!("job{i}"),
+                    vec!["branch is not protected".to_string()],
+                )
             })
             .collect::<Vec<_>>();
         jobs.extend([
-            serde_json::json!({"id": "other-branch", "code": "unattested",
-                "detail": "ref refs/heads/feature is not a trusted branch; the record would otherwise prove"}),
-            serde_json::json!({"id": "event", "code": "unattested",
-                "detail": "event pull_request may not publish job records; the record would otherwise prove"}),
-            serde_json::json!({"id": "other", "code": "unattested",
-                "detail": "token signature does not verify; the record would otherwise prove"}),
-            serde_json::json!({"id": "proved", "code": "proved", "detail": "branch is not protected; the record would otherwise prove"}),
+            (
+                "other-branch".into(),
+                vec!["ref refs/heads/feature is not a trusted branch".into()],
+            ),
+            (
+                "event".into(),
+                vec!["event pull_request may not publish job records".into()],
+            ),
+            (
+                "other".into(),
+                vec!["token signature does not verify".into()],
+            ),
         ]);
-        let warnings = refusal_warnings(&serde_json::json!({"jobs": jobs}));
+        let warnings = refusal_warnings(&jobs);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         let protected = warnings
             .iter()
@@ -252,15 +251,27 @@ mod tests {
             .iter()
             .any(|warning| warning
                 .contains("Only push, schedule and workflow_dispatch runs are used.")));
+        let multiple = vec![(
+            "one-job".to_string(),
+            vec![
+                "branch is not protected".into(),
+                "event pull_request may not publish job records".into(),
+            ],
+        )];
+        let multiple = refusal_warnings(&multiple);
+        assert_eq!(multiple.len(), 2, "{multiple:?}");
+        assert!(multiple
+            .iter()
+            .all(|warning| warning.contains("Jobs: one-job.")));
     }
 
     #[test]
     fn refusal_warning_escapes_untrusted_job_and_claim_text() {
-        let plan = serde_json::json!({"jobs":[{
-            "id": "job\n::error::bad", "code": "unattested",
-            "detail": "event fake\n::error::bad may not publish job records; the record would otherwise prove"
-        }]});
-        let warning = escape(&refusal_warnings(&plan)[0]);
+        let refusals = vec![(
+            "job\n::error::bad".to_string(),
+            vec!["event fake\n::error::bad may not publish job records".to_string()],
+        )];
+        let warning = escape(&refusal_warnings(&refusals)[0]);
         assert!(!warning.contains('\n'), "{warning}");
         assert!(!warning.contains("::error::"), "{warning}");
         assert!(warning.contains("%0A%3A%3Aerror%3A%3A"), "{warning}");

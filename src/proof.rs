@@ -54,12 +54,15 @@ pub struct Proof {
     /// run, excluded by the curated table or by what was learned. A name is never in both lists.
     #[serde(default)]
     pub env_excluded: Vec<String>,
+    /// Excluded names learned by the recorder. Missing on proofs without cause evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_learned: Option<Vec<String>>,
 }
 
 impl Proof {
     #[allow(dead_code)]
     pub fn digest(&self) -> String {
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             &self.inputs,
             &self.outputs,
             &self.removed,
@@ -74,6 +77,13 @@ impl Proof {
             &self.provenance,
         ))
         .expect("proof fields serialize");
+        if let Some(learned) = &self.env_learned {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"env_learned\":");
+            serde_json::to_writer(&mut bytes, learned).expect("learned names serialize");
+            bytes.extend_from_slice(b"}]");
+        }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
     }
 }
@@ -152,6 +162,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.env == b.env
         && a.probes == b.probes
         && a.env_excluded == b.env_excluded
+        && a.env_learned == b.env_learned
         && a.ignore == b.ignore
         && a.priors == b.priors
         && a.unplannable == b.unplannable
@@ -417,6 +428,7 @@ mod tests {
             outputs: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            env_learned: None,
             removed: vec![],
             ignore: None,
             priors: None,
@@ -465,6 +477,25 @@ mod tests {
         let digest = blake3::hash(expected).to_hex();
         assert_eq!(legacy.digest(), format!("p-{}", &digest[..32]));
         assert_ne!(legacy.digest(), "p-0d2ac5193d1ccb16d01c21b0e61f858e");
+    }
+
+    #[test]
+    fn learned_exclusion_evidence_is_bound_to_digest_and_equality() {
+        let legacy = legacy_proof();
+        let mut marked = legacy.clone();
+        marked.env_learned = Some(vec![]);
+        let mut learned = marked.clone();
+        learned.env_learned = Some(vec!["NSC_VM_ID".into()]);
+        assert_ne!(legacy.digest(), marked.digest());
+        assert_ne!(marked.digest(), learned.digest());
+        assert!(!same_proof(&legacy, &marked));
+        assert!(!same_proof(&marked, &learned));
+        for original in [&legacy, &marked, &learned] {
+            let restored: Proof =
+                serde_json::from_slice(&serde_json::to_vec(original).unwrap()).unwrap();
+            assert!(same_proof(original, &restored));
+            assert_eq!(original.digest(), restored.digest());
+        }
     }
 
     #[test]

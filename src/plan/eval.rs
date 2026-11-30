@@ -57,6 +57,7 @@ fn decision(code: Code, detail: String) -> Decision {
         detail,
         evidence: None,
         mismatches: Vec::new(),
+        refusals: Vec::new(),
     }
 }
 
@@ -471,6 +472,19 @@ fn sort_records(records: &mut [JobRecord]) {
 }
 
 pub fn decide(spec: &JobSpec, ctx: &mut PlanCtx<'_>) -> Decision {
+    let mut refusals = BTreeSet::new();
+    let mut result = decide_records(spec, ctx, &mut refusals);
+    if !result.skip {
+        result.refusals = refusals.into_iter().collect();
+    }
+    result
+}
+
+fn decide_records(
+    spec: &JobSpec,
+    ctx: &mut PlanCtx<'_>,
+    refusals: &mut BTreeSet<String>,
+) -> Decision {
     if let Some(blocked) = &spec.blocked {
         return decision(Code::Blocked, blocked.detail.clone());
     }
@@ -527,6 +541,11 @@ pub fn decide(spec: &JobSpec, ctx: &mut PlanCtx<'_>) -> Decision {
                     match ctx.check.check(spec, record) {
                         Ok(()) => result,
                         Err((code, reason)) => {
+                            if code == Code::Unattested
+                                && crate::attest::refusal_fix(&reason).is_some()
+                            {
+                                refusals.insert(reason.clone());
+                            }
                             decision(code, format!("{reason}{}", super::spec::OTHERWISE_PROVES))
                         }
                     }
@@ -866,11 +885,21 @@ fn evaluate(
         // Marker-gated names outside the verified GitHub set are assumed whether they were
         // counted or excluded. Learned exclusions and verified names still cannot be replayed.
         for name in &proof.env_excluded {
+            if proof
+                .env_learned
+                .as_ref()
+                .is_some_and(|learned| learned.contains(name))
+            {
+                stop!(decision(
+                    Code::Unplannable,
+                    format!("step {index}: {name} was learned, so the planner cannot check its exclusion"),
+                ));
+            }
             if crate::volatile::curated_reason(name, &BTreeSet::new()).is_none() {
                 let marker_gated =
                     crate::volatile::curated_reason(name, &crate::volatile::all_markers())
                         .is_some();
-                if marker_gated && !known_github(name) {
+                if marker_gated && !known_github(name) && proof.env_learned.is_some() {
                     assumed_env.insert(name.clone());
                     continue;
                 }
@@ -1099,6 +1128,7 @@ fn evaluate(
         detail: "repository inputs match; outside inputs and environment are assumed".into(),
         evidence: None,
         mismatches: Vec::new(),
+        refusals: Vec::new(),
     }
 }
 
@@ -1363,6 +1393,7 @@ mod tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            env_learned: Some(vec![]),
         }
     }
 
@@ -2430,6 +2461,76 @@ mod tests {
             .unwrap()
             .assumed_env
             .contains(&"EXECUTOR_NUMBER".into()));
+    }
+
+    #[test]
+    fn planner_distinguishes_learned_marker_and_legacy_exclusions() {
+        let names = vec!["NSC_VM_ID".to_string()];
+        let active = BTreeMap::from([("NSC_VM_ID".to_string(), 4)]);
+        let learned = crate::volatile::plan(&names, "", &[], &active, &BTreeSet::new());
+        let mut p = proof(vec![]);
+        p.env_excluded = learned.excluded.into_iter().map(|(name, _)| name).collect();
+        p.env_learned = Some(learned.learned);
+        let mut f = Fixture::new();
+        f.install(vec![p.clone()]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("was learned"),
+            "{}",
+            decision.detail
+        );
+
+        let markers = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
+        let curated = crate::volatile::plan(&names, "", &[], &active, &markers);
+        p.env_excluded = curated.excluded.into_iter().map(|(name, _)| name).collect();
+        p.env_learned = Some(curated.learned);
+        replace_first(&mut f, p.clone());
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(decision.evidence.unwrap().assumed_env.contains(&names[0]));
+
+        p.env_learned = None;
+        replace_first(&mut f, p);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
+    fn old_marker_exclusion_without_cause_evidence_remains_unplannable() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded.push("NSC_VM_ID".into());
+        p.env_learned = None;
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("provider marker"),
+            "{}",
+            decision.detail
+        );
+    }
+
+    #[test]
+    fn learned_provider_exclusion_is_unplannable_even_with_cause_evidence() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_excluded.push("NSC_VM_ID".into());
+        p.env_learned = Some(vec!["NSC_VM_ID".into()]);
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(
+            decision.detail.contains("was learned"),
+            "{}",
+            decision.detail
+        );
     }
 
     #[test]

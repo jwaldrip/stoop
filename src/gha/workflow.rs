@@ -570,7 +570,8 @@ pub fn parse_allow_uses(raw: &str) -> Result<Vec<String>, String> {
     raw.split([',', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|entry| {
+        .enumerate()
+        .map(|(position, entry)| {
             let (name, reference) = entry
                 .rsplit_once('@')
                 .map_or((entry, "v1"), |(n, r)| (n, r));
@@ -579,7 +580,7 @@ pub fn parse_allow_uses(raw: &str) -> Result<Vec<String>, String> {
                 || crate::gha::resolve::classify(&format!("{}@{reference}", parts.join("/")))
                     .is_err()
             {
-                return Err(format!("invalid STOOP_ALLOW_USES entry {entry}"));
+                return Err(format!("invalid STOOP_ALLOW_USES entry {}", position + 1));
             }
             Ok(entry.to_string())
         })
@@ -1474,6 +1475,48 @@ mod tests {
         .is_some());
     }
     #[test]
+    fn allow_uses_errors_report_only_nonempty_entry_positions() {
+        const SECRET: &str = "synthetic-secret-allow-uses";
+        let cases = [
+            (format!(", \n {SECRET}"), 1),
+            (format!(", example/tool, , \n {SECRET}"), 2),
+            (format!(", example/tool, , \n other/tool@v2, , {SECRET}"), 3),
+            (format!("owner/repo@{SECRET}#invalid"), 1),
+        ];
+        for (raw, position) in cases {
+            let error = parse_allow_uses(&raw).unwrap_err();
+            assert!(!error.contains(SECRET), "secret leaked: {error}");
+            assert_eq!(error, format!("invalid STOOP_ALLOW_USES entry {position}"));
+        }
+
+        assert_eq!(
+            parse_allow_uses(", example/tool , \n , Example\\other@v2,\n").unwrap(),
+            vec!["example/tool".to_string(), "Example\\other@v2".to_string()]
+        );
+        assert_eq!(
+            parse_allow_uses("example/tool, ${{ secrets.SOME_SECRET }}").unwrap_err(),
+            "STOOP_ALLOW_USES is an expression"
+        );
+
+        let text = fixture(
+            &format!("    env: {{STOOP_ALLOW_USES: 'example/tool, , {SECRET}'}}\n"),
+            RUN,
+        );
+        let workflow = parse("ci.yml", &text).unwrap();
+        let planned = job_specs(
+            &workflow,
+            &GhCtx::from_parts(BTreeMap::new(), Value::Null),
+            "plan",
+        )
+        .remove(0);
+        assert!(planned.key.is_none());
+        assert_eq!(
+            planned.blocked.unwrap().detail,
+            "invalid STOOP_ALLOW_USES entry 2"
+        );
+    }
+
+    #[test]
     fn yaml_and_recorder_allowlists_make_the_same_key() {
         let text = fixture(
             "    env: {STOOP_ALLOW_USES: 'example/tool, unused/tool'}\n",
@@ -1531,6 +1574,7 @@ mod tests {
             unplannable: vec![],
             probes: BTreeMap::new(),
             env_excluded: vec![],
+            env_learned: None,
         };
         store.save(keys[0], proof).unwrap();
         assert_eq!(store.load(keys[0]).len(), 1);

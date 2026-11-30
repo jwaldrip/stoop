@@ -73,6 +73,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         unplannable: Vec::new(),
         probes: BTreeMap::new(),
         env_excluded: Vec::new(),
+        env_learned: None,
     }
 }
 

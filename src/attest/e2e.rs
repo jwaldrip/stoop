@@ -624,15 +624,29 @@ fn record_warning_child() {
     let mut issued = claims(&repo.sha, "123", "refs/heads/main", "push", WORKFLOW);
     match case.as_str() {
         "unprotected" => issued["ref_protected"] = json!("false"),
-        "branch" => issued["ref"] = json!("refs/heads/feature"),
+        "branch" | "unknown-default" => issued["ref"] = json!("refs/heads/feature"),
+        "tag-unknown" => issued["ref"] = json!("refs/tags/v1"),
+        "pull-unknown" => issued["ref"] = json!("refs/pull/17/merge"),
+        "empty-branch-unknown" => issued["ref"] = json!("refs/heads/"),
+        "missing-ref-unknown" => {
+            issued.as_object_mut().unwrap().remove("ref");
+        }
         "event" => issued["event_name"] = json!("pull_request"),
+        "missing-event" => {
+            issued.as_object_mut().unwrap().remove("event_name");
+        }
+        "malformed" | "malformed-unknown" => {
+            issued["ref"] =
+                json!("refs/heads/private?token=SYNTHETIC_REF_SECRET\n::error::injected");
+            issued["event_name"] =
+                json!("pull_request?token=SYNTHETIC_EVENT_SECRET\n::warning::injected");
+        }
         "multiple" => {
             issued["ref_protected"] = json!("false");
             issued["ref"] = json!("refs/heads/feature");
             issued["event_name"] = json!("pull_request");
         }
-        "unknown-default" => issued["ref"] = json!("refs/heads/feature"),
-        "protected" | "no-token" => {}
+        "protected" | "no-token" | "unknown-default-main" | "curl-failure" => {}
         _ => panic!("unknown warning case"),
     }
     let github = Arc::new(Mutex::new(Github {
@@ -643,11 +657,34 @@ fn record_warning_child() {
     let base = serve(github);
     std::env::set_var("GITHUB_API_URL", &base);
     std::env::set_var("GITHUB_SERVER_URL", &base);
-    let event = if case == "unknown-default" {
-        "{}"
-    } else {
-        r#"{"repository":{"default_branch":"main"}}"#
+    let event = match case.as_str() {
+        "unknown-default"
+        | "unknown-default-main"
+        | "tag-unknown"
+        | "pull-unknown"
+        | "empty-branch-unknown"
+        | "missing-ref-unknown"
+        | "malformed-unknown" => "{}",
+        "malformed" => r#"{"repository":{"default_branch":"main?token=SYNTHETIC_DEFAULT_SECRET"}}"#,
+        _ => r#"{"repository":{"default_branch":"main"}}"#,
     };
+    #[cfg(unix)]
+    if case == "curl-failure" {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("curl");
+        fs::write(
+            &script,
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' 'SYNTHETIC_CURL_SECRET?token=private' '::error::injected' >&2\nexit 23\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+    }
     let token_url = format!("{base}/token");
     repo.publish_with_event(
         "123",
@@ -655,11 +692,41 @@ fn record_warning_child() {
         event,
     )
     .unwrap();
-    let key = planned(&runner_env(&root.join("runner-123"), &repo.sha, "123"))
-        .key
-        .unwrap();
-    let (_, records) = repo.read(&key);
-    assert_eq!(find(&records, "123/1").attest.is_some(), case != "no-token");
+    let spec = planned(&runner_env(&root.join("runner-123"), &repo.sha, "123"));
+    let key = spec.key.as_ref().unwrap();
+    let (_, records) = repo.read(key);
+    let record = find(&records, "123/1");
+    assert_eq!(
+        record.attest.is_some(),
+        case != "no-token" && case != "curl-failure"
+    );
+    if matches!(
+        case.as_str(),
+        "unknown-default" | "unknown-default-main" | "tag-unknown"
+    ) {
+        // The planner constructs this policy when the event's default branch is missing.
+        let missing_default = Verifier::new(
+            Policy::default_branch(REPO, REPO_ID, OWNER_ID, ""),
+            Jwks {
+                url: format!("{base}/.well-known/jwks"),
+            },
+            crate::proof::now(),
+            CEILING,
+        );
+        let git_ref = match case.as_str() {
+            "unknown-default" => "refs/heads/feature",
+            "unknown-default-main" => "refs/heads/main",
+            "tag-unknown" => "refs/tags/v1",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            judge(&missing_default, &spec, record),
+            Err(format!("ref {git_ref} is not a trusted branch"))
+        );
+        if case == "unknown-default-main" {
+            assert_eq!(judge(&planner_for(&base), &spec, record), Ok(()));
+        }
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -692,58 +759,108 @@ fn record_warning(case: &str, expected: Option<&str>) -> String {
         String::from_utf8_lossy(&output.stdout)
     );
     if let Some(expected) = expected {
-        let warning = format!("stoop: sync: stoop plan will refuse this job record: {expected}");
-        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
-        assert!(
-            stderr
-                .lines()
-                .any(|line| line == format!("::warning::{warning}")),
-            "{stderr}"
-        );
+        assert_record_warning(&stderr, expected);
     } else {
-        assert!(
-            !stderr.contains("stoop plan will refuse this job record"),
-            "{stderr}"
-        );
+        assert!(!stderr.contains("stoop: sync:"), "{stderr}");
     }
     stderr.into_owned()
 }
 
-#[test]
-fn record_warning_unprotected_branch() {
-    record_warning("unprotected", Some("branch is not protected. Protect the default branch with a ruleset or branch protection."));
-}
-
-#[test]
-fn record_warning_non_default_branch() {
-    record_warning("branch", Some("ref refs/heads/feature is not a trusted branch. Only records from the default branch are used."));
-}
-
-#[test]
-fn record_warning_untrusted_event() {
-    record_warning("event", Some("event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used."));
-}
-
-#[test]
-fn record_warning_protected_default_branch_push_is_silent() {
-    record_warning("protected", None);
-    record_warning("unknown-default", None);
-    let no_token = record_warning("no-token", None);
+fn assert_record_warning(stderr: &str, expected: &str) {
+    let warning = format!("stoop: sync: {expected}");
+    assert!(stderr.lines().any(|line| line == warning), "{stderr}");
     assert!(
-        !no_token.contains("stoop: sync: job record is unattested:"),
-        "{no_token}"
+        stderr
+            .lines()
+            .any(|line| line == format!("::warning::{warning}")),
+        "{stderr}"
     );
 }
 
 #[test]
-fn record_warning_reports_every_failed_claim() {
-    let stderr = record_warning("multiple", Some("branch is not protected. Protect the default branch with a ruleset or branch protection."));
-    for reason in [
-        "ref refs/heads/feature is not a trusted branch. Only records from the default branch are used.",
-        "event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used.",
+fn record_warning_unprotected_branch() {
+    record_warning("unprotected", Some("stoop plan will refuse this job record: branch is not protected. Protect the default branch with a ruleset or branch protection."));
+}
+
+#[test]
+fn record_warning_non_default_branch_names_event_default() {
+    record_warning("branch", Some("stoop plan will refuse this job record: ref refs/heads/feature is not a trusted branch (event default branch: refs/heads/main). Only records from the default branch are used."));
+}
+
+#[test]
+fn record_warning_untrusted_event() {
+    record_warning("event", Some("stoop plan will refuse this job record: event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used."));
+    record_warning("missing-event", Some("stoop plan will refuse this job record: token has no event name. Only push, schedule and workflow_dispatch runs are used."));
+}
+
+#[test]
+fn record_warning_protected_default_branch_push_and_missing_url_are_silent() {
+    record_warning("protected", None);
+    record_warning("no-token", None);
+}
+
+#[test]
+fn record_warning_unknown_default_does_not_predict_refusal() {
+    for (case, branch) in [
+        ("unknown-default", "refs/heads/feature"),
+        ("unknown-default-main", "refs/heads/main"),
     ] {
-        let warning = format!("stoop: sync: stoop plan will refuse this job record: {reason}");
-        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
-        assert!(stderr.lines().any(|line| line == format!("::warning::{warning}")), "{stderr}");
+        let message = format!("stoop cannot tell whether records from branch {branch} will be used because the default branch is unavailable. Only records from the default branch are used.");
+        let stderr = record_warning(case, Some(&message));
+        assert!(!stderr.contains("will refuse this job record"), "{stderr}");
+    }
+}
+
+#[test]
+fn record_warning_non_branch_and_missing_ref_are_refused_without_default() {
+    for (case, reason) in [
+        ("tag-unknown", "ref refs/tags/v1 is not a trusted branch"),
+        (
+            "pull-unknown",
+            "ref refs/pull/17/merge is not a trusted branch",
+        ),
+        (
+            "empty-branch-unknown",
+            "ref refs/heads/ is not a trusted branch",
+        ),
+        ("missing-ref-unknown", "token has no ref"),
+    ] {
+        let message = format!("stoop plan will refuse this job record: {reason}. Only records from the default branch are used.");
+        record_warning(case, Some(&message));
+    }
+}
+
+#[test]
+fn record_warning_redacts_unverified_claims_and_event_default() {
+    let stderr = record_warning("malformed", Some("stoop plan will refuse this job record: ref [redacted] is not a trusted branch (event default branch: [redacted]). Only records from the default branch are used."));
+    assert_record_warning(&stderr, "stoop plan will refuse this job record: event [redacted] may not publish job records. Only push, schedule and workflow_dispatch runs are used.");
+    assert!(!stderr.contains("SYNTHETIC_"), "{stderr}");
+    assert!(!stderr.contains("::error::injected"), "{stderr}");
+    assert!(!stderr.contains("::warning::injected"), "{stderr}");
+
+    let stderr = record_warning("malformed-unknown", Some("stoop cannot tell whether records from branch [redacted] will be used because the default branch is unavailable. Only records from the default branch are used."));
+    assert_record_warning(&stderr, "stoop plan will refuse this job record: event [redacted] may not publish job records. Only push, schedule and workflow_dispatch runs are used.");
+    assert!(!stderr.contains("SYNTHETIC_"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn record_warning_curl_error_uses_exit_status_not_stderr() {
+    let stderr = record_warning(
+        "curl-failure",
+        Some("job record is unattested: curl request failed (exit status 23)"),
+    );
+    assert!(!stderr.contains("SYNTHETIC_CURL_SECRET"), "{stderr}");
+    assert!(!stderr.contains("::error::injected"), "{stderr}");
+}
+
+#[test]
+fn record_warning_reports_every_failed_claim() {
+    let stderr = record_warning("multiple", Some("stoop plan will refuse this job record: branch is not protected. Protect the default branch with a ruleset or branch protection."));
+    for message in [
+        "stoop plan will refuse this job record: ref refs/heads/feature is not a trusted branch (event default branch: refs/heads/main). Only records from the default branch are used.",
+        "stoop plan will refuse this job record: event pull_request may not publish job records. Only push, schedule and workflow_dispatch runs are used.",
+    ] {
+        assert_record_warning(&stderr, message);
     }
 }

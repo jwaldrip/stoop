@@ -857,6 +857,8 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         probes: BTreeMap<String, String>,
         #[serde(default)]
         env_excluded: Vec<String>,
+        #[serde(default)]
+        env_learned: Option<Vec<String>>,
         ignore: Option<Vec<String>>,
         priors: Option<Vec<Input>>,
         unplannable: Vec<String>,
@@ -894,7 +896,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
             assert!(input.oid_basis.is_some());
         }
         assert!(proofs.iter().any(|p| {
-            let bytes = serde_json::to_vec(&(
+            let mut bytes = serde_json::to_vec(&(
                 &p.inputs,
                 &p.outputs,
                 &p.removed,
@@ -909,6 +911,12 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 &p.provenance,
             ))
             .unwrap();
+            if let Some(learned) = &p.env_learned {
+                assert_eq!(bytes.pop(), Some(b']'));
+                bytes.extend_from_slice(b",{\"env_learned\":");
+                serde_json::to_writer(&mut bytes, learned).unwrap();
+                bytes.extend_from_slice(b"}]");
+            }
             step["proof"] == format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
         }));
     }
@@ -945,6 +953,8 @@ fn concurrent_proof_race(proof_only: bool) {
         probes: std::collections::BTreeMap<String, String>,
         #[serde(default)]
         env_excluded: Vec<String>,
+        #[serde(default)]
+        env_learned: Option<Vec<String>>,
         ignore: Option<Vec<String>>,
         priors: Option<Vec<Input>>,
         unplannable: Vec<String>,
@@ -1010,7 +1020,7 @@ fn concurrent_proof_race(proof_only: bool) {
         serde_json::from_value(competing_file["proofs"].clone()).unwrap();
     assert!(!competing_proofs.is_empty());
     let digest = |p: &Proof| {
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             &p.inputs,
             &p.outputs,
             &p.removed,
@@ -1025,6 +1035,12 @@ fn concurrent_proof_race(proof_only: bool) {
             &p.provenance,
         ))
         .unwrap();
+        if let Some(learned) = &p.env_learned {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.extend_from_slice(b",{\"env_learned\":");
+            serde_json::to_writer(&mut bytes, learned).unwrap();
+            bytes.extend_from_slice(b"}]");
+        }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
     };
     let competing: Vec<_> = competing_proofs.iter().map(digest).collect();
@@ -1361,7 +1377,7 @@ fn publication_warns_for_unprotected_branch_and_keeps_record() {
 #[test]
 fn publication_warns_for_non_default_branch_and_keeps_record() {
     record_publication_warning("warn-branch", "true", "refs/heads/feature", "push",
-        Some("ref refs/heads/feature is not a trusted branch. Only records from the default branch are used."));
+        Some("ref refs/heads/feature is not a trusted branch (event default branch: refs/heads/main). Only records from the default branch are used."));
 }
 
 #[test]
@@ -1737,6 +1753,144 @@ fn plan_runs_self_hosted_record_from_unprotected_branch() {
         "{result}"
     );
     assert_eq!(result["skip"], serde_json::json!([]), "{result}");
+}
+
+#[test]
+fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
+    let script = "cat in.txt > /dev/null\n";
+    let mut w = Ws::new("marker-learned-plan", &[script]);
+    let runner = if cfg!(target_arch = "aarch64") {
+        "ubuntu-24.04-arm"
+    } else {
+        "ubuntu-latest"
+    };
+    let workflow = format!(
+        "name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh --ignore-env NAMESPACE_GITHUB_RUNTIME {{0}}\njobs:\n  stoop-plan:\n    runs-on: {runner}\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n",
+        script.trim_end()
+    );
+    fs::write(w.root.join(".github/workflows/ci.yml"), workflow).unwrap();
+    git(&w.root, &["add", ".github/workflows/ci.yml"]);
+    git(
+        &w.root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "gated fixture",
+        ],
+    );
+    w.sha = git(&w.root, &["rev-parse", "HEAD"]);
+    git(&w.root, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    fs::write(
+        w.temp.join("event.json"),
+        r#"{"repository":{"default_branch":"main"}}"#,
+    )
+    .unwrap();
+    let store = w.root.join(".stoop");
+    let run = |i: usize, marker: bool, full: bool, write: &str| {
+        let temp = w.temp.join(format!("run-{i}"));
+        fs::create_dir_all(&temp).unwrap();
+        let mut command =
+            w.command_with_options(script, write, &["--ignore-env", "NAMESPACE_GITHUB_RUNTIME"]);
+        command
+            .env("RUNNER_TEMP", temp)
+            .env("GITHUB_RUN_ID", format!("{}", 100 + i))
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "1")
+            .env("NSC_VM_ID", format!("c0ffee{i:08x}"))
+            .env_remove("NSC_INSTANCE_ID")
+            .env_remove("NSC_INSTANCE_URL")
+            .env_remove("NAMESPACE_GITHUB_RUNTIME");
+        if marker {
+            command.env("NAMESPACE_GITHUB_RUNTIME", "1");
+        }
+        if full {
+            command.env("STOOP_FULL", "1");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    for i in 0..4 {
+        let stderr = run(i, false, false, "0");
+        assert!(!stderr.contains("stoop: skip"), "{stderr}");
+    }
+    fs::remove_dir_all(store.join("proofs")).unwrap();
+    let curated = run(4, true, true, "1");
+    assert!(curated.contains("recorded"), "{curated}");
+    let records = w.records();
+    let marker_record = records[0]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["run"] == "104/1")
+        .unwrap();
+    let key = marker_record["steps"][0]["key"].as_str().unwrap();
+    let proof_file = store.join("proofs").join(format!("{key}.json"));
+    let read_proof = || {
+        let file: Value = serde_json::from_slice(&fs::read(&proof_file).unwrap()).unwrap();
+        file["proofs"][0].clone()
+    };
+    assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
+    let learned = run(5, false, false, "1");
+    assert!(!learned.contains("stoop: skip"), "{learned}");
+    assert!(learned.contains("env exclusions changed"), "{learned}");
+    assert!(learned.contains("recorded"), "{learned}");
+    assert_eq!(
+        read_proof()["env_learned"],
+        serde_json::json!(["NSC_VM_ID"])
+    );
+
+    let workflow_ref = "owner/repo/.github/workflows/ci.yml@refs/heads/main";
+    let output = support::stoop()
+        .args([
+            "plan",
+            "--workflow",
+            ".github/workflows/ci.yml",
+            "--format",
+            "json",
+        ])
+        .current_dir(&w.root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &w.temp)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env("GITHUB_WORKFLOW", "fixture")
+        .env("GITHUB_WORKFLOW_REF", workflow_ref)
+        .env("STOOP_JOB_WORKFLOW_REF", workflow_ref)
+        .env("GITHUB_JOB", "stoop-plan")
+        .env("GITHUB_SHA", &w.sha)
+        .env("GITHUB_EVENT_PATH", w.temp.join("event.json"))
+        .env("STOOP_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["skip"], serde_json::json!([]), "{plan}");
+    assert_eq!(plan["jobs"][0]["code"], "unplannable", "{plan}");
+    assert!(
+        plan["jobs"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("NSC_VM_ID was learned"),
+        "{plan}"
+    );
 }
 
 /// The clean step of the attested planner test. Its one input is `a.txt`, recorded by the real

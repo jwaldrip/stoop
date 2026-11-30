@@ -90,6 +90,33 @@ pub(crate) fn refusal_fix(reason: &str) -> Option<&'static str> {
     }
 }
 
+/// A token's claims are not verified at publication, and even escaped values may be secrets.
+fn diagnostic_value(value: &str) -> &str {
+    if value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+    {
+        value
+    } else {
+        "[redacted]"
+    }
+}
+
+fn emit_warning(message: &str) {
+    let message = crate::plan::output::escape(message);
+    eprintln!("{message}");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        eprintln!("::warning::{message}");
+    }
+}
+
+fn warn_refusal(reason: &str, fix: &str) {
+    emit_warning(&format!(
+        "stoop: sync: stoop plan will refuse this job record: {reason}. {fix}"
+    ));
+}
+
 fn warn_unusable_record(claims: &Value) {
     let default_ref = run::env_str("GITHUB_EVENT_PATH")
         .and_then(|path| std::fs::read(path).ok())
@@ -101,23 +128,47 @@ fn warn_unusable_record(claims: &Value) {
                 .filter(|branch| !branch.is_empty())
                 .map(|branch| format!("refs/heads/{branch}"))
         });
-    let checks = [
-        check_protected(claims),
-        default_ref.as_deref().map_or(Ok(()), |expected| {
-            check_ref(claims, |git_ref| git_ref == expected).map(|_| ())
-        }),
-        check_event(claims, |event| TRUSTED_EVENTS.contains(&event)),
-    ];
-    for reason in checks.into_iter().filter_map(Result::err) {
-        let Some(fix) = refusal_fix(&reason) else {
-            continue;
-        };
-        let message = crate::plan::output::escape(&format!(
-            "stoop: sync: stoop plan will refuse this job record: {reason}. {fix}"
-        ));
-        eprintln!("{message}");
-        if std::env::var_os("GITHUB_ACTIONS").is_some() {
-            eprintln!("::warning::{message}");
+    if check_protected(claims).is_err() {
+        warn_refusal(PROTECTION_REASON, PROTECTION_FIX);
+    }
+    let ref_check = check_ref(claims, |git_ref| match default_ref.as_deref() {
+        Some(expected) => git_ref == expected,
+        None => git_ref
+            .strip_prefix("refs/heads/")
+            .is_some_and(|branch| !branch.is_empty()),
+    });
+    match ref_check {
+        Err(_) => match claims.get("ref").and_then(Value::as_str) {
+            None => warn_refusal(MISSING_REF_REASON, BRANCH_FIX),
+            Some(git_ref) => {
+                let mut reason = format!("{REF_PREFIX}{}{REF_SUFFIX}", diagnostic_value(git_ref));
+                if git_ref
+                    .strip_prefix("refs/heads/")
+                    .is_some_and(|branch| !branch.is_empty())
+                {
+                    if let Some(expected) = default_ref.as_deref() {
+                        reason.push_str(&format!(
+                            " (event default branch: {})",
+                            diagnostic_value(expected)
+                        ));
+                    }
+                }
+                warn_refusal(&reason, BRANCH_FIX);
+            }
+        },
+        Ok(git_ref) if default_ref.is_none() => emit_warning(&format!(
+            "stoop: sync: stoop cannot tell whether records from branch {} will be used because the default branch is unavailable. {BRANCH_FIX}",
+            diagnostic_value(git_ref)
+        )),
+        Ok(_) => {}
+    }
+    if check_event(claims, |event| TRUSTED_EVENTS.contains(&event)).is_err() {
+        match claims.get("event_name").and_then(Value::as_str) {
+            None => warn_refusal(MISSING_EVENT_REASON, EVENT_FIX),
+            Some(event) => warn_refusal(
+                &format!("{EVENT_PREFIX}{}{EVENT_SUFFIX}", diagnostic_value(event)),
+                EVENT_FIX,
+            ),
         }
     }
 }
@@ -160,12 +211,7 @@ pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
 }
 
 fn warn_unattested(reason: &str) {
-    let message =
-        crate::plan::output::escape(&format!("stoop: sync: job record is unattested: {reason}"));
-    eprintln!("{message}");
-    if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        eprintln!("::warning::{message}");
-    }
+    emit_warning(&format!("stoop: sync: job record is unattested: {reason}"));
 }
 
 fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
@@ -655,6 +701,12 @@ fn curl(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
     let output = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if output.status.success() {
         return Ok(output.stdout);
+    }
+    if bearer.is_some() {
+        return Err(match output.status.code() {
+            Some(code) => format!("curl request failed (exit status {code})"),
+            None => "curl request failed (terminated without an exit status)".into(),
+        });
     }
     let error = String::from_utf8_lossy(&output.stderr);
     Err(format!(

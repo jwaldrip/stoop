@@ -2,7 +2,7 @@
 use super::*;
 use crate::attest::tests as a;
 use crate::job::{JobRecord, RecordStatus, StepHow, StepRecord};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -206,6 +206,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 unplannable: vec![],
                 probes: BTreeMap::new(),
                 env_excluded: vec![],
+                env_learned: Some(vec![]),
             };
             proof::Store::new(r.store()).save(step, p.clone()).unwrap();
             steps.push(StepRecord {
@@ -279,7 +280,7 @@ fn probe_child() {
     let path = workflow_path(&o).unwrap_or_default();
     let mut plan = json!({"schema":"stoop.plan/1","workflow":"","path":path,"rev":"","plan_job":o.plan_job,"full":run::env_flag("STOOP_FULL"),"skip":[],"jobs":[]});
     if let Ok(warning) = std::env::var("PROBE_WARNING") {
-        output::emit(&plan, &o.format, None, false, Some(&warning)).unwrap();
+        output::emit(&plan, &[], &o.format, None, false, Some(&warning)).unwrap();
         println!(
             "PLANJSON {}",
             serde_json::to_string(&plan)
@@ -313,12 +314,20 @@ fn probe_child() {
             limits.total_bytes = n;
         }
     }
-    let result = build(&o, &root, &path, &mut plan, limits, |policy, now, age| {
-        attest::Verifier::new(policy, a::Fixed(a::published()), now, age)
-    });
+    let mut refusals = Vec::new();
+    let result = build(
+        &o,
+        &root,
+        &path,
+        &mut plan,
+        &mut refusals,
+        limits,
+        |policy, now, age| attest::Verifier::new(policy, a::Fixed(a::published()), now, age),
+    );
     let warning = result.err();
     output::emit(
         &plan,
+        &refusals,
         &o.format,
         o.output.as_deref(),
         o.quiet,
@@ -922,6 +931,108 @@ fn self_hosted_record_plans_only_when_ref_is_protected() {
         let warning = format!("::warning::stoop plan: 1 job(s) have records the planner refused: {reason}. {fix} Jobs: a.");
         assert!(result.stderr.contains(&warning), "{}", result.stderr);
     }
+}
+
+#[test]
+fn older_policy_refusal_is_annotated_when_newer_record_does_not_match() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    let now = proof::now();
+    let key = record(&r, rec(&w, now, now)).unwrap();
+    let jobs = job::JobStore::new(r.store());
+    let mut older = jobs.load(&key).remove(0);
+    let mut claims = a::claims(&older);
+    claims["aud"] = json!(attest::audience(&key, &older).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["ref_protected"] = json!("false");
+    older.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, older.clone()).unwrap();
+
+    let mut newer = older.clone();
+    newer.run = Some("124/1".into());
+    newer.started += 1;
+    newer.attest = None;
+    let proofs = proof::Store::new(r.store());
+    let step = &mut newer.steps[0];
+    let mut mismatch = proofs
+        .load(&step.key)
+        .into_iter()
+        .find(|p| p.digest() == step.proof)
+        .unwrap();
+    mismatch.inputs[0] = file("a.txt", b"different\n");
+    proofs.save(&step.key, mismatch.clone()).unwrap();
+    step.proof = mismatch.digest();
+    jobs.save(&key, newer).unwrap();
+
+    for format in ["json", "github", "human"] {
+        let result = plan(&r, &["--format", format, "--quiet"], &[]);
+        assert_eq!(code(&result, "a"), "input-changed", "{}", result.plan);
+        assert_eq!(result.plan["skip"], json!([]));
+        if format == "github" {
+            assert!(result.stdout.contains("skip=,\n"), "{}", result.stdout);
+        }
+        assert!(result.stderr.contains("::warning::stoop plan: 1 job(s) have records the planner refused: branch is not protected. Protect the default branch with a ruleset or branch protection. Jobs: a."), "{}", result.stderr);
+        let job = result.plan["jobs"][0].as_object().unwrap();
+        assert_eq!(
+            job.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["id", "gated", "decision", "code", "detail", "legs"])
+        );
+        let leg = job["legs"][0].as_object().unwrap();
+        assert_eq!(
+            leg.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "matrix", "key", "decision", "code", "detail", "record", "checked", "assumed",
+                "mismatch"
+            ])
+        );
+    }
+
+    let mut fallback = older;
+    fallback.run = Some("122/1".into());
+    fallback.started -= 1;
+    let mut claims = a::claims(&fallback);
+    claims["aud"] = json!(attest::audience(&key, &fallback).unwrap());
+    claims["sha"] = json!(r.sha);
+    claims["iat"] = json!(now);
+    claims["nbf"] = json!(now);
+    claims["run_id"] = json!("122");
+    fallback.attest = Some(a::token(
+        &a::header("test-key-1"),
+        &claims,
+        &a::pair(a::KEY_1),
+    ));
+    jobs.save(&key, fallback).unwrap();
+    let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&result, "a"), "proved", "{}", result.plan);
+    assert_eq!(result.plan["skip"], json!(["a"]));
+    assert!(
+        !result.stderr.contains("records the planner refused"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn missing_default_branch_in_plan_event_refuses_the_record_and_warns() {
+    let w = workflow("", "", "");
+    let r = Repo::new(&[(CI, &w), ("a.txt", "a\n")]);
+    std::fs::write(&r.event, "{}").unwrap();
+    let now = proof::now();
+    record(&r, rec(&w, now, now)).unwrap();
+    let result = plan(&r, &["--format", "json", "--quiet"], &[]);
+    assert_eq!(code(&result, "a"), "unattested", "{}", result.plan);
+    assert_eq!(result.plan["skip"], json!([]));
+    assert!(result.plan["jobs"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("ref refs/heads/main is not a trusted branch"));
+    assert!(result.stderr.contains("::warning::stoop plan: 1 job(s) have records the planner refused: ref refs/heads/main is not a trusted branch. Only records from the default branch are used. Jobs: a."), "{}", result.stderr);
 }
 
 #[test]
@@ -1579,6 +1690,7 @@ fn control_break_it_fixtures_all_run() {
         unplannable: vec![],
         probes: BTreeMap::new(),
         env_excluded: vec![],
+        env_learned: None,
     };
     proof::Store::new(r.store())
         .save(&step, weak.clone())
