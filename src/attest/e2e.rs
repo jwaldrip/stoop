@@ -664,7 +664,8 @@ fn record_warning_child() {
 }
 
 fn record_warning(case: &str, expected: Option<&str>) -> String {
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args([
             "--exact",
             "attest::e2e::record_warning_child",
@@ -675,9 +676,15 @@ fn record_warning(case: &str, expected: Option<&str>) -> String {
         .env("HOME", std::env::temp_dir())
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
-        .env("STOOP_WARNING_CASE", case)
-        .output()
-        .unwrap();
+        .env("STOOP_WARNING_CASE", case);
+    // Winsock expands SystemRoot to locate its provider DLL. Keep the runner's temp paths too.
+    #[cfg(windows)]
+    for name in ["SystemRoot", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            child.env(name, value);
+        }
+    }
+    let output = child.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
