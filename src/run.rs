@@ -2109,7 +2109,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             *why = full_reason.clone().unwrap_or_else(|| why.clone());
         }
     }
-    drop(restore.take());
+    // Release the outputs-store lock before the command starts, so no plan outlives the lookup.
+    *restore = None;
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);

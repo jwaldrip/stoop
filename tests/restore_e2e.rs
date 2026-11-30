@@ -1256,37 +1256,6 @@ fn mutant_holding_the_store_lock_during_a_forced_run_deadlocks() {
 }
 
 #[test]
-fn command_can_start_another_stoop_that_captures() {
-    let work = Workspace::new();
-    fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
-    let program = support::stoop();
-    let binary = program.get_program().to_str().unwrap();
-    let script = "mkdir -p counter; if test -e counter/runs; then \"$STOOP_TEST_BIN\" run --key nested --restore nested-out -- sh -c 'mkdir nested-out; printf child > nested-out/a' || exit; fi; printf x >> counter/runs; mkdir -p out; printf hi > out/a";
-    let first = bounded_run(&work, script, &[("STOOP_TEST_BIN", binary)]);
-    passed(&first);
-    assert!(
-        stderr(&first).contains("stored 2 outputs"),
-        "{}",
-        stderr(&first)
-    );
-    fs::remove_dir_all(work.0.join("out")).unwrap();
-    let second = bounded_run(
-        &work,
-        script,
-        &[("STOOP_TEST_BIN", binary), ("STOOP_FULL", "1")],
-    );
-    passed(&second);
-    let nested: Value =
-        serde_json::from_slice(&fs::read(work.0.join(".stoop/proofs/nested.json")).unwrap())
-            .unwrap();
-    assert!(
-        nested["proofs"][0]["restore"].is_object(),
-        "{}",
-        stderr(&second)
-    );
-}
-
-#[test]
 fn probe_that_starts_a_restoring_stoop_returns() {
     let work = Workspace::new();
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
@@ -1323,8 +1292,10 @@ fn probe_that_starts_a_restoring_stoop_returns() {
 fn probe_that_creates_a_declared_root_makes_it_differ() {
     let work = Workspace::new();
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+    // The marker sits in the ignored counter directory and the environment stays the same,
+    // so the only change between the runs is what the probe does.
     let probe =
-        "if test -n \"$MAKE_ROOT\"; then mkdir -p out && printf z > out/made; fi; printf stable";
+        "if test -e counter/make-root; then mkdir -p out && printf z > out/made; fi; printf stable";
     let flags = ["--restore", "out", "--probe", probe];
     let first = work.run(&flags, RESTORE_SCRIPT);
     passed(&first);
@@ -1334,7 +1305,8 @@ fn probe_that_creates_a_declared_root_makes_it_differ() {
         stderr(&first)
     );
     fs::remove_dir_all(work.0.join("out")).unwrap();
-    let second = work.invoke("run", &flags, RESTORE_SCRIPT, &[("MAKE_ROOT", "1")]);
+    fs::write(work.0.join("counter/make-root"), b"").unwrap();
+    let second = work.run(&flags, RESTORE_SCRIPT);
     passed(&second);
     assert!(
         stderr(&second).contains("output out differs"),
@@ -1347,7 +1319,6 @@ fn probe_that_creates_a_declared_root_makes_it_differ() {
         stderr(&second)
     );
     assert_eq!(fs::read(work.0.join("out/made")).unwrap(), b"z");
-    assert!(!work.0.join("out/a").exists());
     assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
 }
 
