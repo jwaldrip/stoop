@@ -886,7 +886,11 @@ pub(crate) fn screen<'p>(
         return Err(Refusal::Unchanged);
     }
     // A proof made under other recording options cannot authorize partial work.
-    if lookup.why == "options changed" {
+    if lookup.why == "options changed"
+        || lookup.proofs.first().is_some_and(|proof| {
+            proof.allow_network != Some(cx.o.allow_network) || proof.ignore.is_none()
+        })
+    {
         return Err(Refusal::Options);
     }
     let pending = pending?;
@@ -1224,7 +1228,7 @@ mod tests {
             salt: &salt,
             remote: None,
         };
-        let lookup = Lookup {
+        let mut lookup = Lookup {
             proofs: vec![],
             hit_idx: None,
             why: "options changed".into(),
@@ -1243,6 +1247,24 @@ mod tests {
         assert!(
             matches!(decision, Err(super::Refusal::Options)),
             "options-changed miss admitted a subset"
+        );
+        lookup.why = "provenance changed".into();
+        lookup.proofs.push(
+            serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": [], "env": {}, "inputs": [], "ignore": []
+            }))
+            .unwrap(),
+        );
+        let decision = super::screen(
+            &cx,
+            hook.as_ref().unwrap(),
+            &super::Config::default(),
+            &lookup,
+            Err(super::Refusal::NoProof),
+        );
+        assert!(
+            matches!(decision, Err(super::Refusal::Options)),
+            "legacy proof admitted a subset behind another miss"
         );
     }
 
