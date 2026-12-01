@@ -755,7 +755,7 @@ fn concurrent_older_push_cannot_erase_newer_failure() {
 }
 
 #[test]
-fn failing_untraced_command_publishes_failed_record() {
+fn failing_off_command_does_not_publish_a_job_record() {
     let w = Ws::new("untraced-failure", &["exit 1\n"]);
     let out = w
         .command("exit 1\n", "1")
@@ -763,11 +763,12 @@ fn failing_untraced_command_publishes_failed_record() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert_eq!(w.records()[0]["records"][0]["status"], "failed");
+    assert!(w.records().is_empty());
+    assert!(!w.temp.join("stoop/journal.json").exists());
 }
 
 #[test]
-fn failing_check_role_command_publishes_failed_record() {
+fn failing_check_role_command_does_not_publish_a_job_record() {
     let w = Ws::new("check-role-failure", &["exit 1\n"]);
     let out = w
         .command("exit 1\n", "1")
@@ -779,7 +780,8 @@ fn failing_check_role_command_publishes_failed_record() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(w.records()[0]["records"][0]["status"], "failed");
+    assert!(w.records().is_empty());
+    assert!(!w.temp.join("stoop/journal.json").exists());
 }
 
 #[test]
