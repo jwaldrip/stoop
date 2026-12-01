@@ -1303,6 +1303,31 @@ fn probe_that_starts_a_restoring_stoop_returns() {
 }
 
 #[test]
+fn forced_restore_with_unreadable_store_runs_without_a_match() {
+    let script = "mkdir -p counter; if test -e counter/fail; then printf x >> counter/runs; exit 17; fi; printf x > counter/runs; mkdir out; printf value > out/a";
+    for switch in ["STOOP_FULL", "STOOP_SHADOW"] {
+        let work = restore_fixture(script, &["out"]);
+        let proof_path = work.0.join(".stoop/proofs/capture.json");
+        let proof_before = fs::read(&proof_path).unwrap();
+        fs::write(work.0.join("counter/fail"), b"fail").unwrap();
+        let lock = work.0.join(".stoop/outputs/v1/lock");
+        fs::remove_file(&lock).unwrap();
+        symlink("unreadable-target", &lock).unwrap();
+        let result = bounded_run(&work, script, &[(switch, "1")]);
+        let err = stderr(&result);
+        assert_eq!(result.status.code(), Some(17), "{switch}: {err}");
+        assert!(
+            err.contains("could not read the outputs store"),
+            "unreadable restore store did not cause a lookup miss: {switch}: {err}"
+        );
+        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+        assert!(!err.contains("stoop: would skip"), "{switch}: {err}");
+        assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
+        assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+    }
+}
+
+#[test]
 fn probe_that_creates_a_declared_root_makes_it_differ() {
     let work = Workspace::new();
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
@@ -1630,9 +1655,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         .write(true)
         .open(work.0.join(".stoop/outputs/v1/lock"))
         .unwrap();
-    // SAFETY: lock is a valid descriptor owned by this test.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done";
+    let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done; while [ ! -f counter/capture-go ]; do sleep 0.01; done";
     let mut capture = support::stoop()
         .current_dir(&work.0)
         .args([
@@ -1669,6 +1692,11 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The forced lookup takes a shared store lock before launch. Hold the exclusive lock
+    // only after its command reaches the marker, then let the command finish.
+    // SAFETY: lock is a valid descriptor owned by this test.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    fs::write(work.0.join("counter/capture-go"), b"go").unwrap();
     let mut pruning = support::stoop()
         .current_dir(&work.0)
         .args(["prune", "--outputs", "--grace", "0"])
@@ -1678,9 +1706,18 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(capture.try_wait().unwrap().is_none());
-    assert!(pruning.try_wait().unwrap().is_none());
+    let blocked_until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < blocked_until {
+        assert!(
+            capture.try_wait().unwrap().is_none(),
+            "capture published while the outputs lock was held"
+        );
+        assert!(
+            pruning.try_wait().unwrap().is_none(),
+            "prune swept while the outputs lock was held"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(lock);
     let captured = wait_for_upkeep_child(capture);
     let pruned = wait_for_upkeep_child(pruning);
