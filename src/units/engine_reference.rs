@@ -933,6 +933,7 @@ impl Current {
     fn of(root: &Path, entries: &[&Input]) -> Current {
         let keys: Vec<(&str, bool)> = entries
             .iter()
+            .filter(|input| input.id != crate::input::SOCKET_ABSENT)
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -955,6 +956,9 @@ impl Current {
 
     /// Whether `input` is as it was recorded.
     fn holds(&self, input: &Input) -> bool {
+        if input.id == crate::input::SOCKET_ABSENT {
+            return crate::input::socket_mismatch(input).is_none();
+        }
         self.id(input) == Some(input.id.as_str())
     }
 

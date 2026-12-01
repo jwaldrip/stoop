@@ -613,7 +613,12 @@ mod tests {
         assert!(verify_seen(&d, std::slice::from_ref(&fact), true, &mut seen).is_empty());
         let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
         assert_eq!(
-            seen_diffs(verify_seen(&d, std::slice::from_ref(&fact), true, &mut seen)),
+            seen_diffs(verify_seen(
+                &d,
+                std::slice::from_ref(&fact),
+                true,
+                &mut seen
+            )),
             vec![(link.to_str().unwrap().to_owned(), "appeared")]
         );
         drop(listener);

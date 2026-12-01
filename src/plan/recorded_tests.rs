@@ -62,13 +62,16 @@ struct Fixture {
 }
 impl Fixture {
     fn new(case: &str) -> Self {
-        Self::build(case, false)
+        Self::build(case, false, true)
     }
     /// The case as the recorder writes it inside a git worktree, with git blob ids.
     fn with_blob_ids(case: &str) -> Self {
-        Self::build(case, true)
+        Self::build(case, true, true)
     }
-    fn build(case: &str, with_ids: bool) -> Self {
+    fn legacy(case: &str) -> Self {
+        Self::build(case, false, false)
+    }
+    fn build(case: &str, with_ids: bool, current_semantics: bool) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "stoop-recorded-plan-{}-{}",
@@ -127,7 +130,14 @@ impl Fixture {
         store
             .import(proof_key, &fs::read(proof_file).unwrap())
             .unwrap();
-        let proof = store.load(proof_key).remove(0);
+        let mut proof = store.load(proof_key).remove(0);
+        if current_semantics {
+            // Exercise the recorded input shapes under current planner rules. The saved
+            // v12 fixture itself remains unchanged and is tested separately as too old.
+            proof.provenance.as_mut().unwrap().version =
+                crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
+            store.save(proof_key, proof.clone()).unwrap();
+        }
         let proof = if with_ids {
             let patched = with_blob_ids(&root, proof);
             store.save(proof_key, patched.clone()).unwrap();
@@ -276,6 +286,17 @@ fn plan_key(d: &super::spec::Decision) -> (bool, Code, String, Vec<(usize, Strin
         d.detail.clone(),
         d.mismatches.clone(),
     )
+}
+
+#[test]
+fn recorded_v12_proof_is_not_planned() {
+    let f = Fixture::legacy("sed");
+    let proof = f.store.load(f.proof_key).remove(0);
+    assert_eq!(proof.provenance.unwrap().version, 12);
+    let decision = f.decision();
+    assert!(!decision.skip);
+    assert_eq!(decision.code, Code::ProofPlatform);
+    assert!(decision.detail.contains("recorder too old: re-record"));
 }
 
 #[test]
