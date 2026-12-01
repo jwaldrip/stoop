@@ -36,7 +36,8 @@ impl Fixture {
             .env_remove("STOOP_PASS_ENV")
             .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
             .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-            .env_remove("STOOP_TEST_PANIC");
+            .env_remove("STOOP_TEST_PANIC")
+            .env_remove("STOOP_TEST_BLOCK_FAIL");
         cmd
     }
     #[cfg(unix)]
@@ -494,7 +495,11 @@ fn publishing_shell_fallback_blocks_journal_before_launch() {
         .cmd()
         .args(["sh", "--sync", "git", "--sync-write", "--bad"])
         .arg(&script));
-    success(&out);
+    assert!(
+        out.status.success(),
+        "publishing fallback ran before the journal was blocked: {}",
+        text(&out)
+    );
     assert!(fixture.0.join("stoop/journal.blocked").is_file());
     assert_eq!(fs::read_to_string(fixture.0.join("ran")).unwrap(), "ran");
     let later = run(fixture
@@ -528,6 +533,57 @@ fn publishing_shell_fallback_refuses_when_marker_cannot_be_written() {
     let message = text(&out);
     assert!(message.contains("journal.blocked"), "{message}");
     assert!(message.contains("refusing to run"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_shell_fallback_refuses_a_symlinked_journal_marker() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.sh");
+    let target = fixture.0.join("sentinel");
+    fs::write(&script, "printf ran > must-not-run\n").unwrap();
+    fs::write(&target, "keep").unwrap();
+    fs::create_dir_all(fixture.0.join("stoop")).unwrap();
+    symlink(&target, fixture.0.join("stoop/journal.blocked")).unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
+        .arg(&script));
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "symlinked journal marker was accepted"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    assert!(!fixture.0.join("must-not-run").exists());
+}
+
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
+fn oidc_marker_failure_cannot_fall_back_even_if_retry_would_succeed() {
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.sh");
+    fs::write(&script, "printf ran > must-not-run\n").unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["sh", "--allow-id-token"])
+        .arg(&script)
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
+        .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token")
+        .env("STOOP_TEST_BLOCK_FAIL", "1"));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "OIDC safety refusal fell back: {}",
+        text(&out)
+    );
+    assert!(
+        !fixture.0.join("must-not-run").exists(),
+        "OIDC safety refusal ran the command"
+    );
 }
 
 #[test]

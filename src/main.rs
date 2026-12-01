@@ -699,6 +699,12 @@ fn run_usage_fallback(fallback: Fallback) -> i32 {
 
 fn block_journal(path: &std::path::Path, reason: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    #[cfg(feature = "fault-injection")]
+    if reason == b"OIDC request credentials passed"
+        && std::env::var_os("STOOP_TEST_BLOCK_FAIL").is_some()
+    {
+        return Err(std::io::Error::other("injected marker failure"));
+    }
     std::fs::create_dir_all(path.parent().expect("journal marker has a parent"))?;
     match std::fs::OpenOptions::new()
         .write(true)
