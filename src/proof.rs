@@ -375,50 +375,35 @@ impl Store {
         Ok(removed)
     }
 
-    /// Read every proof file before pruning. A damaged file is an error, not evidence that its
-    /// manifests are unused. Proof files are installed by rename, so each read sees one version.
+    /// Decode the same proof format as a normal lookup before contributing any marks.
     #[cfg(unix)]
-    pub(crate) fn referenced_manifests(&self) -> io::Result<std::collections::BTreeSet<String>> {
-        let mut manifests = std::collections::BTreeSet::new();
-        let entries = match fs::read_dir(self.dir.join("proofs")) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(manifests),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let bytes = fs::read(entry.path())?;
-            let value: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            let proofs = value["proofs"].as_array().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "proof file has no proofs array")
-            })?;
-            for proof in proofs {
-                if !proof.is_object() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid proof"));
-                }
-                let Some(restore) = proof.get("restore").filter(|value| !value.is_null()) else {
-                    continue;
-                };
-                let hash = restore["manifest"]
-                    .as_str()
-                    .and_then(|value| value.strip_prefix("m-"))
-                    .filter(|hash| {
-                        hash.len() == 64
-                            && hash
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    })
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid manifest reference")
-                    })?;
-                manifests.insert(hash.to_owned());
-            }
+    pub(crate) fn visit_manifest_references(
+        bytes: &[u8],
+        filename: &str,
+        mut mark: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid proof file");
+        let file = ProofFile::decode(bytes).ok_or_else(invalid)?;
+        if format!("{}.json", sanitize(&file.key)) != filename {
+            return Err(invalid());
         }
-        Ok(manifests)
+        for proof in file.proofs {
+            let Some(restore) = proof.restore else {
+                continue;
+            };
+            let hash = restore
+                .manifest
+                .strip_prefix("m-")
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                .ok_or_else(invalid)?;
+            mark(hash)?;
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<ProofSummary> {

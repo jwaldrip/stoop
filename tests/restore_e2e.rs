@@ -1688,3 +1688,59 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"value");
     assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
 }
+
+#[test]
+fn mutant_extension_filter_skips_empty_key() {
+    let work = Workspace::new();
+    fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+    let script = "mkdir -p counter; printf x >> counter/runs; mkdir out; printf hi > out/a";
+    let invoke = || {
+        support::stoop()
+            .current_dir(&work.0)
+            .args([
+                "run",
+                "--key",
+                "",
+                "--restore",
+                "out",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .env_remove("STOOP_RESTORE")
+            .env_remove("STOOP_OUTPUTS_STORE")
+            .env_remove("STOOP_STORE")
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SYNC")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .output()
+            .unwrap()
+    };
+    let recorded = invoke();
+    passed(&recorded);
+    assert!(
+        stderr(&recorded).contains("stored 2 outputs"),
+        "{}",
+        stderr(&recorded)
+    );
+    assert!(work.0.join(".stoop/proofs/.json").exists());
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let pruned = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&pruned);
+    assert!(
+        stderr(&pruned).contains("removed 0 manifests and 0 objects"),
+        "{}",
+        stderr(&pruned)
+    );
+    let restored = invoke();
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("restored 2 outputs"),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+}

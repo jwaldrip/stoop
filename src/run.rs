@@ -204,6 +204,16 @@ pub(crate) fn upkeep_paths(o: &Opts) -> Result<(PathBuf, PathBuf, PathBuf, bool)
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let root = root_for(o, &cwd);
     let lexical = lexical_store_for(o, &cwd, &root);
+    if o.prune_outputs && o.store.is_none() && env_str("STOOP_STORE").is_none() {
+        match std::fs::symlink_metadata(&lexical) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("the implicit proof store is reached through a link".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not read the proof store: {error}")),
+        }
+    }
     let proof = crate::outputs::resolve_route(&lexical).map_err(|error| error.to_string())?;
     let selected = o
         .outputs_store
