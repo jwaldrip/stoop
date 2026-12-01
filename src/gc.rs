@@ -759,7 +759,7 @@ mod unix {
         };
         if after > limit {
             let excess = after - limit;
-            let excess_kib = excess / 1024 + u64::from(excess % 1024 != 0);
+            let excess_kib = excess.div_ceil(1024);
             eprintln!(
                 "stoop: store is still {excess_kib} KiB over the {} KiB limit (kept: unrecognized files, locked keys)",
                 limit / 1024

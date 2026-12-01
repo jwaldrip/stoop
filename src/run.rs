@@ -2879,7 +2879,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             });
             if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
                 if !o.quiet {
-                    eprintln!("stoop: not recorded: {} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record", safe(&path));
+                    eprintln!("stoop: not recorded: {} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record", safe(path));
                 }
                 return Outcome {
                     status,

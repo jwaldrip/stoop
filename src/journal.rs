@@ -49,8 +49,7 @@ impl JobState {
         let runner = unsafe { std::fs::File::from_raw_fd(fd) };
         safe_runner_directory(&runner)?;
         // SAFETY: the directory descriptor and constant NUL-terminated name are valid.
-        let created =
-            unsafe { libc::mkdirat(runner.as_raw_fd(), b"stoop\0".as_ptr().cast(), 0o700) };
+        let created = unsafe { libc::mkdirat(runner.as_raw_fd(), c"stoop".as_ptr(), 0o700) };
         if created < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
             return Err("cannot create job state directory".into());
         }
@@ -58,7 +57,7 @@ impl JobState {
         let fd = unsafe {
             libc::openat(
                 runner.as_raw_fd(),
-                b"stoop\0".as_ptr().cast(),
+                c"stoop".as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
@@ -89,6 +88,7 @@ impl JobState {
         self.acquire_lock(true)
     }
 
+    #[allow(clippy::unnecessary_cast)] // Unix stat field widths differ across targets.
     fn ensure_directory(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
@@ -121,7 +121,7 @@ impl JobState {
         if unsafe {
             libc::fstatat(
                 self.runner.as_raw_fd(),
-                b"stoop\0".as_ptr().cast(),
+                c"stoop".as_ptr(),
                 child.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
             )
@@ -252,6 +252,7 @@ impl JobState {
         }
     }
 
+    #[allow(clippy::unnecessary_cast)] // Unix stat field widths differ across targets.
     fn ensure_entry_matches(&self, name: &[u8], file: &std::fs::File) -> Result<(), String> {
         private_mode(file, false, false)?;
         use std::os::unix::fs::MetadataExt;
@@ -368,7 +369,7 @@ impl JobState {
                         self.directory.as_raw_fd(),
                         name.as_ptr(),
                         self.directory.as_raw_fd(),
-                        b"journal.json\0".as_ptr().cast(),
+                        c"journal.json".as_ptr(),
                     )
                 } != 0
                 {
@@ -380,14 +381,13 @@ impl JobState {
                     .map_err(|_| "cannot sync job state directory")?;
                 Ok(())
             })();
-            if result.is_err() {
-                if self
+            if result.is_err()
+                && self
                     .ensure_entry_matches(name.as_bytes_with_nul(), &file)
                     .is_ok()
-                {
-                    // SAFETY: the name still identifies the file created by this call.
-                    unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
-                }
+            {
+                // SAFETY: the name still identifies the file created by this call.
+                unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
             }
             return result;
         }

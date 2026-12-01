@@ -333,7 +333,7 @@ fn held_writer_lock_and_unrecognized_data_survive_age_and_size_pruning() {
     .iter()
     .map(|name| fs::metadata(store.join(name)).unwrap().len())
     .sum::<u64>();
-    let over_kib = remaining / 1024 + u64::from(remaining % 1024 != 0);
+    let over_kib = remaining.div_ceil(1024);
     assert!(text.contains(&format!(
         "stoop: store is still {over_kib} KiB over the 0 KiB limit (kept: unrecognized files, locked keys)"
     )), "{text}");
