@@ -375,22 +375,32 @@ impl Store {
         Ok(removed)
     }
 
-    /// Decode the same proof format as a normal lookup before contributing any marks.
+    /// Older proof formats contribute no marks, but must still have a valid envelope.
+    /// Current proofs use the same decoder as a lookup. Future versions refuse.
     #[cfg(unix)]
     pub(crate) fn visit_manifest_references(
         bytes: &[u8],
         filename: &str,
         mut mark: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid proof file");
-        let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if format!("{}.json", sanitize(&file.key)) != filename {
-            return Err(invalid());
+        #[derive(Deserialize)]
+        struct Envelope {
+            v: u32,
+            #[serde(rename = "key")]
+            _key: String,
+            #[serde(rename = "proofs")]
+            _proofs: Vec<serde::de::IgnoredAny>,
         }
-        if file.v < PROOF_VERSION {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid proof file");
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if envelope.v < PROOF_VERSION {
             return Ok(());
         }
-        if file.v > PROOF_VERSION {
+        if envelope.v > PROOF_VERSION {
+            return Err(invalid());
+        }
+        let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if format!("{}.json", sanitize(&file.key)) != filename {
             return Err(invalid());
         }
         for proof in file.proofs {

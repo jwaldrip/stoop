@@ -387,10 +387,14 @@ mod unix {
     const MAX_LINK: usize = 4096;
 
     #[cfg(test)]
+    type CapturePublishProbe = Box<dyn FnOnce() -> Result<(), String>>;
+    #[cfg(test)]
+    type BlobUnlinkProbe = Box<dyn FnMut()>;
+    #[cfg(test)]
     thread_local! {
-        static CAPTURE_PUBLISH_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce() -> Result<(), String>>>> =
+        static CAPTURE_PUBLISH_PROBE: std::cell::RefCell<Option<CapturePublishProbe>> =
             const { std::cell::RefCell::new(None) };
-        static BLOB_UNLINK_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        static BLOB_UNLINK_PROBE: std::cell::RefCell<Option<BlobUnlinkProbe>> =
             const { std::cell::RefCell::new(None) };
     }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -587,45 +591,57 @@ mod unix {
             && (private_root || metadata.mode() & 0o022 == 0)
     }
 
-    fn ensure_capture_proofs(proof_store: &Path, create: bool) -> Result<(), String> {
-        let mut root = File::open("/").map_err(store_error)?;
-        let mut current = PathBuf::from("/");
-        for component in proof_store.components() {
-            let Component::Normal(name) = component else {
-                continue;
-            };
-            current.push(name);
-            root = dir_at(
-                &root,
-                name,
-                create,
-                true,
-                format_args!("{}", current.display()),
-            )
-            .map_err(store_error)?;
+    /// The proof root opened without following links, or None when an explicit proof store does
+    /// not exist yet.
+    fn open_proof_root(proof_store: &Path) -> Result<Option<File>, String> {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(proof_store)
+        {
+            Ok(root) => Ok(Some(root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(store_error(error)),
         }
-        let root_metadata = root.metadata().map_err(store_error)?;
-        if !store_metadata_safe(&root_metadata) {
-            return Err(store_error(
-                "proof store is not owned by the effective user or is writable by other users",
-            ));
+    }
+
+    /// Whether the outputs store has no owner file yet, so that capture is creating it.
+    fn owner_missing(v1: &File) -> Result<bool, String> {
+        match stat_at(v1, OsStr::new("owner")) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(store_error(error)),
         }
-        let proofs = dir_at(
-            &root,
+    }
+
+    /// Creates and validates `proofs/` under the proof root before a new outputs store publishes
+    /// anything. A capture interrupted before its proof is saved then leaves objects that prune
+    /// can reclaim. An existing store never gets a new proof directory here: an empty one would
+    /// mark nothing, and prune would sweep live outputs.
+    fn ensure_new_proof_authority(
+        proof_store: &Path,
+        proof_root: Option<&File>,
+    ) -> Result<(), String> {
+        let owned;
+        let root = match proof_root {
+            Some(root) => root,
+            None => {
+                let Some(root) = open_proof_root(proof_store)? else {
+                    // An explicit proof store that does not exist yet gets its root at the first save.
+                    return Ok(());
+                };
+                owned = root;
+                &owned
+            }
+        };
+        dir_at(
+            root,
             OsStr::new("proofs"),
-            create,
+            true,
             true,
             format_args!("{}/proofs", proof_store.display()),
         )
         .map_err(store_error)?;
-        if !proof_child_safe(
-            &proofs.metadata().map_err(store_error)?,
-            root_metadata.mode() & 0o077 == 0,
-        ) {
-            return Err(store_error(
-                "proof directory is not owned by the effective user or is writable by other users",
-            ));
-        }
         Ok(())
     }
 
@@ -768,13 +784,16 @@ mod unix {
         path: PathBuf,
     }
     impl Store {
+        /// Opens or creates the store. `proof_root` is the proof root the caller already opened and
+        /// validated, or None. A new store creates its proof directory under that descriptor.
         fn open(
             root: &Path,
             proof_store: &Path,
             outputs: &Path,
             explicit: bool,
+            proof_root: Option<&File>,
         ) -> Result<Self, String> {
-            Self::open_mode(root, proof_store, outputs, explicit, true)
+            Self::open_mode(root, proof_store, outputs, explicit, true, proof_root)
         }
 
         fn open_existing(
@@ -783,7 +802,7 @@ mod unix {
             outputs: &Path,
             explicit: bool,
         ) -> Result<Self, String> {
-            Self::open_mode(root, proof_store, outputs, explicit, false)
+            Self::open_mode(root, proof_store, outputs, explicit, false, None)
         }
 
         fn open_mode(
@@ -792,6 +811,7 @@ mod unix {
             outputs: &Path,
             explicit: bool,
             create: bool,
+            proof_root: Option<&File>,
         ) -> Result<Self, String> {
             let mut dir = File::open("/").map_err(store_error)?;
             let mut current = PathBuf::from("/");
@@ -892,6 +912,11 @@ mod unix {
                     .map_err(|error| store_open_error(error, false))?
             };
             lock(&lock_file, create).map_err(store_error)?;
+            // A store with no owner file is being created. Its proof directory must exist before any
+            // object or manifest is published, and the exclusive lock keeps two creators apart.
+            if create && owner_missing(&v1)? {
+                ensure_new_proof_authority(proof_store, proof_root)?;
+            }
             let new_owner = if create {
                 match new_file(&v1, OsStr::new("owner")) {
                     Ok(mut file) => {
@@ -920,7 +945,6 @@ mod unix {
                 }
             }
             if create {
-                ensure_capture_proofs(proof_store, new_owner)?;
                 lock(&lock_file, false).map_err(store_error)?;
             }
             Ok(Self {
@@ -1618,7 +1642,7 @@ mod unix {
         explicit: bool,
         implicit_proof: bool,
         prepared: &[Prepared],
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, Option<File>), String> {
         let proof_now = resolve_route(proof_store).map_err(store_error)?;
         if proof_now != proof_store {
             return Err(store_error("the proof store route changed during the run"));
@@ -1639,6 +1663,7 @@ mod unix {
                 }
             }
         }
+        let mut proof_root = None;
         if implicit_proof {
             let repository = OpenOptions::new()
                 .read(true)
@@ -1673,8 +1698,9 @@ mod unix {
                     "the implicit proof store is not owned by the effective user or is writable by other users",
                 ));
             }
+            proof_root = Some(proof_dir);
         }
-        Ok(output_now)
+        Ok((output_now, proof_root))
     }
 
     pub(super) fn capture_impl(spec: Capture<'_>) -> Result<Captured, String> {
@@ -1693,7 +1719,7 @@ mod unix {
             prepared,
             trace,
         } = spec;
-        let resolved_outputs = capture_routes(
+        let (resolved_outputs, proof_root) = capture_routes(
             root,
             proof_store,
             outputs,
@@ -1720,7 +1746,13 @@ mod unix {
                 return Err(format!("{} changed while stoop stored it", output.path));
             }
         }
-        let store = Store::open(root, proof_store, &resolved_outputs, explicit)?;
+        let store = Store::open(
+            root,
+            proof_store,
+            &resolved_outputs,
+            explicit,
+            proof_root.as_ref(),
+        )?;
         budget.second = true;
         let roots = walk_budget(
             root,
@@ -2438,6 +2470,8 @@ mod unix {
                 });
             }
         }
+        // `names` sorts both shard names and the names within each shard.
+        debug_assert!(result.windows(2).all(|pair| pair[0].hash <= pair[1].hash));
         Ok(result)
     }
 
@@ -2487,36 +2521,12 @@ mod unix {
                 .map_or(true, |age| age < std::time::Duration::from_secs(grace))
     }
 
-    struct MarkBudget {
-        used: usize,
-        limit: usize,
-    }
-
-    impl MarkBudget {
-        fn insert<'a>(
-            &mut self,
-            set: &mut BTreeSet<&'a str>,
-            inventory: &'a [Member],
-            hash: &str,
-        ) -> io::Result<()> {
-            let Ok(index) = inventory.binary_search_by(|member| member.hash.as_str().cmp(hash))
-            else {
-                return Ok(());
-            };
-            let hash = inventory[index].hash.as_str();
-            if set.contains(hash) {
-                return Ok(());
-            }
-            let charge = std::mem::size_of::<&str>() + 64;
-            self.used = self.used.saturating_add(charge);
-            if self.used > self.limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "outputs mark limit exceeded",
-                ));
-            }
-            set.insert(hash);
-            Ok(())
+    /// Marks the member a reference names, when the store holds it. A reference to an absent
+    /// member costs nothing: the member is already gone, and restore reports it as missing. The
+    /// marks cannot outgrow the member lists, which `members` already bounds by name bytes.
+    fn mark<'a>(inventory: &'a [Member], marks: &mut BTreeSet<&'a str>, hash: &str) {
+        if let Ok(index) = inventory.binary_search_by(|member| member.hash.as_str().cmp(hash)) {
+            marks.insert(inventory[index].hash.as_str());
         }
     }
 
@@ -2525,7 +2535,6 @@ mod unix {
         proof_limit: usize,
         inventory: &'a [Member],
         marks: &mut BTreeSet<&'a str>,
-        budget: &mut MarkBudget,
     ) -> Result<(), String> {
         let root = OpenOptions::new()
             .read(true)
@@ -2577,7 +2586,8 @@ mod unix {
                 return Err("could not read proofs: proof file exceeds the size limit".into());
             }
             crate::proof::Store::visit_manifest_references(&bytes, filename, |hash| {
-                budget.insert(marks, inventory, hash)
+                mark(inventory, marks, hash);
+                Ok(())
             })
             .map_err(|error| format!("could not read proofs: {error}"))?;
         }
@@ -2590,7 +2600,6 @@ mod unix {
         hash: &str,
         inventory: &'a [Member],
         objects: &mut BTreeSet<&'a str>,
-        marks: &mut MarkBudget,
     ) -> Result<(), String> {
         use serde::de::DeserializeSeed;
         let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
@@ -2625,9 +2634,7 @@ mod unix {
                 if !hash_text(hash) {
                     return Err(store_error("invalid object reference"));
                 }
-                marks
-                    .insert(objects, inventory, hash)
-                    .map_err(store_error)?;
+                mark(inventory, objects, hash);
             } else if entry.id != "d" && !entry.id.starts_with("l:") {
                 return Err(store_error("invalid output entry"));
             }
@@ -2669,7 +2676,7 @@ mod unix {
             outputs,
             explicit,
             grace,
-            (MAX_PROOF_FILE, usize::MAX),
+            MAX_PROOF_FILE,
             || {},
         )
     }
@@ -2680,10 +2687,9 @@ mod unix {
         outputs: &Path,
         explicit: bool,
         grace: u64,
-        limits: (usize, usize),
+        proof_limit: usize,
         before_object_sweep: impl FnOnce(),
     ) -> Result<Pruned, String> {
-        let (proof_limit, mark_limit) = limits;
         let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
             return Ok(Pruned::default());
         };
@@ -2693,32 +2699,16 @@ mod unix {
         if manifests.is_empty() && candidates.is_empty() {
             return Ok(Pruned::default());
         }
-        let mut budget = MarkBudget {
-            used: 0,
-            limit: mark_limit,
-        };
         let mut marked = BTreeSet::new();
         // A later import can name removed outputs; restore then refuses and the command runs.
-        proof_marks(
-            proof_store,
-            proof_limit,
-            &manifests,
-            &mut marked,
-            &mut budget,
-        )?;
+        proof_marks(proof_store, proof_limit, &manifests, &mut marked)?;
         let mut objects = BTreeSet::new();
         let mut dead = Vec::new();
         for manifest in &manifests {
             if marked.contains(manifest.hash.as_str())
                 || protected_by_grace(manifest.modified, grace)
             {
-                referenced_objects(
-                    &store,
-                    &manifest.hash,
-                    &candidates,
-                    &mut objects,
-                    &mut budget,
-                )?;
+                referenced_objects(&store, &manifest.hash, &candidates, &mut objects)?;
             } else {
                 dead.push(manifest.hash.as_str());
             }
@@ -3424,7 +3414,6 @@ mod unix {
             .unwrap();
             let restore = captured.restore.clone();
             proof.restore = Some(restore.clone());
-            fs::create_dir_all(proof_store.join("proofs")).unwrap();
             if save {
                 crate::proof::Store::new(proof_store)
                     .save(key, proof)
@@ -3478,7 +3467,7 @@ mod unix {
                 &outputs,
                 false,
                 0,
-                (MAX_MANIFEST, MAX_MANIFEST),
+                MAX_PROOF_FILE,
                 || {
                     let before = snapshot(&outputs);
                     imported.set(store.import("imported", &proof_file).unwrap());
@@ -3621,6 +3610,56 @@ mod unix {
             assert_eq!(error, "could not read proofs: not a regular file");
         }
 
+        #[test]
+        fn capture_refuses_an_owner_fifo_without_blocking() {
+            let fixture = Fixture::new();
+            capture_for_prune(&fixture, "orphan", b"owner fifo", false);
+            let owner = fixture.0.join(".stoop/outputs/v1/owner");
+            fs::remove_file(&owner).unwrap();
+            let name = CString::new(owner.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a NUL-terminated path in this fixture.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "outputs::unix::tests::owner_fifo_capture_child",
+                    "--ignored",
+                ])
+                .env("STOOP_OWNER_FIFO_ROOT", &fixture.0)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("capture blocked while checking the owner FIFO");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        #[ignore = "run only in the bounded owner FIFO child"]
+        fn owner_fifo_capture_child() {
+            let root = PathBuf::from(std::env::var_os("STOOP_OWNER_FIFO_ROOT").unwrap());
+            let proof_store = root.join(".stoop");
+            match Store::open(
+                &root,
+                &proof_store,
+                &proof_store.join("outputs"),
+                false,
+                None,
+            ) {
+                Err(error) => assert!(error.contains("not a regular file"), "{error}"),
+                Ok(_) => panic!("capture accepted an owner FIFO"),
+            }
+        }
+
         struct ProbeReset;
         impl Drop for ProbeReset {
             fn drop(&mut self) {
@@ -3672,6 +3711,223 @@ mod unix {
         }
 
         #[test]
+        fn absent_explicit_proof_root_requires_a_save_before_orphans_can_be_pruned() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"unpublished proof").unwrap();
+            let proof_store = fixture.0.join("missing-proof-store");
+            let outputs = fixture.0.join("separate-outputs");
+            let proof = Fixture::proof();
+            let _reset = ProbeReset;
+            CAPTURE_PUBLISH_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| Err("interrupted".into())));
+            });
+            let error = match capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &outputs,
+                explicit: true,
+                implicit_proof: false,
+                key: "interrupted",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            }) {
+                Err(error) => error,
+                Ok(_) => panic!("capture did not reach the interruption"),
+            };
+            assert_eq!(error, "interrupted");
+            assert!(!proof_store.exists());
+            assert!(prune(&fixture.0, &proof_store, &outputs, true, 0).is_err());
+            assert_eq!(
+                store_counts(&fixture.0, &proof_store, &outputs, true)
+                    .unwrap()
+                    .objects,
+                1
+            );
+            crate::proof::Store::new(proof_store.clone())
+                .save("later", Fixture::proof())
+                .unwrap();
+            fs::set_permissions(&proof_store, fs::Permissions::from_mode(0o700)).unwrap();
+            let removed = prune(&fixture.0, &proof_store, &outputs, true, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (0, 1));
+        }
+
+        #[test]
+        fn an_existing_store_without_proofs_gains_no_proof_directory_and_refuses_prune() {
+            let fixture = Fixture::new();
+            let orphan = capture_for_prune(&fixture, "orphan", b"no authority", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            fs::remove_dir_all(proof_store.join("proofs")).unwrap();
+            // A capture into the existing store must not create the proof directory. An empty one
+            // marks nothing, so prune would then sweep live outputs.
+            let second = capture_for_prune(&fixture, "second", b"second", false);
+            assert!(!proof_store.join("proofs").exists());
+            let error = prune(&fixture.0, &proof_store, &outputs, false, 0)
+                .err()
+                .unwrap();
+            assert!(error.starts_with("could not read proofs:"), "{error}");
+            assert!(manifest_path(&fixture, &orphan).exists());
+            assert!(manifest_path(&fixture, &second).exists());
+            assert!(object(&fixture, b"no authority").exists());
+            assert!(object(&fixture, b"second").exists());
+        }
+
+        #[test]
+        fn a_new_store_refuses_a_linked_proof_directory_before_publishing() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"linked proofs").unwrap();
+            let proof_store = fixture.0.join(".stoop");
+            fs::create_dir(&proof_store).unwrap();
+            fs::set_permissions(&proof_store, fs::Permissions::from_mode(0o700)).unwrap();
+            let elsewhere = fixture.0.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, proof_store.join("proofs")).unwrap();
+            let outputs = proof_store.join("outputs");
+            let proof = Fixture::proof();
+            let error = match capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: true,
+                key: "linked",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            }) {
+                Err(error) => error,
+                Ok(_) => panic!("capture followed the linked proof directory"),
+            };
+            assert!(
+                error.starts_with("could not write the outputs store:"),
+                "{error}"
+            );
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+            assert!(!object(&fixture, b"linked proofs").exists());
+        }
+
+        #[test]
+        fn explicit_group_writable_root_allows_capture_but_prune_refuses() {
+            // Rule: capture applies the owner and mode check only to the implicit proof root, as the previous head did.
+            // Prune keeps its own owner and mode check on the proof root, so it refuses this store.
+            for existing_proofs in [false, true] {
+                let fixture = Fixture::new();
+                let proof_store = fixture.0.join("shared-proofs");
+                let outputs = fixture.0.join("outputs");
+                fs::create_dir(&proof_store).unwrap();
+                fs::set_permissions(&proof_store, fs::Permissions::from_mode(0o775)).unwrap();
+                if existing_proofs {
+                    fs::create_dir(proof_store.join("proofs")).unwrap();
+                    fs::set_permissions(
+                        proof_store.join("proofs"),
+                        fs::Permissions::from_mode(0o775),
+                    )
+                    .unwrap();
+                }
+                let prepared = fixture.prepared();
+                fs::create_dir(fixture.0.join("out")).unwrap();
+                fs::write(fixture.0.join("out/file"), b"explicit root").unwrap();
+                let mut proof = Fixture::proof();
+                let captured = capture_impl(Capture {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: true,
+                    implicit_proof: false,
+                    key: "live",
+                    proof: &proof,
+                    prepared: &prepared,
+                    trace: &fixture.trace(),
+                })
+                .expect("capture must accept an explicit group-writable proof root");
+                assert!(proof_store.join("proofs").is_dir());
+                proof.restore = Some(captured.restore.clone());
+                crate::proof::Store::new(proof_store.clone())
+                    .save("live", proof)
+                    .unwrap();
+                drop(captured);
+                let error = match prune(&fixture.0, &proof_store, &outputs, true, 0) {
+                    Err(error) => error,
+                    Ok(_) => panic!("prune accepted a group-writable proof root"),
+                };
+                assert_eq!(
+                    error,
+                    "could not read proofs: proof store is not owned by the effective user or is writable by other users"
+                );
+                assert_eq!(
+                    members(
+                        &Store::open_existing(&fixture.0, &proof_store, &outputs, true)
+                            .unwrap()
+                            .manifests,
+                        true
+                    )
+                    .unwrap()
+                    .len(),
+                    1
+                );
+            }
+        }
+
+        #[test]
+        fn capture_and_prune_under_a_symlinked_temporary_root() {
+            struct RemoveLink(PathBuf);
+            impl Drop for RemoveLink {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(&self.0);
+                }
+            }
+            let fixture = Fixture::new();
+            // Resolve the requested repository root through the link, as the CLI does.
+            let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
+            let link = tmp.join(format!(
+                "stoop-root-link-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::os::unix::fs::symlink(&fixture.0, &link).unwrap();
+            let _link = RemoveLink(link.clone());
+            let options = crate::run::Opts {
+                root: Some(link.clone()),
+                ..Default::default()
+            };
+            assert_eq!(crate::run::root_for(&options, &fixture.0), fixture.0);
+            let live = capture_for_prune(&fixture, "live", b"live root", true);
+            let orphan = capture_for_prune(&fixture, "orphan", b"orphan root", false);
+            assert!(
+                prune(
+                    &fixture.0,
+                    &fixture.0.join(".stoop"),
+                    &link.join(".stoop/outputs"),
+                    false,
+                    0,
+                )
+                .is_err(),
+                "prune followed a link in the outputs path"
+            );
+            assert!(manifest_path(&fixture, &orphan).exists());
+            assert!(object(&fixture, b"orphan root").exists());
+            let proof_store = fixture.0.join(".stoop");
+            let removed = prune(
+                &fixture.0,
+                &proof_store,
+                &proof_store.join("outputs"),
+                false,
+                0,
+            )
+            .unwrap();
+            assert_eq!((removed.manifests, removed.objects), (1, 1));
+            assert!(!manifest_path(&fixture, &orphan).exists());
+            assert!(!object(&fixture, b"orphan root").exists());
+            assert!(manifest_path(&fixture, &live).exists());
+            assert!(object(&fixture, b"live root").exists());
+        }
+
+        #[test]
         fn an_older_proof_version_contributes_no_marks() {
             let fixture = Fixture::new();
             let live = capture_for_prune(&fixture, "live", b"live capture", true);
@@ -3699,6 +3955,50 @@ mod unix {
         }
 
         #[test]
+        fn an_older_proof_missing_current_fields_neither_refuses_nor_marks() {
+            let fixture = Fixture::new();
+            let live = capture_for_prune(&fixture, "live", b"live capture", true);
+            let orphan = capture_for_prune(&fixture, "orphan", b"orphan", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            // Version 3 records without the `env` and `inputs` fields that version 4 requires.
+            let file = serde_json::json!({
+                "v": crate::trace::version::PROOF_VERSION - 1,
+                "key": "old",
+                "proofs": [{"created": 1, "argv": [], "restore": orphan}],
+            });
+            fs::write(
+                proof_store.join("proofs/old.json"),
+                serde_json::to_vec(&file).unwrap(),
+            )
+            .unwrap();
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (1, 1));
+            assert!(!manifest_path(&fixture, &orphan).exists());
+            assert!(!object(&fixture, b"orphan").exists());
+            assert!(manifest_path(&fixture, &live).exists());
+            assert!(object(&fixture, b"live capture").exists());
+        }
+
+        #[test]
+        fn a_malformed_older_proof_refuses_before_deleting() {
+            let fixture = Fixture::new();
+            let orphan = capture_for_prune(&fixture, "orphan", b"malformed older", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            for bad in [
+                br#"{"v":3,"key":"old","proofs":["#.as_slice(),
+                br#"{"v":3,"proofs":[]}"#.as_slice(),
+                br#"{"v":3,"key":"old","proofs":{}}"#.as_slice(),
+            ] {
+                fs::write(proof_store.join("proofs/old.json"), bad).unwrap();
+                assert!(prune(&fixture.0, &proof_store, &outputs, false, 0).is_err());
+            }
+            assert!(manifest_path(&fixture, &orphan).exists());
+            assert!(object(&fixture, b"malformed older").exists());
+        }
+
+        #[test]
         fn a_newer_proof_version_refuses_before_deleting() {
             let fixture = Fixture::new();
             let orphan = capture_for_prune(&fixture, "orphan", b"newer orphan", false);
@@ -3720,9 +4020,9 @@ mod unix {
         }
 
         #[test]
-        fn absent_mark_references_cost_nothing_under_a_small_budget() {
+        fn absent_mark_references_do_not_refuse_or_protect_anything() {
             let fixture = Fixture::new();
-            let orphan = capture_for_prune(&fixture, "orphan", b"budget orphan", false);
+            let orphan = capture_for_prune(&fixture, "orphan", b"absent orphan", false);
             let proof_store = fixture.0.join(".stoop");
             let outputs = proof_store.join("outputs");
             let mut proofs = Vec::new();
@@ -3743,21 +4043,86 @@ mod unix {
                 serde_json::to_vec(&file).unwrap(),
             )
             .unwrap();
-            // One unit of budget: the charge for a single mark that the inventory holds.
-            let one_mark = std::mem::size_of::<&str>() + 64;
-            let removed = prune_with_limits(
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (1, 1));
+            assert!(!manifest_path(&fixture, &orphan).exists());
+            assert!(!object(&fixture, b"absent orphan").exists());
+        }
+
+        #[test]
+        fn absent_object_references_do_not_prevent_reclaiming_an_orphan() {
+            let fixture = Fixture::new();
+            let live = capture_for_prune(&fixture, "live", b"missing live object", true);
+            fs::remove_file(object(&fixture, b"missing live object")).unwrap();
+            let orphan = capture_for_prune(&fixture, "orphan", b"orphan object", false);
+            let proof_store = fixture.0.join(".stoop");
+            let removed = prune(
                 &fixture.0,
                 &proof_store,
-                &outputs,
+                &proof_store.join("outputs"),
                 false,
                 0,
-                (MAX_PROOF_FILE, one_mark),
-                || {},
             )
             .unwrap();
             assert_eq!((removed.manifests, removed.objects), (1, 1));
+            assert!(manifest_path(&fixture, &live).exists());
             assert!(!manifest_path(&fixture, &orphan).exists());
-            assert!(!object(&fixture, b"budget orphan").exists());
+            assert!(!object(&fixture, b"orphan object").exists());
+        }
+
+        #[test]
+        fn implicit_root_created_under_umask_0002_is_refused_by_capture() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "outputs::unix::tests::group_writable_implicit_root_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("STOOP_TEST_GROUP_ROOT", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("the implicit proof store is not owned by the effective user or is writable by other users"), "{stdout}");
+            print!("{stdout}");
+        }
+
+        #[test]
+        #[ignore = "run in an isolated child process"]
+        fn group_writable_implicit_root_child() {
+            assert_eq!(std::env::var("STOOP_TEST_GROUP_ROOT").as_deref(), Ok("1"));
+            // SAFETY: this child executes no other tests concurrently.
+            unsafe { libc::umask(0o002) };
+            let fixture = Fixture::new();
+            let proof_store = fixture.0.join(".stoop");
+            fs::create_dir(&proof_store).unwrap();
+            assert_eq!(fs::metadata(&proof_store).unwrap().mode() & 0o777, 0o775);
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"capture").unwrap();
+            let proof = Fixture::proof();
+            let error = match capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &proof_store.join("outputs"),
+                explicit: false,
+                implicit_proof: true,
+                key: "umask",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            }) {
+                Err(error) => error,
+                Ok(_) => panic!("capture accepted a group-writable implicit proof root"),
+            };
+            println!("{error}");
+            assert_eq!(error, "could not write the outputs store: the implicit proof store is not owned by the effective user or is writable by other users");
         }
 
         #[test]
@@ -3908,11 +4273,13 @@ mod unix {
                 manifest_path(&fixture, &retained),
             )
             .unwrap();
-            let error = prune(&fixture.0, &proof_store, &outputs, false, 0)
-                .err()
-                .unwrap();
+            let result = prune(&fixture.0, &proof_store, &outputs, false, 0);
+            assert!(
+                result.is_err(),
+                "a retained manifest whose bytes do not hash to its name was trusted"
+            );
             assert_eq!(
-                error,
+                result.err().unwrap(),
                 "could not write the outputs store: damaged outputs manifest"
             );
             assert!(manifest_path(&fixture, &other).exists());
@@ -3981,42 +4348,10 @@ mod unix {
             let restore = capture_for_prune(&fixture, "k", b"proof limit", true);
             let proof_store = fixture.0.join(".stoop");
             let outputs = proof_store.join("outputs");
-            let result = prune_with_limits(
-                &fixture.0,
-                &proof_store,
-                &outputs,
-                false,
-                0,
-                (16, MAX_MANIFEST),
-                || {},
-            );
+            let result = prune_with_limits(&fixture.0, &proof_store, &outputs, false, 0, 16, || {});
             assert!(result.is_err());
             assert!(manifest_path(&fixture, &restore).exists());
             assert!(object(&fixture, b"proof limit").exists());
-        }
-
-        #[test]
-        fn mutant_resetting_global_mark_budget_per_manifest() {
-            let fixture = Fixture::new();
-            let first = capture_for_prune(&fixture, "a", b"first mark", false);
-            let second = capture_for_prune(&fixture, "b", b"second mark", false);
-            let proof_store = fixture.0.join(".stoop");
-            let outputs = proof_store.join("outputs");
-            let one_mark = std::mem::size_of::<&str>() + 64;
-            let result = prune_with_limits(
-                &fixture.0,
-                &proof_store,
-                &outputs,
-                false,
-                3600,
-                (MAX_MANIFEST, one_mark),
-                || {},
-            );
-            assert!(result.is_err());
-            assert!(manifest_path(&fixture, &first).exists());
-            assert!(manifest_path(&fixture, &second).exists());
-            assert!(object(&fixture, b"first mark").exists());
-            assert!(object(&fixture, b"second mark").exists());
         }
 
         #[test]
@@ -4130,7 +4465,7 @@ mod unix {
                 &outputs,
                 false,
                 0,
-                (MAX_MANIFEST, MAX_MANIFEST),
+                MAX_PROOF_FILE,
                 || {
                     invoked.set(true);
                     let observer = File::open(&lock_path).unwrap();
@@ -4294,7 +4629,6 @@ mod unix {
                 .err()
                 .unwrap();
             assert_eq!(error, "the outputs store belongs to another proof store");
-            fs::create_dir_all(proof_store.join("proofs")).unwrap();
             fs::write(proof_store.join("proofs/bad.json"), b"{").unwrap();
             assert!(prune(&fixture.0, &proof_store, &outputs, false, 0).is_err());
             assert!(object(&fixture, b"orphan").exists());
@@ -5075,10 +5409,11 @@ mod unix {
             let alias = fixture.0.join("alias");
             std::os::unix::fs::symlink(&outside.0, &alias).unwrap();
             let outputs = alias.join("outputs");
-            let route = capture_routes(&fixture.0, &proof_store, &outputs, false, false, &prepared)
-                .unwrap();
+            let (route, _) =
+                capture_routes(&fixture.0, &proof_store, &outputs, false, false, &prepared)
+                    .unwrap();
             assert_eq!(route, outputs);
-            match Store::open(&fixture.0, &proof_store, &route, false) {
+            match Store::open(&fixture.0, &proof_store, &route, false, None) {
                 Err(error) => assert!(error.contains("link"), "{error}"),
                 Ok(_) => panic!("implicit output store followed a link"),
             }
@@ -5255,8 +5590,14 @@ mod unix {
         fn mutant_reusing_group_writable_store_object_is_refused() {
             let fixture = Fixture::new();
             let store_path = fixture.0.join("outputs");
-            let store =
-                Store::open(&fixture.0, &fixture.0.join("proofs"), &store_path, true).unwrap();
+            let store = Store::open(
+                &fixture.0,
+                &fixture.0.join("proofs"),
+                &store_path,
+                true,
+                None,
+            )
+            .unwrap();
             let hash = blake3::hash(b"bytes").to_hex().to_string();
             let mut first = temp(&store.tmp).unwrap();
             first.file.write_all(b"bytes").unwrap();
@@ -5693,15 +6034,15 @@ mod unix {
             let first = fixture.0.join("first");
             let second = fixture.0.join("second");
             let outputs = fixture.0.join("shared");
-            let store = Store::open(&fixture.0, &first, &outputs, true).unwrap();
+            let store = Store::open(&fixture.0, &first, &outputs, true, None).unwrap();
             drop(store);
-            match Store::open(&fixture.0, &second, &outputs, true) {
+            match Store::open(&fixture.0, &second, &outputs, true, None) {
                 Err(error) => assert_eq!(error, "the outputs store belongs to another proof store"),
                 Ok(_) => panic!("the other store was accepted"),
             }
             let blocked = fixture.0.join("file");
             fs::write(&blocked, "file").unwrap();
-            match Store::open(&fixture.0, &first, &blocked.join("nested"), true) {
+            match Store::open(&fixture.0, &first, &blocked.join("nested"), true, None) {
                 Err(error) => assert!(error.starts_with("could not write the outputs store:")),
                 Ok(_) => panic!("the file was accepted as a directory"),
             }
