@@ -39,8 +39,23 @@ impl JobState {
 
     fn open_at(temp: PathBuf) -> Result<Arc<Self>, String> {
         use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
         use std::os::unix::io::{AsRawFd, FromRawFd};
+        // A trailing slash or dot would make a symlink an intermediate component.
+        let mut bytes = temp.into_os_string().into_vec();
+        let mut end = bytes.len();
+        loop {
+            while end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end >= 2 && bytes[end - 1] == b'.' && bytes[end - 2] == b'/' {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        bytes.truncate(end);
+        let temp = PathBuf::from(std::ffi::OsString::from_vec(bytes));
         let name = CString::new(temp.as_os_str().as_bytes()).map_err(|_| "invalid RUNNER_TEMP")?;
         // SAFETY: name is NUL-terminated and open returns a new owned descriptor.
         let fd = unsafe {
@@ -1654,8 +1669,24 @@ mod security_tests {
         let fixture = Fixture::new();
         let alias = fixture.temp.with_extension("alias");
         symlink(&fixture.temp, &alias).unwrap();
-        assert!(JobState::open_at(alias.clone()).is_err());
+        for suffix in ["", "/", "/.", "/././"] {
+            let mut candidate = alias.as_os_str().to_os_string();
+            candidate.push(suffix);
+            assert!(
+                JobState::open_at(PathBuf::from(candidate)).is_err(),
+                "{suffix:?}"
+            );
+        }
         fs::remove_file(alias).unwrap();
+
+        for suffix in ["/", "/.", "/././"] {
+            let mut candidate = fixture.temp.as_os_str().to_os_string();
+            candidate.push(suffix);
+            assert!(
+                JobState::open_at(PathBuf::from(candidate)).is_ok(),
+                "{suffix:?}"
+            );
+        }
 
         let existing = fixture.temp.join("old-stoop");
         fs::rename(fixture.dir(), &existing).unwrap();

@@ -5410,3 +5410,49 @@ mod remote_merge_tests {
         .unwrap());
     }
 }
+
+#[cfg(all(test, unix))]
+mod plain_guard_tests {
+    use super::{install_plain_guard, plain};
+    use std::ffi::OsString;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_failed_plain_guard_refuses_before_launch() {
+        const CHILD: &str = "STOOP_TEST_PLAIN_GUARD_CHILD";
+        if let Some(marker) = std::env::var_os(CHILD) {
+            assert!(install_plain_guard(Arc::new(|| Err(
+                "fixture refusal".into()
+            ))));
+            let argv = vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("printf ran > \"$1\""),
+                OsString::from("sh"),
+                marker.clone(),
+            ];
+            assert_eq!(plain(&argv, &[]), 2);
+            assert!(!std::path::Path::new(&marker).exists());
+            return;
+        }
+        let marker = std::env::temp_dir().join(format!("stoop-plain-guard-{}", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run::plain_guard_tests::a_failed_plain_guard_refuses_before_launch",
+                "--nocapture",
+            ])
+            .env(CHILD, &marker)
+            .output()
+            .unwrap();
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!ran, "plain command ran despite a failed guard");
+    }
+}
