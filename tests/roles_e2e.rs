@@ -155,7 +155,11 @@ fn false_no_record_switch_records_the_same_command() {
     let work = Workspace::new();
     let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "0")]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(work.proof_path().exists(), "{}", stderr(&output));
+    assert!(
+        work.proof_path().exists(),
+        "STOOP_NO_RECORD=0 did not record: {}",
+        stderr(&output)
+    );
     assert!(
         stderr(&output).contains("stoop: recorded "),
         "{}",
@@ -238,7 +242,7 @@ fn shadow_zero_skips_without_running_the_command() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("stoop: skip role:"),
-        "{}",
+        "shadow=0 did not skip: {}",
         stderr(&output)
     );
     assert!(
@@ -256,7 +260,7 @@ fn shadow_miss_has_no_would_skip_line() {
     assert!(work.root.join("marker").exists());
     assert!(
         !stderr(&output).contains("stoop: would skip "),
-        "{}",
+        "shadow miss reported a skip: {}",
         stderr(&output)
     );
 }
@@ -292,7 +296,7 @@ fn failed_no_record_run_keeps_proof_bytes() {
     );
     assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
     assert_eq!(
-        fs::read(work.proof_path()).unwrap(),
+        fs::read(work.proof_path()).expect("check role deleted its prior proof"),
         before,
         "check role removed or changed the proof"
     );
@@ -315,6 +319,10 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
             stderr(&output).contains("stoop: recorded "),
             "{}",
             stderr(&output)
+        );
+        assert!(
+            work.proof_path().exists(),
+            "passing record run removed its proof"
         );
     }
     let before = work.proofs();
