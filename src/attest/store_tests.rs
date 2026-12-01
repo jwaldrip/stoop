@@ -319,3 +319,88 @@ fn token_mint_failure_does_not_create_an_attestation() {
     assert_eq!(result, Err("mint unavailable".into()));
     assert!(!store.0.join(STORE_ATTESTATION).exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn public_store_entry_points_mint_and_verify_without_network() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "STOOP_TEST_STORE_ENTRY_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = PathBuf::from(path);
+        let digest = attest_store(&store).unwrap();
+        assert_eq!(digest, store_digest(&store).unwrap());
+        let verified = verify_store(&store).unwrap();
+        assert_eq!(verified.event, "push");
+        assert_eq!(verified.git_ref, "refs/heads/main");
+        return;
+    }
+
+    let store = Store::new();
+    let locks = store.0.join("locks");
+    let bin = locks.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let digest = store_digest(&store.0).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": format!("stoop:{digest}"),
+        "repository": REPO,
+        "repository_id": REPO_ID,
+        "repository_owner_id": OWNER_ID,
+        "ref": "refs/heads/main",
+        "event_name": "push",
+        "iat": now,
+    });
+    let token = token(&header("test-key-1"), &claims, &pair(KEY_1));
+    let response = locks.join("token.json");
+    fs::write(
+        &response,
+        serde_json::to_vec(&json!({"value": token})).unwrap(),
+    )
+    .unwrap();
+    let keys = locks.join("jwks.json");
+    fs::write(&keys, super::tests::JWKS).unwrap();
+    let event = locks.join("event.json");
+    fs::write(&event, br#"{"repository":{"default_branch":"main"}}"#).unwrap();
+    let capture = locks.join("request.txt");
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\ninput=$(/bin/cat)\ncase \"$input\" in\n  *token-endpoint*) printf '%s\\n' \"$input\" > \"$STOOP_TEST_CAPTURE\"; /bin/cat \"$STOOP_TEST_TOKEN_RESPONSE\";;\n  *.well-known/jwks*) /bin/cat \"$STOOP_TEST_JWKS_RESPONSE\";;\n  *) exit 1;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "attest::store_tests::public_store_entry_points_mint_and_verify_without_network",
+        ])
+        .env(CHILD, &store.0)
+        .env("PATH", &bin)
+        .env(
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "https://example.invalid/token-endpoint",
+        )
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-bearer")
+        .env("GITHUB_REPOSITORY", REPO)
+        .env("GITHUB_REPOSITORY_ID", REPO_ID)
+        .env("GITHUB_REPOSITORY_OWNER_ID", OWNER_ID)
+        .env("GITHUB_EVENT_PATH", event)
+        .env("STOOP_TEST_CAPTURE", &capture)
+        .env("STOOP_TEST_TOKEN_RESPONSE", response)
+        .env("STOOP_TEST_JWKS_RESPONSE", keys)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "entry points failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = fs::read_to_string(capture).unwrap();
+    assert!(request.contains(&format!("audience=stoop%3A{digest}")));
+}
