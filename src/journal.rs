@@ -320,6 +320,32 @@ mod tests {
     use crate::gha::resolve::fake::Fake;
     const A: &str = "1111111111111111111111111111111111111111";
     #[test]
+    fn nonpublishing_journal_never_opens() {
+        const CHILD: &str = "STOOP_TEST_JOURNAL_READ_ONLY";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(Journal::open(Path::new("."), None, false)
+                .unwrap()
+                .is_none());
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "journal::tests::nonpublishing_journal_never_opens",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GITHUB_ACTIONS", "true")
+            .env_remove("RUNNER_TEMP")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[test]
     fn a_failed_action_prevents_a_witness_for_the_entire_job() {
         let fake = Fake::new();
         fake.set("actions/checkout@v4", Ok(A));

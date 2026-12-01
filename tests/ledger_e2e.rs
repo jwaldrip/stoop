@@ -39,6 +39,7 @@ impl Fixture {
             .env_remove("STOOP_TEST_PANIC");
         cmd
     }
+    #[cfg(unix)]
     fn ledger(&self) -> Vec<Value> {
         fs::read_to_string(self.0.join("stoop/ledger-v1.jsonl"))
             .unwrap()
@@ -238,19 +239,31 @@ fn ledger_writers_wait_for_the_shared_lock() {
 #[cfg(unix)]
 #[test]
 fn shell_check_role_never_creates_a_publishing_journal() {
-    let fixture = Fixture::new();
-    let script = fixture.0.join("script.sh");
-    fs::write(&script, "exit 0\n").unwrap();
-    let out = run(fixture
-        .cmd()
-        .args(["sh", "--no-record"])
-        .arg(script)
-        .env("STOOP_SYNC", "git")
-        .env("STOOP_SYNC_WRITE", "1"));
-    success(&out);
-    assert!(!fixture.0.join("stoop/journal.json").exists());
-    assert!(!fixture.0.join("stoop/journal.blocked").exists());
-    assert!(!text(&out).contains("job record not written"));
+    for switch in ["argument", "environment", "off"] {
+        let fixture = Fixture::new();
+        let script = fixture.0.join("script.sh");
+        fs::write(&script, "exit 0\n").unwrap();
+        let mut command = fixture.cmd();
+        command.arg("sh");
+        if switch == "argument" {
+            command.arg("--no-record");
+        } else if switch == "environment" {
+            command.env("STOOP_NO_RECORD", "1");
+        } else {
+            command.env("STOOP_OFF", "1");
+        }
+        let out = run(command
+            .arg(script)
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1"));
+        success(&out);
+        assert!(!fixture.0.join("stoop/journal.json").exists(), "{switch}");
+        assert!(
+            !fixture.0.join("stoop/journal.blocked").exists(),
+            "{switch}"
+        );
+        assert!(!text(&out).contains("job record not written"), "{switch}");
+    }
 }
 
 fn row(decision: &str, n: usize) -> Value {
@@ -594,6 +607,7 @@ fn prune_by_size_removes_oldest_keys_and_stats() {
         store.join("stats/new.json").exists(),
         "newest sidecar was removed first"
     );
+    fs::write(store.join("extra-cache-data"), vec![0_u8; 2048]).unwrap();
     let out = run(fixture
         .cmd()
         .args(["prune", "--local", "--max-age", "0", "--max-size", "0"]));
@@ -603,6 +617,10 @@ fn prune_by_size_removes_oldest_keys_and_stats() {
     assert!(!store.join("stats/old.json").exists());
     assert!(!store.join("proofs/new.json").exists());
     assert!(!store.join("stats/new.json").exists());
+    assert!(
+        !store.join("extra-cache-data").exists(),
+        "oversized store was not emptied"
+    );
     let invalid = run(fixture
         .cmd()
         .args(["prune", "--local", "--max-size", "fish"]));
