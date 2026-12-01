@@ -337,6 +337,23 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     for s in [&source, &relocated] {
         s.executable("t", &runner);
         s.write("tests/b.flag", "ok\n");
+        s.git("main");
+        let status = std::process::Command::new("git")
+            .current_dir(&s.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &s.outside)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/stoop/test.git",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
     let store = source.outside.join("shared-store");
     let socket = source.outside.join("missing.sock");
