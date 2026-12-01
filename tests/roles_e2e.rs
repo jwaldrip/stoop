@@ -142,6 +142,16 @@ fn check_role_miss_leaves_store_byte_identical() {
     let before = snapshot(&work.store);
     let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !work.proof_path().exists(),
+        "check role wrote a proof: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("stoop: recorded "),
+        "check role recorded a proof: {}",
+        stderr(&output)
+    );
     assert_eq!(
         snapshot(&work.store),
         before,
