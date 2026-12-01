@@ -3,7 +3,7 @@
 <p>A response from a server never shows up as a file read. So a run that connects out is not recorded, and stoop says where it connected:</p>
 <pre><code>stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway</code></pre>
 <p>Unit launches also keep no proof when they send a datagram to a service, bind a reachable socket, read a nonignored named pipe, open keyed System V IPC or a POSIX message queue, trace another process, or take another process's descriptor or memory. The run prints <code>stoop: not recorded for {unit}: {reason}</code>. Name-service sockets remain exempt. IPC through ignored paths and signals remain outside this check. These unit-only checks do not change whole-command proofs.</p>
-<p>Connections to local services (a database on a Unix socket or localhost) are treated the same way. You have two ways to cover it:</p>
+<p>Connections to local services (a database on a Unix socket or localhost) are treated the same way. On Linux, a Unix socket path that returns <code>ENOENT</code> is recorded as an absent lookup under the usual ignore rules. You have two ways to cover a connection:</p>
 <dl>
   <dt>--probe CMD</dt>
   <dd>

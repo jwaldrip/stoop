@@ -58,6 +58,7 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_topology: HashSet::new(),
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
+        pending_connect: HashMap::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: false,
         consumption_candidates: None,

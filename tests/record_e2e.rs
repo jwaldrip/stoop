@@ -3089,3 +3089,175 @@ fn read_identity_timing_fixture() {
     }
     fs::remove_dir_all(&w.root).unwrap();
 }
+
+const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (errno.ENOENT, errno.ECONNREFUSED); s.close()'"#;
+const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway";
+
+#[test]
+fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
+    let w = Ws::new("connect-missing");
+    let proof = recorded(&w, MISSING_SOCKET_CONNECT);
+    assert!(
+        pairs(&proof, "inputs").contains(&("service.sock".to_owned(), "a".to_owned())),
+        "missing socket path must be recorded as absent"
+    );
+    let (_, skipped) = w.sh(MISSING_SOCKET_CONNECT);
+    assert!(skipped.contains("stoop: skip"), "{skipped}");
+    fs::write(w.root.join("service.sock"), b"now present").unwrap();
+    let (_, missed) = w.sh(MISSING_SOCKET_CONNECT);
+    assert!(
+        !missed.contains("stoop: skip") && missed.contains("service.sock appeared"),
+        "appearing socket path must name the miss: {missed}"
+    );
+    w.clean();
+}
+
+#[test]
+fn connect_missing_default_ignored_path_is_not_an_input() {
+    let w = Ws::new("connect-ignored");
+    let path = format!("/tmp/stoop-connect-ignored-{}.sock", std::process::id());
+    assert!(!std::path::Path::new(&path).exists());
+    let script = format!(
+        r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex({path:?}) == errno.ENOENT; s.close()'"#
+    );
+    let proof = recorded(&w, &script);
+    assert!(
+        !pairs(&proof, "inputs").iter().any(|(p, _)| p == &path),
+        "default-ignored socket path must not be an input"
+    );
+    w.clean();
+}
+
+#[test]
+fn connect_live_listener_is_refused() {
+    let w = Ws::new("connect-live");
+    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
+    let script = r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == 0; s.close()'"#;
+    let (code, err) = w.sh(script);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(LOCAL_CONNECT_REFUSAL),
+        "live listener must be refused: {err}"
+    );
+    let _ = fs::remove_dir_all(&w.root);
+    let _ = fs::remove_dir_all(w.store());
+}
+
+#[test]
+fn connect_refused_socket_without_listener_is_refused() {
+    let w = Ws::new("connect-refused");
+    drop(std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap());
+    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == errno.ECONNREFUSED; s.close()'"#;
+    let (code, err) = w.sh(script);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(LOCAL_CONNECT_REFUSAL),
+        "refused socket must be refused: {err}"
+    );
+    let _ = fs::remove_dir_all(&w.root);
+    let _ = fs::remove_dir_all(w.store());
+}
+
+#[test]
+fn connect_nonblocking_live_listener_is_refused() {
+    let w = Ws::new("connect-nonblocking");
+    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
+    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); s.setblocking(False); assert s.connect_ex("service.sock") in (0, errno.EINPROGRESS, errno.EAGAIN); s.close()'"#;
+    let (code, err) = w.sh(script);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(LOCAL_CONNECT_REFUSAL), "{err}");
+    let _ = fs::remove_dir_all(&w.root);
+    let _ = fs::remove_dir_all(w.store());
+}
+
+#[test]
+fn connect_allow_network_still_records_a_live_connection() {
+    let w = Ws::new("connect-allow-network");
+    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
+    let output = support::stoop()
+        .args([
+            "run",
+            "--allow-network",
+            "--root",
+            ".",
+            "--key",
+            "t",
+            "--",
+            "python3",
+            "-c",
+            r#"import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == 0; s.close()"#,
+        ])
+        .current_dir(&w.root)
+        .env("STOOP_STORE", w.store())
+        .env("HOME", w.store().join("home"))
+        .env("XDG_CONFIG_HOME", w.store().join("xdg"))
+        .env_remove("STOOP_FULL")
+        .env_remove("STOOP_OFF")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("RUNNER_TEMP")
+        .env_remove("STOOP_SYNC")
+        .env_remove("STOOP_SYNC_WRITE")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(err.contains("stoop: recorded"), "{err}");
+    w.clean();
+}
+
+#[test]
+fn connect_threads_missing_and_live_are_refused() {
+    let w = Ws::new("connect-threads");
+    let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
+    let root = w.root.clone();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        for _ in 0..1000 {
+            if root.join("missing-done").exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("missing connection did not finish");
+    });
+    let script = r#"python3 -c '
+import errno, socket, threading
+barrier = threading.Barrier(3)
+results = {}
+def connect(name, path):
+    s = socket.socket(socket.AF_UNIX)
+    barrier.wait()
+    results[name] = s.connect_ex(path)
+    s.close()
+threads = [threading.Thread(target=connect, args=("missing", "missing.sock")),
+           threading.Thread(target=connect, args=("live", "service.sock"))]
+for thread in threads: thread.start()
+barrier.wait()
+for thread in threads: thread.join()
+assert results == {"missing": errno.ENOENT, "live": 0}, results
+open("missing-done", "w").close()
+'"#;
+    let (code, err) = w.sh(script);
+    server.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(LOCAL_CONNECT_REFUSAL), "{err}");
+    let _ = fs::remove_dir_all(&w.root);
+    let _ = fs::remove_dir_all(w.store());
+}
+
+#[test]
+fn connect_missing_abstract_socket_is_still_refused() {
+    let w = Ws::new("connect-abstract");
+    let script = format!(
+        r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("\x00stoop-no-listener-{}") != 0; s.close()'"#,
+        std::process::id()
+    );
+    let (code, err) = w.sh(&script);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("it connected to a local service (an abstract socket), whose behavior a file trace cannot see; pass --allow-network to record it anyway"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&w.root);
+    let _ = fs::remove_dir_all(w.store());
+}

@@ -82,7 +82,7 @@
     <tr><td>A traced path cannot be represented as UTF-8</td><td>Not recorded: the proof must name the exact path.</td></tr>
     <tr><td>A changed source kept its size and whole-second modification time from an earlier content-open witness, and no descriptor supplied evidence of reading the whole file</td><td>Not recorded: a cache keyed on those fields may be stale. Touch the source to clear the condition. See <a href="blind-spots.html#metadata">the limits</a>.</td></tr>
     <tr><td>The command read <code>.git</code></td><td>Not recorded: a skip could hide a history change. Add <code>.git</code> to <code>.stoopignore</code> if that read cannot change the result.</td></tr>
-    <tr><td>The command used the network or a local service</td><td>Not recorded, naming the destination, unless a <code>--probe</code> covers it or <code>--allow-network</code> is set.</td></tr>
+    <tr><td>The command used the network or a local service</td><td>Not recorded, naming the destination, unless a <code>--probe</code> covers it or <code>--allow-network</code> is set. On Linux, a Unix socket path that returns <code>ENOENT</code> is recorded as an absent lookup under the usual ignore rules.</td></tr>
     <tr><td>A probe failed, or changed while the command ran</td><td>Not recorded.</td></tr>
     <tr><td>Declared output roots partly present or changed</td><td>Runs without overwriting the roots.</td></tr>
     <tr><td>A restore manifest or blob is missing, damaged, unsafe or cannot be installed</td><td>Runs after removing anything this restore created.</td></tr>
