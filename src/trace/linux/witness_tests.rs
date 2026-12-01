@@ -217,10 +217,9 @@ fn replaced_and_drained_pending_connects_are_refused() {
         .any(|reason| reason.contains("local service")));
     let mut drained = tracer_for(rec_for(&root, &ignore));
     drained.check_connect(test_tid(), &connect_args(&address, address.len()));
-    drained.drain_pending_connect();
-    assert!(drained.pending_connect.is_empty());
-    assert!(drained
-        .t
+    assert!(drained.pending_connect.contains_key(&test_tid()));
+    let completed = drained.finish();
+    assert!(completed
         .unsound
         .iter()
         .any(|reason| reason.contains("local service")));

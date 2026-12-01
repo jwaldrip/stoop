@@ -1074,9 +1074,7 @@ pub fn run<'a>(
             _ => cont(p, 0),
         }
     }
-    tr.drain_pending_connect();
-    tr.t.execs = tr.execs.and_then(ExecObserver::finish);
-    Ok(tr.t)
+    Ok(tr.finish())
 }
 
 /// Stop a child and reap it after an unrecoverable tracer failure.
@@ -1194,9 +1192,9 @@ fn consumption_candidate(candidates: &HashSet<String>, root: &Path, physical: &P
         .is_some_and(|key| candidates.contains(key))
 }
 
-/// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
-fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; len];
+/// Read up to the buffer length from the tracee; fewer bytes may be available.
+fn read_mem_into(pid: i32, addr: u64, buf: &mut [u8]) -> Option<usize> {
+    let len = buf.len();
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut _,
         iov_len: len,
@@ -1210,12 +1208,19 @@ fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
         // Some sandboxes block process_vm_readv; /proc/pid/mem is the fallback.
         use std::os::unix::fs::FileExt;
         let f = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
-        n = f.read_at(&mut buf, addr).ok()? as isize;
+        n = f.read_at(buf, addr).ok()? as isize;
         if n <= 0 {
             return None;
         }
     }
-    buf.truncate(n as usize);
+    Some(n as usize)
+}
+
+/// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
+fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let n = read_mem_into(pid, addr, &mut buf)?;
+    buf.truncate(n);
     Some(buf)
 }
 
@@ -3497,6 +3502,12 @@ impl Tracer<'_> {
         ));
     }
 
+    fn finish(mut self) -> Trace {
+        self.drain_pending_connect();
+        self.t.execs = self.execs.and_then(ExecObserver::finish);
+        self.t
+    }
+
     fn drain_pending_connect(&mut self) {
         for (_, pending) in std::mem::take(&mut self.pending_connect) {
             self.refuse_local_connect(&pending.what);
@@ -3515,15 +3526,19 @@ impl Tracer<'_> {
             .cwd
             .as_ref()
             .and_then(|_| fs::read_link(format!("/proc/{tid}/cwd")).ok());
-        let address = read_mem(tid, pending.address, pending.bytes.len());
+        let mut address_buf = [0u8; 128];
+        let address = read_mem_into(
+            tid,
+            pending.address,
+            &mut address_buf[..pending.bytes.len()],
+        )
+        .map(|n| &address_buf[..n]);
         let missing = |path: &Path| {
             path.is_absolute()
                 && path.to_str().is_some()
                 && fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         };
-        if connect_address_unchanged(&pending, address.as_deref(), cwd.as_deref())
-            && missing(&pending.path)
-        {
+        if connect_address_unchanged(&pending, address, cwd.as_deref()) && missing(&pending.path) {
             self.touch(pending.path.clone(), true, false);
             if missing(&pending.path) {
                 self.t.socket_absences.insert(pending.path);
