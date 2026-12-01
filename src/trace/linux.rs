@@ -15,7 +15,7 @@ use crate::input::{file_id, hash_file, hash_file_with_identity, hash_file_with_o
 use crate::oid_attrs::is_absent;
 use crate::pathutil::{absolutize, to_key, without_dots, Physical};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -69,6 +69,7 @@ enum Access {
     Look,
     Content,
     Modify,
+    Socket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +698,22 @@ enum PendingWitness {
     Rename(RenameCandidate),
 }
 
+struct PendingConnect {
+    path: PathBuf,
+    what: String,
+    address: u64,
+    bytes: Vec<u8>,
+    cwd: Option<PathBuf>,
+}
+
+fn connect_address_unchanged(
+    pending: &PendingConnect,
+    address: Option<&[u8]>,
+    cwd: Option<&Path>,
+) -> bool {
+    address == Some(pending.bytes.as_slice()) && pending.cwd.as_deref() == cwd
+}
+
 /// What priors need beyond the trace: where paths live, what is excluded, and how much
 /// content has been read so far.
 struct Rec<'a> {
@@ -723,6 +740,7 @@ struct Tracer<'a> {
     pending_topology: HashSet<i32>,
     pending_witness: HashMap<i32, PendingWitness>,
     pending_consumption: HashSet<i32>,
+    pending_connect: HashMap<i32, PendingConnect>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
     consumption_candidates: Option<&'a HashSet<String>>,
@@ -805,6 +823,7 @@ pub fn run<'a>(
         pending_topology: HashSet::new(),
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
+        pending_connect: HashMap::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
         consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
@@ -933,6 +952,10 @@ pub fn run<'a>(
             }
         }
         wait_failed = false;
+        if tr.pending_connect.contains_key(&p) {
+            let result = syscall_exit_result_if_stopped(p, st);
+            tr.finish_connect(p, result);
+        }
         // Topology syscalls resume with PTRACE_SYSCALL, so their next syscall
         // stop occurs after the kernel has applied or rejected the mutation.
         let syscall_exit = libc::WIFSTOPPED(st) && libc::WSTOPSIG(st) == (libc::SIGTRAP | 0x80);
@@ -1001,7 +1024,8 @@ pub fn run<'a>(
                     pass,
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
-                        || tr.pending_consumption.contains(&p),
+                        || tr.pending_consumption.contains(&p)
+                        || tr.pending_connect.contains_key(&p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
@@ -1011,7 +1035,8 @@ pub fn run<'a>(
                     0,
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
-                        || tr.pending_consumption.contains(&p),
+                        || tr.pending_consumption.contains(&p)
+                        || tr.pending_connect.contains_key(&p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
@@ -1050,8 +1075,7 @@ pub fn run<'a>(
             _ => cont(p, 0),
         }
     }
-    tr.t.execs = tr.execs.and_then(ExecObserver::finish);
-    Ok(tr.t)
+    Ok(tr.finish())
 }
 
 /// Stop a child and reap it after an unrecoverable tracer failure.
@@ -1146,6 +1170,14 @@ fn syscall_exit_result(pid: i32) -> Option<i64> {
     syscall_exit_info(pid).map(|(_, result)| result)
 }
 
+fn syscall_exit_result_if_stopped(pid: i32, status: i32) -> Option<i64> {
+    (libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == (libc::SIGTRAP | 0x80))
+        .then(|| syscall_exit_info(pid))
+        .flatten()
+        .filter(|(arch, _)| *arch == AUDIT_ARCH)
+        .map(|(_, result)| result)
+}
+
 fn fd_position(pid: i32, fd: i32) -> Option<u64> {
     let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
     info.lines()
@@ -1161,9 +1193,9 @@ fn consumption_candidate(candidates: &HashSet<String>, root: &Path, physical: &P
         .is_some_and(|key| candidates.contains(key))
 }
 
-/// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
-fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; len];
+/// Read up to the buffer length from the tracee; fewer bytes may be available.
+fn read_mem_into(pid: i32, addr: u64, buf: &mut [u8]) -> Option<usize> {
+    let len = buf.len();
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut _,
         iov_len: len,
@@ -1177,12 +1209,19 @@ fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
         // Some sandboxes block process_vm_readv; /proc/pid/mem is the fallback.
         use std::os::unix::fs::FileExt;
         let f = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
-        n = f.read_at(&mut buf, addr).ok()? as isize;
+        n = f.read_at(buf, addr).ok()? as isize;
         if n <= 0 {
             return None;
         }
     }
-    buf.truncate(n as usize);
+    Some(n as usize)
+}
+
+/// Read up to `len` bytes of the tracee's memory; fewer if the range ends early.
+fn read_mem(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let n = read_mem_into(pid, addr, &mut buf)?;
+    buf.truncate(n);
     Some(buf)
 }
 
@@ -2892,7 +2931,8 @@ impl Tracer<'_> {
             return Some(raw);
         }
         let parent = raw.parent()?.to_path_buf();
-        if self.magic_cache.get(&parent) == Some(&(self.magic_epoch, false))
+        if access != Access::Socket
+            && self.magic_cache.get(&parent) == Some(&(self.magic_epoch, false))
             && !fs::symlink_metadata(&raw).is_ok_and(|m| m.file_type().is_symlink())
         {
             return Some(raw);
@@ -2904,8 +2944,8 @@ impl Tracer<'_> {
             .filter(|part| !part.is_empty() && *part != b".")
             .map(|part| OsString::from_vec(part.to_vec()))
             .collect();
-        let unit_link_walk =
-            access != Access::Modify && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
+        let unit_link_walk = !matches!(access, Access::Modify | Access::Socket)
+            && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
         let mut raw_left = parts.len();
         let mut following_link = false;
         let mut missing_target = None;
@@ -2930,11 +2970,19 @@ impl Tracer<'_> {
             if current == Path::new("/proc")
                 && (part.as_bytes() == b"self" || part.as_bytes() == b"thread-self")
             {
+                // These names refer to the tracee, but a later stat would refer to
+                // stoop itself or to a different process. They cannot form a socket fact.
+                if access == Access::Socket {
+                    return None;
+                }
                 current.push(pid.to_string());
             } else {
                 current.push(part);
             }
             let special = proc_magic_link(&current);
+            if special && access == Access::Socket {
+                return None;
+            }
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {}
                 result => {
@@ -3134,6 +3182,7 @@ impl Tracer<'_> {
         };
         if !rec.unit_floor
             || access == Access::Modify
+            || access == Access::Socket
             || !path
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -3224,6 +3273,17 @@ impl Tracer<'_> {
         if raw.is_empty() {
             return None; // AT_EMPTY_PATH: the fd itself, which was opened by name earlier
         }
+        self.resolve_raw(pid, raw, dirfd.map(|i| args[i] as i32), access, nofollow)
+    }
+
+    fn resolve_raw(
+        &mut self,
+        pid: i32,
+        raw: Vec<u8>,
+        dirfd: Option<i32>,
+        access: Access,
+        nofollow: bool,
+    ) -> Option<PathBuf> {
         let nofollow = nofollow
             && raw
                 .rsplit(|byte| *byte == b'/')
@@ -3234,7 +3294,7 @@ impl Tracer<'_> {
             self.record_dotdot_miss(&p, access);
             return self.map_magic_path(pid, without_dots(&p), access, nofollow);
         }
-        let base = match dirfd.map(|i| args[i] as i32) {
+        let base = match dirfd {
             None | Some(AT_FDCWD) => self.cwd(pid),
             Some(fd) => std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok(),
         };
@@ -3446,6 +3506,60 @@ impl Tracer<'_> {
         }
     }
 
+    fn refuse_local_connect(&mut self, what: &str) {
+        self.flag(&format!(
+            "it connected to a local service ({what}), whose behavior a file trace cannot see; pass --allow-network to record it anyway"
+        ));
+    }
+
+    fn finish(mut self) -> Trace {
+        self.drain_pending_connect();
+        self.t.execs = self.execs.and_then(ExecObserver::finish);
+        self.t
+    }
+
+    fn drain_pending_connect(&mut self) {
+        for (_, pending) in std::mem::take(&mut self.pending_connect) {
+            self.refuse_local_connect(&pending.what);
+        }
+    }
+
+    fn finish_connect(&mut self, tid: i32, result: Option<i64>) {
+        let Some(pending) = self.pending_connect.remove(&tid) else {
+            return;
+        };
+        if result != Some(-(libc::ENOENT as i64)) {
+            self.refuse_local_connect(&pending.what);
+            return;
+        }
+        let cwd = pending
+            .cwd
+            .as_ref()
+            .and_then(|_| fs::read_link(format!("/proc/{tid}/cwd")).ok());
+        let mut address_buf = [0u8; 128];
+        let address = read_mem_into(
+            tid,
+            pending.address,
+            &mut address_buf[..pending.bytes.len()],
+        )
+        .map(|n| &address_buf[..n]);
+        let missing = |path: &Path| {
+            path.is_absolute()
+                && path.to_str().is_some()
+                && fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
+        };
+        if connect_address_unchanged(&pending, address, cwd.as_deref())
+            && crate::input::route_is_symlink_free(&pending.path)
+        {
+            self.touch(pending.path.clone(), true, false);
+            if missing(&pending.path) {
+                self.t.socket_absences.insert(pending.path);
+                return;
+            }
+        }
+        self.refuse_local_connect(&pending.what);
+    }
+
     /// Name service sockets have the same exemption for connects and datagram sends.
     fn check_connect(&mut self, pid: i32, args: &[u64; 6]) {
         let blind = "pass --allow-network to record it anyway";
@@ -3466,9 +3580,40 @@ impl Tracer<'_> {
                 what,
                 name_service: false,
             } => {
-                self.flag(&format!(
-                    "it connected to a local service ({what}), whose behavior a file trace cannot see; {blind}"
-                ));
+                let rest = &sa[2..];
+                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if end == 0 || sa.len() != len || args[2] as usize != len {
+                    self.refuse_local_connect(&what);
+                    return;
+                }
+                let cwd = if Path::new(OsStr::from_bytes(&rest[..end])).is_relative() {
+                    let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) else {
+                        self.refuse_local_connect(&what);
+                        return;
+                    };
+                    self.cwds.insert(pid, cwd.clone());
+                    Some(cwd)
+                } else {
+                    None
+                };
+                let Some(path) =
+                    self.resolve_raw(pid, rest[..end].to_vec(), None, Access::Socket, false)
+                else {
+                    self.refuse_local_connect(&what);
+                    return;
+                };
+                if let Some(previous) = self.pending_connect.insert(
+                    pid,
+                    PendingConnect {
+                        path,
+                        what,
+                        address: args[1],
+                        bytes: sa,
+                        cwd,
+                    },
+                ) {
+                    self.refuse_local_connect(&previous.what);
+                }
             }
             Peer::Local { .. } | Peer::Other => {}
         }
@@ -5091,9 +5236,8 @@ for path in sys.argv[1:]:
         fs::remove_dir_all(base).unwrap();
     }
 
-    #[test]
-    fn topology_cache_is_cleared_again_on_the_changing_process_stop() {
-        let mut tracer = Tracer {
+    fn empty_tracer() -> Tracer<'static> {
+        Tracer {
             ops: HashMap::new(),
             cwds: HashMap::new(),
             magic_epoch: 0,
@@ -5101,6 +5245,7 @@ for path in sys.argv[1:]:
             pending_topology: HashSet::new(),
             pending_witness: HashMap::new(),
             pending_consumption: HashSet::new(),
+            pending_connect: HashMap::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,
             consumption_candidates: None,
@@ -5114,7 +5259,140 @@ for path in sys.argv[1:]:
             rec: None,
             execs: None,
             t: Trace::default(),
+        }
+    }
+
+    #[test]
+    fn connect_unreadable_exit_is_refused() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+        address.extend_from_slice(b"/stoop-test-missing.sock\0");
+        let mut tracer = empty_tracer();
+        tracer.check_connect(
+            tid,
+            &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
+        );
+        tracer.finish_connect(tid, None);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
+        );
+    }
+
+    #[test]
+    fn connect_other_results_are_refused() {
+        for result in [
+            0,
+            -(libc::EINPROGRESS as i64),
+            -(libc::ECONNREFUSED as i64),
+            -(libc::EACCES as i64),
+            -(libc::ENOTDIR as i64),
+            -(libc::EINTR as i64),
+            -(libc::EAGAIN as i64),
+        ] {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+            address.extend_from_slice(b"/stoop-test-missing.sock\0");
+            let mut tracer = empty_tracer();
+            tracer.check_connect(
+                tid,
+                &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
+            );
+            tracer.finish_connect(tid, Some(result));
+            assert_eq!(
+                tracer.t.unsound,
+                ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
+                "connect result {result} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_unreadable_address_is_refused() {
+        let mut tracer = empty_tracer();
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        tracer.check_connect(tid, &[0, 1, 16, 0, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it made a connection the tracer could not inspect; pass --allow-network to record it anyway"]
+        );
+    }
+
+    #[test]
+    fn connect_pending_is_keyed_by_thread() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(unsafe { libc::syscall(libc::SYS_gettid) as i32 })
+                .unwrap();
+            wait.recv().unwrap();
+        });
+        let other_tid = recv.recv().unwrap();
+        let this_tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut tracer = empty_tracer();
+        let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+        address.extend_from_slice(b"/stoop-test-missing.sock\0");
+        let args = [0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0];
+        tracer.check_connect(this_tid, &args);
+        tracer.check_connect(other_tid, &args);
+        assert_eq!(
+            tracer.pending_connect.len(),
+            2,
+            "concurrent connects must retain one entry per thread"
+        );
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn connect_missing_path_keeps_unit_floor() {
+        if !floor_test_child(
+            "trace::linux::tests::connect_missing_path_keeps_unit_floor",
+            "STOOP_TEST_CONNECT_UNIT_FLOOR_CHILD",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("stoop-connect-floor-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let ignore = Ignore::new(&[], None, &[]);
+        let scope = Scope {
+            root: &root,
+            real_root: root.clone(),
+            ignore: &ignore,
+            oid_epoch: None,
+            observe_reads: false,
+            consumption_candidates: None,
+            unit_floor: true,
         };
+        let argv = [
+            OsString::from("python3"),
+            OsString::from("-c"),
+            OsString::from(
+                "import errno, socket, sys; s = socket.socket(socket.AF_UNIX); assert s.connect_ex(sys.argv[1]) == errno.ENOENT",
+            ),
+            root.join("missing.sock").into_os_string(),
+        ];
+        let trace = run(&argv, &root, false, Some(&scope), false).unwrap();
+        assert_eq!(trace.status, 0);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+        assert!(trace.unit_refusals.is_empty(), "{:?}", trace.unit_refusals);
+        assert!(matches!(
+            trace
+                .seen
+                .as_ref()
+                .and_then(|seen| seen.get(&root.join("missing.sock"))),
+            Some(Observation {
+                seen: Seen::Absent,
+                ..
+            })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn topology_cache_is_cleared_again_on_the_changing_process_stop() {
+        let mut tracer = empty_tracer();
         tracer.topology_changed(42);
         assert_eq!(tracer.magic_epoch, 1);
         tracer.after_topology_stop(43);

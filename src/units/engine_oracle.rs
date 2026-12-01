@@ -929,3 +929,62 @@ fn rvw_outside_mutation_is_checked_again_for_fresh_judgment() {
         "the fresh judgment must observe the outside edit"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn socket_facts_match_the_reference_for_skips_and_subsets() {
+    let tree = Tree::new("socket-oracle");
+    let root = tree.reset();
+    let canonical = fs::canonicalize(&root).unwrap();
+    let socket_dir = fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("stoop-oracle-{}", std::process::id()));
+    fs::create_dir_all(&socket_dir).unwrap();
+    let socket = socket_dir.join("s");
+    let table = vec![
+        entry(&root, "tests/a.t", false),
+        entry(&root, "tests/b.t", false),
+        input(socket.to_str().unwrap(), crate::input::SOCKET_ABSENT),
+        input(canonical.to_str().unwrap(), crate::input::SOCKET_ROOT),
+    ];
+    let mut whole = proof(table.clone());
+    whole.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    let guard = whole_guard(&whole, None);
+    let digest = whole.digest();
+    let proofs = [whole];
+    let mut saved = view(
+        table,
+        vec![
+            ("tests/a.t", vec![version(&guard, vec![0], vec![])]),
+            ("tests/b.t", vec![version(&guard, vec![1, 2, 3], vec![])]),
+        ],
+    );
+    saved.whole = digest;
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let context = cx(&root, &roster, &proofs, &env, guard.clone());
+    let initial = judge(&context, &saved);
+    assert_eq!(initial, reference::judgment(&context, &saved));
+    assert!(matches!(initial.decision, Decision::Skip(_)));
+    let other = Tree::new("socket-oracle-relocated");
+    let other_root = other.reset();
+    let relocated = cx(&other_root, &roster, &proofs, &env, guard);
+    let decision = judge(&relocated, &saved);
+    assert_eq!(decision, reference::judgment(&relocated, &saved));
+    assert!(
+        matches!(decision.decision, Decision::Full(Some(reason)) if reason.contains("another checkout"))
+    );
+    fs::write(root.join("tests/a.t"), "changed").unwrap();
+    let changed = judge(&context, &saved);
+    assert_eq!(changed, reference::judgment(&context, &saved));
+    assert!(
+        matches!(changed.decision, Decision::Full(Some(reason)) if reason.contains("whole command's socket proof"))
+    );
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        judge(&context, &saved),
+        reference::judgment(&context, &saved)
+    );
+    drop(listener);
+    fs::remove_dir_all(socket_dir).unwrap();
+}
