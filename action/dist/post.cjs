@@ -69117,8 +69117,12 @@ var import_node_util5 = require("node:util");
 var execFile = (0, import_node_util5.promisify)(import_node_child_process.execFile);
 function runBinary(file, args, options) {
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
-    const line = [file, ...args].map((word) => `"${word}"`).join(" ");
-    return execFile(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line], options);
+    const line = `"${[file, ...args].map((word) => `"${word}"`).join(" ")}"`;
+    return execFile(
+      process.env.ComSpec || "cmd.exe",
+      ["/d", "/s", "/c", line],
+      { ...options, windowsVerbatimArguments: true }
+    );
   }
   return execFile(file, args, options);
 }

@@ -23,8 +23,9 @@ const PAUSES_MS = [2000, 4000, 6000];
  */
 export function runBinary(file, args, options) {
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(file)) {
-    const line = [file, ...args].map((word) => `"${word}"`).join(' ');
-    return execFile(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', line], options);
+    const line = `"${[file, ...args].map((word) => `"${word}"`).join(' ')}"`;
+    return execFile(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', line],
+      {...options, windowsVerbatimArguments: true});
   }
   return execFile(file, args, options);
 }

@@ -69165,8 +69165,12 @@ var COMMAND_TIMEOUT_MS = 3e4;
 var PAUSES_MS = [2e3, 4e3, 6e3];
 function runBinary(file, args, options) {
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
-    const line = [file, ...args].map((word) => `"${word}"`).join(" ");
-    return execFile(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line], options);
+    const line = `"${[file, ...args].map((word) => `"${word}"`).join(" ")}"`;
+    return execFile(
+      process.env.ComSpec || "cmd.exe",
+      ["/d", "/s", "/c", line],
+      { ...options, windowsVerbatimArguments: true }
+    );
   }
   return execFile(file, args, options);
 }

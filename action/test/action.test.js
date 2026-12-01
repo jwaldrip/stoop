@@ -11,6 +11,7 @@ import {finish} from '../src/post.js';
 import {pax, tarArchive} from '../fixtures/tar-fixture.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
+import {runBinary} from '../src/lib/install.js';
 
 const execFile = promisify(execFileCallback);
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
@@ -75,6 +76,42 @@ test.before(async () => {
   await chmod(launcher, 0o755);
 });
 test.after(async () => { await rm(root, {recursive: true, force: true}); });
+
+test('Windows cmd binaries handle spaces and shell metacharacters in paths', {skip: process.platform !== 'win32'}, async () => {
+  const ctx = await context();
+  const directory = path.join(ctx.env.RUNNER_TEMP, 'launcher with spaces & marks');
+  await mkdir(directory);
+  ctx.binary = path.join(directory, 'stoop stub.cmd');
+  await writeFile(ctx.binary, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\nexit /b %errorlevel%\r\n`);
+  const state = await setup(ctx);
+  assert.equal(state.shim, false);
+  assert.equal(state.version, '0.4.0-test');
+  const staged = path.join(directory, 'store with spaces & marks');
+  await mkdir(staged);
+  await writeFile(path.join(staged, 'proof'), 'cached');
+  const probe = path.join(directory, 'verify.json');
+  const env = {...ctx.env, STUB_VERIFY_PROBE: probe, STUB_FINAL_STORE: state.store};
+  await runBinary(state.file, ['store', 'verify', '--store', staged], {env, timeout: 30000, windowsHide: true});
+  const observed = JSON.parse(await readFile(probe, 'utf8'));
+  assert.equal(observed.stagedStore, staged);
+  assert.equal(observed.stagedContents, 'cached');
+});
+
+test('Windows shim preserves failure status and honors the no-record switch', {skip: process.platform !== 'win32'}, async () => {
+  const ctx = await context();
+  ctx.binary = '';
+  const state = await setup(ctx);
+  const command = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'bin', 'stoop.cmd');
+  const marker = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'shim-failed');
+  assert.equal(state.shim, true);
+  for (const [noRecord, expected] of [['', true], ['1', false]]) {
+    await rm(marker, {force: true});
+    const env = {...ctx.env, STOOP_NO_RECORD: noRecord};
+    await assert.rejects(runBinary(command, ['run', '--', 'cmd.exe', '/d', '/c', 'exit', '7'],
+      {env, timeout: 30000, windowsHide: true}), (error) => error.code === 7);
+    assert.equal(await access(marker).then(() => true, () => false), expected);
+  }
+});
 
 test('exports the required environment for each mode and role', async () => {
   for (const mode of ['on', 'shadow', 'off']) {
