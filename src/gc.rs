@@ -136,6 +136,12 @@ mod unix {
         Ok(meta)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn check_file_for_test(file: &File) -> io::Result<()> {
+        check_file(file).map(|_| ())
+    }
+
     fn same_entry(parent: &File, name: &OsStr, file: &File) -> io::Result<()> {
         let stat = stat_at(parent, name)?;
         let meta = file.metadata()?;
@@ -785,7 +791,7 @@ pub(crate) fn prune(store_path: &Path, max_age: Option<u64>, max_size: Option<u6
 
 #[cfg(all(unix, test))]
 #[allow(unused_imports)]
-pub(crate) use unix::set_test_hook;
+pub(crate) use unix::{check_file_for_test, set_test_hook};
 
 #[cfg(all(not(unix), not(windows)))]
 pub(crate) fn prune(

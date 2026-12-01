@@ -23,6 +23,12 @@ pub struct JobState {
 #[cfg(unix)]
 static NEXT_JOURNAL_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static MARKER_SYNC_FAILURE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(unix)]
 impl JobState {
     pub fn open() -> Result<Arc<Self>, String> {
@@ -210,11 +216,9 @@ impl JobState {
             file.write_all(reason)
                 .map_err(|_| "cannot write journal marker")?;
         }
-        file.sync_all().map_err(|_| "cannot sync journal marker")?;
+        sync_marker(&file, "cannot sync journal marker")?;
         self.ensure_entry_matches(name, &file)?;
-        self.directory
-            .sync_all()
-            .map_err(|_| "cannot sync job state directory")?;
+        sync_marker(&self.directory, "cannot sync job state directory")?;
         self.ensure_entry_matches(name, &file)
     }
 
@@ -393,6 +397,15 @@ impl JobState {
         }
         Err("cannot allocate a unique journal temporary file".into())
     }
+}
+
+#[cfg(unix)]
+fn sync_marker(file: &std::fs::File, error: &'static str) -> Result<(), String> {
+    #[cfg(test)]
+    if MARKER_SYNC_FAILURE.with(|failure| failure.get() == Some(error)) {
+        return Err(error.into());
+    }
+    file.sync_all().map_err(|_| error.into())
 }
 
 #[cfg(unix)]
@@ -1119,6 +1132,188 @@ mod security_tests {
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path is NUL-terminated and points inside the test directory.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn try_lock_and_try_block_return_promptly_when_held() {
+        let fixture = Fixture::new();
+        let guard = fixture.state.lock().unwrap();
+        let state = Arc::clone(&fixture.state);
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lock_failed = state.try_lock().is_err();
+            let block_failed = state.try_block(b"panic").is_err();
+            tx.send((lock_failed, block_failed)).unwrap();
+        });
+        let received_before_release = rx.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        waiter.join().unwrap();
+        assert!(
+            matches!(received_before_release, Ok((true, true))),
+            "try_lock or try_block did not fail promptly while the lock was held"
+        );
+        assert!(!fixture.state.blocked().unwrap());
+    }
+
+    #[test]
+    fn regular_entry_rejects_special_inode_types() {
+        let fixture = Fixture::new();
+        let path = fixture.dir().join("candidate");
+        let victim = fixture.temp.join("victim");
+        fs::write(&victim, b"safe").unwrap();
+        symlink(&victim, &path).unwrap();
+        let entry = fixture.state.entry(b"candidate\0").unwrap().unwrap();
+        assert!(regular_entry(&entry).is_err(), "symlink was accepted");
+        fs::remove_file(&path).unwrap();
+
+        fifo(&path);
+        let entry = fixture.state.entry(b"candidate\0").unwrap().unwrap();
+        assert!(regular_entry(&entry).is_err(), "FIFO was accepted");
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        let entry = fixture.state.entry(b"candidate\0").unwrap().unwrap();
+        assert!(regular_entry(&entry).is_err(), "directory was accepted");
+    }
+
+    #[test]
+    fn regular_entry_rejects_wrong_owner() {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir().join("candidate"), b"safe").unwrap();
+        let mut entry = fixture.state.entry(b"candidate\0").unwrap().unwrap();
+        assert!(regular_entry(&entry).is_ok());
+        entry.st_uid ^= 1;
+        assert!(regular_entry(&entry).is_err());
+    }
+
+    #[test]
+    fn regular_entry_rejects_multiple_links() {
+        let fixture = Fixture::new();
+        let path = fixture.dir().join("candidate");
+        fs::write(&path, b"safe").unwrap();
+        fs::hard_link(&path, fixture.dir().join("other-link")).unwrap();
+        let entry = fixture.state.entry(b"candidate\0").unwrap().unwrap();
+        assert!(entry.st_nlink > 1);
+        assert!(regular_entry(&entry).is_err());
+    }
+
+    #[test]
+    fn private_mode_rejects_multiple_links() {
+        let fixture = Fixture::new();
+        let path = fixture.temp.join("candidate");
+        let file = fs::File::create(&path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::hard_link(&path, fixture.temp.join("other-link")).unwrap();
+        assert!(private_mode(&file, false, true).is_err());
+    }
+
+    #[test]
+    fn private_mode_rejects_foreign_owner_without_changing_permissions() {
+        use std::os::unix::io::AsRawFd;
+
+        let fixture = Fixture::new();
+        let path = fixture.temp.join("foreign-owned");
+        let file = fs::File::create(&path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let foreign_uid = unsafe { libc::geteuid() } ^ 1;
+        // SAFETY: file owns the descriptor, and the gid sentinel leaves its group unchanged.
+        if unsafe { libc::fchown(file.as_raw_fd(), foreign_uid, libc::gid_t::MAX) } != 0 {
+            eprintln!(
+                "skipping foreign-owner private_mode check: fchown unavailable: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.uid(), foreign_uid);
+        let mode = metadata.mode() & 0o7777;
+        assert!(private_mode(&file, false, true).is_err());
+        assert_eq!(file.metadata().unwrap().mode() & 0o7777, mode);
+    }
+
+    #[test]
+    fn replaced_open_file_is_rejected() {
+        let fixture = Fixture::new();
+        let path = fixture.dir().join("candidate");
+        let original = fs::File::create(&path).unwrap();
+        original
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        assert!(fixture
+            .state
+            .ensure_entry_matches(b"candidate\0", &original)
+            .is_ok());
+        fs::rename(&path, fixture.dir().join("original")).unwrap();
+        let replacement = fs::File::create(&path).unwrap();
+        replacement
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        assert!(fixture
+            .state
+            .ensure_entry_matches(b"candidate\0", &original)
+            .is_err());
+    }
+
+    #[test]
+    fn marker_file_sync_failure_is_reported() {
+        let fixture = Fixture::new();
+        MARKER_SYNC_FAILURE.with(|failure| failure.set(Some("cannot sync journal marker")));
+        let result = fixture.state.block(b"reason");
+        MARKER_SYNC_FAILURE.with(|failure| failure.set(None));
+        assert_eq!(result.unwrap_err(), "cannot sync journal marker");
+        assert!(fixture.state.blocked().unwrap());
+    }
+
+    #[test]
+    fn marker_directory_sync_failure_is_reported() {
+        let fixture = Fixture::new();
+        MARKER_SYNC_FAILURE.with(|failure| failure.set(Some("cannot sync job state directory")));
+        let result = fixture.state.block(b"reason");
+        MARKER_SYNC_FAILURE.with(|failure| failure.set(None));
+        assert_eq!(result.unwrap_err(), "cannot sync job state directory");
+        assert!(fixture.state.blocked().unwrap());
+    }
+
+    #[test]
+    fn exclusive_temp_creation_preserves_existing_regular_file() {
+        const CHILD: &str = "STOOP_TEST_EXCLUSIVE_TEMP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "journal::security_tests::exclusive_temp_creation_preserves_existing_regular_file",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let next = NEXT_JOURNAL_TEMP.load(Ordering::Relaxed);
+        let decoy = fixture
+            .dir()
+            .join(format!("journal.{}.{}.tmp", std::process::id(), next));
+        fs::write(&decoy, b"existing temporary file").unwrap();
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
+        let _guard = fixture.state.lock().unwrap();
+        fixture.journal().before("step-key").unwrap();
+        assert!(
+            decoy.is_file(),
+            "exclusive save replaced an existing temporary file"
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), b"existing temporary file");
+        assert!(Journal::reload_in(&fixture.state).unwrap().is_some());
     }
 
     #[test]

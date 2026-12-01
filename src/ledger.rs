@@ -150,6 +150,15 @@ mod unix {
     const LEDGER: &CStr = c"ledger-v1.jsonl";
     const STOOP: &CStr = c"stoop";
 
+    #[cfg(test)]
+    type BeforeOpenHook = Box<dyn FnOnce()>;
+
+    #[cfg(test)]
+    thread_local! {
+        static BEFORE_OPEN: std::cell::RefCell<Option<BeforeOpenHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     fn refused() -> io::Error {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -247,6 +256,13 @@ mod unix {
             } else {
                 0
             };
+            #[cfg(test)]
+            BEFORE_OPEN.with(|hook| {
+                let hook = hook.borrow_mut().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
             let file = match open_at(parent, name, flags | create_flags) {
                 Ok(file) => file,
                 Err(error) if before.is_none() && error.kind() == io::ErrorKind::AlreadyExists => {
@@ -345,6 +361,139 @@ mod unix {
         let name = CString::new(name.as_bytes()).map_err(|_| refused())?;
         let directory = open_directory(parent)?;
         private_file(&directory, &name, libc::O_WRONLY | libc::O_APPEND, true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            ensure_link, open_at, open_directory, private_file, stat_at, BEFORE_OPEN, LEDGER, LOCK,
+        };
+        use std::ffi::CString;
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new() -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "stoop-ledger-unix-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn open_at_fifo_is_nonblocking() {
+            const CHILD: &str = "STOOP_LEDGER_FIFO_TEST_CHILD";
+            if let Some(path) = std::env::var_os(CHILD) {
+                let directory = open_directory(Path::new(&path)).unwrap();
+                let file = open_at(&directory, c"pipe", libc::O_RDONLY).unwrap();
+                assert!(file.metadata().unwrap().file_type().is_fifo());
+                return;
+            }
+            let fixture = Fixture::new();
+            let path = CString::new(fixture.0.join("pipe").as_os_str().as_bytes()).unwrap();
+            // SAFETY: path is NUL-terminated and names a new FIFO in the fixture.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ledger::unix::tests::open_at_fifo_is_nonblocking",
+                    "--nocapture",
+                ])
+                .env(CHILD, &fixture.0)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("open_at blocked on a FIFO without a writer");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        }
+
+        #[test]
+        fn stat_at_observes_the_symlink_not_its_target() {
+            let fixture = Fixture::new();
+            fs::write(fixture.0.join("target"), b"target").unwrap();
+            symlink("target", fixture.0.join("link")).unwrap();
+            let directory = open_directory(&fixture.0).unwrap();
+            let stat = stat_at(&directory, c"link").unwrap();
+            assert_eq!(stat.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        }
+
+        #[test]
+        fn ensure_link_rejects_a_replaced_lock_inode() {
+            let fixture = Fixture::new();
+            let directory = open_directory(&fixture.0).unwrap();
+            let old = private_file(&directory, LOCK, libc::O_RDWR, true).unwrap();
+            fs::rename(fixture.0.join("ledger-v1.lock"), fixture.0.join("old-lock")).unwrap();
+            fs::write(fixture.0.join("ledger-v1.lock"), b"replacement").unwrap();
+            let replacement = fs::metadata(fixture.0.join("ledger-v1.lock")).unwrap();
+            assert_ne!(old.metadata().unwrap().ino(), replacement.ino());
+            assert_eq!(
+                ensure_link(&directory, LOCK, &old).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        #[test]
+        fn private_file_rejects_replacement_between_stat_and_open() {
+            let fixture = Fixture::new();
+            let directory = open_directory(&fixture.0).unwrap();
+            let ledger = fixture.0.join("ledger-v1.jsonl");
+            let old = fixture.0.join("old-ledger");
+            fs::write(&ledger, b"original").unwrap();
+            let replacement_path = ledger.clone();
+            let old_path = old.clone();
+            BEFORE_OPEN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::rename(&replacement_path, &old_path).unwrap();
+                    fs::write(&replacement_path, b"replacement").unwrap();
+                }));
+            });
+            assert_eq!(
+                private_file(&directory, LEDGER, libc::O_RDONLY, false)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(fs::read_to_string(&old).unwrap(), "original");
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), "replacement");
+        }
     }
 }
 

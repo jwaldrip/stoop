@@ -526,3 +526,130 @@ fn over_limit_warning_reports_nonzero_limit_and_rounds_up_excess() {
     );
     assert_eq!(fs::read(unknown).unwrap(), vec![9u8; 4098]);
 }
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn change_fixture_owner(file: &fs::File, test_name: &str) -> bool {
+    use std::os::fd::AsRawFd;
+
+    // Only change fixture-owned inodes, and only attempt it when running as root.
+    let effective_uid = unsafe { libc::geteuid() };
+    if effective_uid != 0 {
+        eprintln!("SKIP {test_name}: changing the fixture owner requires a root test process");
+        return false;
+    }
+    let different_uid: libc::uid_t = 1;
+    // SAFETY: file is an open fixture inode; the group is unchanged.
+    if unsafe { libc::fchown(file.as_raw_fd(), different_uid, libc::gid_t::MAX) } != 0 {
+        eprintln!(
+            "SKIP {test_name}: fchown is not permitted: {}",
+            std::io::Error::last_os_error()
+        );
+        return false;
+    }
+    if file.metadata().unwrap().uid() != different_uid {
+        eprintln!("SKIP {test_name}: the filesystem did not retain the requested owner");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn foreign_owned_store_is_refused() {
+    let fixture = Fixture::new();
+    let root = fs::metadata("/").unwrap();
+    let effective_uid = unsafe { libc::geteuid() };
+    if root.uid() != effective_uid && root.mode() & 0o022 == 0 {
+        // Selecting / is safe here: the independent repository-ancestor check also refuses it.
+        let text = success(&fixture.prune(Path::new("/"), "1", "0"));
+        assert!(
+            text.contains("unsafe store directory type, owner or permissions"),
+            "{text}"
+        );
+        return;
+    }
+
+    let store = fixture.store("foreign-store");
+    create_store(&store);
+    put_proof(&store, "expired", 1);
+    for name in ["", "proofs", "stats", "locks"] {
+        set_mode(&store.join(name), 0o700);
+    }
+    for name in ["proofs/expired.json", "stats/expired.json"] {
+        set_mode(&store.join(name), 0o600);
+    }
+    let directory = fs::File::open(&store).unwrap();
+    if !change_fixture_owner(&directory, "foreign_owned_store_is_refused") {
+        return;
+    }
+    let text = success(&fixture.prune(&store, "1", "0"));
+    assert!(
+        text.contains("unsafe store directory type, owner or permissions"),
+        "{text}"
+    );
+    assert!(store.join("proofs/expired.json").exists());
+    assert!(store.join("stats/expired.json").exists());
+}
+
+#[test]
+fn regular_file_owner_guard_refuses_foreign_inode() {
+    let fixture = Fixture::new();
+    let path = fixture.work.join("file");
+    fs::write(&path, b"fixture").unwrap();
+    set_mode(&path, 0o600);
+    let file = fs::File::open(&path).unwrap();
+    // Negative control: the same regular, singly linked file is accepted while owned by us.
+    assert!(gc::check_file_for_test(&file).is_ok());
+    if !change_fixture_owner(&file, "regular_file_owner_guard_refuses_foreign_inode") {
+        return;
+    }
+    let meta = file.metadata().unwrap();
+    assert_ne!(meta.uid(), unsafe { libc::geteuid() });
+    assert!(meta.is_file());
+    assert_eq!(meta.mode() & 0o022, 0);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(
+        gc::check_file_for_test(&file).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn recursive_size_refuses_foreign_owned_entry_before_pruning() {
+    let fixture = Fixture::new();
+    let store = fixture.store("store");
+    create_store(&store);
+    put_proof(&store, "expired", 1);
+    let residual = store.join("residual");
+    fs::create_dir(&residual).unwrap();
+    let foreign = residual.join("foreign");
+    fs::write(&foreign, b"foreign data").unwrap();
+    for name in ["", "proofs", "stats", "locks", "residual"] {
+        set_mode(&store.join(name), 0o700);
+    }
+    for name in [
+        "proofs/expired.json",
+        "stats/expired.json",
+        "residual/foreign",
+    ] {
+        set_mode(&store.join(name), 0o600);
+    }
+    let file = fs::File::open(&foreign).unwrap();
+    if !change_fixture_owner(
+        &file,
+        "recursive_size_refuses_foreign_owned_entry_before_pruning",
+    ) {
+        return;
+    }
+    assert_ne!(file.metadata().unwrap().uid(), unsafe { libc::geteuid() });
+    let text = success(&fixture.prune(&store, "1", "0"));
+    assert!(
+        text.contains("store entry is not owned by the effective user"),
+        "{text}"
+    );
+    assert!(store.join("proofs/expired.json").exists());
+    assert!(store.join("stats/expired.json").exists());
+}
