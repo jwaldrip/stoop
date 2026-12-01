@@ -1,0 +1,434 @@
+//! Check roles, shadow runs, and failed proof invalidation through the real binary.
+#![cfg(unix)]
+
+mod common;
+mod support;
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const SCRIPT: &str = "cat input >/dev/null; printf x > marker; [ \"$CONTROL\" != fail ] || exit 17";
+const TRACER: &str = "cat /proc/self/status";
+
+struct Workspace {
+    base: PathBuf,
+    root: PathBuf,
+    store: PathBuf,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-roles-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = base.join("root");
+        let store = base.join("store");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("input"), b"first").unwrap();
+        Self { base, root, store }
+    }
+
+    fn run(&self, opts: &[&str], script: &str, env: &[(&str, &str)]) -> Output {
+        let mut command = support::stoop();
+        command.env_clear();
+        common::clear_env(&mut command);
+        command
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("CONTROL", "pass")
+            .current_dir(&self.root)
+            .args(["run", "--root", ".", "--store"])
+            .arg(&self.store)
+            .args([
+                "--key",
+                "role",
+                "--ignore",
+                "marker",
+                "--ignore-env",
+                "CONTROL",
+            ])
+            .args(opts)
+            .args(["--", "sh", "-c", script]);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    }
+
+    fn proof_path(&self) -> PathBuf {
+        self.store.join("proofs/role.json")
+    }
+
+    fn proofs(&self) -> Vec<Value> {
+        let value: Value = serde_json::from_slice(&fs::read(self.proof_path()).unwrap()).unwrap();
+        value["proofs"].as_array().unwrap().clone()
+    }
+
+    fn record(&self) {
+        let output = self.run(&[], SCRIPT, &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("stoop: recorded "),
+            "{}",
+            stderr(&output)
+        );
+        fs::remove_file(self.root.join("marker")).unwrap();
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn visit(root: &Path, path: &Path, items: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        if !path.exists() {
+            return;
+        }
+        let relative = path.strip_prefix(root).unwrap().to_path_buf();
+        if path.is_dir() {
+            items.insert(relative, None);
+            for entry in fs::read_dir(path).unwrap() {
+                visit(root, &entry.unwrap().path(), items);
+            }
+        } else {
+            items.insert(relative, Some(fs::read(path).unwrap()));
+        }
+    }
+    let mut items = BTreeMap::new();
+    visit(path, path, &mut items);
+    items
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn check_role_miss_runs_without_a_tracer() {
+    let work = Workspace::new();
+    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tracer = stdout
+        .lines()
+        .find(|line| line.starts_with("TracerPid:"))
+        .unwrap();
+    assert_eq!(tracer.split_whitespace().nth(1), Some("0"), "{tracer}");
+    assert!(
+        !stderr(&output).contains("not traced"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn check_role_miss_leaves_store_byte_identical() {
+    let work = Workspace::new();
+    fs::create_dir_all(work.store.join("proofs")).unwrap();
+    fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
+    let before = snapshot(&work.store);
+    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        snapshot(&work.store),
+        before,
+        "check role changed the store"
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn false_no_record_switch_records_the_same_command() {
+    let work = Workspace::new();
+    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(work.proof_path().exists(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stoop: recorded "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn no_record_hit_skips_and_restores_outputs() {
+    let work = Workspace::new();
+    let script = "cat input >/dev/null; mkdir -p out; printf result > out/file; printf x > marker";
+    let first = work.run(&["--restore", "out"], script, &[]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(work.proof_path().exists(), "{}", stderr(&first));
+    fs::remove_dir_all(work.root.join("out")).unwrap();
+    fs::remove_file(work.root.join("marker")).unwrap();
+    let before = snapshot(&work.store);
+    let second = work.run(&["--no-record", "--restore", "out"], script, &[]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("stoop: skip role:"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(stderr(&second).contains("restored"), "{}", stderr(&second));
+    assert_eq!(fs::read(work.root.join("out/file")).unwrap(), b"result");
+    assert!(!work.root.join("marker").exists());
+    assert_eq!(snapshot(&work.store), before);
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn shadow_hit_runs_and_prints_would_skip() {
+    let work = Workspace::new();
+    work.record();
+    let output = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(work.root.join("marker").exists());
+    assert!(
+        stderr(&output).contains("stoop: would skip role: "),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("stoop: recorded "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn shadow_failure_warns_only_in_github_actions() {
+    for github in [false, true] {
+        let work = Workspace::new();
+        work.record();
+        let mut env = vec![("STOOP_SHADOW", "1"), ("CONTROL", "fail")];
+        if github {
+            env.push(("GITHUB_ACTIONS", "true"));
+        }
+        let output = work.run(&["--no-record"], SCRIPT, &env);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(17), "{err}");
+        assert!(err.contains("stoop: would-skip-failed role: the command exited 17 although its inputs matched a proof from "), "{err}");
+        assert_eq!(
+            err.contains("::warning title=stoop would-skip-failed::role: the command exited 17"),
+            github,
+            "{err}"
+        );
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn shadow_zero_skips_without_running_the_command() {
+    let work = Workspace::new();
+    work.record();
+    let output = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stoop: skip role:"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !work.root.join("marker").exists(),
+        "shadow=0 ran the command"
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn shadow_miss_has_no_would_skip_line() {
+    let work = Workspace::new();
+    let output = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(work.root.join("marker").exists());
+    assert!(
+        !stderr(&output).contains("stoop: would skip "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn failed_record_run_drops_proofs() {
+    let work = Workspace::new();
+    work.record();
+    let output = work.run(&[], SCRIPT, &[("STOOP_FULL", "1"), ("CONTROL", "fail")]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(17), "{err}");
+    assert!(
+        !work.proof_path().exists(),
+        "failed run retained its proof: {err}"
+    );
+    assert!(
+        err.contains("stoop: dropped 1 proofs for role because the command failed"),
+        "{err}"
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn failed_no_record_run_keeps_proof_bytes() {
+    let work = Workspace::new();
+    work.record();
+    let before = fs::read(work.proof_path()).unwrap();
+    let output = work.run(
+        &["--no-record"],
+        SCRIPT,
+        &[("STOOP_FULL", "1"), ("CONTROL", "fail")],
+    );
+    assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
+    assert_eq!(
+        fs::read(work.proof_path()).unwrap(),
+        before,
+        "check role removed or changed the proof"
+    );
+    assert!(
+        !stderr(&output).contains("stoop: dropped "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn passing_record_run_keeps_the_previous_seven_proofs() {
+    let work = Workspace::new();
+    for length in 1..=7 {
+        fs::write(work.root.join("input"), "x".repeat(length)).unwrap();
+        let output = work.run(&[], SCRIPT, &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("stoop: recorded "),
+            "{}",
+            stderr(&output)
+        );
+    }
+    let before = work.proofs();
+    assert_eq!(before.len(), 7);
+    fs::write(work.root.join("input"), "x".repeat(8)).unwrap();
+    let output = work.run(&[], SCRIPT, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let after = work.proofs();
+    assert_eq!(after.len(), 8);
+    for proof in before {
+        assert!(
+            after.contains(&proof),
+            "passing run discarded an earlier proof"
+        );
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn shadow_check_hit_runs_without_a_tracer_and_keeps_proof_bytes() {
+    let work = Workspace::new();
+    let script = "cat input >/dev/null; printf x > marker; cat /proc/self/status";
+    let first = work.run(&[], script, &[]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let before = fs::read(work.proof_path()).unwrap();
+    fs::remove_file(work.root.join("marker")).unwrap();
+    let output = work.run(&["--no-record"], script, &[("STOOP_SHADOW", "1")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stoop: would skip role:"),
+        "{}",
+        stderr(&output)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tracer = stdout
+        .lines()
+        .find(|line| line.starts_with("TracerPid:"))
+        .unwrap();
+    assert_eq!(tracer.split_whitespace().nth(1), Some("0"), "{tracer}");
+    assert!(work.root.join("marker").exists());
+    assert_eq!(fs::read(work.proof_path()).unwrap(), before);
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn check_role_can_use_a_remote_proof_without_writing_its_store() {
+    let work = Workspace::new();
+    let remote = work.base.join("remote.git");
+    assert!(Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(&work.root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&work.root)
+        .args(["remote", "add", "origin"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let first = work.run(&["--sync", "git", "--sync-write"], SCRIPT, &[]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(
+        stderr(&first).contains("published role"),
+        "{}",
+        stderr(&first)
+    );
+    fs::remove_dir_all(&work.store).unwrap();
+    fs::remove_file(work.root.join("marker")).unwrap();
+    let before = snapshot(&work.store);
+    let second = work.run(&["--no-record", "--sync", "git"], SCRIPT, &[]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("stoop: skip role:"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(!work.root.join("marker").exists());
+    assert_eq!(
+        snapshot(&work.store),
+        before,
+        "remote lookup changed the store"
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn failed_record_without_proofs_leaves_store_untouched() {
+    for existing_store in [false, true] {
+        let work = Workspace::new();
+        if existing_store {
+            fs::create_dir_all(work.store.join("proofs")).unwrap();
+            fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
+        }
+        let before = snapshot(&work.store);
+        let output = work.run(&[], SCRIPT, &[("CONTROL", "fail")]);
+        assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
+        assert_eq!(
+            snapshot(&work.store),
+            before,
+            "failure with no proof changed the store"
+        );
+        assert!(
+            !stderr(&output).contains("stoop: dropped "),
+            "{}",
+            stderr(&output)
+        );
+    }
+}

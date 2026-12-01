@@ -296,6 +296,7 @@ fn launch(frame: &Frame<'_, '_>, mut pass: Pass, plan: &Plan) -> Outcome {
     Outcome {
         status,
         key: frame.key.to_owned(),
+        report: Default::default(),
         how: How::Units,
     }
 }

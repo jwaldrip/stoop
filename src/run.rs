@@ -11,6 +11,7 @@ use crate::proof::{now, sanitize, Proof, SeenStat, Store};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -575,6 +576,7 @@ fn ago(created: u64) -> String {
 }
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    let started = command_started();
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     for name in pass_env {
@@ -582,7 +584,7 @@ pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
             command.env(name, value);
         }
     }
-    match command.status() {
+    let status = match command.status() {
         Ok(s) => crate::sys::exit_code(s),
         Err(e) => {
             eprintln!(
@@ -591,7 +593,9 @@ pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
             );
             127
         }
-    }
+    };
+    command_finished(started, status);
+    status
 }
 
 /// The opt-in macOS diagnostic: run the command once under DTrace and report what it did. Nothing
@@ -603,19 +607,25 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
     let mode = env_str("STOOP_DTRACE_DIAGNOSTIC").unwrap_or_default();
     let raw = mode == "raw";
     let paths = raw || mode == "list";
+    let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
+    let started = command_started();
     let diagnostic = match trace::macos::diagnose(&o.argv, cwd, raw) {
         Ok(diagnostic) => diagnostic,
         Err(e) => {
+            command_not_started(started, previously_started);
             eprintln!("stoop: DTrace diagnostic verdict: UNKNOWN ({e}); running untraced");
             return None;
         }
     };
+    RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
+    command_finished(started, diagnostic.trace.status);
     for line in trace::macos::report(&diagnostic, paths, raw) {
         eprintln!("stoop: {line}");
     }
     Some(Outcome {
         status: diagnostic.trace.status,
         key: key.to_owned(),
+        report: Report::default(),
         how: diagnostic_how(diagnostic.trace.status),
     })
 }
@@ -639,10 +649,122 @@ pub enum How {
     UnitsSkipped,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Skipped,
+    WouldSkip,
+    WouldSkipFailed,
+    Ran,
+    Recorded,
+    Unrecorded,
+    Failed,
+    Untraced,
+    Plain,
+    Off,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Report {
+    pub(crate) decision: Option<Decision>,
+    pub(crate) record: bool,
+    pub(crate) shadow: bool,
+    pub(crate) full: bool,
+    pub(crate) lookup_ms: u64,
+    pub(crate) command_ms: u64,
+    pub(crate) dropped: usize,
+    pub(crate) reason: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum LaunchState {
+    Idle,
+    Deciding { plain_argv: Vec<OsString> },
+    Running { key: String },
+    Finished { status: i32 },
+}
+
+#[derive(Default)]
+struct Runtime {
+    report: Report,
+    key: String,
+    plain_argv: Vec<OsString>,
+    store: Option<PathBuf>,
+    launched: bool,
+    unit_run: bool,
+    diagnostic: bool,
+    matched: Option<u64>,
+}
+
+thread_local! {
+    static LAUNCH_STATE: RefCell<LaunchState> = const { RefCell::new(LaunchState::Idle) };
+    static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
+}
+
+#[allow(dead_code)]
+pub(crate) fn launch_state() -> LaunchState {
+    LAUNCH_STATE.with(|state| state.borrow().clone())
+}
+
+pub(crate) fn set_launch_state(value: LaunchState) {
+    LAUNCH_STATE.with(|state| *state.borrow_mut() = value);
+}
+
+fn milliseconds(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn command_started() -> Instant {
+    let key = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.launched = true;
+        runtime.key.clone()
+    });
+    set_launch_state(LaunchState::Running { key });
+    Instant::now()
+}
+
+fn command_finished(started: Instant, status: i32) {
+    let unit_run = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.report.command_ms = runtime
+            .report
+            .command_ms
+            .saturating_add(milliseconds(started));
+        runtime.unit_run
+    });
+    if !unit_run {
+        set_launch_state(LaunchState::Finished { status });
+    }
+}
+
+fn command_not_started(started: Instant, previously_started: bool) {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.report.command_ms = runtime
+            .report
+            .command_ms
+            .saturating_add(milliseconds(started));
+        runtime.launched = previously_started;
+        set_launch_state(if previously_started {
+            LaunchState::Running {
+                key: runtime.key.clone(),
+            }
+        } else {
+            LaunchState::Deciding {
+                plain_argv: runtime.plain_argv.clone(),
+            }
+        });
+    });
+}
+
 pub struct Outcome {
     pub status: i32,
     pub key: String,
     pub how: How,
+    pub(crate) report: Report,
 }
 
 /// How a diagnostic run is journaled. It is never a proof: a command that failed is a failed step,
@@ -998,6 +1120,105 @@ pub(crate) struct Lookup {
 }
 
 fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+    o.no_record |= env_switch("STOOP_NO_RECORD", true);
+    let off = env_switch("STOOP_OFF", true) && !explain;
+    let record = !o.no_record;
+    let shadow = env_switch("STOOP_SHADOW", true);
+    let full = env_switch("STOOP_FULL", true);
+    let may_record = record && !off && o.pass_env.is_empty() && !explain;
+    RUNTIME.with(|runtime| {
+        *runtime.borrow_mut() = Runtime {
+            report: Report {
+                record,
+                shadow,
+                full,
+                ..Report::default()
+            },
+            key: o.key.clone().unwrap_or_default(),
+            plain_argv: o.argv.clone(),
+            ..Runtime::default()
+        };
+    });
+    set_launch_state(if o.argv.is_empty() {
+        LaunchState::Idle
+    } else {
+        LaunchState::Deciding {
+            plain_argv: o.argv.clone(),
+        }
+    });
+    let mut outcome = run_core(o, explain, observe_runners);
+    let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
+    if may_record && runtime.launched && !runtime.diagnostic && outcome.status != 0 {
+        if let Some(path) = runtime.store.take() {
+            let store = Store::new(path);
+            let count = store.load(&outcome.key).len();
+            if count > 0 {
+                match store.forget(&outcome.key) {
+                    Ok(true) => {
+                        runtime.report.dropped = count;
+                        eprintln!(
+                            "stoop: dropped {count} proofs for {} because the command failed",
+                            outcome.key
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key)
+                    }
+                }
+            }
+        }
+    }
+    if !explain {
+        runtime.report.decision = if let Some(created) = runtime.matched {
+            if outcome.status != 0 {
+                let message = format!(
+                    "{}: the command exited {} although its inputs matched a proof from {}",
+                    outcome.key,
+                    outcome.status,
+                    ago(created)
+                );
+                eprintln!("stoop: would-skip-failed {message}");
+                if env_switch("GITHUB_ACTIONS", true) {
+                    eprintln!("::warning title=stoop would-skip-failed::{message}");
+                }
+                Some(Decision::WouldSkipFailed)
+            } else {
+                Some(Decision::WouldSkip)
+            }
+        } else if off && runtime.launched {
+            Some(Decision::Off)
+        } else if runtime.launched && outcome.status != 0 {
+            Some(Decision::Failed)
+        } else {
+            match &outcome.how {
+                How::Skipped { .. } | How::UnitsSkipped => Some(Decision::Skipped),
+                How::Recorded { .. } => Some(Decision::Recorded),
+                How::Units => Some(Decision::Ran),
+                How::Unrecorded(_) if !runtime.launched => None,
+                How::Unrecorded(_) if !record => Some(Decision::Ran),
+                How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
+                    Some(Decision::Plain)
+                }
+                How::Unrecorded(_) => Some(Decision::Unrecorded),
+                How::Failed => Some(Decision::Failed),
+                How::Untraced if runtime.launched => Some(Decision::Untraced),
+                How::Untraced => None,
+            }
+        };
+    }
+    if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
+        set_launch_state(LaunchState::Finished {
+            status: outcome.status,
+        });
+    } else {
+        set_launch_state(LaunchState::Idle);
+    }
+    outcome.report = runtime.report;
+    outcome
+}
+
+fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let profile_started = env_flag("STOOP_DEBUG").then(Instant::now);
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
@@ -1005,6 +1226,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: 2,
             key: initial_key,
+            report: Report::default(),
             how: How::Untraced,
         };
     }
@@ -1029,6 +1251,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    report: Report::default(),
                     how: How::Untraced,
                 };
             }
@@ -1056,6 +1279,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     return Outcome {
                         status: 2,
                         key: initial_key,
+                        report: Report::default(),
                         how: How::Untraced,
                     };
                 }
@@ -1076,6 +1300,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    report: Report::default(),
                     how: How::Untraced,
                 };
             }
@@ -1101,6 +1326,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key: initial_key,
+                report: Report::default(),
                 how: How::Unrecorded("OIDC request credentials passed".into()),
             };
         }
@@ -1110,6 +1336,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &o.pass_env),
             key: initial_key,
+            report: Report::default(),
             how: How::Unrecorded("OIDC request credentials passed".into()),
         };
     }
@@ -1131,6 +1358,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 2,
                 key: initial_key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
@@ -1159,6 +1387,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    report: Report::default(),
                     how: How::Untraced,
                 };
             }
@@ -1204,6 +1433,15 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 })
                 .unwrap_or_else(|| default_key(&o.argv, &rel_cwd, scope.as_deref()))
         });
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.key.clone_from(&key);
+        runtime.plain_argv.clone_from(&o.argv);
+        runtime.store = Some(store_path.clone());
+    });
+    set_launch_state(LaunchState::Deciding {
+        plain_argv: o.argv.clone(),
+    });
     if let Some(error) = restore_usage_error {
         let matching_record = Store::new(store_path.clone())
             .load(&key)
@@ -1219,6 +1457,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 2,
                 key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
@@ -1251,12 +1490,13 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
     }
     if let Some(h) = &hook {
-        if !expanded && !explain && !o.no_record {
+        if !expanded && !explain && !o.no_record && !env_switch("STOOP_OFF", true) {
             // A record holds text. A hook template with an argument that is not UTF-8 is not
             // recorded, so a shell-erased form of this hook is not recognised. The whole-command
             // proof is keyed by the exact bytes and is still recorded.
@@ -1294,6 +1534,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &[]),
             key: initial_key,
+            report: Report::default(),
             how: How::Untraced,
         };
     }
@@ -1354,16 +1595,17 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
         #[cfg(target_os = "macos")]
-        if env_switch("STOOP_DTRACE_DIAGNOSTIC", false) {
+        if !o.no_record && env_switch("STOOP_DTRACE_DIAGNOSTIC", false) {
             if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
                 return outcome;
             }
         }
-        if !o.quiet {
+        if !o.quiet && !o.no_record {
             match &hook {
                 Some(h) => eprintln!(
                     "stoop: run full {key} (no compatible tracer): removed {}",
@@ -1379,11 +1621,18 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &[]),
             key,
-            how: How::Untraced,
+            report: Report::default(),
+            how: if o.no_record {
+                How::Unrecorded("recording disabled".into())
+            } else {
+                How::Untraced
+            },
         };
     }
     let full_reason = if env_switch("STOOP_FULL", true) {
         Some("STOOP_FULL is set".to_string())
+    } else if env_switch("STOOP_SHADOW", true) && !explain {
+        Some("STOOP_SHADOW is set".to_string())
     } else if hook.is_some() && config_invalid {
         Some("invalid unit configuration".to_string())
     } else if hook.is_some() && independent_false {
@@ -1494,6 +1743,11 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let split = units::engine::switch() == Some(true);
     let started = units::profile::start();
     let mut lookup = legacy_lookup(&cx, &key, split && cx.hook.is_some());
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.report.lookup_ms = milliseconds(lookup.t0);
+        runtime.report.reason.clone_from(&lookup.why);
+    });
     units::profile::record("run.lookup", started);
     let started = units::profile::start();
     // The roster is taken before the command launches. Only a run that launches takes it: a
@@ -1568,6 +1822,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
@@ -1638,6 +1893,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: 0,
             key,
+            report: Report::default(),
             how: How::UnitsSkipped,
         };
     }
@@ -1827,6 +2083,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let max_age = cx.max_age;
     let bypass = cx.bypass;
     let explain = cx.explain;
+    let no_record = o.no_record;
     let env_now = &cx.env_now;
     let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
@@ -2012,12 +2269,26 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
             break;
         }
         pulled = true;
-        match remote.as_ref().map(|r| r.pull(store, key)) {
-            Some(Ok(0)) | None => break,
-            Some(Ok(_)) => proofs = store.load(key),
-            Some(Err(e)) => {
-                eprintln!("stoop: sync: could not fetch proofs ({e}); continuing");
-                break;
+        if no_record {
+            match remote
+                .as_ref()
+                .map(|r| pull_without_recording(r, key, &mut proofs))
+            {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) | None => break,
+                Some(Err(e)) => {
+                    eprintln!("stoop: sync: could not fetch proofs ({e}); continuing");
+                    break;
+                }
+            }
+        } else {
+            match remote.as_ref().map(|r| r.pull(store, key)) {
+                Some(Ok(0)) | None => break,
+                Some(Ok(_)) => proofs = store.load(key),
+                Some(Err(e)) => {
+                    eprintln!("stoop: sync: could not fetch proofs ({e}); continuing");
+                    break;
+                }
             }
         }
     }
@@ -2030,6 +2301,45 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         restore,
         t0,
     }
+}
+
+fn pull_without_recording(
+    remote: &Remote,
+    key: &str,
+    proofs: &mut Vec<Proof>,
+) -> Result<bool, String> {
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        v: u32,
+        key: String,
+        proofs: Vec<Proof>,
+    }
+    let Some((_, bytes)) = remote.pull_job(key)? else {
+        return Ok(false);
+    };
+    let snapshot: Snapshot =
+        serde_json::from_slice(&bytes).map_err(|_| "not a proof file for this key".to_owned())?;
+    if snapshot.key != key || snapshot.v > trace::version::PROOF_VERSION {
+        return Err("not a proof file for this key".into());
+    }
+    if snapshot.v < trace::version::PROOF_VERSION {
+        return Ok(false);
+    }
+    let mut added = false;
+    for proof in snapshot.proofs {
+        if !proofs
+            .iter()
+            .any(|existing| existing.digest() == proof.digest())
+        {
+            proofs.push(proof);
+            added = true;
+        }
+    }
+    if added {
+        proofs.sort_by_key(|proof| std::cmp::Reverse(proof.created));
+        proofs.truncate(8);
+    }
+    Ok(added)
 }
 
 fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
@@ -2056,6 +2366,17 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
     if let Some(p) = hit {
+        if env_switch("STOOP_SHADOW", true) && !explain {
+            if !o.quiet {
+                eprintln!(
+                    "stoop: would skip {key}: {} inputs unchanged since {} ({}ms)",
+                    p.inputs.len(),
+                    ago(p.created),
+                    t0.elapsed().as_millis()
+                );
+            }
+            RUNTIME.with(|runtime| runtime.borrow_mut().matched = Some(p.created));
+        }
         if full_reason.is_none() {
             let mut restored = None;
             let mut would_restore = None;
@@ -2099,6 +2420,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 return Outcome {
                     status: 0,
                     key,
+                    report: Report::default(),
                     how: How::Skipped {
                         proof: p.digest(),
                         restored,
@@ -2128,6 +2450,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status: 1,
             key,
+            report: Report::default(),
             how: How::Untraced,
         };
     }
@@ -2139,6 +2462,15 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             ),
             None => eprintln!("stoop: run {key}: {why}"),
         }
+    }
+    RUNTIME.with(|runtime| runtime.borrow_mut().report.reason.clone_from(why));
+    if o.no_record {
+        return Outcome {
+            status: plain(&o.argv, &[]),
+            key,
+            report: Report::default(),
+            how: How::Unrecorded("recording disabled".into()),
+        };
     }
 
     // 2. Run it, watched. Anything that stops the watch from working just runs the command.
@@ -2194,6 +2526,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status: 2,
                         key,
+                        report: Report::default(),
                         how: How::Untraced,
                     };
                 }
@@ -2217,6 +2550,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status: plain(&o.argv, &[]),
                 key,
+                report: Report::default(),
                 how: How::Untraced,
             };
         }
@@ -2229,14 +2563,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status,
             key,
+            report: Report::default(),
             how: How::Failed,
-        };
-    }
-    if o.no_record {
-        return Outcome {
-            status,
-            key,
-            how: How::Unrecorded("recording disabled".into()),
         };
     }
     // The external state the command saw must still be what it was when it finished.
@@ -2248,6 +2576,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status,
                 key,
+                report: Report::default(),
                 how: How::Unrecorded("probe failed".into()),
             };
         }
@@ -2260,6 +2589,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 return Outcome {
                     status,
                     key,
+                    report: Report::default(),
                     how: How::Unrecorded("probe changed".into()),
                 };
             }
@@ -2357,6 +2687,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status,
                         key,
+                        report: Report::default(),
                         how: How::Unrecorded("could not lock proof".into()),
                     };
                 }
@@ -2394,6 +2725,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 return Outcome {
                     status,
                     key,
+                    report: Report::default(),
                     how: How::Unrecorded(
                         "a cache keyed on a file's size and modification time may be stale".into(),
                     ),
@@ -2479,6 +2811,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status,
                 key,
+                report: Report::default(),
                 how: if saved {
                     How::Recorded { proof: digest }
                 } else {
@@ -2495,6 +2828,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     Outcome {
         status,
         key,
+        report: Report::default(),
         how: How::Unrecorded("inputs could not be recorded".into()),
     }
 }
@@ -2539,13 +2873,23 @@ pub(crate) fn launch_traced(
 ) -> std::io::Result<Trace> {
     let trace_scope = (!cx.o.no_record)
         .then(|| trace_scope(cx.root, real_root, ignore, kind, consumption_candidates));
-    trace::run(
+    if matches!(kind, Launch::Unit) {
+        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
+    }
+    let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
+    let started = command_started();
+    let result = trace::run(
         argv,
         cx.cwd,
         allow_network,
         trace_scope.as_ref(),
         observe_execs,
-    )
+    );
+    match &result {
+        Ok(trace) => command_finished(started, trace.status),
+        Err(_) => command_not_started(started, previously_started),
+    }
+    result
 }
 
 struct RecordedStat {
@@ -4476,5 +4820,142 @@ mod restored_lookup_tests {
             fs::read(store_path.join("proofs/k.json")).unwrap(),
             proof_bytes
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod role_fallback_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "stoop-role-fallback-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
+            }))
+            .unwrap();
+            Store::new(root.join("store")).save("k", proof).unwrap();
+            Self(root)
+        }
+
+        fn run(&self, no_record: bool, code: &str) -> Outcome {
+            run_outcome(
+                Opts {
+                    key: Some("k".into()),
+                    root: Some(self.0.clone()),
+                    store: Some(self.0.join("store")),
+                    no_record,
+                    quiet: true,
+                    argv: vec!["/bin/sh".into(), "-c".into(), code.into()],
+                    ..Opts::default()
+                },
+                false,
+            )
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            std::fs::read(self.0.join("store/proofs/k.json")).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_untraced_record_run_drops_prior_proofs() {
+        let f = Fixture::new();
+        let outcome = f.run(false, "exit 7");
+        assert_eq!(outcome.status, 7);
+        assert!(!f.0.join("store/proofs/k.json").exists());
+        assert_eq!(outcome.report.dropped, 1);
+        assert_eq!(outcome.report.decision, Some(Decision::Failed));
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
+    }
+
+    #[test]
+    fn failed_untraced_record_with_no_proofs_leaves_the_store_absent() {
+        let f = Fixture::new();
+        std::fs::remove_dir_all(f.0.join("store")).unwrap();
+        let outcome = f.run(false, "exit 7");
+        assert_eq!(outcome.status, 7);
+        assert!(!f.0.join("store").exists(), "empty store was created");
+        assert_eq!(outcome.report.dropped, 0);
+    }
+
+    #[test]
+    fn failed_untraced_check_keeps_prior_proof_bytes() {
+        let f = Fixture::new();
+        let before = f.bytes();
+        let outcome = f.run(true, "exit 7");
+        assert_eq!(outcome.status, 7);
+        assert_eq!(f.bytes(), before);
+        assert_eq!(outcome.report.dropped, 0);
+        assert!(!outcome.report.record);
+        assert_eq!(outcome.report.decision, Some(Decision::Failed));
+    }
+
+    #[test]
+    fn passing_untraced_record_run_keeps_prior_proof_bytes() {
+        let f = Fixture::new();
+        let before = f.bytes();
+        let outcome = f.run(false, "exit 0");
+        assert_eq!(outcome.status, 0);
+        assert_eq!(f.bytes(), before);
+        assert_eq!(outcome.report.dropped, 0);
+        assert_eq!(outcome.report.decision, Some(Decision::Untraced));
+    }
+
+    #[test]
+    fn passing_untraced_check_reports_a_run() {
+        let f = Fixture::new();
+        let before = f.bytes();
+        let outcome = f.run(true, "exit 0");
+        assert_eq!(outcome.status, 0);
+        assert_eq!(f.bytes(), before);
+        assert_eq!(outcome.report.decision, Some(Decision::Ran));
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 0 }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod launch_state_tests {
+    use super::*;
+
+    #[test]
+    fn unit_launch_is_not_a_finished_command_until_the_run_returns() {
+        RUNTIME.with(|runtime| {
+            *runtime.borrow_mut() = Runtime {
+                key: "suite".into(),
+                unit_run: true,
+                ..Runtime::default()
+            };
+        });
+        let started = command_started();
+        command_finished(started, 0);
+        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        let failed_launch = command_started();
+        command_not_started(failed_launch, true);
+        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        RUNTIME.with(|runtime| *runtime.borrow_mut() = Runtime::default());
+        set_launch_state(LaunchState::Idle);
     }
 }
