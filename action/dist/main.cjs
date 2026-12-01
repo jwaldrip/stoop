@@ -19247,14 +19247,14 @@ var require_re = __commonJS({
       return value;
     };
     var createToken = (name, value, isGlobal) => {
-      const safe = makeSafeRegex(value);
+      const safe2 = makeSafeRegex(value);
       const index = R++;
       debug2(name, index, value);
       t[name] = index;
       src[index] = value;
-      safeSrc[index] = safe;
+      safeSrc[index] = safe2;
       re[index] = new RegExp(value, isGlobal ? "g" : void 0);
-      safeRe[index] = new RegExp(safe, isGlobal ? "g" : void 0);
+      safeRe[index] = new RegExp(safe2, isGlobal ? "g" : void 0);
     };
     createToken("NUMERICIDENTIFIER", "0|[1-9]\\d*");
     createToken("NUMERICIDENTIFIERLOOSE", "\\d+");
@@ -26944,6 +26944,7 @@ var require_commonjs2 = __commonJS({
 var main_exports = {};
 __export(main_exports, {
   bounded: () => bounded,
+  runMain: () => runMain,
   setup: () => setup
 });
 module.exports = __toCommonJS(main_exports);
@@ -29248,6 +29249,7 @@ function getIDToken(aud) {
 }
 
 // src/main.js
+var import_node_fs3 = require("node:fs");
 var import_promises5 = require("node:fs/promises");
 var import_node_os3 = __toESM(require("node:os"), 1);
 var import_node_path4 = __toESM(require("node:path"), 1);
@@ -69101,30 +69103,60 @@ function cacheBackend() {
   };
 }
 
+// src/lib/exit.js
+function drain(stream) {
+  return new Promise((resolve3) => {
+    if (stream.destroyed || stream.writableEnded) return resolve3();
+    const done = () => {
+      stream.removeListener("error", done);
+      resolve3();
+    };
+    stream.once("error", done);
+    try {
+      stream.write("", done);
+    } catch {
+      done();
+    }
+  });
+}
+async function exitAfterDrain(code) {
+  await Promise.all([drain(process.stdout), drain(process.stderr)]);
+  process.exit(code);
+}
+
 // src/lib/log.js
 function describe(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
+function safe(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :");
+}
 function warn(coreApi, message) {
-  coreApi.warning(message, { title: "stoop" });
+  coreApi.warning(safe(message), { title: "stoop" });
 }
 function echo(output) {
-  if (output?.stdout) process.stdout.write(output.stdout);
-  if (output?.stderr) process.stderr.write(output.stderr);
+  if (output?.stdout) process.stdout.write(`${safe(output.stdout)}
+`);
+  if (output?.stderr) process.stderr.write(`${safe(output.stderr)}
+`);
 }
 
 // src/lib/key.js
 var import_node_crypto4 = require("node:crypto");
 function cacheScope(env) {
   let scope = (env.GITHUB_JOB ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
-  if (env.STOOP_MATRIX !== void 0) {
+  if (scope && env.STOOP_MATRIX !== void 0) {
     scope += `-m${(0, import_node_crypto4.createHash)("sha256").update(env.STOOP_MATRIX).digest("hex").slice(0, 8)}`;
   }
   return scope;
 }
+function validScope(scope) {
+  return /^[A-Za-z0-9_-]{1,128}$/.test(scope);
+}
 function cacheKeys(version3, env) {
-  const prefix2 = `stoop-${version3}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${cacheScope(env)}-`;
-  return { prefix: prefix2, key: `${prefix2}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}` };
+  const scope = cacheScope(env);
+  const prefix2 = `stoop-${version3}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}-`;
+  return { scope, prefix: prefix2, key: `${prefix2}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}` };
 }
 
 // src/lib/install.js
@@ -69667,14 +69699,18 @@ async function eventPayload(env) {
     return {};
   }
 }
-async function bounded(operation, timeoutMs) {
+async function bounded(operation, timeoutMs, onTimeout = () => true) {
   const controller = new AbortController();
   let timer;
   try {
     return await Promise.race([
       Promise.resolve().then(() => operation(controller.signal)),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("cache operation timed out")), timeoutMs);
+        timer = setTimeout(() => {
+          if (!onTimeout()) return;
+          reject(new Error("cache operation timed out"));
+          controller.abort();
+        }, timeoutMs);
       })
     ]);
   } finally {
@@ -69682,49 +69718,91 @@ async function bounded(operation, timeoutMs) {
     controller.abort();
   }
 }
-async function verified(file, env, staged) {
+async function verified(file, env, staged, scope, signal) {
   try {
-    echo(await runBinary(file, ["store", "verify", "--store", staged], { env, timeout: COMMAND_TIMEOUT_MS2, windowsHide: true }));
+    const output = await runBinary(
+      file,
+      ["store", "verify", "--store", staged, "--scope", scope],
+      { env, signal, timeout: COMMAND_TIMEOUT_MS2, windowsHide: true }
+    );
+    signal.throwIfAborted();
+    echo(output);
     return true;
   } catch (error2) {
+    signal.throwIfAborted();
     echo(error2);
     return false;
   }
 }
-async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack }) {
+async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack, beforePublish = async () => {
+} }) {
   let work;
   let restoredKey;
+  let status = "pending";
+  let timedOut = false;
+  const check = (signal) => {
+    if (status === "abandoned") throw new Error("cache operation abandoned");
+    signal.throwIfAborted();
+  };
   try {
-    await clearStore(store);
-    work = await (0, import_promises5.mkdtemp)(import_node_path4.default.join(base, "restore-"));
-    const archive = import_node_path4.default.join(work, "cache");
-    const staged = import_node_path4.default.join(work, "store");
-    const entry = await bounded(async (signal) => {
+    const result = await bounded(async (signal) => {
+      check(signal);
+      await clearStore(store);
+      check(signal);
+      const created = await (0, import_promises5.mkdtemp)(import_node_path4.default.join(base, "restore-"));
+      if (status === "abandoned") {
+        await (0, import_promises5.rm)(created, { recursive: true, force: true });
+        check(signal);
+      }
+      work = created;
+      check(signal);
+      const archive = import_node_path4.default.join(work, "cache");
+      const staged = import_node_path4.default.join(work, "store");
       const found = await cacheApi.resolve(keys, [store]);
-      signal.throwIfAborted();
-      if (!found) return null;
+      check(signal);
+      if (!found) return { storeState: "cold" };
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes,
         timeoutMs: limits.timeoutMs,
         signal
       });
-      signal.throwIfAborted();
+      check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
-      return found;
-    }, limits.timeoutMs);
-    if (!entry) return { storeState: "cold" };
-    if (role !== "record" && !await verified(file, env, staged)) return { storeState: "untrusted", restoredKey };
-    await (0, import_promises5.rename)(staged, store);
-    return { storeState: role === "record" ? "restored" : "verified", restoredKey };
+      check(signal);
+      if (role !== "record" && !await verified(file, env, staged, keys.scope, signal)) {
+        check(signal);
+        return { storeState: "untrusted", restoredKey };
+      }
+      await beforePublish(staged);
+      if (status !== "pending") throw new Error("cache operation abandoned");
+      try {
+        (0, import_node_fs3.renameSync)(staged, store);
+        status = "published";
+      } catch (error2) {
+        status = "abandoned";
+        throw error2;
+      }
+      return { storeState: role === "record" ? "restored" : "verified", restoredKey };
+    }, limits.timeoutMs, () => {
+      if (status !== "pending") return false;
+      status = "abandoned";
+      timedOut = true;
+      return true;
+    });
+    return result;
   } catch (error2) {
     await clearStore(store);
+    if (timedOut) {
+      console.log("stoop: store restore timed out after 120 s; running without a store");
+      return { storeState: "cold" };
+    }
     if (error2 instanceof ArchiveRefusal) {
-      console.log(`stoop: store archive refused: ${error2.message}`);
+      console.log(`stoop: store archive refused: ${safe(error2.message)}`);
       return { storeState: "untrusted", restoredKey };
     }
     if (error2 instanceof CacheUnavailable) {
-      console.log(`stoop: cache unavailable: ${error2.message}`);
+      console.log(`stoop: cache unavailable: ${safe(error2.message)}`);
       return { storeState: "none" };
     }
     warn(coreApi, `cache restore failed: ${describe(error2)}`);
@@ -69779,7 +69857,11 @@ async function setup(options) {
     }
     const keys = cacheKeys(installed.version ?? "unreleased", env);
     state3 = { ...common, ...installed, ...keys };
-    if (!installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
+    if (!validScope(keys.scope) && resolved.mode !== "off") {
+      await clearStore(store);
+      state3.storeState = "untrusted";
+      console.log("stoop: store not trusted: invalid cache scope");
+    } else if (!installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state3, await restoreStore({
         cacheApi,
         coreApi,
@@ -69790,7 +69872,8 @@ async function setup(options) {
         role: role.role,
         file: installed.file,
         limits: { ...RESTORE_LIMITS, ...options.limits },
-        unpackArchive: options.unpackArchive
+        unpackArchive: options.unpackArchive,
+        beforePublish: options.beforePublish
       }));
     }
     state3.fingerprint = await fingerprint(store);
@@ -69812,24 +69895,26 @@ async function setup(options) {
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state3);
   saveState2(coreApi, state3);
-  console.log(`stoop: ${state3.version ?? "unreleased"} (${state3.target}), mode ${state3.mode}, ${state3.role} role, store ${state3.storeState}${state3.restoredKey ? ` from ${state3.restoredKey}` : ""}`);
+  console.log(`stoop: ${safe(state3.version ?? "unreleased")} (${safe(state3.target)}), mode ${safe(state3.mode)}, ${safe(state3.role)} role, store ${safe(state3.storeState)}${state3.restoredKey ? ` from ${safe(state3.restoredKey)}` : ""}`);
   return state3;
 }
+function runMain(options) {
+  return setup(options).catch((error2) => warn(options.coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`)).finally(() => exitAfterDrain(0));
+}
 if (typeof require !== "undefined" && require.main === module) {
-  setup({
+  runMain({
     env: process.env,
     coreApi: core_exports,
     cacheApi: cacheBackend(),
     actionDir: import_node_path4.default.resolve(__dirname, ".."),
     inputMode: getInput("mode"),
     binary: getInput("binary")
-  }).catch((error2) => {
-    warn(core_exports, `stoop not installed: ${describe(error2)}; commands run without stoop`);
   });
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   bounded,
+  runMain,
   setup
 });
 /*! Bundled license information:

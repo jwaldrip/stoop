@@ -2,12 +2,30 @@ import * as core from '@actions/core';
 import {access, mkdir, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBackend} from './lib/cache-backend.js';
-import {describe, echo, warn} from './lib/log.js';
+import {exitAfterDrain} from './lib/exit.js';
+import {validScope} from './lib/key.js';
+import {describe, echo, safe, warn} from './lib/log.js';
 import {runBinary} from './lib/install.js';
 import {loadState} from './lib/state.js';
 import {canWriteCache, clearStore, fingerprint} from './lib/store.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
+const SAVE_TIMEOUT_MS = 300000;
+
+async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
+  let timer;
+  const operation = Promise.resolve().then(() => cacheApi.save(paths, key));
+  try {
+    const saved = await Promise.race([
+      operation.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    if (!saved) warn(coreApi, 'store save timed out after 300 s; not saved');
+    return saved;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Runs a stoop command and echoes its output. */
 async function run(file, args, env) {
@@ -44,12 +62,12 @@ async function summarize(state, env, coreApi) {
   const line = output.split(/\r?\n/).find((text) => text.startsWith('stoop: totals '));
   if (!line) throw new Error('summary printed no totals');
   const totals = JSON.parse(line.slice('stoop: totals '.length));
-  if (state.role === 'record' && totals.failed > 0) {
+  if (state.role === 'record' && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
     coreApi.notice(`${totals.failed} commands failed on this record run. Re-running the failed jobs runs them without the tracer and records nothing.`, {title: 'stoop'});
   }
 }
 
-async function saveStore(state, env, coreApi, cacheApi) {
+async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
   if ((await fingerprint(state.store)) === state.fingerprint) {
     console.log('stoop: store unchanged; not saved');
     return;
@@ -60,23 +78,25 @@ async function saveStore(state, env, coreApi, cacheApi) {
   }
   await rm(path.join(state.store, 'attest-v1.json'), {force: true});
   if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
-    await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest'], env));
+    await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env));
   }
   await mkdir(state.store, {recursive: true});
-  await cacheApi.save([state.store], state.key);
-  console.log(`stoop: saved ${state.store} as ${state.key}`);
+  if (await saveBounded(cacheApi, [state.store], state.key, coreApi, timeoutMs)) {
+    console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
+  }
 }
 
-/** The shim ran in place of stoop. A failed command in a record job replaces the store with an empty one under this run's key. */
-async function finishShim(state, env, coreApi, cacheApi) {
-  console.log(`stoop: not installed (${state.reason})`);
+/** A failed record-role shim run replaces this job's cached store with an empty one. */
+async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
+  console.log(`stoop: not installed (${safe(state.reason)})`);
   if (state.role !== 'record' || !canWriteCache(env.ACTIONS_CACHE_MODE)) return;
   if (!(await exists(path.join(state.base, 'shim-failed')))) return;
   await attempt(coreApi, 'save', async () => {
     await clearStore(state.store);
     await mkdir(state.store, {recursive: true});
-    await cacheApi.save([state.store], state.key);
-    console.log(`stoop: saved ${state.store} as ${state.key}`);
+    if (await saveBounded(cacheApi, [state.store], state.key, coreApi, timeoutMs)) {
+      console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
+    }
   });
 }
 
@@ -86,7 +106,7 @@ async function finishShim(state, env, coreApi, cacheApi) {
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, state?: object}} options
  */
 export async function finish(options) {
-  const {env, coreApi, cacheApi} = options;
+  const {env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
   try {
     const state = options.state ?? loadState(coreApi);
     if (!state) {
@@ -97,19 +117,29 @@ export async function finish(options) {
       console.log('stoop: off for this job');
       return;
     }
+    if (!validScope(state.scope)) {
+      console.log('stoop: store not trusted: invalid cache scope');
+      return;
+    }
     if (state.shim) {
-      await finishShim(state, env, coreApi, cacheApi);
+      await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', '256M'], env));
-    await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi));
+    await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   }
 }
 
+export function runPost(options) {
+  return finish(options)
+    .catch((error) => warn(options.coreApi, `stoop post failed: ${describe(error)}`))
+    .finally(() => exitAfterDrain(0));
+}
+
 if (typeof require !== 'undefined' && require.main === module) {
-  finish({env: process.env, coreApi: core, cacheApi: cacheBackend()});
+  runPost({env: process.env, coreApi: core, cacheApi: cacheBackend()});
 }

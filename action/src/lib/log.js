@@ -1,25 +1,20 @@
-/**
- * @param {unknown} error
- * @returns {string}
- */
+/** @param {unknown} error */
 export function describe(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Emits a `stoop` warning annotation.
- * @param {{warning: (message: string, properties?: object) => void}} coreApi
- * @param {string} message
- */
-export function warn(coreApi, message) {
-  coreApi.warning(message, {title: 'stoop'});
+/** Makes untrusted output one line and prevents it from becoming a workflow command. */
+export function safe(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/::/g, ': :');
 }
 
-/**
- * Writes a command's captured output into the step log.
- * @param {{stdout?: string, stderr?: string} | undefined} output
- */
+/** Emits a `stoop` warning annotation. */
+export function warn(coreApi, message) {
+  coreApi.warning(safe(message), {title: 'stoop'});
+}
+
+/** Writes each captured command stream as one safe line. */
 export function echo(output) {
-  if (output?.stdout) process.stdout.write(output.stdout);
-  if (output?.stderr) process.stderr.write(output.stderr);
+  if (output?.stdout) process.stdout.write(`${safe(output.stdout)}\n`);
+  if (output?.stderr) process.stderr.write(`${safe(output.stderr)}\n`);
 }

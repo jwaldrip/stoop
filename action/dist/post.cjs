@@ -19247,14 +19247,14 @@ var require_re = __commonJS({
       return value;
     };
     var createToken = (name, value, isGlobal) => {
-      const safe = makeSafeRegex(value);
+      const safe2 = makeSafeRegex(value);
       const index = R++;
       debug2(name, index, value);
       t[name] = index;
       src[index] = value;
-      safeSrc[index] = safe;
+      safeSrc[index] = safe2;
       re[index] = new RegExp(value, isGlobal ? "g" : void 0);
-      safeRe[index] = new RegExp(safe, isGlobal ? "g" : void 0);
+      safeRe[index] = new RegExp(safe2, isGlobal ? "g" : void 0);
     };
     createToken("NUMERICIDENTIFIER", "0|[1-9]\\d*");
     createToken("NUMERICIDENTIFIERLOOSE", "\\d+");
@@ -26943,7 +26943,8 @@ var require_commonjs2 = __commonJS({
 // src/post.js
 var post_exports = {};
 __export(post_exports, {
-  finish: () => finish
+  finish: () => finish,
+  runPost: () => runPost
 });
 module.exports = __toCommonJS(post_exports);
 
@@ -69099,16 +69100,47 @@ function cacheBackend() {
   };
 }
 
+// src/lib/exit.js
+function drain(stream) {
+  return new Promise((resolve3) => {
+    if (stream.destroyed || stream.writableEnded) return resolve3();
+    const done = () => {
+      stream.removeListener("error", done);
+      resolve3();
+    };
+    stream.once("error", done);
+    try {
+      stream.write("", done);
+    } catch {
+      done();
+    }
+  });
+}
+async function exitAfterDrain(code) {
+  await Promise.all([drain(process.stdout), drain(process.stderr)]);
+  process.exit(code);
+}
+
+// src/lib/key.js
+function validScope(scope) {
+  return /^[A-Za-z0-9_-]{1,128}$/.test(scope);
+}
+
 // src/lib/log.js
 function describe(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
+function safe(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :");
+}
 function warn(coreApi, message) {
-  coreApi.warning(message, { title: "stoop" });
+  coreApi.warning(safe(message), { title: "stoop" });
 }
 function echo(output) {
-  if (output?.stdout) process.stdout.write(output.stdout);
-  if (output?.stderr) process.stderr.write(output.stderr);
+  if (output?.stdout) process.stdout.write(`${safe(output.stdout)}
+`);
+  if (output?.stderr) process.stderr.write(`${safe(output.stderr)}
+`);
 }
 
 // src/lib/install.js
@@ -69173,6 +69205,23 @@ function canWriteCache(mode) {
 
 // src/post.js
 var COMMAND_TIMEOUT_MS = 3e4;
+var SAVE_TIMEOUT_MS = 3e5;
+async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
+  let timer;
+  const operation = Promise.resolve().then(() => cacheApi.save(paths, key));
+  try {
+    const saved = await Promise.race([
+      operation.then(() => true),
+      new Promise((resolve3) => {
+        timer = setTimeout(() => resolve3(false), timeoutMs);
+      })
+    ]);
+    if (!saved) warn(coreApi, "store save timed out after 300 s; not saved");
+    return saved;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function run(file, args, env) {
   try {
     const result = await runBinary(file, args, { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
@@ -69203,11 +69252,11 @@ async function summarize(state3, env, coreApi) {
   const line = output.split(/\r?\n/).find((text) => text.startsWith("stoop: totals "));
   if (!line) throw new Error("summary printed no totals");
   const totals = JSON.parse(line.slice("stoop: totals ".length));
-  if (state3.role === "record" && totals.failed > 0) {
+  if (state3.role === "record" && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
     coreApi.notice(`${totals.failed} commands failed on this record run. Re-running the failed jobs runs them without the tracer and records nothing.`, { title: "stoop" });
   }
 }
-async function saveStore(state3, env, coreApi, cacheApi) {
+async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
   if (await fingerprint(state3.store) === state3.fingerprint) {
     console.log("stoop: store unchanged; not saved");
     return;
@@ -69218,25 +69267,27 @@ async function saveStore(state3, env, coreApi, cacheApi) {
   }
   await (0, import_promises3.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
   if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
-    await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest"], env));
+    await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env));
   }
   await (0, import_promises3.mkdir)(state3.store, { recursive: true });
-  await cacheApi.save([state3.store], state3.key);
-  console.log(`stoop: saved ${state3.store} as ${state3.key}`);
+  if (await saveBounded(cacheApi, [state3.store], state3.key, coreApi, timeoutMs)) {
+    console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
+  }
 }
-async function finishShim(state3, env, coreApi, cacheApi) {
-  console.log(`stoop: not installed (${state3.reason})`);
+async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
+  console.log(`stoop: not installed (${safe(state3.reason)})`);
   if (state3.role !== "record" || !canWriteCache(env.ACTIONS_CACHE_MODE)) return;
   if (!await exists2(import_node_path2.default.join(state3.base, "shim-failed"))) return;
   await attempt(coreApi, "save", async () => {
     await clearStore(state3.store);
     await (0, import_promises3.mkdir)(state3.store, { recursive: true });
-    await cacheApi.save([state3.store], state3.key);
-    console.log(`stoop: saved ${state3.store} as ${state3.key}`);
+    if (await saveBounded(cacheApi, [state3.store], state3.key, coreApi, timeoutMs)) {
+      console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
+    }
   });
 }
 async function finish(options) {
-  const { env, coreApi, cacheApi } = options;
+  const { env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS } = options;
   try {
     const state3 = options.state ?? loadState(coreApi);
     if (!state3) {
@@ -69247,24 +69298,32 @@ async function finish(options) {
       console.log("stoop: off for this job");
       return;
     }
+    if (!validScope(state3.scope)) {
+      console.log("stoop: store not trusted: invalid cache scope");
+      return;
+    }
     if (state3.shim) {
-      await finishShim(state3, env, coreApi, cacheApi);
+      await finishShim(state3, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
     if (state3.role !== "record") return;
     await attempt(coreApi, "prune", () => run(state3.file, ["prune", "--local", "--max-age", "7d", "--max-size", "256M"], env));
-    await attempt(coreApi, "save", () => saveStore(state3, env, coreApi, cacheApi));
+    await attempt(coreApi, "save", () => saveStore(state3, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error2) {
     warn(coreApi, `stoop post failed: ${describe(error2)}`);
   }
 }
+function runPost(options) {
+  return finish(options).catch((error2) => warn(options.coreApi, `stoop post failed: ${describe(error2)}`)).finally(() => exitAfterDrain(0));
+}
 if (typeof require !== "undefined" && require.main === module) {
-  finish({ env: process.env, coreApi: core_exports, cacheApi: cacheBackend() });
+  runPost({ env: process.env, coreApi: core_exports, cacheApi: cacheBackend() });
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  finish
+  finish,
+  runPost
 });
 /*! Bundled license information:
 

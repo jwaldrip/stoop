@@ -1,10 +1,12 @@
 import * as core from '@actions/core';
-import {mkdtemp, readFile, rename, rm} from 'node:fs/promises';
+import {renameSync} from 'node:fs';
+import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
-import {describe, echo, warn} from './lib/log.js';
-import {cacheKeys} from './lib/key.js';
+import {exitAfterDrain} from './lib/exit.js';
+import {describe, echo, safe, warn} from './lib/log.js';
+import {cacheKeys, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
@@ -33,14 +35,18 @@ async function eventPayload(env) {
  * @param {number} timeoutMs
  * @returns {Promise<T>}
  */
-export async function bounded(operation, timeoutMs) {
+export async function bounded(operation, timeoutMs, onTimeout = () => true) {
   const controller = new AbortController();
   let timer;
   try {
     return await Promise.race([
       Promise.resolve().then(() => operation(controller.signal)),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('cache operation timed out')), timeoutMs);
+        timer = setTimeout(() => {
+          if (!onTimeout()) return;
+          reject(new Error('cache operation timed out'));
+          controller.abort();
+        }, timeoutMs);
       }),
     ]);
   } finally {
@@ -53,54 +59,90 @@ export async function bounded(operation, timeoutMs) {
  * A staged store is trusted only when `stoop store verify` accepts it.
  * @returns {Promise<boolean>}
  */
-async function verified(file, env, staged) {
+async function verified(file, env, staged, scope, signal) {
   try {
-    echo(await runBinary(file, ['store', 'verify', '--store', staged], {env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true}));
+    const output = await runBinary(file, ['store', 'verify', '--store', staged, '--scope', scope],
+      {env, signal, timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
+    signal.throwIfAborted();
+    echo(output);
     return true;
   } catch (error) {
+    signal.throwIfAborted();
     echo(error);
     return false;
   }
 }
 
 /**
- * Restores the job's store. Resolving, downloading and unpacking share one deadline. The archive is
- * unpacked into a private staging directory, and it moves to the store path only once it is trusted:
- * any record run, or a check run that `stoop store verify` accepts. Every failure leaves the store absent.
- * @returns {Promise<{storeState: string, restoredKey?: string}>}
+ * Restore under one deadline. Publication and the deadline compete on one state; the final rename
+ * and transition to published run synchronously, so an abandoned store cannot appear afterwards.
  */
-async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack}) {
+async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack, beforePublish = async () => {}}) {
   let work;
   let restoredKey;
+  let status = 'pending';
+  let timedOut = false;
+  const check = (signal) => {
+    if (status === 'abandoned') throw new Error('cache operation abandoned');
+    signal.throwIfAborted();
+  };
   try {
-    await clearStore(store);
-    work = await mkdtemp(path.join(base, 'restore-'));
-    const archive = path.join(work, 'cache');
-    const staged = path.join(work, 'store');
-    const entry = await bounded(async (signal) => {
+    const result = await bounded(async (signal) => {
+      check(signal);
+      await clearStore(store);
+      check(signal);
+      const created = await mkdtemp(path.join(base, 'restore-'));
+      if (status === 'abandoned') {
+        await rm(created, {recursive: true, force: true});
+        check(signal);
+      }
+      work = created;
+      check(signal);
+      const archive = path.join(work, 'cache');
+      const staged = path.join(work, 'store');
       const found = await cacheApi.resolve(keys, [store]);
-      signal.throwIfAborted();
-      if (!found) return null;
+      check(signal);
+      if (!found) return {storeState: 'cold'};
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes, timeoutMs: limits.timeoutMs, signal,
       });
-      signal.throwIfAborted();
+      check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
-      return found;
-    }, limits.timeoutMs);
-    if (!entry) return {storeState: 'cold'};
-    if (role !== 'record' && !(await verified(file, env, staged))) return {storeState: 'untrusted', restoredKey};
-    await rename(staged, store);
-    return {storeState: role === 'record' ? 'restored' : 'verified', restoredKey};
+      check(signal);
+      if (role !== 'record' && !(await verified(file, env, staged, keys.scope, signal))) {
+        check(signal);
+        return {storeState: 'untrusted', restoredKey};
+      }
+      await beforePublish(staged);
+      if (status !== 'pending') throw new Error('cache operation abandoned');
+      try {
+        renameSync(staged, store);
+        status = 'published';
+      } catch (error) {
+        status = 'abandoned';
+        throw error;
+      }
+      return {storeState: role === 'record' ? 'restored' : 'verified', restoredKey};
+    }, limits.timeoutMs, () => {
+      if (status !== 'pending') return false;
+      status = 'abandoned';
+      timedOut = true;
+      return true;
+    });
+    return result;
   } catch (error) {
     await clearStore(store);
+    if (timedOut) {
+      console.log('stoop: store restore timed out after 120 s; running without a store');
+      return {storeState: 'cold'};
+    }
     if (error instanceof ArchiveRefusal) {
-      console.log(`stoop: store archive refused: ${error.message}`);
+      console.log(`stoop: store archive refused: ${safe(error.message)}`);
       return {storeState: 'untrusted', restoredKey};
     }
     if (error instanceof CacheUnavailable) {
-      console.log(`stoop: cache unavailable: ${error.message}`);
+      console.log(`stoop: cache unavailable: ${safe(error.message)}`);
       return {storeState: 'none'};
     }
     warn(coreApi, `cache restore failed: ${describe(error)}`);
@@ -158,9 +200,14 @@ export async function setup(options) {
     }
     const keys = cacheKeys(installed.version ?? 'unreleased', env);
     state = {...common, ...installed, ...keys};
-    if (!installed.shim && resolved.mode !== 'off' && canReadCache(env.ACTIONS_CACHE_MODE)) {
+    if (!validScope(keys.scope) && resolved.mode !== 'off') {
+      await clearStore(store);
+      state.storeState = 'untrusted';
+      console.log('stoop: store not trusted: invalid cache scope');
+    } else if (!installed.shim && resolved.mode !== 'off' && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state, await restoreStore({cacheApi, coreApi, env, keys, store, base, role: role.role,
-        file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive}));
+        file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive,
+        beforePublish: options.beforePublish}));
     }
     state.fingerprint = await fingerprint(store);
   } catch (error) {
@@ -174,13 +221,17 @@ export async function setup(options) {
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state);
   saveState(coreApi, state);
-  console.log(`stoop: ${state.version ?? 'unreleased'} (${state.target}), mode ${state.mode}, ${state.role} role, store ${state.storeState}${state.restoredKey ? ` from ${state.restoredKey}` : ''}`);
+  console.log(`stoop: ${safe(state.version ?? 'unreleased')} (${safe(state.target)}), mode ${safe(state.mode)}, ${safe(state.role)} role, store ${safe(state.storeState)}${state.restoredKey ? ` from ${safe(state.restoredKey)}` : ''}`);
   return state;
 }
 
+export function runMain(options) {
+  return setup(options)
+    .catch((error) => warn(options.coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`))
+    .finally(() => exitAfterDrain(0));
+}
+
 if (typeof require !== 'undefined' && require.main === module) {
-  setup({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'),
-    inputMode: core.getInput('mode'), binary: core.getInput('binary')}).catch((error) => {
-    warn(core, `stoop not installed: ${describe(error)}; commands run without stoop`);
-  });
+  runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'),
+    inputMode: core.getInput('mode'), binary: core.getInput('binary')});
 }

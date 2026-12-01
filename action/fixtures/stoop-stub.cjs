@@ -19,7 +19,12 @@ if (args[0] === '--version') {
       finalExists: fs.existsSync(process.env.STUB_FINAL_STORE),
     }));
   }
-  console.log('stoop: store verification fixture');
+  if (process.env.STUB_VERIFY_HOLD) {
+    fs.writeFileSync(process.env.STUB_VERIFY_HOLD, 'started');
+    setTimeout(() => process.exit(0), 60000);
+    return;
+  }
+  console.log(process.env.STUB_VERIFY_OUTPUT || 'stoop: store verification fixture');
   process.exit(Number(process.env.STUB_VERIFY_CODE || 0));
 } else if (args[0] === 'store' && args[1] === 'attest') {
   fs.writeFileSync(path.join(process.env.STOOP_STORE, 'attest-v1.json'), 'new attestation');

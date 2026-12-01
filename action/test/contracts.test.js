@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
 import {resolveMode} from '../src/lib/mode.js';
 import {resolveRole} from '../src/lib/role.js';
 import {cacheKeys, cacheScope} from '../src/lib/key.js';
@@ -47,7 +48,7 @@ test('keys use job, matrix hash, runner, run and attempt', () => {
   const env = {GITHUB_JOB: 'test.job', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2'};
   assert.equal(cacheScope(env), 'test_job');
   assert.deepEqual(cacheKeys('0.4.0', env), {
-    prefix: 'stoop-0.4.0-Linux-X64-test_job-', key: 'stoop-0.4.0-Linux-X64-test_job-123-2',
+    scope: 'test_job', prefix: 'stoop-0.4.0-Linux-X64-test_job-', key: 'stoop-0.4.0-Linux-X64-test_job-123-2',
   });
   const matrix = '{"runner":"a"}';
   const hash = createHash('sha256').update(matrix).digest('hex').slice(0, 8);
@@ -63,4 +64,11 @@ test('cache mode follows Actions toolkit semantics', () => {
     assert.equal(canReadCache(mode), read, mode);
     assert.equal(canWriteCache(mode), write, mode);
   }
+});
+
+test('the root action metadata registers the exact post-if expression', async () => {
+  const metadata = await readFile(new URL('../../action.yml', import.meta.url), 'utf8');
+  const matches = [...metadata.matchAll(/^\s+post-if:\s*(['"])(.*?)\1\s*$/gm)];
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0][2], '!cancelled()');
 });
