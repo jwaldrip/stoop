@@ -46,11 +46,11 @@ function checkUrl(url, test) {
   return parsed;
 }
 
-async function fetchFollowingRedirects(url, test) {
+async function fetchFollowingRedirects(url, test, signal) {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     checkUrl(current, test);
-    const response = await fetch(current, {redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)});
+    const response = await fetch(current, {redirect: 'manual', signal});
     if (REDIRECT_STATUS.has(response.status)) {
       const location = response.headers.get('location');
       await response.body?.cancel().catch(() => {});
@@ -65,14 +65,14 @@ async function fetchFollowingRedirects(url, test) {
 }
 
 /** Four attempts, with pauses of 2, 4 and 6 seconds between them. */
-async function download(url, test) {
+async function download(url, test, {timeoutMs = REQUEST_TIMEOUT_MS, pauses = PAUSES_MS} = {}) {
   let failure;
-  for (let attempt = 0; attempt <= PAUSES_MS.length; attempt++) {
+  for (let attempt = 0; attempt <= pauses.length; attempt++) {
     try {
-      return await fetchFollowingRedirects(url, test);
+      return await fetchFollowingRedirects(url, test, AbortSignal.timeout(timeoutMs));
     } catch (error) {
       failure = error;
-      if (attempt < PAUSES_MS.length) await new Promise((resolve) => setTimeout(resolve, PAUSES_MS[attempt]));
+      if (attempt < pauses.length) await new Promise((resolve) => setTimeout(resolve, pauses[attempt]));
     }
   }
   throw failure;
@@ -117,12 +117,12 @@ async function installSupplied(binary, env, binDir, windows, target) {
  * Downloads the pinned archive, checks its digest, extracts the binary with the system tar, and runs
  * `--version` on it before it is installed.
  */
-async function installRelease({env, binDir, release, assetTarget, target, testBaseUrl}) {
+async function installRelease({env, binDir, release, assetTarget, target, testBaseUrl, testDownloadOptions}) {
   const test = testBaseUrl !== undefined;
   const base = (testBaseUrl ?? RELEASE_BASE).replace(/\/$/, '');
   checkUrl(base, test);
   const url = `${base}/v${release.version}/stoop-${release.version}-${assetTarget}.tar.gz`;
-  const archive = await download(url, test);
+  const archive = await download(url, test, test ? testDownloadOptions : undefined);
   if (createHash('sha256').update(archive).digest('hex') !== release.digest) {
     throw new Error('release digest mismatch');
   }
@@ -164,7 +164,8 @@ export async function install(options) {
     const manifest = options.manifest ?? JSON.parse(await readFile(path.join(actionDir, 'release.json'), 'utf8'));
     version = typeof manifest?.version === 'string' ? manifest.version : null;
     const release = validateRelease(manifest, assetTarget);
-    return await installRelease({env, binDir, release, assetTarget, target, testBaseUrl: options.testBaseUrl});
+    return await installRelease({env, binDir, release, assetTarget, target, testBaseUrl: options.testBaseUrl,
+      testDownloadOptions: options.testDownloadOptions});
   } catch (error) {
     return shimResult(actionDir, binDir, windows, {target, version, reason: describe(error)});
   }

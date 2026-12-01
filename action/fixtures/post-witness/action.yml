@@ -1,4 +1,5 @@
 name: Verify stoop post
+description: Verify the stoop post step and its exported store after a failed step
 runs:
   using: node24
   main: main.cjs

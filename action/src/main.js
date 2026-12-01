@@ -27,7 +27,7 @@ async function eventPayload(env) {
 
 /**
  * Runs an operation for at most `timeoutMs`. Its signal aborts once the call settles, so a late
- * download stops instead of writing after the step has moved on.
+ * download or unpack stops instead of writing after the step has moved on.
  * @template T
  * @param {(signal: AbortSignal) => Promise<T>} operation
  * @param {number} timeoutMs
@@ -64,9 +64,9 @@ async function verified(file, env, staged) {
 }
 
 /**
- * Restores the job's store. The archive is unpacked into a private staging directory, and it moves
- * to the store path only once it is trusted: any record run, or a check run that `stoop store verify`
- * accepts. Every failure leaves the store absent.
+ * Restores the job's store. Resolving, downloading and unpacking share one deadline. The archive is
+ * unpacked into a private staging directory, and it moves to the store path only once it is trusted:
+ * any record run, or a check run that `stoop store verify` accepts. Every failure leaves the store absent.
  * @returns {Promise<{storeState: string, restoredKey?: string}>}
  */
 async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, file, limits}) {
@@ -74,16 +74,20 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
   let restoredKey;
   try {
     await clearStore(store);
-    const entry = await bounded(() => cacheApi.resolve(keys, [store]), limits.timeoutMs);
-    if (!entry) return {storeState: 'cold'};
-    restoredKey = entry.key;
     work = await mkdtemp(path.join(base, 'restore-'));
     const archive = path.join(work, 'cache');
     const staged = path.join(work, 'store');
-    await bounded((signal) => cacheApi.download(entry.location, archive, {
-      maxBytes: limits.maxCompressedBytes, timeoutMs: limits.timeoutMs, signal,
-    }), limits.timeoutMs);
-    await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), limits);
+    const entry = await bounded(async (signal) => {
+      const found = await cacheApi.resolve(keys, [store]);
+      if (!found) return null;
+      await cacheApi.download(found.location, archive, {
+        maxBytes: limits.maxCompressedBytes, timeoutMs: limits.timeoutMs, signal,
+      });
+      await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
+      return found;
+    }, limits.timeoutMs);
+    if (!entry) return {storeState: 'cold'};
+    restoredKey = entry.key;
     if (role !== 'record' && !(await verified(file, env, staged))) return {storeState: 'untrusted', restoredKey};
     await rename(staged, store);
     return {storeState: role === 'record' ? 'restored' : 'verified', restoredKey};
@@ -100,7 +104,7 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
     warn(coreApi, `cache restore failed: ${describe(error)}`);
     return {storeState: 'cold'};
   } finally {
-    if (work) await rm(work, {recursive: true, force: true});
+    if (work) await rm(work, {recursive: true, force: true}).catch(() => {});
   }
 }
 
@@ -121,8 +125,9 @@ function exportEnvironment(coreApi, env, state) {
 }
 
 /**
- * Installs stoop, restores the store, and records what the post step needs. Any failure installs
- * the shim with a warning and returns normally, so the job's commands still run.
+ * Installs stoop, restores the store, and records what the post step needs. Any failure, including a
+ * failure after the install, installs the shim with a warning and returns normally, so the job's
+ * commands still run and find stoop on PATH.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
  *          binary: string, manifest?: object, payload?: object, testBaseUrl?: string, limits?: object}} options
  */
@@ -149,6 +154,7 @@ export async function setup(options) {
       Object.assign(state, await restoreStore({cacheApi, coreApi, env, keys, store, base, role: role.role,
         file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}}));
     }
+    state.fingerprint = await fingerprint(store);
   } catch (error) {
     warn(coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
     const file = await installShim(actionDir, binDir, env.RUNNER_OS === 'Windows');
@@ -157,7 +163,6 @@ export async function setup(options) {
   }
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state);
-  state.fingerprint = await fingerprint(store);
   saveState(coreApi, state);
   console.log(`stoop: ${state.version ?? 'unreleased'} (${state.target}), mode ${state.mode}, ${state.role} role, store ${state.storeState}${state.restoredKey ? ` from ${state.restoredKey}` : ''}`);
   return state;

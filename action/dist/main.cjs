@@ -69181,11 +69181,11 @@ function checkUrl(url2, test) {
   }
   return parsed;
 }
-async function fetchFollowingRedirects(url2, test) {
+async function fetchFollowingRedirects(url2, test, signal) {
   let current = url2;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     checkUrl(current, test);
-    const response = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    const response = await fetch(current, { redirect: "manual", signal });
     if (REDIRECT_STATUS.has(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => {
@@ -69199,14 +69199,14 @@ async function fetchFollowingRedirects(url2, test) {
   }
   throw new Error("too many release redirects");
 }
-async function download(url2, test) {
+async function download(url2, test, { timeoutMs = REQUEST_TIMEOUT_MS, pauses = PAUSES_MS } = {}) {
   let failure;
-  for (let attempt = 0; attempt <= PAUSES_MS.length; attempt++) {
+  for (let attempt = 0; attempt <= pauses.length; attempt++) {
     try {
-      return await fetchFollowingRedirects(url2, test);
+      return await fetchFollowingRedirects(url2, test, AbortSignal.timeout(timeoutMs));
     } catch (error2) {
       failure = error2;
-      if (attempt < PAUSES_MS.length) await new Promise((resolve3) => setTimeout(resolve3, PAUSES_MS[attempt]));
+      if (attempt < pauses.length) await new Promise((resolve3) => setTimeout(resolve3, pauses[attempt]));
     }
   }
   throw failure;
@@ -69241,12 +69241,12 @@ async function installSupplied(binary, env, binDir, windows, target) {
   if (!windows) await (0, import_promises2.chmod)(file, 365);
   return { shim: false, file, version: version3, target };
 }
-async function installRelease({ env, binDir, release, assetTarget, target, testBaseUrl }) {
+async function installRelease({ env, binDir, release, assetTarget, target, testBaseUrl, testDownloadOptions }) {
   const test = testBaseUrl !== void 0;
   const base = (testBaseUrl ?? RELEASE_BASE).replace(/\/$/, "");
   checkUrl(base, test);
   const url2 = `${base}/v${release.version}/stoop-${release.version}-${assetTarget}.tar.gz`;
-  const archive = await download(url2, test);
+  const archive = await download(url2, test, test ? testDownloadOptions : void 0);
   if ((0, import_node_crypto5.createHash)("sha256").update(archive).digest("hex") !== release.digest) {
     throw new Error("release digest mismatch");
   }
@@ -69282,7 +69282,15 @@ async function install(options) {
     const manifest = options.manifest ?? JSON.parse(await (0, import_promises2.readFile)(import_node_path.default.join(actionDir, "release.json"), "utf8"));
     version3 = typeof manifest?.version === "string" ? manifest.version : null;
     const release = validateRelease(manifest, assetTarget);
-    return await installRelease({ env, binDir, release, assetTarget, target, testBaseUrl: options.testBaseUrl });
+    return await installRelease({
+      env,
+      binDir,
+      release,
+      assetTarget,
+      target,
+      testBaseUrl: options.testBaseUrl,
+      testDownloadOptions: options.testDownloadOptions
+    });
   } catch (error2) {
     return shimResult(actionDir, binDir, windows, { target, version: version3, reason: describe(error2) });
   }
@@ -69451,6 +69459,7 @@ function parsePax(data) {
     if (equals < 1) refuse("malformed pax record");
     const key = record.subarray(0, equals).toString("ascii");
     if (key === "linkpath") refuse("pax linkpath is not allowed");
+    if (key.startsWith("GNU.sparse.")) refuse("pax sparse entries are not allowed");
     if (key === "path" || key === "size") values[key] = decode(record.subarray(equals + 1));
     position = end;
   }
@@ -69458,15 +69467,18 @@ function parsePax(data) {
 }
 var ChunkReader = class {
   #chunks;
+  #signal;
   #chunk = Buffer.alloc(0);
   #offset = 0;
-  constructor(stream) {
+  constructor(stream, signal) {
     this.#chunks = stream[Symbol.asyncIterator]();
+    this.#signal = signal;
   }
   async take(length) {
     const out = Buffer.allocUnsafe(length);
     let filled = 0;
     while (filled < length) {
+      this.#signal.throwIfAborted();
       if (this.#offset === this.#chunk.length) {
         const next = await this.#chunks.next();
         if (next.done) refuse("the archive ends early");
@@ -69503,9 +69515,10 @@ function relativeMember(name, prefix2, isDirectory2) {
   }
   return relative3;
 }
-async function mkdirPrivate(stage, parts) {
+async function mkdirPrivate(stage, parts, signal) {
   let current = stage;
   for (const part of parts) {
+    signal.throwIfAborted();
     current = import_node_path3.default.join(current, part);
     try {
       await (0, import_promises4.mkdir)(current, { mode: 448 });
@@ -69515,10 +69528,12 @@ async function mkdirPrivate(stage, parts) {
     }
   }
 }
-async function writeMember(reader, destination, size, mtime) {
+async function writeMember(reader, destination, size, mtime, signal) {
+  signal.throwIfAborted();
   const file = await (0, import_promises4.open)(destination, "wx", 384);
   try {
     for (let remaining = size; remaining > 0; ) {
+      signal.throwIfAborted();
       const chunk = await reader.take(Math.min(remaining, CHUNK));
       await file.writeFile(chunk);
       remaining -= chunk.length;
@@ -69528,13 +69543,14 @@ async function writeMember(reader, destination, size, mtime) {
     await file.close();
   }
 }
-async function readEntries(reader, stage, prefix2, limits) {
+async function readEntries(reader, stage, prefix2, limits, signal) {
   const seen = /* @__PURE__ */ new Set();
   let entries = 0;
   let unpacked = 0;
   let pax = {};
   let longName;
   for (; ; ) {
+    signal.throwIfAborted();
     const header = await reader.take(BLOCK);
     if (isZero(header)) {
       if (!isZero(await reader.take(BLOCK))) refuse("the archive has data after its end marker");
@@ -69544,7 +69560,8 @@ async function readEntries(reader, stage, prefix2, limits) {
     checkChecksum(header);
     const type = header[156];
     const declared = octal(header, 124, 12, "entry size");
-    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
+    if (type === TYPE_GLOBAL_PAX) refuse("global pax headers are not allowed");
+    if (type === TYPE_PAX || type === TYPE_LONG_NAME) {
       if (declared > MAX_METADATA_BYTES) refuse("a metadata entry is too large");
       const data = await reader.take(declared);
       await reader.take(padding(declared));
@@ -69573,11 +69590,11 @@ async function readEntries(reader, stage, prefix2, limits) {
     unpacked += size;
     const parts = relative3 === "" ? [] : relative3.split("/");
     if (isDirectory2) {
-      await mkdirPrivate(stage, parts);
+      await mkdirPrivate(stage, parts, signal);
     } else {
       if (parts.length === 0) refuse("the store itself is not a directory");
-      await mkdirPrivate(stage, parts.slice(0, -1));
-      await writeMember(reader, import_node_path3.default.join(stage, ...parts), size, mtime);
+      await mkdirPrivate(stage, parts.slice(0, -1), signal);
+      await writeMember(reader, import_node_path3.default.join(stage, ...parts), size, mtime, signal);
     }
     await reader.take(padding(size));
   }
@@ -69600,23 +69617,37 @@ async function compressionOf(archive) {
   }
 }
 async function unpack(archive, stage, store, workspace, overrides = {}) {
-  const limits = { ...DEFAULT_LIMITS, ...overrides };
-  const prefix2 = memberPrefix(store, workspace);
-  const compression = await compressionOf(archive);
-  await (0, import_promises4.mkdir)(stage, { mode: 448 });
-  const input = (0, import_node_fs2.createReadStream)(archive);
-  const decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
-  input.on("error", (error2) => decompressor.destroy(error2));
-  input.pipe(decompressor);
+  const { signal = new AbortController().signal, ...options } = overrides;
+  const limits = { ...DEFAULT_LIMITS, ...options };
+  let input;
+  let decompressor;
+  let created = false;
+  const stop = () => {
+    input?.destroy();
+    decompressor?.destroy();
+  };
+  signal.addEventListener("abort", stop, { once: true });
   try {
-    await readEntries(new ChunkReader(decompressor), stage, prefix2, limits);
+    const prefix2 = memberPrefix(store, workspace);
+    const compression = await compressionOf(archive);
+    signal.throwIfAborted();
+    await (0, import_promises4.mkdir)(stage, { mode: 448 });
+    created = true;
+    input = (0, import_node_fs2.createReadStream)(archive);
+    decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
+    input.on("error", (error2) => decompressor.destroy(error2));
+    input.pipe(decompressor);
+    await readEntries(new ChunkReader(decompressor, signal), stage, prefix2, limits, signal);
+    signal.throwIfAborted();
   } catch (error2) {
-    await (0, import_promises4.rm)(stage, { recursive: true, force: true });
+    if (created) await (0, import_promises4.rm)(stage, { recursive: true, force: true });
+    if (signal.aborted) throw new ArchiveRefusal("cache unpack was cancelled");
     if (error2 instanceof ArchiveRefusal) throw error2;
     throw new ArchiveRefusal(`cannot read the archive: ${error2.message}`);
   } finally {
-    input.destroy();
-    decompressor.destroy();
+    signal.removeEventListener("abort", stop);
+    input?.destroy();
+    decompressor?.destroy();
   }
 }
 
@@ -69660,18 +69691,22 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
   let restoredKey;
   try {
     await clearStore(store);
-    const entry = await bounded(() => cacheApi.resolve(keys, [store]), limits.timeoutMs);
-    if (!entry) return { storeState: "cold" };
-    restoredKey = entry.key;
     work = await (0, import_promises5.mkdtemp)(import_node_path4.default.join(base, "restore-"));
     const archive = import_node_path4.default.join(work, "cache");
     const staged = import_node_path4.default.join(work, "store");
-    await bounded((signal) => cacheApi.download(entry.location, archive, {
-      maxBytes: limits.maxCompressedBytes,
-      timeoutMs: limits.timeoutMs,
-      signal
-    }), limits.timeoutMs);
-    await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), limits);
+    const entry = await bounded(async (signal) => {
+      const found = await cacheApi.resolve(keys, [store]);
+      if (!found) return null;
+      await cacheApi.download(found.location, archive, {
+        maxBytes: limits.maxCompressedBytes,
+        timeoutMs: limits.timeoutMs,
+        signal
+      });
+      await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
+      return found;
+    }, limits.timeoutMs);
+    if (!entry) return { storeState: "cold" };
+    restoredKey = entry.key;
     if (role !== "record" && !await verified(file, env, staged)) return { storeState: "untrusted", restoredKey };
     await (0, import_promises5.rename)(staged, store);
     return { storeState: role === "record" ? "restored" : "verified", restoredKey };
@@ -69688,7 +69723,8 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
     warn(coreApi, `cache restore failed: ${describe(error2)}`);
     return { storeState: "cold" };
   } finally {
-    if (work) await (0, import_promises5.rm)(work, { recursive: true, force: true });
+    if (work) await (0, import_promises5.rm)(work, { recursive: true, force: true }).catch(() => {
+    });
   }
 }
 function exportEnvironment(coreApi, env, state3) {
@@ -69744,6 +69780,7 @@ async function setup(options) {
         limits: { ...RESTORE_LIMITS, ...options.limits }
       }));
     }
+    state3.fingerprint = await fingerprint(store);
   } catch (error2) {
     warn(coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
     const file = await installShim(actionDir, binDir, env.RUNNER_OS === "Windows");
@@ -69759,7 +69796,6 @@ async function setup(options) {
   }
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state3);
-  state3.fingerprint = await fingerprint(store);
   saveState2(coreApi, state3);
   console.log(`stoop: ${state3.version ?? "unreleased"} (${state3.target}), mode ${state3.mode}, ${state3.role} role, store ${state3.storeState}${state3.restoredKey ? ` from ${state3.restoredKey}` : ""}`);
   return state3;

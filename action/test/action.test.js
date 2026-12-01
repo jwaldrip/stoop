@@ -10,6 +10,7 @@ import {setup} from '../src/main.js';
 import {finish} from '../src/post.js';
 import {pax, tarArchive} from '../fixtures/tar-fixture.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
+import {unpack} from '../src/lib/unpack.js';
 
 const execFile = promisify(execFileCallback);
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
@@ -248,6 +249,33 @@ test('shim preserves command status and marks failure only while recording', {sk
   }
 });
 
+test('shim switch parsing matches Rust env_flag for ASCII and Unicode whitespace', {skip: process.platform === 'win32' && 'the POSIX shim runs under bash'}, async () => {
+  const ctx = await context();
+  ctx.binary = '';
+  const state = await setup(ctx);
+  const marker = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'shim-failed');
+  const cases = [
+    ['', false], ['0', false], [' false ', false], ['\tNO\r\n', false], ['oFf', false],
+    ['\u00a0FALSE\u2007', false], ['\u0085No\u3000', false], ['\u2000\tOFF\u2029 ', false],
+    ['1', true], ['true', true], ['false false', true], ['\u200bfalse', true], ['０', true],
+    ['\u001cno', true],
+  ];
+  for (const codepoint of [0x85, 0xa0, 0x1680, ...Array.from({length: 11}, (_, i) => 0x2000 + i),
+    0x2028, 0x2029, 0x202f, 0x205f, 0x3000]) {
+    const space = String.fromCodePoint(codepoint);
+    cases.push([`${space}OfF${space}`, false]);
+  }
+  for (const flag of ['STOOP_OFF', 'STOOP_NO_RECORD']) {
+    for (const [value, enabled] of cases) {
+      await rm(marker, {force: true});
+      await assert.rejects(execFile('bash', [state.file, 'run', '--', 'bash', '-c', 'exit 7'],
+        {env: {...ctx.env, STOOP_OFF: '', STOOP_NO_RECORD: '', [flag]: value}}), (error) => error.code === 7);
+      const marked = await access(marker).then(() => true, () => false);
+      assert.equal(marked, !enabled, `${flag}=${JSON.stringify(value)}`);
+    }
+  }
+});
+
 test('shim handles sh arguments and explain without executing', {skip: process.platform === 'win32' && 'the POSIX shim runs under bash; Windows uses stoop.cmd, which this test does not exercise'}, async () => {
   const ctx = await context({STOOP_NO_RECORD: '1'});
   ctx.binary = '';
@@ -275,11 +303,17 @@ test('bundled main and post exchange GitHub state and run summary', async () => 
   const match = /^stoop<<([^\r\n]+)\r?\n([\s\S]*?)\r?\n\1(?:\r?\n|$)/m.exec(stateText);
   assert.ok(match, stateText);
   const state = JSON.parse(match[2]);
-  const postEnv = {...env, STATE_stoop: match[2], STOOP_STORE: state.store, STOOP_NO_RECORD: '1',
-    STOOP_STORE_STATE: state.storeState};
+  const exported = {};
+  const environment = await readFile(envFile, 'utf8');
+  const entries = /^([A-Za-z_][A-Za-z0-9_]*)<<([^\r\n]+)\r?\n([\s\S]*?)\r?\n\2(?:\r?\n|$)/gm;
+  for (const entry of environment.matchAll(entries)) exported[entry[1]] = entry[3];
+  assert.equal(exported.STOOP_STORE, state.store);
+  assert.equal(exported.STOOP_NO_RECORD, '1');
+  const postEnv = {...env, ...exported, STATE_stoop: match[2]};
   const post = await execFile(process.execPath, [path.join(actionDir, 'dist', 'post.cjs')], {env: postEnv, timeout: 30000});
   assert.match(post.stdout, /stoop: totals /);
   assert.equal(await readFile(marker, 'utf8'), 'summary ran');
+  assert.equal(JSON.parse(await readFile(`${marker}.env`, 'utf8')).store, state.store);
 });
 
 test('check role never saves a changed store', async () => {
@@ -334,36 +368,47 @@ test('write-only and none cache modes never restore', async () => {
 
 test('unsafe cache archives are refused without changing outside sentinels', async (t) => {
   const cases = {
-    absolute: (prefix) => [{name: '/absolute-escape'}],
-    'dot-dot escape': (prefix) => [{name: `${prefix}/../escape`}],
-    'symlink then file': (prefix) => [
+    absolute: [(prefix) => [{name: '/absolute-escape'}], 'a member is outside the store'],
+    'dot-dot escape': [(prefix) => [{name: `${prefix}/../escape`}], 'a member path escapes the store'],
+    'symlink entry': [(prefix) => [{name: `${prefix}/link`, type: '2', link: '../escape-dir'}], 'an unsupported member type'],
+    'symlink then file': [(prefix) => [
       {name: `${prefix}/link`, type: '2', link: '../escape-dir'},
       {name: `${prefix}/link/file`, data: 'escape'},
-    ],
-    'hard link': (prefix) => [{name: `${prefix}/hard`, type: '1', link: 'target'}],
-    'pax path escape': (prefix) => [
+    ], 'an unsupported member type'],
+    'hard link': [(prefix) => [{name: `${prefix}/hard`, type: '1', link: 'target'}], 'an unsupported member type'],
+    'pax path escape': [(prefix) => [
       {name: 'PaxHeader', type: 'x', data: pax('path', `${prefix}/../escape`)},
       {name: `${prefix}/normal`, data: 'escape'},
-    ],
-    'GNU long name escape': (prefix) => [
+    ], 'a member path escapes the store'],
+    'GNU long name escape': [(prefix) => [
       {name: '././@LongLink', type: 'L', data: `${prefix}/../escape\0`},
       {name: `${prefix}/normal`, data: 'escape'},
-    ],
-    'outside prefix': () => [{name: '../other/file-with-extra-tail', data: 'escape'}],
-    'AppleDouble sibling': (prefix) => [{name: `${prefix.slice(0, prefix.lastIndexOf('/') + 1)}._store`, data: 'metadata'}],
-    'pax linkpath': (prefix) => [
+    ], 'a member path escapes the store'],
+    'outside prefix': [() => [{name: '../other/file-with-extra-tail', data: 'escape'}], 'a member is outside the store'],
+    'AppleDouble sibling': [(prefix) => [{name: `${prefix.slice(0, prefix.lastIndexOf('/') + 1)}._store`, data: 'metadata'}],
+      'a member is outside the store'],
+    'pax linkpath': [(prefix) => [
       {name: 'PaxHeader', type: 'x', data: pax('linkpath', '../escape')},
       {name: `${prefix}/file`, data: 'escape'},
-    ],
-    'backslash path': (prefix) => [{name: `${prefix}/bad\\name`, data: 'escape'}],
-    'path limit': (prefix) => [{name: `${prefix}/a-very-long-name`, data: 'escape'}],
-    duplicate: (prefix) => [{name: `${prefix}/dup/`, type: '5'}, {name: `${prefix}/dup/`, type: '5'}],
-    'entry limit': (prefix) => [
+    ], 'pax linkpath is not allowed'],
+    'global pax': [(prefix) => [
+      {name: 'GlobalPaxHeader', type: 'g', data: pax('path', `${prefix}/other`)},
+      {name: `${prefix}/file`, data: 'data'},
+    ], 'global pax headers are not allowed'],
+    'pax sparse metadata': [(prefix) => [
+      {name: 'PaxHeader', type: 'x', data: pax('GNU.sparse.map', '0,1')},
+      {name: `${prefix}/file`, data: 'data'},
+    ], 'pax sparse entries are not allowed'],
+    'backslash path': [(prefix) => [{name: `${prefix}/bad\\name`, data: 'escape'}], 'a member path has a forbidden character'],
+    'colon path': [(prefix) => [{name: `${prefix}/bad:name`, data: 'data'}], 'a member path has a forbidden character'],
+    'path limit': [(prefix) => [{name: `${prefix}/a-very-long-name`, data: 'escape'}], 'a member path is too long'],
+    duplicate: [(prefix) => [{name: `${prefix}/dup/`, type: '5'}, {name: `${prefix}/dup/`, type: '5'}], 'a member appears twice'],
+    'entry limit': [(prefix) => [
       {name: `${prefix}/a/`, type: '5'}, {name: `${prefix}/b/`, type: '5'}, {name: `${prefix}/c/`, type: '5'},
-    ],
-    'size limit': (prefix) => [{name: `${prefix}/large`, data: '12345'}],
+    ], 'the archive has too many entries'],
+    'size limit': [(prefix) => [{name: `${prefix}/large`, data: '12345'}], 'the archive is too large when unpacked'],
   };
-  for (const [name, members] of Object.entries(cases)) {
+  for (const [name, [members, reason]] of Object.entries(cases)) {
     await t.test(name, async () => {
       const ctx = await context();
       const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
@@ -378,7 +423,7 @@ test('unsafe cache archives are refused without changing outside sentinels', asy
       let state;
       const lines = await capture(async () => { state = await setup(ctx); });
       assert.equal(state.storeState, 'untrusted', name);
-      assert.ok(lines.some((line) => line.startsWith('stoop: store archive refused: ')), name);
+      assert.ok(lines.includes(`stoop: store archive refused: ${reason}`), `${name}: ${lines.join(' | ')}`);
       await assert.rejects(access(store));
       assert.equal(await readFile(workspaceSentinel, 'utf8'), 'workspace sentinel');
       assert.equal(await readFile(tempSentinel, 'utf8'), 'temp sentinel');
@@ -410,6 +455,50 @@ test('stalled cache downloads fail open within their deadline', async () => {
   assert.equal(state.storeState, 'cold');
   assert.ok(ctx.coreApi.warnings.some((line) => line.includes('cache restore failed')));
   await assert.rejects(access(state.store));
+});
+
+test('the restore deadline covers unpacking as well as the download', async () => {
+  const ctx = await context();
+  ctx.limits = {timeoutMs: 1};
+  const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+  const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+  const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
+  ctx.cacheApi = cacheFixture(async () => ({key: 'slow-unpack', location: async (file) => {
+    await writeFile(file, archive);
+    const until = Date.now() + 20;
+    while (Date.now() < until) { /* hold the event loop past the deadline before unpacking starts */ }
+  }}));
+  const state = await setup(ctx);
+  assert.equal(state.storeState, 'cold');
+  assert.ok(ctx.coreApi.warnings.some((line) => line.includes('cache restore failed: cache operation timed out')));
+  await assert.rejects(access(state.store));
+});
+
+test('a failure after the install installs the shim and still exports the job state', async () => {
+  const ctx = await context({ACTIONS_CACHE_MODE: 'none'});
+  const base = path.join(ctx.env.RUNNER_TEMP, 'stoop');
+  await mkdir(base, {recursive: true});
+  await writeFile(path.join(base, 'store'), 'a regular file where the store directory belongs');
+  const state = await setup(ctx);
+  assert.equal(state.shim, true);
+  assert.ok(ctx.coreApi.warnings.some((line) => line.includes('stoop not installed')));
+  assert.deepEqual(ctx.coreApi.paths, [path.join(base, 'bin')]);
+  assert.equal(ctx.coreApi.vars.STOOP_STORE, path.join(base, 'store'));
+  assert.equal(await readFile(state.file, 'utf8'), await readFile(path.join(actionDir, 'fallback', 'stoop'), 'utf8'));
+});
+
+test('unpack stops at once when its signal is already aborted and leaves no staging directory', async () => {
+  const ctx = await context();
+  const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+  const stage = path.join(ctx.env.RUNNER_TEMP, 'stage');
+  const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+  const archive = path.join(ctx.env.RUNNER_TEMP, 'cache.tar.gz');
+  await writeFile(archive, tarArchive([{name: `${prefix}/proof`, data: 'cached'}]));
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(unpack(archive, stage, store, ctx.env.GITHUB_WORKSPACE, {signal: controller.signal}),
+    /cache unpack was cancelled/);
+  await assert.rejects(access(stage));
 });
 
 test('an unavailable cache service reports none without failing setup', async () => {

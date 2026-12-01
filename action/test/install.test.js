@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
@@ -21,6 +22,8 @@ let server;
 let baseUrl;
 let served = Buffer.alloc(0);
 let counter = 0;
+let requests = [];
+let delayRedirects = false;
 
 async function installFrom(bytes, manifest) {
   served = bytes;
@@ -41,7 +44,20 @@ test.before(async () => {
   // so a symlinked install would succeed if the regular-file check were missing.
   await writeFile(path.join(root, 'fixture-stoop'), script('0.4.0'), {mode: 0o755});
   server = createServer((request, response) => {
-    if (request.url !== `/v0.4.0/stoop-0.4.0-${TARGET}.tar.gz`) {
+    requests.push(request.url);
+    if (delayRedirects && request.url.startsWith('/v0.4.0/')) {
+      setTimeout(() => response.writeHead(302, {location: '/redirect-1'}).end(), 80);
+      return;
+    }
+    if (delayRedirects && request.url === '/redirect-1') {
+      setTimeout(() => response.writeHead(302, {location: '/redirect-2'}).end(), 80);
+      return;
+    }
+    if (delayRedirects && request.url === '/redirect-2') {
+      response.end(served);
+      return;
+    }
+    if (!request.url.startsWith('/v0.4.0/stoop-0.4.0-') || !request.url.endsWith('.tar.gz')) {
       response.writeHead(404).end();
       return;
     }
@@ -63,6 +79,63 @@ test('installs the pinned release from a loopback fixture', {skip: POSIX_ONLY}, 
   assert.equal(result.shim, false);
   assert.equal(result.version, '0.4.0');
   assert.match(await readFile(result.file, 'utf8'), /stoop 0\.4\.0/);
+});
+
+test('the release packager member and all four target asset names install', {skip: POSIX_ONLY}, async () => {
+  const binary = path.join(root, 'packaged-stoop');
+  const archive = path.join(root, 'packaged.tar.gz');
+  await writeFile(binary, script('0.4.0'), {mode: 0o755});
+  execFileSync('python3', [path.join(actionDir, '..', '.github', 'package-release.py'), binary, archive]);
+  served = await readFile(archive);
+  const targets = [
+    ['Linux', 'X64', 'x86_64-unknown-linux-musl'],
+    ['Linux', 'ARM64', 'aarch64-unknown-linux-musl'],
+    ['macOS', 'X64', 'x86_64-apple-darwin'],
+    ['macOS', 'ARM64', 'aarch64-apple-darwin'],
+  ];
+  const manifest = {v: 1, version: '0.4.0', assets: Object.fromEntries(targets.map(([, , target]) => [target, sha256(served)]))};
+  requests = [];
+  for (const [osName, arch, target] of targets) {
+    const result = await install({env: {RUNNER_OS: osName, RUNNER_ARCH: arch}, actionDir,
+      binDir: path.join(root, `release-${target}`), mode: 'on', manifest, testBaseUrl: baseUrl});
+    assert.equal(result.shim, false, target);
+    assert.equal(result.target, target);
+    assert.equal(requests.at(-1), `/v0.4.0/stoop-0.4.0-${target}.tar.gz`);
+  }
+});
+
+test('each release attempt has one deadline across redirects', {skip: POSIX_ONLY}, async () => {
+  const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
+  served = bytes;
+  requests = [];
+  delayRedirects = true;
+  try {
+    const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+      binDir: path.join(root, 'redirect-deadline'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
+      testDownloadOptions: {timeoutMs: 125, pauses: [0, 0, 0]}});
+    assert.equal(result.shim, true);
+    assert.match(result.reason, /abort|timeout/i);
+    assert.equal(requests.filter((url) => url.startsWith('/v0.4.0/')).length, 4);
+  } finally {
+    delayRedirects = false;
+  }
+});
+
+test('release redirects are followed to the archive within one attempt deadline', {skip: POSIX_ONLY}, async () => {
+  const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
+  served = bytes;
+  requests = [];
+  delayRedirects = true;
+  try {
+    const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+      binDir: path.join(root, 'redirect-success'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
+      testDownloadOptions: {timeoutMs: 2000, pauses: []}});
+    assert.equal(result.shim, false);
+    assert.equal(result.version, '0.4.0');
+    assert.equal(requests.filter((url) => url.startsWith('/v0.4.0/')).length, 1);
+  } finally {
+    delayRedirects = false;
+  }
 });
 
 test('a digest mismatch installs the shim', async () => {
@@ -95,14 +168,23 @@ test('a null release version installs the shim and asks for a pin', async () => 
 
 test('a test download base must be loopback', async () => {
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
-  const result = await install({
-    env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'},
-    actionDir,
-    binDir: path.join(root, 'remote'),
-    mode: 'on',
-    manifest: manifestFor(bytes),
-    testBaseUrl: 'http://example.com',
-  });
-  assert.equal(result.shim, true);
-  assert.equal(result.reason, 'test download URL must be loopback');
+  const originalFetch = globalThis.fetch;
+  let attempted = false;
+  globalThis.fetch = async () => { attempted = true; throw new Error('unexpected network request'); };
+  try {
+    const result = await install({
+      env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'},
+      actionDir,
+      binDir: path.join(root, 'remote'),
+      mode: 'on',
+      manifest: manifestFor(bytes),
+      testBaseUrl: 'http://example.com',
+      testDownloadOptions: {timeoutMs: 100, pauses: []},
+    });
+    assert.equal(result.shim, true);
+    assert.equal(result.reason, 'test download URL must be loopback');
+    assert.equal(attempted, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

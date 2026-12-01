@@ -63,7 +63,10 @@ function checkChecksum(header) {
   if (actual !== expected) refuse('bad tar header checksum');
 }
 
-/** Pax records read `LENGTH KEY=VALUE\n`. Only `path` and `size` are honored. Any `linkpath` refuses the archive. */
+/**
+ * Pax records read `LENGTH KEY=VALUE\n`. Only `path` and `size` are honored. `linkpath` and GNU sparse
+ * keys refuse the archive, because they change what a member is or how its data is laid out.
+ */
 function parsePax(data) {
   const values = {};
   let position = 0;
@@ -81,26 +84,30 @@ function parsePax(data) {
     if (equals < 1) refuse('malformed pax record');
     const key = record.subarray(0, equals).toString('ascii');
     if (key === 'linkpath') refuse('pax linkpath is not allowed');
+    if (key.startsWith('GNU.sparse.')) refuse('pax sparse entries are not allowed');
     if (key === 'path' || key === 'size') values[key] = decode(record.subarray(equals + 1));
     position = end;
   }
   return values;
 }
 
-/** Reads exact byte counts from a decompressed stream. */
+/** Reads exact byte counts from a decompressed stream. Every read stops once its signal is aborted. */
 class ChunkReader {
   #chunks;
+  #signal;
   #chunk = Buffer.alloc(0);
   #offset = 0;
 
-  constructor(stream) {
+  constructor(stream, signal) {
     this.#chunks = stream[Symbol.asyncIterator]();
+    this.#signal = signal;
   }
 
   async take(length) {
     const out = Buffer.allocUnsafe(length);
     let filled = 0;
     while (filled < length) {
+      this.#signal.throwIfAborted();
       if (this.#offset === this.#chunk.length) {
         const next = await this.#chunks.next();
         if (next.done) refuse('the archive ends early');
@@ -143,9 +150,10 @@ function relativeMember(name, prefix, isDirectory) {
 }
 
 /** Creates each directory in `parts` under `stage` with mode 0700. Never follows a link: none is ever created. */
-async function mkdirPrivate(stage, parts) {
+async function mkdirPrivate(stage, parts, signal) {
   let current = stage;
   for (const part of parts) {
+    signal.throwIfAborted();
     current = path.join(current, part);
     try {
       await mkdir(current, {mode: 0o700});
@@ -156,10 +164,12 @@ async function mkdirPrivate(stage, parts) {
   }
 }
 
-async function writeMember(reader, destination, size, mtime) {
+async function writeMember(reader, destination, size, mtime, signal) {
+  signal.throwIfAborted();
   const file = await open(destination, 'wx', 0o600);
   try {
     for (let remaining = size; remaining > 0;) {
+      signal.throwIfAborted();
       const chunk = await reader.take(Math.min(remaining, CHUNK));
       await file.writeFile(chunk);
       remaining -= chunk.length;
@@ -170,13 +180,14 @@ async function writeMember(reader, destination, size, mtime) {
   }
 }
 
-async function readEntries(reader, stage, prefix, limits) {
+async function readEntries(reader, stage, prefix, limits, signal) {
   const seen = new Set();
   let entries = 0;
   let unpacked = 0;
   let pax = {};
   let longName;
   for (;;) {
+    signal.throwIfAborted();
     const header = await reader.take(BLOCK);
     if (isZero(header)) {
       if (!isZero(await reader.take(BLOCK))) refuse('the archive has data after its end marker');
@@ -186,7 +197,8 @@ async function readEntries(reader, stage, prefix, limits) {
     checkChecksum(header);
     const type = header[156];
     const declared = octal(header, 124, 12, 'entry size');
-    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
+    if (type === TYPE_GLOBAL_PAX) refuse('global pax headers are not allowed');
+    if (type === TYPE_PAX || type === TYPE_LONG_NAME) {
       if (declared > MAX_METADATA_BYTES) refuse('a metadata entry is too large');
       const data = await reader.take(declared);
       await reader.take(padding(declared));
@@ -215,11 +227,11 @@ async function readEntries(reader, stage, prefix, limits) {
     unpacked += size;
     const parts = relative === '' ? [] : relative.split('/');
     if (isDirectory) {
-      await mkdirPrivate(stage, parts);
+      await mkdirPrivate(stage, parts, signal);
     } else {
       if (parts.length === 0) refuse('the store itself is not a directory');
-      await mkdirPrivate(stage, parts.slice(0, -1));
-      await writeMember(reader, path.join(stage, ...parts), size, mtime);
+      await mkdirPrivate(stage, parts.slice(0, -1), signal);
+      await writeMember(reader, path.join(stage, ...parts), size, mtime, signal);
     }
     await reader.take(padding(size));
   }
@@ -247,32 +259,47 @@ async function compressionOf(archive) {
 
 /**
  * Unpacks a toolkit cache archive into `stage`, a directory this call creates. The archive is read as
- * data only: no tar binary, no links, and no member outside `store`. A refusal removes `stage`.
+ * data only: no tar binary, no links, and no member outside `store`. A refusal, or an aborted signal,
+ * removes `stage`. The caller owns the deadline; this function only honors the signal.
  * @param {string} archive
  * @param {string} stage
  * @param {string} store
  * @param {string} workspace
- * @param {{maxUnpackedBytes?: number, maxEntries?: number, maxPathBytes?: number}} [overrides]
+ * @param {{maxUnpackedBytes?: number, maxEntries?: number, maxPathBytes?: number, signal?: AbortSignal}} [overrides]
  */
 export async function unpack(archive, stage, store, workspace, overrides = {}) {
-  const limits = {...DEFAULT_LIMITS, ...overrides};
-  const prefix = memberPrefix(store, workspace);
-  const compression = await compressionOf(archive);
-  await mkdir(stage, {mode: 0o700});
-  const input = createReadStream(archive);
-  const decompressor = compression === 'gzip'
-    ? createGunzip()
-    : createZstdDecompress({params: {[constants.ZSTD_d_windowLogMax]: 30}});
-  input.on('error', (error) => decompressor.destroy(error));
-  input.pipe(decompressor);
+  const {signal = new AbortController().signal, ...options} = overrides;
+  const limits = {...DEFAULT_LIMITS, ...options};
+  let input;
+  let decompressor;
+  let created = false;
+  const stop = () => {
+    input?.destroy();
+    decompressor?.destroy();
+  };
+  signal.addEventListener('abort', stop, {once: true});
   try {
-    await readEntries(new ChunkReader(decompressor), stage, prefix, limits);
+    const prefix = memberPrefix(store, workspace);
+    const compression = await compressionOf(archive);
+    signal.throwIfAborted();
+    await mkdir(stage, {mode: 0o700});
+    created = true;
+    input = createReadStream(archive);
+    decompressor = compression === 'gzip'
+      ? createGunzip()
+      : createZstdDecompress({params: {[constants.ZSTD_d_windowLogMax]: 30}});
+    input.on('error', (error) => decompressor.destroy(error));
+    input.pipe(decompressor);
+    await readEntries(new ChunkReader(decompressor, signal), stage, prefix, limits, signal);
+    signal.throwIfAborted();
   } catch (error) {
-    await rm(stage, {recursive: true, force: true});
+    if (created) await rm(stage, {recursive: true, force: true});
+    if (signal.aborted) throw new ArchiveRefusal('cache unpack was cancelled');
     if (error instanceof ArchiveRefusal) throw error;
     throw new ArchiveRefusal(`cannot read the archive: ${error.message}`);
   } finally {
-    input.destroy();
-    decompressor.destroy();
+    signal.removeEventListener('abort', stop);
+    input?.destroy();
+    decompressor?.destroy();
   }
 }

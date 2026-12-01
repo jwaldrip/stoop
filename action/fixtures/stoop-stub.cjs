@@ -6,7 +6,10 @@ if (args[0] === '--version') {
   if (process.env.STUB_VERSION_FAIL) process.exit(3);
   console.log(process.env.STUB_VERSION || 'stoop 0.4.0-test');
 } else if (args[0] === 'summary') {
-  if (process.env.STUB_SUMMARY_MARKER) fs.writeFileSync(process.env.STUB_SUMMARY_MARKER, 'summary ran');
+  if (process.env.STUB_SUMMARY_MARKER) {
+    fs.writeFileSync(process.env.STUB_SUMMARY_MARKER, 'summary ran');
+    fs.writeFileSync(`${process.env.STUB_SUMMARY_MARKER}.env`, JSON.stringify({store: process.env.STOOP_STORE}));
+  }
   console.log(`stoop: totals ${JSON.stringify({failed: Number(process.env.STUB_FAILED || 0)})}`);
 } else if (args[0] === 'store' && args[1] === 'verify') {
   if (process.env.STUB_VERIFY_PROBE) {
