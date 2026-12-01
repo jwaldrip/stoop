@@ -359,6 +359,22 @@ fn a_non_utf8_stoop_full_marks_the_plan_full() {
 }
 
 #[test]
+fn a_non_utf8_shadow_marks_the_plan_full() {
+    let dir = Dir::new("plan-shadow");
+    repo(
+        dir.path(),
+        &[(".github/workflows/ci.yml", WORKFLOW), ("a.txt", "a\n")],
+    );
+    let output = plan_with(dir.path(), &[("STOOP_SHADOW", raw(b"\xff"))]);
+    assert_no_panic(&output);
+    assert!(output.status.success(), "{}", text(&output));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["full"], true, "{plan}");
+    assert_eq!(plan["skip"], serde_json::json!([]), "{plan}");
+    assert_eq!(plan["jobs"][0]["detail"], "STOOP_SHADOW enabled", "{plan}");
+}
+
+#[test]
 fn a_non_utf8_github_actions_keeps_the_planner_guards() {
     let dir = Dir::new("plan-actions");
     repo(

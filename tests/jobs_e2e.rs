@@ -729,6 +729,22 @@ fn failing_untraced_command_publishes_failed_record() {
 }
 
 #[test]
+fn failing_check_role_command_publishes_failed_record() {
+    let w = Ws::new("check-role-failure", &["exit 1\n"]);
+    let out = w
+        .command("exit 1\n", "1")
+        .env("STOOP_NO_RECORD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(w.records()[0]["records"][0]["status"], "failed");
+}
+
+#[test]
 fn forged_local_job_record_is_not_published() {
     let w = Ws::new("forged", &["true\n"]);
     assert!(w.run("true\n", "1").status.success());
