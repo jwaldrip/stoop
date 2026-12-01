@@ -572,7 +572,10 @@ fn stale_stat_warning_neutralizes_workflow_commands_in_the_path() {
     let full_path = fixture.0.join(path);
     fs::write(&full_path, "pass").unwrap();
     let original_time = fs::metadata(&full_path).unwrap().modified().unwrap();
-    let script = format!("stat -c '%s %Y' '{path}' >/dev/null");
+    fs::write(fixture.0.join(".stoopignore"), ".cache/\n").unwrap();
+    let script = format!(
+        "if [ -f .cache/out ]; then stat -c '%s %Y' '{path}' >/dev/null; else mkdir -p .cache; cat '{path}' > .cache/out; fi"
+    );
     let invoke = || {
         run(fixture.cmd().env_remove("GITHUB_ACTIONS").args([
             "run",
