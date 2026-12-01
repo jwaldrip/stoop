@@ -2,9 +2,66 @@
 
 mod support;
 
+#[allow(dead_code)]
+#[path = "../src/trace/version.rs"]
+mod version;
+
 // Include the actual GC implementation so deterministic race tests can run its test-only hook.
-// The two small dependencies below are the same key and clock operations used by the binary.
+// The binary-facing tests exercise the real proof and stats decoders.
 mod proof {
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    struct Input {
+        path: String,
+        id: String,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    struct Proof {
+        created: u64,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        inputs: Vec<Input>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    struct ProofFile {
+        v: u32,
+        key: String,
+        proofs: Vec<Proof>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    struct SeenStat {
+        size: u64,
+        mtime_s: i64,
+        hash: String,
+        content: bool,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    struct StatsFile {
+        v: u32,
+        key: String,
+        files: BTreeMap<String, SeenStat>,
+    }
+
+    pub fn readable_proof_key(bytes: &[u8]) -> Option<String> {
+        let file: ProofFile = serde_json::from_slice(bytes).ok()?;
+        (file.v == super::version::PROOF_VERSION).then_some(file.key)
+    }
+
+    pub fn readable_stats(bytes: &[u8], key: &str) -> bool {
+        serde_json::from_slice::<StatsFile>(bytes).is_ok_and(|file| file.v == 1 && file.key == key)
+    }
+
     pub fn sanitize(key: &str) -> String {
         key.chars()
             .map(|c| {
@@ -113,16 +170,33 @@ fn success(output: &Output) -> String {
 fn create_store(store: &Path) {
     for name in ["proofs", "stats", "locks"] {
         fs::create_dir_all(store.join(name)).unwrap();
+        assert_eq!(
+            fs::metadata(store.join(name)).unwrap().dev(),
+            fs::metadata(store).unwrap().dev()
+        );
     }
+}
+
+fn proof_entry(created: u64) -> serde_json::Value {
+    json!({"created": created, "argv": [], "env": {}, "inputs": []})
+}
+
+fn stats_body(key: &str) -> String {
+    json!({"v": 1, "key": key, "files": {}}).to_string()
 }
 
 fn put_proof(store: &Path, key: &str, created: u64) {
     fs::write(
         store.join("proofs").join(format!("{key}.json")),
-        json!({"v": 4, "key": key, "proofs": [{"created": created}]}).to_string(),
+        json!({"v": version::PROOF_VERSION, "key": key, "proofs": [proof_entry(created)]})
+            .to_string(),
     )
     .unwrap();
-    fs::write(store.join("stats").join(format!("{key}.json")), b"stats").unwrap();
+    fs::write(
+        store.join("stats").join(format!("{key}.json")),
+        stats_body(key),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -268,7 +342,12 @@ fn refreshed_key_after_size_ranking_is_not_evicted() {
             ran = true;
             fs::write(
                 &for_hook,
-                json!({"v": 4, "key": "refresh", "proofs": [{"created": 500}]}).to_string(),
+                json!({
+                    "v": version::PROOF_VERSION,
+                    "key": "refresh",
+                    "proofs": [proof_entry(500)]
+                })
+                .to_string(),
             )
             .unwrap();
         }
@@ -381,11 +460,12 @@ fn hardlinked_sidecar_refuses_deletion_without_mutating_the_other_link() {
     put_proof(&store, "expired", 1);
     let sidecar = store.join("stats/expired.json");
     let outside = fixture.outside.join("sidecar");
+    let before = fs::read(&sidecar).unwrap();
     fs::hard_link(&sidecar, &outside).unwrap();
 
     success(&fixture.prune(&store, "1", "0"));
     assert!(store.join("proofs/expired.json").exists());
-    assert_eq!(fs::read(&outside).unwrap(), b"stats");
+    assert_eq!(fs::read(&outside).unwrap(), before);
     assert!(sidecar.exists());
 
     // Negative control: once the sidecar has one link it and the proof can be removed.
@@ -453,8 +533,12 @@ fn changed_proof_with_same_newest_timestamp_is_not_evicted() {
             ran = true;
             fs::write(
                 &for_hook,
-                json!({"v": 4, "key": "refresh", "proofs": [{"created": 1000}, {"created": 900}]})
-                    .to_string(),
+                json!({
+                    "v": version::PROOF_VERSION,
+                    "key": "refresh",
+                    "proofs": [proof_entry(1000), proof_entry(900)]
+                })
+                .to_string(),
             )
             .unwrap();
         }
@@ -464,6 +548,410 @@ fn changed_proof_with_same_newest_timestamp_is_not_evicted() {
     let value: serde_json::Value = serde_json::from_slice(&fs::read(proof_path).unwrap()).unwrap();
     assert_eq!(value["proofs"].as_array().unwrap().len(), 2);
     assert!(store.join("stats/refresh.json").exists());
+}
+
+#[test]
+fn unsupported_proof_after_lock_is_not_evicted() {
+    let fixture = Fixture::new();
+    let store = fixture.store("store");
+    create_store(&store);
+    put_proof(&store, "refresh", 1);
+    let proof_path = store.join("proofs/refresh.json");
+    let sidecar_path = store.join("stats/refresh.json");
+    let expected = json!({
+        "v": version::PROOF_VERSION + 1,
+        "key": "refresh",
+        "proofs": [proof_entry(1)]
+    })
+    .to_string()
+    .into_bytes();
+    let sidecar_before = fs::read(&sidecar_path).unwrap();
+    let for_hook = proof_path.clone();
+    let replacement = expected.clone();
+    let mut ranked = false;
+    gc::set_test_hook(move |phase| {
+        if phase == "ranked" {
+            ranked = true;
+        } else if phase == "locked" && ranked {
+            fs::write(&for_hook, &replacement).unwrap();
+            ranked = false;
+        }
+    });
+
+    gc::prune(&store, Some(0), Some(0), &fixture.work);
+    assert_eq!(fs::read(proof_path).unwrap(), expected);
+    assert_eq!(fs::read(sidecar_path).unwrap(), sidecar_before);
+}
+
+fn assert_residual_size(text: &str, paths: &[&Path]) {
+    let bytes: u64 = paths
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .sum();
+    let kib = bytes.div_ceil(1024);
+    assert!(
+        text.contains(&format!(
+            "stoop: store is still {kib} KiB over the 0 KiB limit"
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn newer_proof_envelope_survives_age_and_size_eviction() {
+    for (age, size) in [("1s", "1000000"), ("0", "0")] {
+        let fixture = Fixture::new();
+        let store = fixture.store("store");
+        create_store(&store);
+        put_proof(&store, "future", 1);
+        put_proof(&store, "supported", 1);
+        let proof_path = store.join("proofs/future.json");
+        let sidecar_path = store.join("stats/future.json");
+        let future = json!({
+            "v": version::PROOF_VERSION + 1,
+            "key": "future",
+            "proofs": [proof_entry(1)]
+        })
+        .to_string()
+        .into_bytes();
+        fs::write(&proof_path, &future).unwrap();
+        let sidecar_before = fs::read(&sidecar_path).unwrap();
+        assert_eq!(
+            fs::metadata(&store).unwrap().dev(),
+            fs::metadata(&proof_path).unwrap().dev()
+        );
+
+        let text = success(&fixture.prune(&store, age, size));
+        assert!(
+            proof_path.exists(),
+            "future proof was removed for age={age} size={size}"
+        );
+        assert_eq!(fs::read(&proof_path).unwrap(), future);
+        assert_eq!(fs::read(&sidecar_path).unwrap(), sidecar_before);
+        assert!(!store.join("proofs/supported.json").exists());
+        assert!(!store.join("stats/supported.json").exists());
+        assert!(text.contains("pruned 1 proofs"), "{text}");
+        if size == "0" {
+            assert_residual_size(&text, &[&proof_path, &sidecar_path]);
+        }
+    }
+}
+
+#[test]
+fn malformed_proof_entries_survive_age_and_size_eviction() {
+    for (age, size) in [("1s", "1000000"), ("0", "0")] {
+        let fixture = Fixture::new();
+        let store = fixture.store("store");
+        create_store(&store);
+        let cases = [
+            (
+                "missing-created",
+                json!({"argv": [], "env": {}, "inputs": []}),
+            ),
+            (
+                "string-created",
+                json!({"created": "1", "argv": [], "env": {}, "inputs": []}),
+            ),
+            (
+                "negative-created",
+                json!({"created": -1, "argv": [], "env": {}, "inputs": []}),
+            ),
+            (
+                "fractional-created",
+                json!({"created": 1.5, "argv": [], "env": {}, "inputs": []}),
+            ),
+            (
+                "missing-argv",
+                json!({"created": 1, "env": {}, "inputs": []}),
+            ),
+            (
+                "bad-env",
+                json!({"created": 1, "argv": [], "env": {"BAD": 1}, "inputs": []}),
+            ),
+            (
+                "bad-input",
+                json!({"created": 1, "argv": [], "env": {}, "inputs": [{}]}),
+            ),
+            (
+                "bad-optional",
+                json!({"created": 1, "argv": [], "env": {}, "inputs": [], "outputs": "bad"}),
+            ),
+        ];
+        let mut preserved = Vec::new();
+        for (key, invalid_entry) in cases {
+            put_proof(&store, key, 1);
+            let proof_path = store.join("proofs").join(format!("{key}.json"));
+            let sidecar_path = store.join("stats").join(format!("{key}.json"));
+            let body = json!({
+                "v": version::PROOF_VERSION,
+                "key": key,
+                "proofs": [proof_entry(1), invalid_entry]
+            })
+            .to_string()
+            .into_bytes();
+            fs::write(&proof_path, &body).unwrap();
+            let sidecar = fs::read(&sidecar_path).unwrap();
+            preserved.push((proof_path, body, sidecar_path, sidecar));
+        }
+        put_proof(&store, "supported", 1);
+
+        let text = success(&fixture.prune(&store, age, size));
+        let mut residual = Vec::new();
+        for (proof_path, body, sidecar_path, sidecar) in &preserved {
+            assert!(
+                proof_path.exists(),
+                "{} was removed for age={age} size={size}",
+                proof_path.display()
+            );
+            assert_eq!(fs::read(proof_path).unwrap(), *body);
+            assert_eq!(fs::read(sidecar_path).unwrap(), *sidecar);
+            residual.push(proof_path.as_path());
+            residual.push(sidecar_path.as_path());
+        }
+        assert!(!store.join("proofs/supported.json").exists());
+        assert!(!store.join("stats/supported.json").exists());
+        assert!(text.contains("pruned 1 proofs"), "{text}");
+        if size == "0" {
+            assert_residual_size(&text, &residual);
+        }
+    }
+}
+
+#[test]
+fn unsupported_and_foreign_sidecars_survive_age_and_size_eviction() {
+    for (age, size) in [("1s", "1000000"), ("0", "0")] {
+        let fixture = Fixture::new();
+        let store = fixture.store("store");
+        create_store(&store);
+        let cases = [
+            (
+                "future",
+                json!({"v": 2, "key": "future", "files": {}}).to_string(),
+            ),
+            (
+                "foreign",
+                json!({"v": 1, "key": "other", "files": {}}).to_string(),
+            ),
+            (
+                "bad-files",
+                json!({"v": 1, "key": "bad-files", "files": []}).to_string(),
+            ),
+            (
+                "bad-stat",
+                json!({"v": 1, "key": "bad-stat", "files": {"x": {"size": "bad", "mtime_s": 1, "hash": "h", "content": true}}}).to_string(),
+            ),
+            ("malformed", "not json".to_string()),
+        ];
+        let mut retained = Vec::new();
+        for (key, body) in cases {
+            put_proof(&store, key, 1);
+            let path = store.join("stats").join(format!("{key}.json"));
+            fs::write(&path, body.as_bytes()).unwrap();
+            retained.push((key, path, body));
+        }
+        put_proof(&store, "supported", 1);
+        fs::write(
+            store.join("stats/supported.json"),
+            json!({
+                "v": 1,
+                "key": "supported",
+                "files": {
+                    "input": {
+                        "size": 12,
+                        "mtime_s": -1,
+                        "hash": "observed",
+                        "content": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let text = success(&fixture.prune(&store, age, size));
+        let mut residual = Vec::new();
+        for (key, path, body) in &retained {
+            assert!(!store.join("proofs").join(format!("{key}.json")).exists());
+            assert!(
+                path.exists(),
+                "sidecar {key} was removed for age={age} size={size}"
+            );
+            assert_eq!(fs::read(path).unwrap(), body.as_bytes());
+            residual.push(path.as_path());
+        }
+        assert!(!store.join("proofs/supported.json").exists());
+        assert!(!store.join("stats/supported.json").exists());
+        assert!(text.contains("pruned 6 proofs"), "{text}");
+        if size == "0" {
+            assert_residual_size(&text, &residual);
+        }
+    }
+}
+
+#[test]
+fn age_pruning_preserves_unknown_fields_on_supported_proofs() {
+    let fixture = Fixture::new();
+    let store = fixture.store("store");
+    create_store(&store);
+    put_proof(&store, "mixed", 1);
+    let path = store.join("proofs/mixed.json");
+    let mut recent = proof_entry(proof::now());
+    recent["extra"] = json!({"nested": "retained"});
+    fs::write(
+        &path,
+        json!({
+            "v": version::PROOF_VERSION,
+            "key": "mixed",
+            "extra": ["retained"],
+            "proofs": [proof_entry(1), recent]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let text = success(&fixture.prune(&store, "1s", "1000000"));
+    assert!(text.contains("pruned 1 proofs"), "{text}");
+    let remaining: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(remaining["extra"], json!(["retained"]));
+    assert_eq!(remaining["proofs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        remaining["proofs"][0]["extra"],
+        json!({"nested": "retained"})
+    );
+    assert!(store.join("stats/mixed.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_recorded_proof_can_be_size_pruned() {
+    let fixture = Fixture::new();
+    let store = fixture.store("store");
+    fs::write(fixture.work.join("input"), "fixture").unwrap();
+    let mut command = support::stoop();
+    let output = command
+        .env_clear()
+        .current_dir(&fixture.work)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &fixture.work)
+        .env("STOOP_STORE", &store)
+        .args(["run", "--root"])
+        .arg(&fixture.work)
+        .args(["--key", "real", "--", "sh", "-c", "cat input >/dev/null"])
+        .output()
+        .unwrap();
+    success(&output);
+    let proof_path = store.join("proofs/real.json");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&proof_path).expect("a real proof was recorded")).unwrap();
+    assert_eq!(
+        recorded["v"].as_u64(),
+        Some(u64::from(version::PROOF_VERSION))
+    );
+    assert!(!recorded["proofs"].as_array().unwrap().is_empty());
+
+    let text = success(&fixture.prune(&store, "0", "0"));
+    assert!(text.contains("pruned 1 proofs"), "{text}");
+    assert!(!proof_path.exists());
+    assert!(!store.join("stats/real.json").exists());
+}
+
+#[test]
+fn malformed_proof_envelopes_survive_age_and_size_eviction() {
+    for (age, size) in [("1s", "1000000"), ("0", "0")] {
+        let fixture = Fixture::new();
+        let store = fixture.store("store");
+        create_store(&store);
+        let cases = [
+            (
+                "missing-version",
+                json!({"key": "missing-version", "proofs": [proof_entry(1)]}).to_string(),
+            ),
+            (
+                "old-version",
+                json!({"v": version::PROOF_VERSION - 1, "key": "old-version", "proofs": [proof_entry(1)]}).to_string(),
+            ),
+            (
+                "foreign-key",
+                json!({"v": version::PROOF_VERSION, "key": "other", "proofs": [proof_entry(1)]}).to_string(),
+            ),
+            (
+                "bad-array",
+                json!({"v": version::PROOF_VERSION, "key": "bad-array", "proofs": null}).to_string(),
+            ),
+            (
+                "duplicate-version",
+                format!(
+                    "{{\"v\":{},\"v\":{},\"key\":\"duplicate-version\",\"proofs\":[{}]}}",
+                    version::PROOF_VERSION,
+                    version::PROOF_VERSION,
+                    proof_entry(1)
+                ),
+            ),
+            ("malformed-json", "{".to_string()),
+        ];
+        let mut retained = Vec::new();
+        for (key, body) in cases {
+            put_proof(&store, key, 1);
+            let proof_path = store.join("proofs").join(format!("{key}.json"));
+            let sidecar_path = store.join("stats").join(format!("{key}.json"));
+            fs::write(&proof_path, body.as_bytes()).unwrap();
+            let sidecar = fs::read(&sidecar_path).unwrap();
+            retained.push((proof_path, body, sidecar_path, sidecar));
+        }
+        put_proof(&store, "supported", 1);
+
+        let text = success(&fixture.prune(&store, age, size));
+        let mut residual = Vec::new();
+        for (proof_path, body, sidecar_path, sidecar) in &retained {
+            assert!(
+                proof_path.exists(),
+                "{} was removed for age={age} size={size}",
+                proof_path.display()
+            );
+            assert_eq!(fs::read(proof_path).unwrap(), body.as_bytes());
+            assert_eq!(fs::read(sidecar_path).unwrap(), *sidecar);
+            residual.push(proof_path.as_path());
+            residual.push(sidecar_path.as_path());
+        }
+        assert!(!store.join("proofs/supported.json").exists());
+        assert!(!store.join("stats/supported.json").exists());
+        assert!(text.contains("pruned 1 proofs"), "{text}");
+        if size == "0" {
+            assert_residual_size(&text, &residual);
+        }
+    }
+}
+
+#[test]
+fn substituted_unsupported_sidecar_refuses_proof_deletion() {
+    let fixture = Fixture::new();
+    let store = fixture.store("store");
+    create_store(&store);
+    put_proof(&store, "expired", 1);
+    let proof_path = store.join("proofs/expired.json");
+    let sidecar_path = store.join("stats/expired.json");
+    fs::write(&sidecar_path, stats_body("other")).unwrap();
+    let proof_before = fs::read(&proof_path).unwrap();
+    let sidecar_before = fs::read(&sidecar_path).unwrap();
+    let outside = fixture.outside.join("sidecar");
+    let for_hook = sidecar_path.clone();
+    let outside_for_hook = outside.clone();
+    let mut swapped = false;
+    gc::set_test_hook(move |phase| {
+        if phase == "sidecar-pinned" && !swapped {
+            swapped = true;
+            fs::rename(&for_hook, &outside_for_hook).unwrap();
+            symlink(&outside_for_hook, &for_hook).unwrap();
+        }
+    });
+
+    gc::prune(&store, Some(1), Some(1000000), &fixture.work);
+    assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+    assert_eq!(fs::read(outside).unwrap(), sidecar_before);
+    assert!(fs::symlink_metadata(sidecar_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[test]

@@ -132,6 +132,7 @@ struct JournaledShell {
 #[cfg(target_os = "linux")]
 impl JournaledShell {
     fn start() -> Self {
+        use std::os::unix::process::CommandExt;
         use std::time::Instant;
 
         let fixture = Fixture::new();
@@ -180,6 +181,9 @@ impl JournaledShell {
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("LC_ALL", "C")
             .env("STOOP_TEST_HOOK_DIR", &fixture.base)
+            .env("STOOP_TEST_BIN", env!("CARGO_BIN_EXE_stoop"))
+            .env("STOOP_TEST_NESTED", fixture.base.join("nested.sh"))
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -249,7 +253,8 @@ impl JournaledShell {
         let deadline = Instant::now() + Duration::from_secs(10);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
-                child.kill().unwrap();
+                // SAFETY: this child was placed in its own process group at spawn.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let output = child.wait_with_output().unwrap();
                 panic!(
                     "journaled shell did not finish: {}",
@@ -286,6 +291,8 @@ impl Drop for JournaledShell {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             drop(child.stdin.take());
+            // SAFETY: this child was placed in its own process group at spawn.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -341,6 +348,32 @@ fn final_job_push_holds_the_journal_lock() {
     assert_eq!(
         fs::read(run.fixture.base.join("hook-result")).unwrap(),
         b"blocked"
+    );
+    assert_eq!(run.remote_job_ref(), "refs/stoop/job-test");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nested_shell_in_pre_push_does_not_reenter_the_journal() {
+    let mut run = JournaledShell::start();
+    let nested = run.fixture.base.join("nested.sh");
+    fs::write(
+        &nested,
+        "printf nested > \"$STOOP_TEST_HOOK_DIR/nested-ran\"\n",
+    )
+    .unwrap();
+    let hook = run.fixture.base.join("work/.git/hooks/pre-push");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf '%s' \"$STOOP_OFF\" > \"$STOOP_TEST_HOOK_DIR/hook-off\"\n\"$STOOP_TEST_BIN\" sh \"$STOOP_TEST_NESTED\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    run.finish();
+    assert_eq!(fs::read(run.fixture.base.join("hook-off")).unwrap(), b"1");
+    assert_eq!(
+        fs::read(run.fixture.base.join("nested-ran")).unwrap(),
+        b"nested"
     );
     assert_eq!(run.remote_job_ref(), "refs/stoop/job-test");
 }
@@ -465,6 +498,173 @@ fn shell_waits_for_the_stable_journal_lock() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn script_changed_while_waiting_for_admission_runs_plainly_without_a_witness() {
+    use std::time::Instant;
+
+    for (already_blocked, removed) in [(false, false), (true, false), (false, true)] {
+        let fixture = Fixture::new();
+        let original = b"printf original > child-ran\n";
+        fs::write(&fixture.script, original).unwrap();
+        seed_journal(&fixture, original);
+        let remote = fixture.base.join("remote.git");
+        git_output(
+            &fixture.base,
+            &fixture.base,
+            &["init", "--bare", "-q", remote.to_str().unwrap()],
+        );
+        git_output(&fixture.base, &fixture.base, &["init", "-q"]);
+        git_output(
+            &fixture.base,
+            &fixture.base,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        if already_blocked {
+            let marker = fixture.dir().join("journal.blocked");
+            fs::write(&marker, b"already blocked").unwrap();
+            fs::set_permissions(marker, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let lock_path = fixture.dir().join("journal.lock");
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        lock(&guard, libc::LOCK_EX);
+        let mut child = fixture
+            .command()
+            .env_remove("STOOP_PASS_ENV")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let proc_fds = PathBuf::from(format!("/proc/{}/fd", child.id()));
+        loop {
+            let waiting = fs::read_dir(&proc_fds).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    fs::read_link(entry.path()).is_ok_and(|target| target == lock_path)
+                })
+            });
+            if waiting {
+                break;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "shell never opened journal lock: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if removed {
+            fs::remove_file(&fixture.script).unwrap();
+        } else {
+            fs::write(&fixture.script, b"printf replacement > child-ran\n").unwrap();
+        }
+        lock(&guard, libc::LOCK_UN);
+        let output = child.wait_with_output().unwrap();
+        if removed {
+            assert!(!output.status.success());
+            assert!(!fixture.base.join("child-ran").exists());
+        } else {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read(fixture.base.join("child-ran")).unwrap(),
+                b"replacement"
+            );
+        }
+        let marker_path = fixture.dir().join("journal.blocked");
+        assert!(
+            marker_path.is_file(),
+            "script changed without a durable blocker"
+        );
+        let marker = fs::read(marker_path).unwrap();
+        assert_eq!(
+            marker,
+            if already_blocked {
+                b"already blocked".as_slice()
+            } else {
+                b"job script changed before launch".as_slice()
+            },
+            "mismatched script did not durably record the block reason"
+        );
+        let rows = fs::read_to_string(fixture.dir().join("ledger-v1.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            row["decision"], "plain",
+            "mismatched script bypassed plain execution"
+        );
+        assert_eq!(row["record"], false);
+        assert_eq!(row["reason_code"], "other");
+        assert!(!fixture.base.join("store/proofs").exists());
+        let refs = git_output(
+            &fixture.base,
+            &fixture.base,
+            &[
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/stoop/",
+            ],
+        );
+        assert!(refs.stdout.is_empty(), "stale script published a witness");
+    }
+}
+
+#[test]
+fn dash_prefixed_shell_script_is_a_file_and_preserves_arguments() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.base.join("-c"),
+        "printf '%s|%s' \"$1\" \"$2\" > shell-args\nexit 7\n",
+    )
+    .unwrap();
+    for inject_panic in [false, true] {
+        if inject_panic && !cfg!(feature = "fault-injection") {
+            continue;
+        }
+        let mut command = support::stoop();
+        command
+            .current_dir(&fixture.base)
+            .env("STOOP_OFF", "1")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("STOOP_TEST_PANIC")
+            .args(["sh", "--", "-c", "first argument", "second argument"]);
+        if inject_panic {
+            command.env("STOOP_TEST_PANIC", "before");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if inject_panic {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("running it plainly"));
+        }
+        assert_eq!(
+            fs::read(fixture.base.join("shell-args")).unwrap(),
+            b"first argument|second argument"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
     use std::time::Instant;
 
@@ -501,7 +701,7 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
         .unwrap();
     assert!(
         second.status.success(),
-        "{}",
+        "overlapping shell ran without a blocker: {}",
         String::from_utf8_lossy(&second.stderr)
     );
     assert!(fixture.dir().join("journal.blocked").is_file());

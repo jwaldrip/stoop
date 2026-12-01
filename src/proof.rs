@@ -120,6 +120,10 @@ impl ProofFile {
         (file.v == PROOF_VERSION).then_some(file)
     }
 }
+#[cfg(unix)]
+pub(crate) fn readable_proof_key(bytes: &[u8]) -> Option<String> {
+    ProofFile::decode(bytes).map(|file| file.key)
+}
 
 /// A local witness for an earlier whole-command input. It is not part of a proof.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -135,6 +139,17 @@ struct StatsFile {
     v: u32,
     key: String,
     files: BTreeMap<String, SeenStat>,
+}
+impl StatsFile {
+    fn decode(bytes: &[u8], key: &str) -> Option<Self> {
+        let file: Self = serde_json::from_slice(bytes).ok()?;
+        (file.v == 1 && file.key == key).then_some(file)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn readable_stats(bytes: &[u8], key: &str) -> bool {
+    StatsFile::decode(bytes, key).is_some()
 }
 
 #[derive(Serialize)]
@@ -252,9 +267,9 @@ impl Store {
         let Ok(bytes) = fs::read(self.stats_file(key)) else {
             return BTreeMap::new();
         };
-        match serde_json::from_slice::<StatsFile>(&bytes) {
-            Ok(file) if file.v == 1 && file.key == key => file.files,
-            _ => BTreeMap::new(),
+        match StatsFile::decode(&bytes, key) {
+            Some(file) => file.files,
+            None => BTreeMap::new(),
         }
     }
 

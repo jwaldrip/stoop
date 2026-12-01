@@ -1001,7 +1001,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
     o.mention = String::from_utf8_lossy(&body).into_owned();
     let mut argv: Vec<OsString> = vec![sys::bash()];
     argv.extend(
-        ["--noprofile", "--norc", "-eo", "pipefail"]
+        ["--noprofile", "--norc", "-eo", "pipefail", "--"]
             .into_iter()
             .map(OsString::from),
     );
@@ -1026,7 +1026,35 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
     }
     #[cfg(unix)]
     {
-        shell_publishing(o, &root, matrix.as_deref(), remote.as_ref())
+        shell_publishing(o, &root, matrix.as_deref(), remote.as_ref(), script, &body)
+    }
+}
+
+#[cfg(unix)]
+fn script_unchanged(script: &OsStr, mut expected: &[u8]) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(script)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let mut buffer = [0u8; 8192];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return expected.is_empty(),
+            Ok(count) if count <= expected.len() && buffer[..count] == expected[..count] => {
+                expected = &expected[count..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
     }
 }
 
@@ -1036,6 +1064,8 @@ fn shell_publishing(
     root: &std::path::Path,
     matrix: Option<&str>,
     remote: Option<&sync::Remote>,
+    script: &OsStr,
+    body: &[u8],
 ) -> i32 {
     set_panic_intent(PanicIntent::PublishingShell(None));
     let state = match journal::JobState::open() {
@@ -1116,12 +1146,45 @@ fn shell_publishing(
     })();
     drop(lock);
     let claim = match admitted {
-        Ok(Some(claim)) => claim,
-        Ok(None) => return run_and_record(std::mem::take(o), false),
+        Ok(claim) => claim,
         Err(error) => {
             eprintln!("stoop: cannot block job journal: {}", safe_workflow(&error));
             return 2;
         }
+    };
+    if !script_unchanged(script, body) {
+        let reason = "job script changed before launch";
+        if let Err(error) = state.block(reason.as_bytes()) {
+            eprintln!("stoop: cannot block job journal: {}", safe_workflow(&error));
+            return 2;
+        }
+        warn_job_record(reason);
+        o.no_record = true;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let started = std::time::Instant::now();
+        let status = run::plain(&o.argv, &o.pass_env);
+        if matches!(run::launch_state(), run::LaunchState::Finished { .. }) {
+            let outcome = run::Outcome {
+                status,
+                key: o.key.clone().unwrap_or_default(),
+                how: run::How::Unrecorded(reason.into()),
+                report: run::Report {
+                    decision: Some(run::Decision::Plain),
+                    record: false,
+                    shadow: run::env_switch("STOOP_SHADOW", true),
+                    full: run::env_switch("STOOP_FULL", true),
+                    command_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    reason: reason.into(),
+                    reason_code: "other",
+                    ..run::Report::default()
+                },
+            };
+            ledger::append(&outcome, &o.argv, root, &cwd);
+        }
+        return status;
+    }
+    let Some(claim) = claim else {
+        return run_and_record(std::mem::take(o), false);
     };
     let proofs = store_for(o);
     let jobs = jobs_for(o);

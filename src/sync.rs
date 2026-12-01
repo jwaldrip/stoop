@@ -88,6 +88,7 @@ impl Remote {
         c.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file");
+        crate::journal::configure_locked_helper(&mut c);
         let op = args.first().copied().unwrap_or("operation");
         let mut child = c.spawn().map_err(|_| format!("cannot run git {op}"))?;
         if let (Some(bytes), Some(mut si)) = (stdin, child.stdin.take()) {

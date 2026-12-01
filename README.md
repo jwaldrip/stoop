@@ -114,9 +114,15 @@ Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop runs commands
 
 The CI ledger, `stoop summary`, and `stoop prune --local` are not available on Windows. A Windows shell runs normally without publishing job records. Ledger rows are advisory because any process running as the same user can edit them. On macOS, extended ACLs inherited from the parent directory can widen read access despite private mode bits. Local pruning keeps locked keys and unrecognized files; the store can remain above its size limit when those files cannot be safely removed.
 
-A job record covers the steps declared in the workflow; a `stoop sh` process that starts after the final expected step has published is outside that record, like an unwrapped step.
+A job record covers the declared workflow steps; an undeclared shell queued behind the final publication or started afterwards is outside that record, like an unwrapped step. If stoop is killed during the final push, its Git child can still publish after the journal lock is released; job records are advisory for processes outside the normal step flow, and the planner re-verifies each recorded step's proof digest before using a record.
 
 Prune opens each directory relative to a pinned parent without following links and unlinks only recognized proof and stats names relative to pinned directories. Under a concurrent same-user rename of an already pinned directory, prune can create its own lock directory, a key-lock file or its exclusive temp file inside the moved directory, in addition to deleting a recognized proof or stats file there. Substituted links cannot redirect an operation into another inode.
+
+Prune keeps proof files it cannot parse at the current format version and retains unsupported or mismatched stats sidecars; their bytes count toward the size limit.
+
+Journal locking coordinates cooperating shells and validates the lock and job-state directory at acquisition; a process running as the runner user that replaces either during a push is outside that contract. Prune treats bind mounts and other mounts with the store's device number as part of the store, so administrator-supplied mounts form its boundary.
+
+Helpers started while the journal is locked receive `STOOP_OFF=1`; a hook that clears it can still reenter the journal and deadlock.
 
 On Windows Git Bash, the Action's fallback reports exit 1 when a nonzero native status would otherwise be truncated to 0.
 
@@ -159,6 +165,8 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
+
+The script can change after the post-admission witness and before Bash opens it, including while lookup and probes run. Ledger and summary trust the configured `RUNNER_TEMP` route supplied by the runner. If `stoop/` already existed, marker survival across a machine crash is not guaranteed; a crashed runner ends the job. A test-only injected panic can occur before the restore veto; no stock-release trigger for that interval is known. Fault-injection exclusion applies to the stock release profile and published binaries; a custom release build with debug assertions can enable it.
 
 stoop sees files. It can't see:
 

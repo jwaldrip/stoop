@@ -1064,6 +1064,7 @@ fn curl(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
 
 fn curl_command(url: &str) -> Command {
     let mut command = Command::new("curl");
+    crate::journal::configure_locked_helper(&mut command);
     command
         .args([
             "-q",

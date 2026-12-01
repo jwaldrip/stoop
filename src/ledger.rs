@@ -49,6 +49,8 @@ pub(crate) fn reason_code(code: &str) -> &'static str {
         "output" => "output",
         "probe" => "probe",
         "options" => "options",
+        "forced" => "forced",
+        "restore" => "restore",
         "other" => "other",
         _ => "unknown",
     }
@@ -501,6 +503,13 @@ mod unix {
 mod tests {
     use super::*;
     use crate::run::{How, Report};
+
+    #[test]
+    fn forced_and_restore_reason_codes_are_preserved() {
+        assert_eq!(reason_code("forced"), "forced");
+        assert_eq!(reason_code("restore"), "restore");
+        assert_eq!(reason_code("not-a-known-reason"), "unknown");
+    }
 
     #[test]
     fn every_outcome_decision_becomes_one_bounded_row() {

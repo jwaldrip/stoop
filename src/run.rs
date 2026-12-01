@@ -2548,6 +2548,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         Ok(totals) => restored = Some(totals),
                         Err(error) => {
                             *why = safe(&error);
+                            *reason_code = "restore";
                             *hit_idx = None;
                             failed = true;
                         }
@@ -2586,8 +2587,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     },
                 };
             }
-        } else {
-            *why = full_reason.clone().unwrap_or_else(|| why.clone());
+        } else if let Some(reason) = full_reason {
+            why.clone_from(reason);
+            *reason_code = "forced";
         }
     }
     // Release the outputs-store lock before the command starts, so no plan outlives the lookup.
@@ -2595,7 +2597,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
-            *reason_code = "other";
+            *reason_code = "forced";
         }
     }
     if explain {
@@ -4893,6 +4895,7 @@ mod restored_lookup_tests {
                 implicit_proof: true,
             }),
             no_record: true,
+            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
             quiet: true,
             ..Opts::default()
         };
@@ -4966,6 +4969,8 @@ mod restored_lookup_tests {
         let forced_outcome = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(forced_outcome.status, 1);
         assert!(!root.join("out").exists());
+        assert_eq!(hit.why, "STOOP_FULL is set");
+        assert_eq!(hit.reason_code, "forced");
         assert!(
             hit.restore.is_none(),
             "forced runs must release the store lock"
@@ -4983,6 +4988,38 @@ mod restored_lookup_tests {
         );
         cx.full_reason = &full_reason;
         cx.explain = false;
+        hit.why = "no proof yet".into();
+        hit.reason_code = "no-proof";
+        let hash = blake3::hash(b"hi").to_hex().to_string();
+        let object = store_path
+            .join("outputs/v1/objects")
+            .join(&hash[..2])
+            .join(&hash[2..]);
+        fs::write(&object, b"ho").unwrap();
+        initialize_runtime(&o, false, false, false);
+        let failed = legacy_finish(&cx, "k".into(), &mut hit);
+        assert_eq!(failed.status, 0);
+        assert!(matches!(failed.how, How::Untraced));
+        assert_eq!(hit.hit_idx, None);
+        assert!(hit.why.contains("does not match its hash"), "{}", hit.why);
+        let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
+        assert_eq!(report.reason, hit.why);
+        assert_eq!(report.reason_code, "restore");
+        assert!(!root.join("out").exists());
+
+        fs::write(&object, b"hi").unwrap();
+        hit.hit_idx = Some(0);
+        hit.restore = Some(
+            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                explicit: false,
+                key: "k",
+                proof: &hit.proofs[0],
+            })
+            .unwrap(),
+        );
         set_launch_state(LaunchState::Idle);
         let outcome = finish_legacy(&cx, "k".into(), &mut hit);
         assert!(matches!(
@@ -5003,6 +5040,126 @@ mod restored_lookup_tests {
             fs::read(store_path.join("proofs/k.json")).unwrap(),
             proof_bytes
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reason_override_tests {
+    use super::*;
+    use std::fs;
+
+    fn forced_report(hooked_miss: bool) -> Report {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-forced-reason-{}-{hooked_miss}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let store = Store::new(root.join(".stoop"));
+        if !hooked_miss {
+            let mut proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
+            }))
+            .unwrap();
+            proof.provenance = Some(trace::Provenance::current());
+            store.save("k", proof).unwrap();
+        }
+        let opts = Opts {
+            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            no_record: true,
+            quiet: true,
+            ..Opts::default()
+        };
+        let hook = hooked_miss.then(|| units::hook::Hook {
+            original: opts.argv.clone(),
+            argv: opts.argv.clone(),
+            removed: vec![],
+            spans: vec![],
+            placeholders: vec![],
+            shell_env_code: false,
+            placeholder: String::new(),
+        });
+        let (rel_cwd, scope, full_reason, salt) = (
+            String::new(),
+            None,
+            Some("STOOP_FULL is set".to_owned()),
+            None,
+        );
+        let cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        // An unsupported tracer deliberately rejects every lookup. Exercise the matched
+        // finish branch directly there; supported hosts must produce the hit via lookup.
+        let mut lookup = if !hooked_miss && !trace::supported() {
+            let proofs = store.load("k");
+            assert_eq!(proofs.len(), 1);
+            Lookup {
+                proofs,
+                hit_idx: Some(0),
+                why: "no proof yet".into(),
+                reason_code: "no-proof",
+                first_changed_input: None,
+                seen: Seen::default(),
+                restore: None,
+                t0: Instant::now(),
+            }
+        } else {
+            legacy_lookup(&cx, "k", false)
+        };
+        assert_eq!(
+            lookup.hit_idx,
+            if hooked_miss { None } else { Some(0) },
+            "{}",
+            lookup.why
+        );
+        assert_eq!(lookup.reason_code, "no-proof");
+        initialize_runtime(&opts, false, false, true);
+        let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
+        assert_eq!(outcome.status, 0);
+        assert!(matches!(outcome.how, How::Untraced));
+        let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
+        fs::remove_dir_all(root).unwrap();
+        report
+    }
+
+    #[test]
+    fn forced_hit_updates_the_runtime_reason_and_code() {
+        if super::launch_state_tests::isolated(
+            "run::reason_override_tests::forced_hit_updates_the_runtime_reason_and_code",
+        ) {
+            return;
+        }
+        let report = forced_report(false);
+        assert_eq!(report.reason, "STOOP_FULL is set");
+        assert_eq!(report.reason_code, "forced");
+    }
+
+    #[test]
+    fn forced_hook_miss_updates_the_runtime_reason_and_code() {
+        if super::launch_state_tests::isolated(
+            "run::reason_override_tests::forced_hook_miss_updates_the_runtime_reason_and_code",
+        ) {
+            return;
+        }
+        let report = forced_report(true);
+        assert_eq!(report.reason, "STOOP_FULL is set");
+        assert_eq!(report.reason_code, "forced");
     }
 }
 

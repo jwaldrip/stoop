@@ -727,6 +727,9 @@ fn store_attestation_refuses_a_symlinked_store_root() {
 
 #[cfg(unix)]
 fn proof_file(dir: &Path, key: &str, timestamps: &[u64]) {
+    #[allow(dead_code)]
+    #[path = "../src/trace/version.rs"]
+    mod version;
     fs::create_dir_all(dir.join("proofs")).unwrap();
     fs::create_dir_all(dir.join("stats")).unwrap();
     let proofs: Vec<Value> = timestamps
@@ -735,10 +738,14 @@ fn proof_file(dir: &Path, key: &str, timestamps: &[u64]) {
         .collect();
     fs::write(
         dir.join("proofs").join(format!("{key}.json")),
-        json!({"v":4,"key":key,"proofs":proofs}).to_string(),
+        json!({"v":version::PROOF_VERSION,"key":key,"proofs":proofs}).to_string(),
     )
     .unwrap();
-    fs::write(dir.join("stats").join(format!("{key}.json")), "{}").unwrap();
+    fs::write(
+        dir.join("stats").join(format!("{key}.json")),
+        json!({"v": 1, "key": key, "files": {}}).to_string(),
+    )
+    .unwrap();
 }
 #[cfg(unix)]
 fn now() -> u64 {

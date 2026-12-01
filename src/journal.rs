@@ -11,6 +11,32 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+thread_local! {
+    static JOURNAL_HELPERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct HelperScope(bool);
+
+impl HelperScope {
+    fn enter() -> Self {
+        Self(JOURNAL_HELPERS.with(|active| active.replace(true)))
+    }
+}
+
+impl Drop for HelperScope {
+    fn drop(&mut self) {
+        JOURNAL_HELPERS.with(|active| active.set(self.0));
+    }
+}
+
+pub(crate) fn configure_locked_helper(command: &mut Command) {
+    JOURNAL_HELPERS.with(|active| {
+        if active.get() {
+            command.env("STOOP_OFF", "1");
+        }
+    });
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct JobState {
     path: PathBuf,
@@ -591,6 +617,7 @@ impl Journal {
         matrix: Option<&str>,
         state: &Arc<JobState>,
     ) -> Result<Option<Self>, String> {
+        let _helpers = HelperScope::enter();
         if let Some(journal) = Self::reload_in(state)? {
             return Ok(Some(journal));
         }
@@ -622,6 +649,7 @@ impl Journal {
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
+            .env("STOOP_OFF", "1")
             .args(["show", &format!("HEAD:{workflow_path}")])
             .output()
             .map_err(|e| e.to_string())?;
@@ -652,6 +680,7 @@ impl Journal {
         let head = Command::new("git")
             .arg("-C")
             .arg(root)
+            .env("STOOP_OFF", "1")
             .args(["rev-parse", "HEAD"])
             .output()
             .ok()
@@ -670,7 +699,11 @@ impl Journal {
                 host.insert(key.into(), value);
             }
         }
-        if let Ok(output) = Command::new("uname").arg("-r").output() {
+        if let Ok(output) = Command::new("uname")
+            .env("STOOP_OFF", "1")
+            .arg("-r")
+            .output()
+        {
             if output.status.success() {
                 host.insert(
                     "kernel".into(),
@@ -764,6 +797,7 @@ impl Journal {
         proofs: &Store,
         remote: Option<&Remote>,
     ) -> Result<(), String> {
+        let _helpers = HelperScope::enter();
         self.claim = None;
         if !self.blocked
             && outcome.status != 0
@@ -1079,6 +1113,45 @@ mod tests {
         assert_eq!(code, crate::plan::spec::Code::ActionUnverifiable);
         drop(api);
         std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod helper_scope_tests {
+    use super::{configure_locked_helper, HelperScope};
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    fn off(command: &Command) -> Option<&OsStr> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "STOOP_OFF")
+            .and_then(|(_, value)| value)
+    }
+
+    #[test]
+    fn locked_helpers_get_off_without_changing_other_commands() {
+        let mut outside = Command::new("git");
+        configure_locked_helper(&mut outside);
+        assert_eq!(off(&outside), None);
+        {
+            let _scope = HelperScope::enter();
+            let mut inside = Command::new("git");
+            configure_locked_helper(&mut inside);
+            assert_eq!(off(&inside), Some(OsStr::new("1")));
+            {
+                let _nested = HelperScope::enter();
+                let mut nested = Command::new("curl");
+                configure_locked_helper(&mut nested);
+                assert_eq!(off(&nested), Some(OsStr::new("1")));
+            }
+            let mut still_inside = Command::new("git");
+            configure_locked_helper(&mut still_inside);
+            assert_eq!(off(&still_inside), Some(OsStr::new("1")));
+        }
+        let mut after = Command::new("git");
+        configure_locked_helper(&mut after);
+        assert_eq!(off(&after), None);
     }
 }
 

@@ -1543,8 +1543,22 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
     let bin = w.temp.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let curl = bin.join("curl");
-    fs::write(&curl, "#!/bin/sh\n/usr/bin/env >> \"$STOOP_CURL_ENV\"\nif [ \"$1\" = -q ]; then\n  config=$(cat)\n  case \"$config\" in\n    *token.actions.githubusercontent.com/.well-known/jwks*) cat \"$STOOP_TEST_JWKS\" ;;\n    *\"$STOOP_TEST_TOKEN_URL\"*) printf '%s\\n' \"$config\" | /usr/bin/curl \"$@\" --noproxy '*' --proto '=http,https' ;;\n    *) exit 81 ;;\n  esac\nelse\n  case \"$*\" in\n    *\"$STOOP_TEST_ACTION_API/repos/actions/checkout/tarball/\"*) exec /usr/bin/curl \"$@\" --noproxy '*' ;;\n    *) exit 82 ;;\n  esac\nfi\n").unwrap();
+    fs::write(&curl, "#!/bin/sh\nprintf '\\n---CALL---\\n' >> \"$STOOP_CURL_ENV\"\n/usr/bin/env >> \"$STOOP_CURL_ENV\"\nif [ \"$1\" = -q ]; then\n  config=$(cat)\n  case \"$config\" in\n    *token.actions.githubusercontent.com/.well-known/jwks*) cat \"$STOOP_TEST_JWKS\" ;;\n    *\"$STOOP_TEST_TOKEN_URL\"*) printf '%s\\n' \"$config\" | /usr/bin/curl \"$@\" --noproxy '*' --proto '=http,https' ;;\n    *) exit 81 ;;\n  esac\nelse\n  case \"$*\" in\n    *\"$STOOP_TEST_ACTION_API/repos/actions/checkout/tarball/\"*) exec /usr/bin/curl \"$@\" --noproxy '*' ;;\n    *) exit 82 ;;\n  esac\nfi\n").unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let git_wrapper = bin.join("git");
+    fs::write(
+        &git_wrapper,
+        "#!/bin/sh\nprintf '%s %s\\n' \"${STOOP_OFF-unset}\" \"$*\" >> \"$STOOP_GIT_ENV\"\nexec /usr/bin/git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let uname_wrapper = bin.join("uname");
+    fs::write(
+        &uname_wrapper,
+        "#!/bin/sh\nprintf '%s\\n' \"${STOOP_OFF-unset}\" >> \"$STOOP_UNAME_ENV\"\nexec /usr/bin/uname \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&uname_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let hook = w.root.join(".git/hooks/pre-push");
     fs::write(&hook, "#!/bin/sh\n/usr/bin/env > \"$STOOP_HOOK_ENV\"\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1552,6 +1566,8 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
     fs::write(&jwks, include_bytes!("fixtures/attest/test-jwks.json")).unwrap();
     let curl_env = w.temp.join("curl.env");
     let hook_env = w.temp.join("hook.env");
+    let git_env = w.temp.join("git.env");
+    let uname_env = w.temp.join("uname.env");
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let configure = |command: &mut Command| {
         command
@@ -1564,6 +1580,8 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
             .env("STOOP_TEST_JWKS", &jwks)
             .env("STOOP_CURL_ENV", &curl_env)
             .env("STOOP_HOOK_ENV", &hook_env)
+            .env("STOOP_GIT_ENV", &git_env)
+            .env("STOOP_UNAME_ENV", &uname_env)
             .env("GITHUB_REPOSITORY_ID", "12345")
             .env("GITHUB_REPOSITORY_OWNER_ID", "6789")
             .env(
@@ -1599,6 +1617,55 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
             );
         }
     }
+    let hook_vars = fs::read_to_string(&hook_env).unwrap();
+    assert!(
+        hook_vars.lines().any(|line| line == "STOOP_OFF=1"),
+        "{hook_vars}"
+    );
+    let curl_vars = fs::read_to_string(&curl_env).unwrap();
+    let curl_calls: Vec<_> = curl_vars
+        .split("---CALL---\n")
+        .filter(|call| !call.trim().is_empty())
+        .collect();
+    assert!(!curl_calls.is_empty());
+    assert!(
+        curl_calls
+            .iter()
+            .all(|call| call.lines().any(|line| line == "STOOP_OFF=1")),
+        "{curl_vars}"
+    );
+    let git_calls = fs::read_to_string(&git_env).unwrap();
+    for operation in [
+        "show HEAD:",
+        "ls-remote",
+        "hash-object",
+        "push",
+        "refs/stoop/job-",
+    ] {
+        let calls: Vec<_> = git_calls
+            .lines()
+            .filter(|line| line.contains(operation))
+            .collect();
+        assert!(!calls.is_empty(), "missing {operation}: {git_calls}");
+        assert!(
+            calls.iter().all(|line| line.starts_with("1 ")),
+            "{operation}: {git_calls}"
+        );
+    }
+    assert!(
+        git_calls
+            .lines()
+            .any(|line| line.starts_with("1 ") && line.contains("rev-parse HEAD")),
+        "journal rev-parse lacked STOOP_OFF: {git_calls}"
+    );
+    let uname_calls = fs::read_to_string(&uname_env).unwrap();
+    assert!(uname_calls.lines().any(|line| line == "1"), "{uname_calls}");
+    assert!(
+        git_calls
+            .lines()
+            .any(|line| line.starts_with("unset ") && line.contains("fetch")),
+        "ordinary lookup inherited STOOP_OFF: {git_calls}"
+    );
     let records = w.records();
     assert!(
         records[0]["records"][0]["attest"].as_str().is_some(),

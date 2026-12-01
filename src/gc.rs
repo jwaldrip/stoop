@@ -481,29 +481,27 @@ mod unix {
         file: File,
     }
 
-    fn decoded(dir: &File, name: &OsStr) -> io::Result<Decoded> {
+    fn decoded(dir: &File, name: &OsStr) -> io::Result<Option<Decoded>> {
         let mut file = open_at(dir, name, libc::O_RDONLY, 0)?;
         check_file(&file)?;
         same_entry(dir, name, &file)?;
         let mut body = Vec::new();
         file.read_to_end(&mut body)?;
-        let value: Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
-        let key = value
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("proof has no key"))?
-            .to_owned();
-        if name != OsStr::new(&format!("{}.json", proof::sanitize(&key)))
-            || !value.get("proofs").is_some_and(Value::is_array)
-        {
-            return Err(invalid("invalid proof file"));
+        let Some(key) = proof::readable_proof_key(&body) else {
+            return Ok(None);
+        };
+        if name != OsStr::new(&format!("{}.json", proof::sanitize(&key))) {
+            return Ok(None);
         }
-        Ok(Decoded {
+        let Ok(value) = serde_json::from_slice(&body) else {
+            return Ok(None);
+        };
+        Ok(Some(Decoded {
             key,
             value,
             digest: blake3::hash(&body),
             file,
-        })
+        }))
     }
 
     fn newest(value: &Value) -> u64 {
@@ -610,15 +608,21 @@ mod unix {
         let Some(proofs) = &store.proofs else {
             return Ok(0);
         };
-        let first = decoded(proofs, name)?;
+        let Some(first) = decoded(proofs, name)? else {
+            return Ok(0);
+        };
         let key = first.key;
         let lock = store.lock_key(&key)?;
         store.verify_lock(&key, &lock)?;
+        #[cfg(test)]
+        test_hook("locked");
         let proofs = store
             .proofs
             .as_ref()
             .ok_or_else(|| invalid("proofs directory missing"))?;
-        let mut current = decoded(proofs, name)?;
+        let Some(mut current) = decoded(proofs, name)? else {
+            return Ok(0);
+        };
         if current.key != key {
             return Err(invalid("proof key changed"));
         }
@@ -645,10 +649,17 @@ mod unix {
         let removed = before - entries.len();
         if entries.is_empty() {
             let stats_file = sidecar(store, name)?;
-            if let (Some(stats), Some(file)) = (&store.stats, stats_file) {
+            if let (Some(stats), Some(mut file)) = (&store.stats, stats_file) {
+                #[cfg(test)]
+                test_hook("sidecar-pinned");
+                let mut body = Vec::new();
+                file.read_to_end(&mut body)?;
                 store.verify_lock(&key, &lock)?;
+                check_file(&file)?;
                 same_entry(stats, name, &file)?;
-                unlink_at(stats, name)?;
+                if proof::readable_stats(&body, &key) {
+                    unlink_at(stats, name)?;
+                }
             }
             store.verify_lock(&key, &lock)?;
             same_entry(proofs, name, &current.file)?;
@@ -727,7 +738,10 @@ mod unix {
                 for name in names {
                     let result = store.proofs.as_ref().map(|dir| decoded(dir, &name));
                     match result {
-                        Some(Ok(item)) => candidates.push((newest(&item.value), name, item.digest)),
+                        Some(Ok(Some(item))) => {
+                            candidates.push((newest(&item.value), name, item.digest))
+                        }
+                        Some(Ok(None)) => {}
                         Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
                         Some(Err(error)) => warn(error),
                         None => break,
