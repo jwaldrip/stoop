@@ -2696,7 +2696,7 @@ fn lookup_worker(
     let patterns_set: BTreeSet<_> = patterns.iter().collect();
     let mut proofs = if bypass { Vec::new() } else { store.load(key) };
     let mut pulled = false;
-    let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
+    let mut probe_now: Option<Result<BTreeMap<String, String>, ProbeFailure>> = None;
     let mut why;
     let mut first_changed_input;
     let mut hit_idx: Option<usize>;
