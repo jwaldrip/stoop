@@ -145,10 +145,13 @@ fn assert_missing_socket_invalidates_unit_proof(ignored: bool) {
     edit_a(&s);
     let subset = s.hook(&environment);
     assert_eq!(code(&subset), 0, "{}", text(&subset.stderr));
-    assert!(s
-        .launches()
-        .iter()
-        .any(|launch| launch.args == ["tests/a.t"]));
+    assert_eq!(
+        s.launches()
+            .iter()
+            .map(|launch| launch.args.join(" "))
+            .collect::<Vec<_>>(),
+        ["tests/a.t"]
+    );
     s.clear_log();
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let appeared = s.hook(&environment);
