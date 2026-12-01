@@ -6,6 +6,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+const SCOPE: &str = "test-job";
 
 struct Store(PathBuf);
 
@@ -23,7 +24,7 @@ impl Store {
     }
 
     fn attest(&self, edit_header: impl FnOnce(&mut Value), edit_claims: impl FnOnce(&mut Value)) {
-        attest_store_with(&self.0, |audience| {
+        attest_store_with(&self.0, SCOPE, |audience| {
             let mut header = header("test-key-1");
             let mut claims = json!({
                 "iss": ISSUER,
@@ -49,7 +50,7 @@ impl Store {
             NOW,
             STORE_MAX_AGE,
         );
-        verify_store_with(&verifier, &self.0)
+        verify_store_with(&verifier, &self.0, SCOPE)
     }
 
     fn refuses(&self, expected: &str) {
@@ -140,6 +141,11 @@ fn unknown_kid_is_refused() {
     let store = Store::new();
     store.attest(|header| header["kid"] = json!("unknown"), |_| {});
     store.refuses("signing key unknown is no longer published");
+    assert!(!store
+        .verify()
+        .err()
+        .unwrap()
+        .contains("the record is unattested"));
 }
 
 #[test]
@@ -176,9 +182,9 @@ fn digest_hashes_sorted_relative_paths_size_and_file_content() {
         blake3::hash(b"original proof").to_hex()
     );
     let second = format!("z\0{}\0{}\n", 1, blake3::hash(b"z").to_hex());
-    let expected = blake3::hash(format!("{first}{second}").as_bytes()).to_hex();
+    let expected = blake3::hash(format!("scope\0{SCOPE}\n{first}{second}").as_bytes()).to_hex();
     assert_eq!(
-        store_digest(&store.0).unwrap(),
+        store_digest(&store.0, SCOPE).unwrap(),
         format!("s-{}", &expected[..32])
     );
 }
@@ -186,11 +192,11 @@ fn digest_hashes_sorted_relative_paths_size_and_file_content() {
 #[test]
 fn lock_contents_and_existing_attestation_do_not_change_digest() {
     let store = Store::new();
-    let before = store_digest(&store.0).unwrap();
+    let before = store_digest(&store.0, SCOPE).unwrap();
     fs::create_dir(store.0.join("locks")).unwrap();
     fs::write(store.0.join("locks/active"), b"lock").unwrap();
     store.attest(|_| {}, |_| {});
-    assert_eq!(store_digest(&store.0).unwrap(), before);
+    assert_eq!(store_digest(&store.0, SCOPE).unwrap(), before);
     store
         .verify()
         .unwrap_or_else(|reason| panic!("valid store with locks: {reason}"));
@@ -216,7 +222,7 @@ fn untrusted_issuer_is_refused() {
 #[test]
 fn signature_from_wrong_key_is_refused() {
     let store = Store::new();
-    let digest = store_digest(&store.0).unwrap();
+    let digest = store_digest(&store.0, SCOPE).unwrap();
     let claims = json!({"iss": ISSUER, "aud": format!("stoop:{digest}")});
     let token = token(&header("test-key-1"), &claims, &pair(super::tests::KEY_2));
     let record = StoreAttestation {
@@ -315,7 +321,7 @@ fn other_trusted_events_and_unprotected_runners_are_accepted() {
 #[test]
 fn token_mint_failure_does_not_create_an_attestation() {
     let store = Store::new();
-    let result = attest_store_with(&store.0, |_| Err("mint unavailable".into()));
+    let result = attest_store_with(&store.0, SCOPE, |_| Err("mint unavailable".into()));
     assert_eq!(result, Err("mint unavailable".into()));
     assert!(!store.0.join(STORE_ATTESTATION).exists());
 }
@@ -328,9 +334,9 @@ fn public_store_entry_points_mint_and_verify_without_network() {
     const CHILD: &str = "STOOP_TEST_STORE_ENTRY_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {
         let store = PathBuf::from(path);
-        let digest = attest_store(&store).unwrap();
-        assert_eq!(digest, store_digest(&store).unwrap());
-        let verified = verify_store(&store).unwrap();
+        let digest = attest_store(&store, SCOPE).unwrap();
+        assert_eq!(digest, store_digest(&store, SCOPE).unwrap());
+        let verified = verify_store(&store, SCOPE).unwrap();
         assert_eq!(verified.event, "push");
         assert_eq!(verified.git_ref, "refs/heads/main");
         return;
@@ -340,7 +346,7 @@ fn public_store_entry_points_mint_and_verify_without_network() {
     let locks = store.0.join("locks");
     let bin = locks.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let digest = store_digest(&store.0).unwrap();
+    let digest = store_digest(&store.0, SCOPE).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -403,4 +409,383 @@ fn public_store_entry_points_mint_and_verify_without_network() {
     );
     let request = fs::read_to_string(capture).unwrap();
     assert!(request.contains(&format!("audience=stoop%3A{digest}")));
+}
+
+#[test]
+fn different_scopes_produce_different_digests() {
+    let store = Store::new();
+    assert_ne!(
+        store_digest(&store.0, SCOPE).unwrap(),
+        store_digest(&store.0, "other-job").unwrap()
+    );
+}
+
+#[test]
+fn store_attested_for_another_scope_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let verifier = Verifier::new(
+        Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+        Fixed(published()),
+        NOW,
+        STORE_MAX_AGE,
+    );
+    assert_eq!(
+        verify_store_with(&verifier, &store.0, "other-job")
+            .err()
+            .unwrap(),
+        "store digest does not match attestation"
+    );
+}
+
+fn invalid_scopes() -> Vec<String> {
+    ["", "a b", "a.b", "a/b", "a\nb", "é"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(std::iter::once("a".repeat(129)))
+        .collect()
+}
+
+const SCOPE_ERROR: &str =
+    "store scope must be 1 to 128 ASCII letters, digits, underscores or hyphens";
+
+#[test]
+fn public_attest_rejects_invalid_scope_before_store_or_mint() {
+    let store = Store::new();
+    for scope in invalid_scopes() {
+        assert_eq!(
+            attest_store(&store.0.join("missing"), &scope).unwrap_err(),
+            SCOPE_ERROR
+        );
+    }
+}
+
+#[test]
+fn injected_attest_rejects_invalid_scope_before_store_or_mint() {
+    let store = Store::new();
+    for scope in invalid_scopes() {
+        assert_eq!(
+            attest_store_with(&store.0.join("missing"), &scope, |_| panic!(
+                "mint must not run"
+            ))
+            .unwrap_err(),
+            SCOPE_ERROR
+        );
+    }
+}
+
+#[test]
+fn public_verify_rejects_invalid_scope_before_policy() {
+    let store = Store::new();
+    for scope in invalid_scopes() {
+        assert_eq!(
+            verify_store(&store.0.join("missing"), &scope)
+                .err()
+                .unwrap(),
+            SCOPE_ERROR
+        );
+    }
+}
+
+#[test]
+fn injected_verify_rejects_invalid_scope_before_store() {
+    let store = Store::new();
+    let verifier = Verifier::new(
+        Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+        Fixed(published()),
+        NOW,
+        STORE_MAX_AGE,
+    );
+    for scope in invalid_scopes() {
+        assert_eq!(
+            verify_store_with(&verifier, &store.0.join("missing"), &scope)
+                .err()
+                .unwrap(),
+            SCOPE_ERROR
+        );
+    }
+}
+
+#[test]
+fn valid_scope_length_and_character_boundaries_are_accepted() {
+    let store = Store::new();
+    assert!(store_digest(&store.0, "a").is_ok());
+    assert!(store_digest(&store.0, &"A0_-".repeat(32)).is_ok());
+}
+
+#[test]
+fn unsafe_key_ids_are_refused_before_fetch_without_echoing_them() {
+    struct NoFetch;
+    impl KeySource for NoFetch {
+        fn fetch(&self) -> Result<Vec<Key>, String> {
+            panic!("invalid key id must not fetch keys")
+        }
+    }
+    let oversized = "a".repeat(129);
+    for kid in ["a\n::error::injected", "a b", "é", &oversized] {
+        let store = Store::new();
+        store.attest(|header| header["kid"] = json!(kid), |_| {});
+        let verifier = Verifier::new(
+            Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+            NoFetch,
+            NOW,
+            STORE_MAX_AGE,
+        );
+        assert_eq!(
+            verify_store_with(&verifier, &store.0, SCOPE).err().unwrap(),
+            "token has invalid key id"
+        );
+    }
+}
+
+#[test]
+fn well_formed_key_ids_at_both_length_boundaries_reach_key_lookup() {
+    let longest = "a".repeat(128);
+    for kid in ["a", "A0._-", longest.as_str()] {
+        let store = Store::new();
+        store.attest(|header| header["kid"] = json!(kid), |_| {});
+        assert_eq!(
+            store.verify().err().unwrap(),
+            format!("signing key {kid} is no longer published by GitHub")
+        );
+    }
+}
+
+#[cfg(unix)]
+fn add_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_in_proofs_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    add_fifo(&store.0.join("proofs/fifo"));
+    store.refuses("is not a regular file or directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_in_locks_is_refused_before_exclusion() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    fs::create_dir(store.0.join("locks")).unwrap();
+    add_fifo(&store.0.join("locks/fifo"));
+    store.refuses("is not a regular file or directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_in_locks_is_refused_before_exclusion() {
+    use std::os::unix::fs::symlink;
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    fs::create_dir(store.0.join("locks")).unwrap();
+    symlink("../proofs/a.json", store.0.join("locks/link")).unwrap();
+    store.refuses("is a symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_store_root_is_refused() {
+    use std::os::unix::fs::symlink;
+    let store = Store::new();
+    let link = store.0.with_extension("root-link");
+    symlink(&store.0, &link).unwrap();
+    let result = store_digest(&link, SCOPE);
+    fs::remove_file(link).unwrap();
+    assert_eq!(result.unwrap_err(), "store is not a directory");
+}
+
+#[test]
+fn nested_locks_file_changes_the_digest() {
+    let store = Store::new();
+    let before = store_digest(&store.0, SCOPE).unwrap();
+    fs::create_dir(store.0.join("proofs/locks")).unwrap();
+    fs::write(store.0.join("proofs/locks/x"), b"proof").unwrap();
+    assert_ne!(store_digest(&store.0, SCOPE).unwrap(), before);
+}
+
+#[test]
+fn nested_attestation_file_changes_the_digest() {
+    let store = Store::new();
+    let before = store_digest(&store.0, SCOPE).unwrap();
+    fs::write(store.0.join("proofs/attest-v1.json"), b"proof").unwrap();
+    assert_ne!(store_digest(&store.0, SCOPE).unwrap(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_store_name_is_refused() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let store = Store::new();
+    fs::write(
+        store.0.join("proofs").join(OsString::from_vec(vec![0xff])),
+        b"proof",
+    )
+    .unwrap();
+    assert_eq!(
+        store_digest(&store.0, SCOPE).unwrap_err(),
+        "store path is not UTF-8"
+    );
+}
+
+#[test]
+fn oversized_attestation_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let path = store.0.join(STORE_ATTESTATION);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(65_537, b' ');
+    fs::write(path, bytes).unwrap();
+    store.refuses("store attestation is too large");
+}
+
+#[test]
+fn unsupported_attestation_version_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let path = store.0.join(STORE_ATTESTATION);
+    let mut attestation: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    attestation["v"] = json!(2);
+    fs::write(path, serde_json::to_vec(&attestation).unwrap()).unwrap();
+    store.refuses("unsupported store attestation version");
+}
+
+#[test]
+fn missing_attestation_is_refused() {
+    let store = Store::new();
+    store.refuses("cannot open");
+}
+
+#[test]
+fn already_attested_store_can_be_attested_again() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let digest = store_digest(&store.0, SCOPE).unwrap();
+    store.attest(|_| {}, |_| {});
+    assert_eq!(store_digest(&store.0, SCOPE).unwrap(), digest);
+    assert!(store.verify().is_ok());
+}
+
+#[test]
+fn empty_expected_repository_is_refused_even_if_claim_is_empty() {
+    let store = Store::new();
+    store.attest(|_| {}, |claims| claims["repository"] = json!(""));
+    let verifier = Verifier::new(
+        Policy::default_branch("", REPO_ID, OWNER_ID, "main"),
+        Fixed(published()),
+        NOW,
+        STORE_MAX_AGE,
+    );
+    assert_eq!(
+        verify_store_with(&verifier, &store.0, SCOPE).err().unwrap(),
+        "repository does not match the trusted repository"
+    );
+}
+
+#[test]
+fn non_integer_store_iat_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |claims| claims["iat"] = json!(NOW.to_string()));
+    store.refuses("token has no integer iat");
+}
+
+#[cfg(unix)]
+fn public_verify_refusal(
+    test_name: &str,
+    expected: &str,
+    event_bytes: &[u8],
+    missing_env: Option<&str>,
+    expect_curl: bool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "STOOP_TEST_STORE_VERIFY_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let reason = verify_store(&PathBuf::from(path), SCOPE).err().unwrap();
+        assert!(
+            reason.contains(expected),
+            "{reason:?} does not contain {expected:?}"
+        );
+        return;
+    }
+
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let locks = store.0.join("locks");
+    let bin = locks.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let event = locks.join("event.json");
+    fs::write(&event, event_bytes).unwrap();
+    let capture = locks.join("curl-called");
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\nwhile IFS= read -r line; do :; done\nprintf called > \"$STOOP_TEST_CURL_CALLED\"\nprintf '%s\\n' 'curl: (22) HTTP error' >&2\nexit 22\n",
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test_name])
+        .env(CHILD, &store.0)
+        .env("PATH", &bin)
+        .env("GITHUB_REPOSITORY", REPO)
+        .env("GITHUB_REPOSITORY_ID", REPO_ID)
+        .env("GITHUB_REPOSITORY_OWNER_ID", OWNER_ID)
+        .env("GITHUB_EVENT_PATH", event)
+        .env("STOOP_TEST_CURL_CALLED", &capture);
+    if let Some(name) = missing_env {
+        child.env_remove(name);
+    }
+    let output = child.output().unwrap();
+    assert!(
+        output.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(capture.exists(), expect_curl);
+}
+
+#[cfg(unix)]
+#[test]
+fn public_verify_refuses_curl_exit_22() {
+    public_verify_refusal(
+        "attest::store_tests::public_verify_refuses_curl_exit_22",
+        "cannot read GitHub's signing keys: curl failed: curl: (22) HTTP error",
+        br#"{"repository":{"default_branch":"main"}}"#,
+        None,
+        true,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn public_verify_refuses_event_without_default_branch() {
+    public_verify_refusal(
+        "attest::store_tests::public_verify_refuses_event_without_default_branch",
+        "event has no repository default branch",
+        br#"{"repository":{}}"#,
+        None,
+        false,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn public_verify_refuses_missing_required_environment() {
+    public_verify_refusal(
+        "attest::store_tests::public_verify_refuses_missing_required_environment",
+        "GITHUB_REPOSITORY_ID is not set",
+        br#"{"repository":{"default_branch":"main"}}"#,
+        Some("GITHUB_REPOSITORY_ID"),
+        false,
+    );
 }

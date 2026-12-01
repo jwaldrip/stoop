@@ -422,7 +422,7 @@ impl<S: KeySource> Verifier<S> {
         }
     }
 
-    fn verified_token<'a>(&self, text: &'a str) -> Result<Token<'a>, String> {
+    fn verified_token<'a>(&self, text: &'a str, for_record: bool) -> Result<Token<'a>, String> {
         let token = Token::parse(text)?;
         if token.header.get("alg").and_then(Value::as_str) != Some("RS256") {
             return Err("token algorithm is not RS256".into());
@@ -446,14 +446,24 @@ impl<S: KeySource> Verifier<S> {
             .and_then(Value::as_str)
             .filter(|kid| !kid.is_empty())
             .ok_or("token has no key id")?;
+        if kid.len() > 128
+            || !kid
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err("token has invalid key id".into());
+        }
         let key = self
             .keys()?
             .iter()
             .find(|key| key.kid == kid)
             .ok_or_else(|| {
-                format!(
-                    "signing key {kid} is no longer published by GitHub; the record is unattested"
-                )
+                let suffix = if for_record {
+                    "; the record is unattested"
+                } else {
+                    ""
+                };
+                format!("signing key {kid} is no longer published by GitHub{suffix}")
             })?;
         if !key.verifies(token.signed, &token.signature) {
             return Err("token signature does not verify".into());
@@ -471,7 +481,7 @@ impl<S: KeySource> Verifier<S> {
         path: &str,
         record: &JobRecord,
     ) -> Result<VerifiedAttestation, String> {
-        let token = self.verified_token(record.attest.as_deref().ok_or(NO_ATTESTATION)?)?;
+        let token = self.verified_token(record.attest.as_deref().ok_or(NO_ATTESTATION)?, true)?;
         self.check_claims(job_key, path, record, &token.claims)
     }
 
@@ -612,6 +622,8 @@ impl<S: KeySource> RecordCheck for Verifier<S> {
 }
 
 const STORE_ATTESTATION: &str = "attest-v1.json";
+// An older default-branch store remains usable for this window, including proofs the
+// default branch has since dropped. Tokens are not bound to the newest store.
 const STORE_MAX_AGE: u64 = 7 * 24 * 60 * 60;
 const MAX_STORE_ATTESTATION: u64 = 64 * 1024;
 
@@ -694,8 +706,25 @@ fn collect_store_files(
     Ok(())
 }
 
-/// Digest all store files except the root attestation and files under locks/.
-pub(crate) fn store_digest(store: &Path) -> Result<String, String> {
+fn validate_store_scope(scope: &str) -> Result<(), String> {
+    if scope.is_empty()
+        || scope.len() > 128
+        || !scope
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(
+            "store scope must be 1 to 128 ASCII letters, digits, underscores or hyphens".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Hash `scope\0<scope>\n` first, followed by sorted lines
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n`.
+/// The root attestation and files under the root locks/ are excluded.
+pub(crate) fn store_digest(store: &Path, scope: &str) -> Result<String, String> {
+    validate_store_scope(scope)?;
     let metadata = fs::symlink_metadata(store)
         .map_err(|error| format!("cannot inspect store {:?}: {error}", store))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -723,6 +752,9 @@ pub(crate) fn store_digest(store: &Path) -> Result<String, String> {
     }
     lines.sort_unstable();
     let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scope\0");
+    hasher.update(scope.as_bytes());
+    hasher.update(b"\n");
     for line in lines {
         hasher.update(line.as_bytes());
     }
@@ -731,9 +763,10 @@ pub(crate) fn store_digest(store: &Path) -> Result<String, String> {
 
 fn attest_store_with(
     store: &Path,
+    scope: &str,
     mint: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let digest = store_digest(store)?;
+    let digest = store_digest(store, scope)?;
     let token = mint(&format!("stoop:{digest}"))?;
     let attestation = StoreAttestation {
         v: 1,
@@ -758,10 +791,12 @@ fn attest_store_with(
     Ok(digest)
 }
 
-/// Mint a token for the current store, then write its attestation.
+/// Mint and write an attestation over `scope\0<scope>\n` followed by sorted
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n` lines.
+/// Scope must contain 1 to 128 ASCII letters, digits, underscores or hyphens.
 #[allow(dead_code)]
-pub(crate) fn attest_store(store: &Path) -> Result<String, String> {
-    attest_store_with(store, |audience| {
+pub(crate) fn attest_store(store: &Path, scope: &str) -> Result<String, String> {
+    attest_store_with(store, scope, |audience| {
         mint_token(audience).map(|(token, _)| token)
     })
 }
@@ -789,22 +824,29 @@ fn store_policy() -> Result<Policy, String> {
     ))
 }
 
-/// Verify the store against GitHub's keys and this run's repository identity.
+/// Verify a store against GitHub's keys, this run's repository identity and the
+/// scope. The digest hashes `scope\0<scope>\n` first, followed by sorted
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n` lines.
+/// Scope must contain 1 to 128 ASCII letters, digits, underscores or hyphens.
+/// Any default-branch job with `id-token: write` on a trusted event can attest
+/// a store; this verifier does not restrict the workflow or job.
 #[allow(dead_code)]
-pub(crate) fn verify_store(store: &Path) -> Result<VerifiedStore, String> {
+pub(crate) fn verify_store(store: &Path, scope: &str) -> Result<VerifiedStore, String> {
+    validate_store_scope(scope)?;
     let policy = store_policy()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system time is before the Unix epoch")?
         .as_secs();
-    verify_store_with(&github(policy, now, STORE_MAX_AGE), store)
+    verify_store_with(&github(policy, now, STORE_MAX_AGE), store, scope)
 }
 
 fn verify_store_with<S: KeySource>(
     verifier: &Verifier<S>,
     store: &Path,
+    scope: &str,
 ) -> Result<VerifiedStore, String> {
-    let digest = store_digest(store)?;
+    let digest = store_digest(store, scope)?;
     let mut file = open_store_file(&store.join(STORE_ATTESTATION))?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
@@ -822,7 +864,7 @@ fn verify_store_with<S: KeySource>(
     if attestation.digest != digest {
         return Err("store digest does not match attestation".into());
     }
-    let token = verifier.verified_token(&attestation.token)?;
+    let token = verifier.verified_token(&attestation.token, false)?;
     let claims = &token.claims;
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
     if text("aud") != Some(format!("stoop:{digest}").as_str()) {
