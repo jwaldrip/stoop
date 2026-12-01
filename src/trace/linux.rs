@@ -5296,8 +5296,9 @@ for path in sys.argv[1:]:
             OsString::from("python3"),
             OsString::from("-c"),
             OsString::from(
-                "import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex('missing.sock') == errno.ENOENT",
+                "import errno, socket, sys; s = socket.socket(socket.AF_UNIX); assert s.connect_ex(sys.argv[1]) == errno.ENOENT",
             ),
+            root.join("missing.sock").into_os_string(),
         ];
         let trace = run(&argv, &root, false, Some(&scope), false).unwrap();
         assert_eq!(trace.status, 0);
