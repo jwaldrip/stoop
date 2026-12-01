@@ -478,7 +478,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     fs::write(work.root.join(".stoop.toml"), "[invalid").unwrap();
     let first = work
         .command("run", &[], SCRIPT)
-        .arg("{changed}")
+        .args(["stoop-shell", "{changed}"])
         .output()
         .unwrap();
     let first_err = stderr(&first);
@@ -492,7 +492,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     fs::remove_file(work.root.join("marker")).unwrap();
     let shadow = work
         .command("run", &["--no-record"], SCRIPT)
-        .arg("{changed}")
+        .args(["stoop-shell", "{changed}"])
         .env("STOOP_SHADOW", "1")
         .output()
         .unwrap();
@@ -504,7 +504,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     fs::remove_file(work.root.join("marker")).unwrap();
     let failed = work
         .command("run", &[], SCRIPT)
-        .arg("{changed}")
+        .args(["stoop-shell", "{changed}"])
         .env("CONTROL", "fail")
         .output()
         .unwrap();
