@@ -55,6 +55,29 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             false,
         );
     }
+    if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
+        return verdict(
+            Decision::Full(Some(format!("{} {}", safe(&mismatch.path), mismatch.why))),
+            None,
+            clean,
+        );
+    }
+    if !affected.is_empty() {
+        if let Some(input) = proof
+            .inputs
+            .iter()
+            .find(|input| input.id == crate::input::SOCKET_ABSENT)
+        {
+            return verdict(
+                Decision::Full(Some(format!(
+                    "{} belongs to the whole command's socket proof",
+                    safe(&input.path)
+                ))),
+                Some(pairs(&affected)),
+                clean,
+            );
+        }
+    }
     if let Some(reason) = leftover(cx, view) {
         return verdict(Decision::Full(Some(reason)), None, clean);
     }
@@ -149,6 +172,12 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         .iter()
         .filter(|input| Path::new(&input.path).is_absolute())
         .find(|input| {
+            if matches!(
+                input.id.as_str(),
+                crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+            ) {
+                return !current.holds(input);
+            }
             let held = if let Some(id) = current.id(input) {
                 id == input.id
             } else {
@@ -316,6 +345,18 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             );
         }
         return verdict(Decision::Skip(skip), shown, clean);
+    }
+    if affected.len() < cx.roster.len() {
+        if let Some(path) = kept_socket_path(cx, view, &affected) {
+            return verdict(
+                Decision::Full(Some(format!(
+                    "{} belongs to a kept unit's socket proof",
+                    safe(path)
+                ))),
+                shown,
+                clean,
+            );
+        }
     }
     // A deleted input that a stored version of a roster unit reads takes the full form before any launch (PR 86 review
     // round 3). No launch can vouch for an absence it does not read by content.
@@ -937,6 +978,12 @@ impl Current {
     fn of(root: &Path, entries: &[&Input]) -> Current {
         let keys: Vec<(&str, bool)> = entries
             .iter()
+            .filter(|input| {
+                !matches!(
+                    input.id.as_str(),
+                    crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+                )
+            })
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -959,6 +1006,12 @@ impl Current {
 
     /// Whether `input` is as it was recorded.
     fn holds(&self, input: &Input) -> bool {
+        if input.id == crate::input::SOCKET_ROOT {
+            return true;
+        }
+        if input.id == crate::input::SOCKET_ABSENT {
+            return crate::input::socket_mismatch(input).is_none();
+        }
         self.id(input) == Some(input.id.as_str())
     }
 
@@ -1018,6 +1071,9 @@ fn version_reasons(
     }
     if version.guard != cx.guard {
         reasons.push("the environment changed".to_owned());
+    }
+    if let Some(mismatch) = version_socket_root_mismatch(cx.root, view, version) {
+        reasons.push(format!("{} {}", safe(&mismatch.path), mismatch.why));
     }
     for &index in &version.inputs {
         let input = &view.table[index as usize];

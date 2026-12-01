@@ -107,6 +107,320 @@ fn version_entries(bundle: &Value, unit: &str, field: &str) -> Vec<Value> {
         .collect()
 }
 
+fn assert_missing_socket_invalidates_unit_proof(ignored: bool) {
+    let s = Suite::new();
+    let outside = Shadow::new();
+    fs::create_dir_all(s.root.join(".stoop")).unwrap();
+    let socket = if ignored {
+        s.root.join(".stoop/s")
+    } else {
+        outside.0.join("s")
+    };
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tpython3 -c 'import errno, os, socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) in (0, errno.ENOENT); s.close()' || exit 1\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let name = socket.to_str().unwrap();
+    let environment = [("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)];
+    let first = s.hook(&environment);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    let bundle = s.bundle().expect("a unit bundle was recorded");
+    for unit in ["tests/a.t", "tests/b.t", "tests/c.t"] {
+        assert!(
+            version_entries(&bundle, unit, "inputs")
+                .iter()
+                .any(|entry| entry["path"] == name && entry["id"] == "socket:absent"),
+            "{unit}: {bundle}"
+        );
+    }
+    s.clear_log();
+    let unchanged = s.hook(&environment);
+    assert!(
+        text(&unchanged.stderr).contains("stoop: skip"),
+        "{}",
+        text(&unchanged.stderr)
+    );
+    edit_a(&s);
+    let subset = s.hook(&environment);
+    assert_eq!(code(&subset), 0, "{}", text(&subset.stderr));
+    assert!(
+        text(&subset.stderr).contains("whole command's socket proof"),
+        "{}",
+        text(&subset.stderr)
+    );
+    assert!(s.launches()[0].args.is_empty());
+    s.clear_log();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let appeared = s.hook(&environment);
+    let stderr = text(&appeared.stderr);
+    assert!(
+        !stderr.contains("stoop: skip") && stderr.contains(name),
+        "{stderr}"
+    );
+    assert!(!s.launches().is_empty(), "{stderr}");
+    drop(listener);
+}
+
+#[test]
+fn ignored_socket_absence_invalidates_unit_proofs() {
+    assert_missing_socket_invalidates_unit_proof(true);
+}
+
+#[test]
+fn outside_socket_absence_invalidates_unit_proofs() {
+    assert_missing_socket_invalidates_unit_proof(false);
+}
+
+#[test]
+fn a_kept_socket_fact_forces_full_run_before_an_affected_unit_can_change_it() {
+    let s = Suite::new();
+    fs::create_dir_all(s.root.join(".stoop")).unwrap();
+    let live = s.outside.join("live.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tif [ \"$1\" = tests/a.t ] && grep -q 'src/activation.src' \"$ROOT/tests/a.t\"; then\n\t\tln -s \"$LIVE_SOCKET\" \"$ROOT/.stoop/s\"\n\tfi\n\tif [ \"$1\" = tests/b.t ]; then\n\t\tif [ \"$TESTS\" = 1 ]; then\n\t\t\tpython3 -c 'import errno,socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(\".stoop/s\") == errno.ENOENT' || exit 1\n\t\telif [ -L \"$ROOT/.stoop/s\" ]; then\n\t\t\texit 1\n\t\tfi\n\tfi\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    s.write("src/activation.src", "activation\n");
+    let live_name = live.to_str().unwrap();
+    let environment = [("STOOP_SPLIT", "1"), ("LIVE_SOCKET", live_name)];
+    let first = s.hook(&environment);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    let bundle = s.bundle().unwrap();
+    assert!(version_entries(&bundle, "tests/b.t", "inputs")
+        .iter()
+        .any(|entry| entry["id"] == "socket:absent"));
+    s.clear_log();
+    s.write("tests/a.t", "src/shared.src\nsrc/activation.src\n");
+    let result = s.hook(&environment);
+    let stderr = text(&result.stderr);
+    assert_ne!(code(&result), 0, "{stderr}");
+    assert!(stderr.contains("kept unit's socket proof"), "{stderr}");
+    assert!(s.launches()[0].args.is_empty(), "{stderr}");
+    assert!(s.launches()[0]
+        .lines
+        .iter()
+        .any(|line| line == "ran=tests/b.t"));
+    drop(listener);
+}
+
+#[test]
+fn runner_only_socket_fact_forces_the_full_form_before_any_unit_launch() {
+    let s = Suite::new();
+    fs::create_dir_all(s.root.join(".stoop")).unwrap();
+    let live = s.outside.join("runner-live.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+    let runner = include_str!("fixtures/hook/t")
+        .replace(
+            "if [ \"$TESTS\" = 0 ]; then\n\tcd \"$ROOT\"",
+            "if [ \"$TESTS\" = 0 ]; then\n\tpython3 -c 'import errno,os,socket,sys; s=socket.socket(socket.AF_UNIX); sys.exit(0 if s.connect_ex(os.environ[\"SOCKET_PATH\"]) == errno.ENOENT else 1)' || exit 1\n\tcd \"$ROOT\"",
+        )
+        .replace(
+            "\tnote \"ran=$1\"\n",
+            "\tnote \"ran=$1\"\n\tif [ \"$1\" = tests/a.t ] && grep -q 'src/activation.src' \"$ROOT/tests/a.t\"; then\n\t\tln -s \"$LIVE_SOCKET\" \"$SOCKET_PATH\"\n\tfi\n",
+        );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    s.write("src/activation.src", "activation\n");
+    let socket = s.root.join(".stoop/s");
+    let environment = [
+        ("STOOP_SPLIT", "1"),
+        ("LIVE_SOCKET", live.to_str().unwrap()),
+        ("SOCKET_PATH", socket.to_str().unwrap()),
+    ];
+    let first = s.hook(&environment);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    let bundle = s.bundle().unwrap();
+    for unit in ROSTER {
+        assert!(!version_entries(&bundle, unit, "inputs")
+            .iter()
+            .any(|input| input["id"] == "socket:absent"));
+    }
+    s.clear_log();
+    s.write("tests/a.t", "src/shared.src\nsrc/activation.src\n");
+    let result = s.hook(&environment);
+    let stderr = text(&result.stderr);
+    assert_eq!(code(&result), 0, "{stderr}");
+    assert!(stderr.contains("whole command's socket proof"), "{stderr}");
+    assert!(s.launches()[0].args.is_empty(), "{stderr}");
+    assert!(socket.exists());
+    drop(listener);
+}
+
+#[test]
+fn a_dangling_socket_link_refuses_recording() {
+    use std::os::unix::fs::symlink;
+    let s = Suite::new();
+    let outside = Shadow::new();
+    let link = s.root.join("service.sock");
+    symlink(outside.0.join("s"), &link).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tpython3 -c 'import errno, os, socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) == errno.ENOENT; s.close()' || exit 1\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let name = link.to_str().unwrap();
+    let first = s.hook(&[("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)]);
+    let stderr = text(&first.stderr);
+    assert_eq!(code(&first), 0, "{stderr}");
+    assert!(
+        stderr.contains("not recorded") && stderr.contains("local service"),
+        "{stderr}"
+    );
+    assert!(s.proofs().is_empty());
+}
+
+fn runner_with_whole_socket_check() -> String {
+    include_str!("fixtures/hook/t").replace(
+        "if [ \"$TESTS\" = 0 ]; then\n\tcd \"$ROOT\"",
+        "if [ \"$TESTS\" = 0 ]; then\n\tpython3 -c 'import errno,os,socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) == errno.ENOENT' || exit 1\n\tcd \"$ROOT\"",
+    )
+}
+
+#[test]
+fn legacy_attribution_refuses_socket_backed_and_missing_whole_proofs() {
+    for missing in [false, true] {
+        let s = Suite::new();
+        s.executable("t", &runner_with_whole_socket_check());
+        s.write("tests/b.flag", "ok\n");
+        let socket = s.outside.join("missing.sock");
+        let env = [("SOCKET_PATH", socket.to_str().unwrap())];
+        let first = s.hook(&env);
+        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+        let mut bundle = s.bundle().expect("whole proof recorded a suite bundle");
+        assert!(bundle["units"].as_object().unwrap().is_empty(), "{bundle}");
+        if missing {
+            bundle["whole"] = Value::String("missing-proof".into());
+            fs::write(
+                s.bundle_path().unwrap(),
+                serde_json::to_vec(&bundle).unwrap(),
+            )
+            .unwrap();
+        }
+        s.write("src/shared.src", "changed\n");
+        let explained = s
+            .stoop(&s.root)
+            .args(["explain", "--root"])
+            .arg(&s.root)
+            .args(["--", "./t", HOOK])
+            .env("SOCKET_PATH", socket.to_str().unwrap())
+            .output()
+            .unwrap();
+        let why = text(&explained.stderr);
+        assert!(
+            why.contains("saved whole proof is missing, foreign, or depends on a socket"),
+            "{why}"
+        );
+        s.clear_log();
+        let result = s.hook(&env);
+        let stderr = text(&result.stderr);
+        assert_eq!(code(&result), 0, "{stderr}");
+        assert!(
+            stderr.contains("saved whole proof is missing, foreign, or depends on a socket"),
+            "{stderr}"
+        );
+        assert_eq!(s.launches().len(), 1, "{stderr}");
+        assert!(s.launches()[0].args.is_empty(), "{stderr}");
+    }
+}
+
+// This checks the relocated switch-off wiring. Its socket fact also triggers the
+// socket-presence refusal; the marker-only bundle unit test isolates the root check.
+#[test]
+fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
+    let source = Suite::new();
+    let relocated = Suite::new();
+    let runner = runner_with_whole_socket_check();
+    for s in [&source, &relocated] {
+        s.executable("t", &runner);
+        s.write("tests/b.flag", "ok\n");
+        s.write(".stoopignore", ".git\n");
+        s.git("feature");
+        let status = std::process::Command::new("git")
+            .current_dir(&s.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &s.outside)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/stoop/test.git",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let store = source.outside.join("shared-store");
+    let socket = source.outside.join("missing.sock");
+    let env = [
+        ("STOOP_STORE", store.to_str().unwrap()),
+        ("STOOP_DEFAULT_BRANCH", "main"),
+        ("SOCKET_PATH", socket.to_str().unwrap()),
+    ];
+    let first = source.hook(&env);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    assert!(
+        text(&first.stderr).contains("stoop: recorded "),
+        "{}",
+        text(&first.stderr)
+    );
+    relocated.write("src/shared.src", "changed\n");
+    let explained = relocated
+        .stoop(&relocated.root)
+        .args(["explain", "--root"])
+        .arg(&relocated.root)
+        .args(["--", "./t", HOOK])
+        .env("STOOP_STORE", &store)
+        .env("STOOP_DEFAULT_BRANCH", "main")
+        .env("SOCKET_PATH", &socket)
+        .output()
+        .unwrap();
+    let why = text(&explained.stderr);
+    assert!(
+        why.contains("saved whole proof is missing, foreign, or depends on a socket"),
+        "{why}"
+    );
+    relocated.clear_log();
+    let result = relocated.hook(&env);
+    let stderr = text(&result.stderr);
+    assert_eq!(code(&result), 0, "{stderr}");
+    assert!(
+        stderr.contains("saved whole proof is missing, foreign, or depends on a socket"),
+        "{stderr}"
+    );
+    assert_eq!(relocated.launches().len(), 1, "{stderr}");
+    assert!(relocated.launches()[0].args.is_empty(), "{stderr}");
+}
+
+#[test]
+fn an_ordinary_dangling_link_lookup_remains_refused() {
+    use std::os::unix::fs::symlink;
+    let s = Suite::new();
+    let outside = Shadow::new();
+    let link = s.root.join("service.sock");
+    symlink(outside.0.join("s"), &link).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/b.t ]; then\n\t\tpython3 -c 'import os; os.path.exists(os.environ[\"SOCKET_PATH\"])'\n\tfi\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let name = link.to_str().unwrap();
+    let outcome = s.hook(&[("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)]);
+    let stderr = text(&outcome.stderr);
+    assert_eq!(code(&outcome), 0, "{stderr}");
+    assert!(stderr.contains("it followed service.sock to"), "{stderr}");
+    assert!(s.bundle().unwrap()["units"].get("tests/b.t").is_none());
+}
+
 #[test]
 fn a_tool_that_appears_earlier_on_path_takes_the_full_form() {
     let s = Suite::new();

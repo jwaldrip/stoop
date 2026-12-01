@@ -1267,7 +1267,8 @@ pub(super) fn versions_hold_current_unit_env<'a>(
 /// Whether an input id names content that a proof verifies: a file, a link, a listing, an absence or an unreadable mark.
 /// A stat-only read carries another id and checks metadata, not content (spec 3.8).
 pub(crate) fn content_id(id: &str) -> bool {
-    id == "a"
+    id == crate::input::SOCKET_ABSENT
+        || id == "a"
         || id == "u"
         || ["f:", "x:", "dl:", "l:"]
             .iter()
@@ -1502,6 +1503,16 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
+    /// Check the bundle's own whole proof while holding its suite lock.
+    pub(crate) fn admit_attribution(&mut self, proofs: &[Proof], root: &Path) -> bool {
+        let allowed = attribution_admissible(&self.bundle, proofs, root);
+        if !allowed {
+            // `start` has only reset this in memory; a refused pass must not write it.
+            self.dirty = false;
+        }
+        allowed
+    }
+
     /// A new launch directory for one launch's list files, made under the suite lock (spec 3.7).
     pub(crate) fn scratch(&self) -> io::Result<Scratch> {
         Scratch::create(&self.area, &self.bundle.suite)
@@ -2086,6 +2097,34 @@ fn recorded(bundle: &SuiteBundleV1, digest: &str) -> bool {
         && bundle.whole_key_digest == digest
 }
 
+fn attribution_admissible(bundle: &SuiteBundleV1, proofs: &[Proof], root: &Path) -> bool {
+    let Some(proof) = bundle
+        .whole
+        .as_deref()
+        .and_then(|whole| proofs.iter().find(|proof| proof.digest() == whole))
+    else {
+        return false;
+    };
+    if proof.provenance.as_ref() != Some(&bundle.provenance)
+        || proof
+            .inputs
+            .iter()
+            .any(|input| input.id == crate::input::SOCKET_ABSENT)
+    {
+        return false;
+    }
+    let mut markers = proof
+        .inputs
+        .iter()
+        .filter(|input| input.id == crate::input::SOCKET_ROOT);
+    let Some(first) = markers.next() else {
+        return true;
+    };
+    let current = fs::canonicalize(root).ok();
+    current.as_deref() == Some(Path::new(&first.path))
+        && markers.all(|marker| current.as_deref() == Some(Path::new(&marker.path)))
+}
+
 /// The bundle as a pass needs it: current, recorded for this command, not disabled, and with no unit proof for any
 /// unit of the roster. The refusal names the first condition that fails. A disabled suite is refused before the
 /// rest of the bundle is judged, so its state holds whatever the command (spec 3.6).
@@ -2114,13 +2153,20 @@ fn ready(area: &Area, pending: &Pending, digest: &str) -> Result<SuiteBundleV1, 
     Ok(bundle)
 }
 
-/// Check 8 of spec 3.1 without the lock, for `stoop explain`: `Ok` when `start` would find the
-/// bundle ready. It reads the store and creates nothing.
-pub(crate) fn probe(store: &Path, pending: &Pending, key: &str) -> Result<(), Refusal> {
+pub(crate) fn probe_attribution(
+    store: &Path,
+    pending: &Pending,
+    key: &str,
+    proofs: &[Proof],
+    root: &Path,
+) -> Result<(), Refusal> {
     let Ok(Some(area)) = Area::open(store, false) else {
         return Err(Refusal::NoBundle);
     };
-    ready(&area, pending, &digest_text("stoop whole key v1", key))?;
+    let bundle = ready(&area, pending, &digest_text("stoop whole key v1", key))?;
+    if !attribution_admissible(&bundle, proofs, root) {
+        return Err(Refusal::SocketProof);
+    }
     area.writable_dir().then_some(()).ok_or(Refusal::Unwritable)
 }
 
@@ -4144,6 +4190,70 @@ mod pass_tests {
             restore: None,
             env_learned: None,
         }
+    }
+
+    #[test]
+    fn attribution_requires_its_own_whole_proof_and_local_socket_free_root() {
+        let roster = ["tests/a.t"];
+        let pending = pending_for(&roster);
+        let mut bundle = bundle_for(pending_for(&roster), "key");
+        let clean = whole_proof(&[]);
+        bundle.whole = Some(clean.digest());
+        let dir = seed("attribution-socket-admission", &bundle);
+        assert!(attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&clean),
+            &dir
+        ));
+        assert!(!attribution_admissible(&bundle, &[], &dir));
+        bundle.whole = Some("a-different-proof".into());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&clean),
+            &dir
+        ));
+        let mut foreign = clean.clone();
+        foreign.inputs.push(Input {
+            path: "/different-checkout".into(),
+            id: crate::input::SOCKET_ROOT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        bundle.whole = Some(foreign.digest());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&foreign),
+            &dir
+        ));
+        let mut socket = clean;
+        socket.inputs.push(Input {
+            path: "/outside/missing.sock".into(),
+            id: crate::input::SOCKET_ABSENT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        bundle.whole = Some(socket.digest());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&socket),
+            &dir
+        ));
+        bundle.residue = Residue {
+            state: ResidueState::Provisional,
+            paths: vec!["previous".into()],
+            count: 1,
+            whole: bundle.whole.clone(),
+        };
+        fs::write(bundle_file(&dir, pending.suite()), encode(&bundle).unwrap()).unwrap();
+        let before = fs::read(bundle_file(&dir, pending.suite())).unwrap();
+        let mut pass = pass_of(start(&dir, &pending, "key", guard()));
+        assert!(!pass.admit_attribution(&[socket], &dir));
+        drop(pass);
+        assert_eq!(
+            fs::read(bundle_file(&dir, pending.suite())).unwrap(),
+            before
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The suite bundle stored in `dir` under `id`, which must be current.
