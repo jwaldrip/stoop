@@ -32,6 +32,8 @@ use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+static FALLBACK_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const HELP: &str = "\
 stoop: run only what matters.
 
@@ -148,6 +150,7 @@ fn main() {
     let fallback = fallback_command(&args);
     let status = real_main(args);
     let status = if status == 2
+        && !FALLBACK_DENIED.load(std::sync::atomic::Ordering::Relaxed)
         && run::env_switch("GITHUB_ACTIONS", true)
         && matches!(
             run::launch_state(),
@@ -556,6 +559,7 @@ fn install_panic_hook() {
 struct Fallback {
     argv: Vec<OsString>,
     options: Opts,
+    is_shell: bool,
 }
 
 fn fallback_command(args: &[OsString]) -> Option<Fallback> {
@@ -597,6 +601,13 @@ fn fallback_command(args: &[OsString]) -> Option<Fallback> {
         } else if prefix[i] == "--status-fd" {
             // The descriptor marks an MCP child, whose process does not write a ledger.
             options.status_fd = Some(0);
+        } else if prefix[i] == "--sync-write" {
+            options.sync_write = true;
+        } else if prefix[i] == "--sync" {
+            if let Some(value) = prefix.get(i + 1).and_then(|value| value.to_str()) {
+                options.sync = Some(value.to_owned());
+                i += 1;
+            }
         } else if prefix[i] == "--store" || prefix[i] == "--root" {
             if let Some(value) = prefix.get(i + 1) {
                 if prefix[i] == "--store" {
@@ -609,10 +620,36 @@ fn fallback_command(args: &[OsString]) -> Option<Fallback> {
         }
         i += 1;
     }
-    Some(Fallback { argv, options })
+    Some(Fallback {
+        argv,
+        options,
+        is_shell,
+    })
 }
 
 fn run_usage_fallback(fallback: Fallback) -> i32 {
+    if fallback.is_shell
+        && !fallback.options.no_record
+        && !run::env_switch("STOOP_NO_RECORD", true)
+        && !run::env_switch("STOOP_OFF", true)
+        && sync_for(&fallback.options).is_ok_and(|remote| remote.write)
+    {
+        let marker = std::env::var_os("RUNNER_TEMP")
+            .filter(|value| !value.is_empty())
+            .map(|temp| PathBuf::from(temp).join("stoop/journal.blocked"));
+        let Some(marker) = marker else {
+            eprintln!("stoop: cannot block job journal at $RUNNER_TEMP/stoop/journal.blocked: missing RUNNER_TEMP; refusing to run");
+            return 2;
+        };
+        if let Err(error) = block_journal(&marker, b"usage fallback") {
+            eprintln!(
+                "stoop: cannot block job journal at {}: {}; refusing to run",
+                safe_workflow(&marker.display().to_string()),
+                safe_workflow(&error.to_string())
+            );
+            return 2;
+        }
+    }
     eprintln!("stoop: usage or configuration error; running the command plainly");
     eprintln!("::warning title=stoop::usage or configuration error; running the command plainly");
     let started = std::time::Instant::now();
@@ -658,6 +695,29 @@ fn run_usage_fallback(fallback: Fallback) -> i32 {
         ledger::append(&outcome, &fallback.argv, &root, &cwd);
     }
     status
+}
+
+fn block_journal(path: &std::path::Path, reason: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().expect("journal marker has a parent"))?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(reason),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path)?.file_type().is_file() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "journal marker is not a regular file",
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn run_and_record(o: Opts, observe_runners: bool) -> i32 {
@@ -1020,10 +1080,9 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
         if run::env_switch("GITHUB_ACTIONS", true) {
             if let Some(path) = &blocked {
                 let already_blocked = path.exists();
-                let result =
-                    std::fs::create_dir_all(path.parent().expect("journal marker has a parent"))
-                        .and_then(|()| std::fs::write(path, b"OIDC request credentials passed"));
+                let result = block_journal(path, b"OIDC request credentials passed");
                 if let Err(error) = result {
+                    FALLBACK_DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("stoop: cannot block job journal before passing OIDC request credentials: {error}");
                     return 2;
                 }

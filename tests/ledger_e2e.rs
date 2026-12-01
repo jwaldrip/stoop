@@ -480,6 +480,56 @@ fn actions_shell_usage_fallback_runs_the_readable_script() {
     assert!(text(&out).contains("running the command plainly"));
 }
 
+#[cfg(unix)]
+#[test]
+fn publishing_shell_fallback_blocks_journal_before_launch() {
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.sh");
+    fs::write(
+        &script,
+        "test -f \"$RUNNER_TEMP/stoop/journal.blocked\" || exit 98\nprintf ran > ran\n",
+    )
+    .unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
+        .arg(&script));
+    success(&out);
+    assert!(fixture.0.join("stoop/journal.blocked").is_file());
+    assert_eq!(fs::read_to_string(fixture.0.join("ran")).unwrap(), "ran");
+    let later = run(fixture
+        .cmd()
+        .arg("sh")
+        .arg(&script)
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1"));
+    success(&later);
+    assert!(!fixture.0.join("stoop/journal.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_shell_fallback_refuses_when_marker_cannot_be_written() {
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.sh");
+    let bad_temp = fixture.0.join("not-a-directory");
+    fs::write(&script, "printf ran > must-not-run\n").unwrap();
+    fs::write(&bad_temp, "file").unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
+        .arg(&script)
+        .env("RUNNER_TEMP", &bad_temp));
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        !fixture.0.join("must-not-run").exists(),
+        "unsafe fallback ran"
+    );
+    let message = text(&out);
+    assert!(message.contains("journal.blocked"), "{message}");
+    assert!(message.contains("refusing to run"), "{message}");
+}
+
 #[test]
 fn store_commands_require_scope_and_neutralize_untrusted_reasons() {
     let fixture = Fixture::new();
@@ -625,6 +675,21 @@ fn prune_by_size_removes_oldest_keys_and_stats() {
         .cmd()
         .args(["prune", "--local", "--max-size", "fish"]));
     assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn prune_refuses_repository_root_and_ancestors() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("sentinel"), "keep").unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["prune", "--local", "--store", ".", "--max-size", "0"]));
+    success(&out);
+    assert!(text(&out).contains("store is the repository root or an ancestor"));
+    assert!(
+        fixture.0.join("sentinel").exists(),
+        "prune removed the repository"
+    );
 }
 
 #[cfg(all(feature = "fault-injection", unix))]

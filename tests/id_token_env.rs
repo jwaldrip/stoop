@@ -193,6 +193,8 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
     let context = |command: &mut Command, temp: &std::path::Path| {
         command
             .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1")
             .env("STOOP_TEST_OTHER", "fixture")
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env(
@@ -251,6 +253,8 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
     let out = f
         .command(&["sh", "--allow-id-token", script.to_str().unwrap()])
         .env("GITHUB_ACTIONS", "true")
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
         .env("RUNNER_TEMP", &bad_temp)
         .env("STOOP_PASS_ENV", TOKEN)
         .output()
@@ -269,6 +273,8 @@ fn blocked_journal_initialization_warns_once() {
         let out = f
             .command(&["sh", script.to_str().unwrap()])
             .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1")
             .env("RUNNER_TEMP", &f.0)
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env(
@@ -312,6 +318,8 @@ fn missing_runner_temp_warns_each_step_without_creating_a_marker() {
         let mut command = f.command(&args);
         command
             .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1")
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env("GITHUB_RUN_ID", "123")
             .env("GITHUB_RUN_ATTEMPT", "1")
@@ -395,6 +403,8 @@ fn blocked_job_spec_warns_once_with_an_annotation() {
         let output = f
             .command(&["sh", script.to_str().unwrap()])
             .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1")
             .env("RUNNER_TEMP", &f.0)
             .env("GITHUB_REPOSITORY", "owner/repo")
             .env(
@@ -463,6 +473,8 @@ fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
     let output = f
         .command(&["sh", script.to_str().unwrap()])
         .env("GITHUB_ACTIONS", "true")
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
         .env("RUNNER_TEMP", &f.0)
         .env("GITHUB_REPOSITORY", "owner/repo")
         .env(
@@ -497,7 +509,7 @@ fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
 }
 
 #[test]
-fn invalid_passthrough_is_rejected_before_running_or_opening_the_journal() {
+fn invalid_passthrough_refuses_outside_actions_and_falls_back_without_credentials() {
     let f = Fixture::new();
     let marker = f.0.join("marker");
     let script = format!("touch {}", marker.display());
@@ -521,7 +533,7 @@ fn invalid_passthrough_is_rejected_before_running_or_opening_the_journal() {
         assert!(!marker.exists());
     }
     let file = f.0.join("step.sh");
-    fs::write(&file, &script).unwrap();
+    fs::write(&file, format!("{script}\n/usr/bin/env > child.env\n")).unwrap();
     let out = f
         .command(&["sh", file.to_str().unwrap()])
         .env("GITHUB_ACTIONS", "true")
@@ -529,8 +541,13 @@ fn invalid_passthrough_is_rejected_before_running_or_opening_the_journal() {
         .env("STOOP_PASS_ENV", TOKEN)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(!marker.exists());
+    success(&out);
+    assert!(marker.exists());
+    let child_env = fs::read(f.0.join("child.env")).unwrap();
+    assert!(!env_has(&child_env, TOKEN, TOKEN_VALUE));
+    assert!(!env_has(&child_env, URL, URL_VALUE.as_bytes()));
+    assert!(env_has(&child_env, "STOOP_TEST_OTHER", OTHER_VALUE));
+    fs::remove_file(&marker).unwrap();
     assert!(!f.0.join("stoop/journal.json").exists());
     let out = f
         .command(&["run", "--allow-id-token", "--", "/bin/sh", "-c", &script])

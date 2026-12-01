@@ -398,6 +398,44 @@ fn a_trusted_job_publishes_a_passed_record() {
         w.temp.join("event.json").to_str().unwrap()
     );
 }
+
+#[test]
+fn shell_usage_fallback_blocks_later_job_publication() {
+    let first = "true\n";
+    let fallback = "test -f \"$RUNNER_TEMP/stoop/journal.blocked\" && printf ran > \"$RUNNER_TEMP/fallback-ran\"\n";
+    let last = "echo last\n";
+    let w = Ws::new("usage-fallback", &[first, fallback, last]);
+    let out = w.run(first, "1");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = w.records();
+    assert_eq!(before[0]["records"][0]["status"], "running");
+    let out = w
+        .command_with_options(fallback, "1", &["--unknown"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(w.temp.join("stoop/journal.blocked").exists());
+    assert_eq!(
+        fs::read_to_string(w.temp.join("fallback-ran")).unwrap(),
+        "ran"
+    );
+    assert_eq!(w.records(), before, "fallback published a job record");
+    let out = w.run(last, "1");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(w.records(), before, "later step published a blocked job");
+}
 #[test]
 fn action_lookup_happens_at_open_before_the_first_step_moves_the_tag() {
     let step = "repo=${GITHUB_SERVER_URL#file://}/actions/checkout.git; other=$(git --git-dir=\"$repo\" -c user.name=Test -c user.email=test@example.org -c commit.gpgsign=false commit-tree HEAD^{tree} -m other); git --git-dir=\"$repo\" update-ref refs/tags/v4 \"$other\"\n";

@@ -168,6 +168,13 @@ pub(crate) fn prune(store: &Store, max_age: Option<u64>, max_size: Option<u64>, 
     let dir = store.path();
     let age = max_age.unwrap_or(crate::run::DEFAULT_MAX_AGE);
     let limit = max_size.unwrap_or(DEFAULT_MAX_SIZE);
+    let root = match fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) => {
+            warn(error);
+            return;
+        }
+    };
     if root.starts_with(dir) {
         warn("store is the repository root or an ancestor");
         return;
