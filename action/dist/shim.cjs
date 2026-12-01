@@ -393,6 +393,7 @@ function findBash(env) {
 }
 function childEnvironment(env) {
   const child = { ...env };
+  delete child.STOOP_SHIM_BASH;
   for (const [name, helper] of [
     ["NODE_OPTIONS", "STOOP_SHIM_NODE_OPTIONS"],
     ["NODE_V8_COVERAGE", "STOOP_SHIM_NODE_V8_COVERAGE"]
@@ -413,6 +414,13 @@ function recordFailure(env) {
     (0, import_node_fs.writeFileSync)(import_node_path.default.join(directory, "shim-failed"), "");
   } catch {
   }
+}
+function shellExitStatus(status2, bash) {
+  if (bash && status2 !== 0 && (status2 & 255) === 0) {
+    console.error(`stoop: the command exited ${status2}, which bash would report as 0; exiting 1`);
+    return 1;
+  }
+  return status2;
 }
 function runShim(argv, env = process.env) {
   if (argv.length === 0) return 0;
@@ -448,7 +456,7 @@ function runShim(argv, env = process.env) {
   if (shell) args.unshift(findBash(env), "--noprofile", "--norc", "-eo", "pipefail");
   const command = args.shift();
   const resolved = process.platform === "win32" ? resolveWindows(command, env) : command;
-  let status;
+  let status2;
   const onSignal = () => {
   };
   process.on("SIGINT", onSignal);
@@ -458,17 +466,18 @@ function runShim(argv, env = process.env) {
     const spawn = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved) ? spawnSync : import_node_child_process.spawnSync;
     const result = spawn(resolved, args, { stdio: "inherit", env: childEnvironment(env), windowsHide: true });
     if (result.error) throw result.error;
-    status = result.status ?? 1;
+    status2 = result.status ?? 1;
   } catch {
     console.error(`stoop: cannot run ${safe(command)}`);
-    status = 127;
+    status2 = 127;
   } finally {
     process.removeListener("SIGINT", onSignal);
     if (process.platform === "win32") process.removeListener("SIGBREAK", onSignal);
   }
-  if (status !== 0) recordFailure(env);
-  return status;
+  if (status2 !== 0) recordFailure(env);
+  return status2;
 }
 
 // src/shim.js
-process.exit(runShim(process.argv.slice(2)));
+var status = runShim(process.argv.slice(2));
+process.exit(shellExitStatus(status, process.platform === "win32" && process.env.STOOP_SHIM_BASH === "1"));

@@ -734,7 +734,8 @@ test('a fingerprint failure clears the store and retains the installed version i
   assert.deepEqual(ctx.coreApi.paths, [path.join(base, 'bin')]);
   assert.equal(ctx.coreApi.vars.STOOP_STORE, store);
   await assert.rejects(access(store), 'failed fingerprint must not leave the store exposed');
-  assert.equal(await readFile(state.file, 'utf8'), await readFile(path.join(actionDir, 'fallback', 'stoop'), 'utf8'));
+  if (process.platform === 'win32') assert.match(await readFile(state.file, 'utf8'), /^#!\/bin\/sh\nSTOOP_SHIM_BASH=1 /);
+  else assert.equal(await readFile(state.file, 'utf8'), await readFile(path.join(actionDir, 'fallback', 'stoop'), 'utf8'));
   await writeFile(path.join(base, 'shim-failed'), '');
   await finish({...ctx, state});
   assert.equal(ctx.cacheApi.saves.length, 1);

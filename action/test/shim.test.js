@@ -5,6 +5,7 @@ import {access, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {shellExitStatus} from '../src/lib/shim-core.js';
 
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
 const shim = path.join(actionDir, 'src', 'shim.js');
@@ -95,16 +96,35 @@ test('Node shim forwards arguments and full status to native commands', () => {
   assert.equal(failed.status, windows ? 256 : 0);
 });
 
+test('Windows bash keeps nonzero statuses that would truncate to zero', () => {
+  const messages = [];
+  const original = console.error;
+  console.error = (message) => messages.push(message);
+  try {
+    for (const [status, bash, expected] of [[0, true, 0], [7, true, 7], [256, true, 1],
+      [257, true, 257], [512, true, 1], [256, false, 256]]) {
+      assert.equal(shellExitStatus(status, bash), expected, `status ${status}, bash ${bash}`);
+    }
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(messages, [
+    'stoop: the command exited 256, which bash would report as 0; exiting 1',
+    'stoop: the command exited 512, which bash would report as 0; exiting 1',
+  ]);
+});
+
 test('Node shim restores startup variables only for the child', async () => {
   const hook = path.join(root, 'load-hook.cjs');
   const count = path.join(root, 'load-count');
   await writeFile(hook, `require('fs').appendFileSync(${JSON.stringify(count)}, 'x')`);
   const hookOption = hook.split(path.sep).join('/');
   const result = run(shims[0][1], ['run', '--', process.execPath, probe],
-    {STOOP_SHIM_NODE_OPTIONS: `--require="${hookOption}"`, NODE_OPTIONS: ''});
+    {STOOP_SHIM_NODE_OPTIONS: `--require="${hookOption}"`, STOOP_SHIM_BASH: '1', NODE_OPTIONS: ''});
   assert.equal(result.status, 0, result.stderr);
   assert.equal(await readFile(count, 'utf8'), 'x', 'hook must run only in the child');
   assert.equal(JSON.parse(result.stdout).helper, null);
+  assert.equal(JSON.parse(result.stdout).bashHelper, null, 'the Bash status switch must not reach the command');
 });
 
 test('Windows batch children receive exact arguments and reject line breaks', {skip: !windows}, async () => {

@@ -1,3 +1,4 @@
-import {runShim} from './lib/shim-core.js';
+import {runShim, shellExitStatus} from './lib/shim-core.js';
 
-process.exit(runShim(process.argv.slice(2)));
+const status = runShim(process.argv.slice(2));
+process.exit(shellExitStatus(status, process.platform === 'win32' && process.env.STOOP_SHIM_BASH === '1'));

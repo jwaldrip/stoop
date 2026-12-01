@@ -52,6 +52,7 @@ function findBash(env) {
 
 function childEnvironment(env) {
   const child = {...env};
+  delete child.STOOP_SHIM_BASH;
   for (const [name, helper] of [['NODE_OPTIONS', 'STOOP_SHIM_NODE_OPTIONS'],
     ['NODE_V8_COVERAGE', 'STOOP_SHIM_NODE_V8_COVERAGE']]) {
     if (Object.hasOwn(child, helper)) {
@@ -72,6 +73,14 @@ function recordFailure(env) {
   } catch {
     // Match the shell shim: a marker failure must not hide the command status.
   }
+}
+
+export function shellExitStatus(status, bash) {
+  if (bash && status !== 0 && (status & 0xff) === 0) {
+    console.error(`stoop: the command exited ${status}, which bash would report as 0; exiting 1`);
+    return 1;
+  }
+  return status;
 }
 
 export function runShim(argv, env = process.env) {

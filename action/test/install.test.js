@@ -200,7 +200,10 @@ test('shim replaces every stale launcher before writing Windows launchers', asyn
     await writeFile(path.join(bin, name), 'stale');
   }
   const installed = await installShim(fakeAction, bin, true);
-  assert.deepEqual(await readFile(installed), await readFile(path.join(actionDir, 'fallback', 'stoop')));
+  const shell = await readFile(installed, 'utf8');
+  assert.match(shell, /^#!\/bin\/sh\nSTOOP_SHIM_BASH=1 /);
+  assert.ok(shell.includes(process.execPath), 'bash must use the absolute action Node path');
+  assert.match(shell, /"\$@"/, 'bash must forward each argument');
   for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat']) {
     await assert.rejects(access(path.join(bin, name)), {code: 'ENOENT'}, `${name} survived shim installation`);
   }
@@ -209,10 +212,12 @@ test('shim replaces every stale launcher before writing Windows launchers', asyn
   assert.ok(cmd.includes(process.execPath), 'cmd must use the absolute action Node path');
   assert.ok(!cmd.includes('bash'), 'cmd must not use Git Bash');
   assert.ok(!cmd.includes('%errorlevel%'), 'cmd must not read a shadowed ERRORLEVEL variable');
+  assert.ok(cmd.includes('set "STOOP_SHIM_BASH="'), 'cmd must keep full native statuses');
   assert.ok(cmd.includes('DisableDelayedExpansion'), 'cmd must preserve exclamation marks');
   assert.ok(ps.startsWith('\ufeff'), 'Windows PowerShell must read UTF-8 paths');
   assert.ok(ps.includes('$global:LASTEXITCODE = 127'), 'PowerShell launch failure must not inherit stale status');
   assert.ok(ps.includes('$input | &'), 'PowerShell must forward piped input');
+  assert.ok(ps.includes('Env:STOOP_SHIM_BASH'), 'PowerShell must keep full native statuses');
   assert.equal(await readFile(path.join(root, 'shim.cjs'), 'utf8'), 'shim bundle');
 });
 
@@ -224,6 +229,8 @@ test('Windows launcher quotes paths and refuses unrepresentable cmd paths', asyn
   await writeFile(path.join(fakeAction, 'dist', 'shim.cjs'), '');
   const ascii = path.join(root, "space%and'quote", 'bin');
   await installShim(fakeAction, ascii, true);
+  const shell = await readFile(path.join(ascii, 'stoop'), 'utf8');
+  assert.ok(shell.includes("space%and'\\''quote"), 'bash must escape apostrophes in paths');
   const cmd = await readFile(path.join(ascii, 'stoop.cmd'), 'utf8');
   const ps = await readFile(path.join(ascii, 'stoop.ps1'), 'utf8');
   assert.ok(cmd.includes("space%%and'quote"), 'cmd must escape percent in paths');

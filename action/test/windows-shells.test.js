@@ -46,7 +46,7 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
           '@echo off', `where stoop.cmd > ${cmd(resolution)}`,
           `set "STOOP_ARGV_OUTPUT=${direct}"`, `call ${cmd(process.execPath)} ${cmd(probe)} ${words}`,
           `set "STOOP_ARGV_OUTPUT=${actual}"`, `call stoop run -- ${cmd(process.execPath)} ${cmd(probe)} ${words}`,
-          ...[0, 7, 256].flatMap((status) => [
+          ...[0, 7, 256, 257].flatMap((status) => [
             `call ${cmd(process.execPath)} -e "process.exit(${status})"`, `>>${cmd(statusFile)} echo %errorlevel%`,
             `call stoop run -- ${cmd(process.execPath)} -e "process.exit(${status})"`, `>>${cmd(statusFile)} echo %errorlevel%`,
           ]),
@@ -63,7 +63,7 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
           'set +e', `command -v stoop > ${sh(resolution)}`,
           `export STOOP_ARGV_OUTPUT=${sh(direct)}`, `${sh(process.execPath)} ${sh(probe)} ${words}`,
           `export STOOP_ARGV_OUTPUT=${sh(actual)}`, `stoop run -- ${sh(process.execPath)} ${sh(probe)} ${words}`,
-          ...[0, 7, 256].flatMap((status) => [
+          ...[0, 7, 256, 257].flatMap((status) => [
             `${sh(process.execPath)} -e 'process.exit(${status})'`, `echo $? >> ${sh(statusFile)}`,
             `stoop run -- ${sh(process.execPath)} -e 'process.exit(${status})'`, `echo $? >> ${sh(statusFile)}`,
           ]),
@@ -80,7 +80,7 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
           `$env:STOOP_ARGV_OUTPUT = ${sq(direct)}`, `& ${sq(process.execPath)} ${sq(probe)} ${words}`,
           `$env:STOOP_ARGV_OUTPUT = ${sq(actual)}`, `stoop run -- ${sq(process.execPath)} ${sq(probe)} ${words}`,
           `$env:STOOP_ARGV_OUTPUT = ${sq(batchActual)}`, `stoop run -- ${sq(forward)} ${words}`,
-          ...[0, 7, 256].flatMap((status) => [
+          ...[0, 7, 256, 257].flatMap((status) => [
             `& ${sq(process.execPath)} -e ${sq(`process.exit(${status})`)}`, `$LASTEXITCODE | Add-Content -LiteralPath ${sq(statusFile)} -Encoding UTF8`,
             `stoop run -- ${sq(process.execPath)} -e ${sq(`process.exit(${status})`)}`, `$LASTEXITCODE | Add-Content -LiteralPath ${sq(statusFile)} -Encoding UTF8`,
           ]),
@@ -97,7 +97,8 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
       await writeFile(filename, text);
       const result = spawnSync(file, args, {...options, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true, env: {...process.env, PATH: `${bin};${process.env.PATH}`, RUNNER_TEMP: root,
-          STOOP_NO_RECORD: '1', STOOP_TEST_NODE: process.execPath, STOOP_TEST_PROBE: probe, STOOP_TEST_PERCENT: 'expanded'}});
+          STOOP_NO_RECORD: '1', STOOP_TEST_NODE: process.execPath, STOOP_TEST_PROBE: probe,
+          STOOP_TEST_PERCENT: 'expanded', STOOP_SHIM_BASH: '1'}});
       assert.ifError(result.error);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       const resolved = (await readFile(resolution, 'utf8')).replace(/^\ufeff/, '').trim().split(/\r?\n/)[0];
@@ -116,7 +117,11 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
       }
       const statuses = (await readFile(statusFile, 'utf8')).replace(/^\ufeff/, '').trim().split(/\s+/).map(Number);
       console.log(`${shell} direct and stoop statuses: ${JSON.stringify(statuses)}`);
-      assert.deepEqual(statuses, shell === 'bash' ? [0, 0, 7, 7, 0, 0, 3, 3] : [0, 0, 7, 7, 256, 256, 3, 3]);
+      assert.deepEqual(statuses, shell === 'bash' ? [0, 0, 7, 7, 0, 1, 1, 1, 3, 3]
+        : [0, 0, 7, 7, 256, 256, 257, 257, 3, 3]);
+      const notes = result.stderr.split(/\r?\n/).filter((line) => line.startsWith('stoop: the command exited '));
+      assert.deepEqual(notes, shell === 'bash'
+        ? ['stoop: the command exited 256, which bash would report as 0; exiting 1'] : []);
       if (shell === 'cmd') {
         const command = `"call stoop run -- "${process.execPath}" -e "process.exit(7)""`;
         const shadow = spawnSync(file, ['/d', '/v:off', '/s', '/c', command], {

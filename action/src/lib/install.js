@@ -131,15 +131,28 @@ export async function installShim(actionDir, binDir, windows) {
   await mkdir(binDir, {recursive: true});
   await clearLaunchers(binDir);
   const file = path.join(binDir, 'stoop');
-  await copyFile(path.join(actionDir, 'fallback', 'stoop'), file);
-  await chmod(file, 0o555);
   if (windows) {
     const shim = path.join(path.dirname(binDir), 'shim.cjs');
     await copyFile(path.join(actionDir, 'dist', 'shim.cjs'), shim);
+    await writeFile(file, shLauncher(process.execPath, shim));
     await writeFile(path.join(binDir, 'stoop.cmd'), cmdLauncher(process.execPath, shim));
     await writeFile(path.join(binDir, 'stoop.ps1'), psLauncher(process.execPath, shim));
+  } else {
+    await copyFile(path.join(actionDir, 'fallback', 'stoop'), file);
   }
+  await chmod(file, 0o555);
   return file;
+}
+
+function shLauncher(node, shim) {
+  const quote = (value) => `'${value.replace(/'/g, "'\\''")}'`;
+  return [
+    '#!/bin/sh',
+    'STOOP_SHIM_BASH=1 STOOP_SHIM_NODE_OPTIONS=${NODE_OPTIONS-} \\',
+    'STOOP_SHIM_NODE_V8_COVERAGE=${NODE_V8_COVERAGE-} NODE_OPTIONS= NODE_V8_COVERAGE= \\',
+    `exec ${quote(node)} ${quote(shim)} "$@"`,
+    '',
+  ].join('\n');
 }
 
 function cmdLauncher(node, shim) {
@@ -153,6 +166,7 @@ function cmdLauncher(node, shim) {
     'set "STOOP_SHIM_NODE_OPTIONS=!NODE_OPTIONS!"',
     'set "STOOP_SHIM_NODE_V8_COVERAGE=!NODE_V8_COVERAGE!"',
     'set "NODE_OPTIONS="',
+    'set "STOOP_SHIM_BASH="',
     'set "NODE_V8_COVERAGE="',
     'setlocal DisableDelayedExpansion',
     `${quote(node)} ${quote(shim)} %*`,
@@ -165,9 +179,10 @@ function psLauncher(node, shim) {
   return '\ufeff' + [
     '$stoopOptions = $env:NODE_OPTIONS',
     '$stoopCoverage = $env:NODE_V8_COVERAGE',
+    '$stoopBash = $env:STOOP_SHIM_BASH',
     '$env:STOOP_SHIM_NODE_OPTIONS = $stoopOptions',
     '$env:STOOP_SHIM_NODE_V8_COVERAGE = $stoopCoverage',
-    'Remove-Item Env:NODE_OPTIONS, Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue',
+    'Remove-Item Env:NODE_OPTIONS, Env:NODE_V8_COVERAGE, Env:STOOP_SHIM_BASH -ErrorAction SilentlyContinue',
     '$global:LASTEXITCODE = 127',
     'try {',
     `  if ($MyInvocation.ExpectingInput) { $input | & ${quote(node)} ${quote(shim)} @args }`,
@@ -175,6 +190,7 @@ function psLauncher(node, shim) {
     '} finally {',
     '  $env:NODE_OPTIONS = $stoopOptions',
     '  $env:NODE_V8_COVERAGE = $stoopCoverage',
+    '  $env:STOOP_SHIM_BASH = $stoopBash',
     '  Remove-Item Env:STOOP_SHIM_NODE_OPTIONS, Env:STOOP_SHIM_NODE_V8_COVERAGE -ErrorAction SilentlyContinue',
     '}',
     'exit $global:LASTEXITCODE',
