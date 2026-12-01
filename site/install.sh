@@ -41,6 +41,16 @@ stoop_install() {
   if command -v sha256sum >/dev/null 2>&1; then hash=sha256sum
   elif command -v shasum >/dev/null 2>&1; then hash=shasum
   else echo 'sha256sum or shasum is required.' >&2; return 1; fi
+  # One failed request must not fail the install: a request gets four attempts, with pauses of 2, 4 and 6 seconds.
+  # The API lookup below is not retried, because the redirect lookup after it is its second attempt.
+  try() {
+    attempt=1
+    until "$@"; do
+      [ "$attempt" -lt 4 ] || return 1
+      sleep $((attempt * 2))
+      attempt=$((attempt + 1))
+    done
+  }
   version=${STOOP_VERSION-}
   if [ -z "$version" ]; then
     if [ "$proto" = http ]; then
@@ -48,7 +58,7 @@ stoop_install() {
     fi
     version=$(curl -fsSL --proto '=https' --proto-redir '=https' https://api.github.com/repos/jwaldrip/stoop/releases/latest | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1) || version=
     if [ -z "$version" ]; then
-      latest=$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null -w '%{url_effective}' https://github.com/jwaldrip/stoop/releases/latest) || latest=
+      latest=$(try curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null -w '%{url_effective}' https://github.com/jwaldrip/stoop/releases/latest) || latest=
       version=${latest##*/}
     fi
   fi
@@ -60,8 +70,8 @@ stoop_install() {
   fi
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/stoop-install.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-  curl -fsSL --proto "=$proto" --proto-redir "=$proto" "$base/$version/$archive" -o "$tmp/$archive"
-  curl -fsSL --proto "=$proto" --proto-redir "=$proto" "$base/$version/SHA256SUMS" -o "$tmp/SHA256SUMS"
+  try curl -fsSL --proto "=$proto" --proto-redir "=$proto" "$base/$version/$archive" -o "$tmp/$archive"
+  try curl -fsSL --proto "=$proto" --proto-redir "=$proto" "$base/$version/SHA256SUMS" -o "$tmp/SHA256SUMS"
   expected=$(awk -v name="$archive" '$2 == name {print $1}' "$tmp/SHA256SUMS")
   printf '%s\n' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || { echo 'Missing or invalid checksum.' >&2; return 1; }
   if [ "$hash" = sha256sum ]; then actual=$(sha256sum "$tmp/$archive"); else actual=$(shasum -a 256 "$tmp/$archive"); fi
