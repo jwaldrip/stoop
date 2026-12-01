@@ -232,7 +232,7 @@ fn shadow_hit_runs_and_prints_would_skip() {
     );
     assert!(
         !stderr(&output).contains("would-skip-failed"),
-        "{}",
+        "successful shadow run reported failure: {}",
         stderr(&output)
     );
     assert!(
@@ -365,7 +365,10 @@ fn forced_restore_hits_run_without_restoring_and_drop_on_failure() {
         let err = stderr(&output);
         assert_eq!(output.status.code(), Some(17), "{switch}: {err}");
         assert!(!work.root.join("out").exists(), "{switch}: {err}");
-        assert!(!work.proof_path().exists(), "{switch}: {err}");
+        assert!(
+            !work.proof_path().exists(),
+            "forced restore hit retained its proof: {switch}: {err}"
+        );
         assert!(
             err.contains("stoop: dropped 1 proofs for role because the command failed although its inputs matched a proof"),
             "{switch}: {err}"
@@ -395,7 +398,7 @@ fn matching_failure_prefers_c3a_when_both_drop_rules_apply() {
     assert_eq!(output.status.code(), Some(17), "{err}");
     assert!(
         err.contains("stoop: dropped 1 proofs for role because the command failed although its inputs matched a proof"),
-        "{err}"
+        "C3a reason did not win: {err}"
     );
 }
 
@@ -410,7 +413,10 @@ fn explain_under_shadow_still_explains_the_skip() {
         .output()
         .unwrap();
     let err = stderr(&output);
-    assert!(output.status.success(), "{err}");
+    assert!(
+        output.status.success(),
+        "shadow explain did not preserve the skip: {err}"
+    );
     assert!(err.contains("stoop: skip role:"), "{err}");
     assert!(!err.contains("would skip"), "{err}");
     assert!(!work.root.join("marker").exists(), "{err}");
@@ -432,6 +438,10 @@ fn failed_restore_usage_before_launch_never_drops_a_proof() {
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(2), "{err}");
     assert!(!work.root.join("marker").exists(), "{err}");
+    assert!(
+        work.proof_path().exists(),
+        "non-launched failure removed the proof: {err}"
+    );
     assert_eq!(fs::read(work.proof_path()).unwrap(), before, "{err}");
     assert!(!err.contains("stoop: dropped "), "{err}");
 }
@@ -456,15 +466,25 @@ fn unreadable_new_switches_are_on() {
         match switch {
             "STOOP_NO_RECORD" => {
                 assert!(work.root.join("marker").exists(), "{err}");
-                assert_eq!(fs::read(work.proof_path()).unwrap(), before, "{err}");
+                assert_eq!(
+                    fs::read(work.proof_path()).unwrap(),
+                    before,
+                    "unreadable STOOP_NO_RECORD wrote a proof: {err}"
+                );
             }
             "STOOP_SHADOW" => {
                 assert!(err.contains("stoop: would skip role:"), "{err}");
-                assert!(work.root.join("marker").exists(), "{err}");
+                assert!(
+                    work.root.join("marker").exists(),
+                    "unreadable STOOP_SHADOW skipped execution: {err}"
+                );
             }
             _ => {
                 assert_eq!(output.status.code(), Some(17), "{err}");
-                assert!(!work.proof_path().exists(), "{err}");
+                assert!(
+                    !work.proof_path().exists(),
+                    "unreadable STOOP_DROP_ON_FAILURE retained a proof: {err}"
+                );
                 assert!(err.contains("stoop: dropped 1 proofs for role"), "{err}");
             }
         }
@@ -511,7 +531,10 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     let err = stderr(&failed);
     assert_eq!(failed.status.code(), Some(17), "{err}");
     assert!(err.contains("invalid unit configuration"), "{err}");
-    assert!(!err.contains("stoop: dropped "), "{err}");
+    assert!(
+        !err.contains("stoop: dropped "),
+        "hook-forced failure dropped a proof: {err}"
+    );
     assert_eq!(snapshot(&work.store.join("proofs")), proofs, "{err}");
 }
 
@@ -558,7 +581,7 @@ fn local_drop_warns_that_sync_copies_will_be_used_again() {
         let err = stderr(&failed);
         assert_eq!(failed.status.code(), Some(17), "{err}");
         assert!(!work.proof_path().exists(), "{err}");
-        assert!(err.contains("stoop: dropped 1 proofs for role here; copies on the sync remote remain and will be used again"), "{err}");
+        assert!(err.contains("stoop: dropped 1 proofs for role here; copies on the sync remote remain and will be used again"), "missing remote warning: {err}");
         fs::remove_file(work.root.join("marker")).unwrap();
         let lookup = work.run(&["--no-record", "--sync", "git"], SCRIPT, &[]);
         assert!(lookup.status.success(), "{}", stderr(&lookup));
