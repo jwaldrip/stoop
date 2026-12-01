@@ -118,6 +118,8 @@ A job record covers the steps declared in the workflow; a `stoop sh` process tha
 
 Prune opens each directory relative to a pinned parent without following links and unlinks only recognized proof and stats names relative to pinned directories. Under a concurrent same-user rename of an already pinned directory, prune can create its own lock directory, a key-lock file or its exclusive temp file inside the moved directory, in addition to deleting a recognized proof or stats file there. Substituted links cannot redirect an operation into another inode.
 
+On Windows Git Bash, the Action's fallback reports exit 1 when a nonzero native status would otherwise be truncated to 0.
+
 ```sh
 stoop run -- cargo test        # skip or run
 stoop explain -- cargo test    # say what would run and why (exit 1 if it would run)
