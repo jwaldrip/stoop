@@ -45,14 +45,14 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 
 1. **Watch.** The command runs under a tracer (ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls). Every path the process tree opens, executes, looks up or lists is noted.
 2. **Record.** When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
-3. **Compare.** Next time it checks the recorded inputs, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
+3. **Compare.** Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
 4. **When unsure, run.** No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
-Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 13 and the planner's minimum version 13 make v0.3.1 treat current proofs as cold. Proof format 4 is unchanged, so older versions can still parse the file; every reader of a shared store needs the new option checks before relying on network permission and ignore-rule matching. `stoop ls` shows each proof's platform. macOS runs commands without tracing and never skips.
+Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 13 makes v0.3.1 treat current proofs as cold; the planner also requires tracer version 13 or later. Proof format 4 is unchanged, so older versions can still parse the file; every reader of a shared store needs the new option checks before relying on network permission and ignore-rule matching. `stoop ls` shows each proof's platform. macOS runs commands without tracing and never skips.
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
