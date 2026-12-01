@@ -184,6 +184,86 @@ fn reference_engine_refuses_legacy_and_network_enabled_proofs() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn option_identity_precedes_socket_facts_in_both_engines() {
+    let tree = Tree::new("options-before-sockets");
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    for root_matches in [false, true] {
+        for (ignore, network, incompatible) in [
+            (Some(Vec::new()), Some(false), false),
+            (None, Some(false), true),
+            (Some(Vec::new()), None, true),
+            (Some(Vec::new()), Some(true), true),
+        ] {
+            let root = tree.reset();
+            let table = vec![
+                entry(&root, "tests/a.t", false),
+                entry(&root, "tests/b.t", false),
+            ];
+            let socket_root = if root_matches {
+                fs::canonicalize(&root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            } else {
+                "/stoop-order-other-checkout".to_owned()
+            };
+            let mut inputs = table.clone();
+            inputs.extend([
+                input("/stoop-order-missing/s.sock", crate::input::SOCKET_ABSENT),
+                input(socket_root, crate::input::SOCKET_ROOT),
+            ]);
+            let mut whole = proof(inputs);
+            whole.ignore = ignore;
+            whole.allow_network = network;
+            let guard = whole_guard(&whole, None);
+            let mut saved = view(
+                table,
+                vec![
+                    ("tests/a.t", vec![version(&guard, vec![0], vec![])]),
+                    ("tests/b.t", vec![version(&guard, vec![1], vec![])]),
+                ],
+            );
+            saved.whole = whole.digest();
+            let proofs = [whole];
+            if root_matches {
+                fs::write(root.join("tests/a.t"), "changed").unwrap();
+            }
+            let judged = cx(&root, &roster, &proofs, &env, guard);
+            let optimized = judge(&judged, &saved);
+            let reference = reference::judgment(&judged, &saved);
+            for (engine, verdict) in [("optimized", &optimized), ("reference", &reference)] {
+                if incompatible {
+                    assert!(
+                        matches!(&verdict.decision, Decision::Full(Some(reason)) if reason == "options changed"),
+                        "{engine} engine decided a socket fact before option identity: {verdict:?}"
+                    );
+                    assert!(
+                        !verdict.clean,
+                        "{engine} engine armed the disagreement check for an option-incompatible proof"
+                    );
+                } else if root_matches {
+                    assert!(
+                        matches!(&verdict.decision, Decision::Full(Some(reason)) if reason.contains("whole command's socket proof")),
+                        "{engine} engine did not refuse the whole-command socket proof: {verdict:?}"
+                    );
+                    assert!(!verdict.clean);
+                } else {
+                    assert!(
+                        matches!(&verdict.decision, Decision::Full(Some(reason)) if reason.contains("socket proof belongs to another checkout")),
+                        "{engine} engine did not refuse the relocated socket proof: {verdict:?}"
+                    );
+                    assert!(verdict.clean);
+                }
+            }
+            assert_eq!(optimized, reference);
+        }
+    }
+}
+
 fn judgment_oracle(seeded: bool) {
     let seeds: usize = std::env::var("STOOP_ORACLE_SEEDS")
         .ok()

@@ -28,6 +28,10 @@ use std::path::Path;
 /// The output the pass names when it disables a suite for an over-budget set of proofs (spec 3.6).
 pub(super) const OVER_BUDGET: &str = "unit proofs exceed 8 MiB";
 
+fn admission_proofs(store: &crate::proof::Store, key: &str) -> Vec<crate::proof::Proof> {
+    store.load_checked(key).unwrap_or_default()
+}
+
 /// Runs the attribution pass when every condition of spec 3.1 holds. `None` leaves the run to the legacy path,
 /// which then runs exactly as it did before this module existed.
 pub(crate) fn pass(
@@ -61,7 +65,7 @@ pub(crate) fn pass(
         }
         Start::No => return None,
     };
-    if !bundle_pass.admit_attribution(&cx.store.load(key), cx.root) {
+    if !bundle_pass.admit_attribution(&admission_proofs(cx.store, key), cx.root) {
         say(
             quiet,
             format!("stoop: {}; running the full command", Refusal::SocketProof),
@@ -963,7 +967,13 @@ pub(crate) fn explain_lines(
         suite.pending.as_ref().map_err(|refusal| *refusal),
     )
     .and_then(|pending| {
-        bundle::probe_attribution(store, pending, key, &cx.store.load(key), cx.root)?;
+        bundle::probe_attribution(
+            store,
+            pending,
+            key,
+            &admission_proofs(cx.store, key),
+            cx.root,
+        )?;
         if !super::engine::singleton_fit(
             cx,
             pending,
@@ -1197,6 +1207,60 @@ mod tests {
     use std::io;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    #[test]
+    fn admission_proofs_refuse_unsafe_files_without_blocking() {
+        use crate::proof::{Proof, Store};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root =
+            std::env::temp_dir().join(format!("stoop-admission-unsafe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [],
+            "ignore": [], "allow_network": false
+        }))
+        .unwrap();
+        store.save("k", proof).unwrap();
+        assert_eq!(super::admission_proofs(&store, "k").len(), 1);
+        let path = root.join("proofs/k.json");
+        let target = root.join("valid.json");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert_eq!(store.load("k").len(), 1);
+        assert!(
+            super::admission_proofs(&store, "k").is_empty(),
+            "admission followed a linked proof file"
+        );
+
+        fs::remove_file(&path).unwrap();
+        let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::sync_channel(1);
+        let thread_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let store = Store::new(thread_root);
+            let _ = send.send(super::admission_proofs(&store, "k").is_empty());
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path);
+        assert_eq!(
+            result,
+            Ok(true),
+            "admission read blocked on a FIFO proof or accepted it"
+        );
+        worker.join().unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn options_changed_miss_starts_no_subset() {

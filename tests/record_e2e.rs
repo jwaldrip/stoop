@@ -3152,6 +3152,43 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
 }
 
 #[test]
+fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
+    let w = Ws::new("socket-options");
+    let proof = recorded(&w, MISSING_SOCKET_CONNECT);
+    assert_eq!(proof["allow_network"], false);
+    let inputs = pairs(&proof, "inputs");
+    assert!(
+        inputs.iter().any(|(_, id)| id == "socket:absent"),
+        "socket proof omitted the absence fact"
+    );
+    assert!(
+        inputs.iter().any(|(_, id)| id == "socket:root"),
+        "socket proof omitted the checkout root"
+    );
+
+    let path = w.store().join("proofs/t.json");
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let (status, missed) = w.sh(MISSING_SOCKET_CONNECT);
+    assert_eq!(status, 0, "{missed}");
+    assert!(
+        !missed.contains("stoop: skip") && missed.contains("options changed"),
+        "pre-option socket proof was not cold: {missed}"
+    );
+    let (status, skipped) = w.sh(MISSING_SOCKET_CONNECT);
+    assert_eq!(status, 0, "{skipped}");
+    assert!(
+        skipped.contains("stoop: skip"),
+        "current socket proof did not skip: {skipped}"
+    );
+    w.clean();
+}
+
+#[test]
 fn socket_proof_from_another_checkout_cannot_skip() {
     let producer = Ws::new("socket-producer");
     let consumer = Ws::new("socket-consumer");
