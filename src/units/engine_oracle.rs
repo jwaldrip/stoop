@@ -929,3 +929,49 @@ fn rvw_outside_mutation_is_checked_again_for_fresh_judgment() {
         "the fresh judgment must observe the outside edit"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn socket_facts_match_the_reference_for_skips_and_subsets() {
+    let tree = Tree::new("socket-oracle");
+    let root = tree.reset();
+    let socket = root.join("service.sock");
+    let canonical = fs::canonicalize(&root).unwrap();
+    let table = vec![
+        entry(&root, "tests/a.t", false),
+        entry(&root, "tests/b.t", false),
+        input(socket.to_str().unwrap(), crate::input::SOCKET_ABSENT),
+        input(canonical.to_str().unwrap(), crate::input::SOCKET_ROOT),
+    ];
+    let mut whole = proof(table.clone());
+    whole.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    let guard = whole_guard(&whole, None);
+    let digest = whole.digest();
+    let proofs = [whole];
+    let mut saved = view(
+        table,
+        vec![
+            ("tests/a.t", vec![version(&guard, vec![0], vec![])]),
+            ("tests/b.t", vec![version(&guard, vec![1, 2, 3], vec![])]),
+        ],
+    );
+    saved.whole = digest;
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    let context = cx(&root, &roster, &proofs, &env, guard);
+    let initial = judge(&context, &saved);
+    assert_eq!(initial, reference::judgment(&context, &saved));
+    assert!(matches!(initial.decision, Decision::Skip(_)));
+    fs::write(root.join("tests/a.t"), "changed").unwrap();
+    let changed = judge(&context, &saved);
+    assert_eq!(changed, reference::judgment(&context, &saved));
+    assert!(
+        matches!(changed.decision, Decision::Full(Some(reason)) if reason.contains("kept unit's socket proof"))
+    );
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        judge(&context, &saved),
+        reference::judgment(&context, &saved)
+    );
+    drop(listener);
+}

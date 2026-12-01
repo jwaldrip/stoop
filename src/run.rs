@@ -2710,6 +2710,19 @@ pub(crate) fn assemble_with(
         inputs.push(input);
     }
     if !trace.socket_absences.is_empty() {
+        let canonical = std::fs::canonicalize(real_root)
+            .map_err(|_| "it could not resolve the socket proof checkout")?;
+        let Some(name) = canonical.to_str() else {
+            return Err("the socket proof checkout is not valid UTF-8".into());
+        };
+        inputs.push(Input {
+            path: name.to_owned(),
+            id: crate::input::SOCKET_ROOT.to_owned(),
+            oid: None,
+            oid_basis: None,
+        });
+    }
+    if !trace.socket_absences.is_empty() {
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
     }
     let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
@@ -3877,6 +3890,31 @@ mod read_identity_tests {
     use super::*;
     use crate::trace::identity::{Observation, Post, Seen, Skip};
     use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_appearing_before_assembly_refuses_the_proof() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-socket-assembly-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut trace = Trace::default();
+        trace.socket_absences.insert(socket.clone());
+        let ignore = Ignore::new(&[], None, &[]);
+        let reason = assemble(
+            &root,
+            &std::fs::canonicalize(&root).unwrap(),
+            &trace,
+            &ignore,
+        )
+        .err()
+        .expect("an appeared socket must not be recorded")
+        .to_string();
+        assert!(reason.contains(socket.to_str().unwrap()), "{reason}");
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn synthetic_missing_and_unknown_observations_keep_v9_outcomes() {

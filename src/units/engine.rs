@@ -619,6 +619,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     };
+    if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
+        return verdict(
+            Decision::Full(Some(format!("{} {}", safe(&mismatch.path), mismatch.why))),
+            None,
+            clean,
+        );
+    }
     if let Some(reason) = leftover(cx, view) {
         return verdict(Decision::Full(Some(reason)), None, clean);
     }
@@ -863,6 +870,18 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         profile::record("judge.plan", started);
         return verdict(Decision::Skip(skip), shown, clean);
     }
+    if affected.len() < cx.roster.len() {
+        if let Some(path) = kept_socket_path(cx, view, &affected) {
+            return verdict(
+                Decision::Full(Some(format!(
+                    "{} belongs to a kept unit's socket proof",
+                    safe(path)
+                ))),
+                shown,
+                clean,
+            );
+        }
+    }
     // A deleted input that a stored version of a roster unit reads takes the full form before any launch (PR 86 review
     // round 3). No launch can vouch for an absence it does not read by content.
     if let Some(path) = absent_reader_change(cx, view, proof, &mut known.current) {
@@ -924,6 +943,31 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         },
         shown,
         clean,
+    )
+}
+
+fn kept_socket_path<'a>(cx: &Judged<'_>, view: &'a View, affected: &[Affected]) -> Option<&'a str> {
+    cx.roster
+        .iter()
+        .filter(|unit| !affected.iter().any(|item| item.unit == **unit))
+        .flat_map(|unit| view.units.get(unit).into_iter().flatten())
+        .flat_map(|version| version.inputs.iter())
+        .map(|&index| &view.table[index as usize])
+        .find(|input| input.id == crate::input::SOCKET_ABSENT)
+        .map(|input| input.path.as_str())
+}
+
+fn version_socket_root_mismatch(
+    root: &Path,
+    view: &View,
+    version: &Version,
+) -> Option<crate::input::Mismatch> {
+    crate::input::socket_root_mismatch(
+        root,
+        version
+            .inputs
+            .iter()
+            .map(|&index| &view.table[index as usize]),
     )
 }
 
@@ -1564,7 +1608,10 @@ impl<'a> Current<'a> {
 
     fn extend(&mut self, root: &Path, entries: &[&Input]) {
         if let [input] = entries {
-            if input.id == crate::input::SOCKET_ABSENT {
+            if matches!(
+                input.id.as_str(),
+                crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+            ) {
                 return;
             }
             let path = input.path.as_str();
@@ -1577,7 +1624,12 @@ impl<'a> Current<'a> {
         }
         let mut keys: Vec<(&str, bool)> = entries
             .iter()
-            .filter(|input| input.id != crate::input::SOCKET_ABSENT)
+            .filter(|input| {
+                !matches!(
+                    input.id.as_str(),
+                    crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+                )
+            })
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
             .collect();
         self.extend_keys(root, &mut keys);
@@ -1612,6 +1664,9 @@ impl<'a> Current<'a> {
     }
 
     fn holds(&self, input: &Input) -> bool {
+        if input.id == crate::input::SOCKET_ROOT {
+            return true;
+        }
         if input.id == crate::input::SOCKET_ABSENT {
             return crate::input::socket_mismatch(input).is_none();
         }
@@ -1670,7 +1725,12 @@ impl<'v, 'seed> Known<'v, 'seed> {
         let mut keys = Vec::new();
         let mut misses = Vec::new();
         for (entry, &references) in view.table.iter().zip(&referenced) {
-            if references & 1 != 0 && entry.id != crate::input::SOCKET_ABSENT {
+            if references & 1 != 0
+                && !matches!(
+                    entry.id.as_str(),
+                    crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+                )
+            {
                 keys.push((entry.path.as_str(), entry.id.starts_with("dl:")));
             }
             if references & 2 != 0 {
@@ -1705,6 +1765,7 @@ impl<'v, 'seed> Known<'v, 'seed> {
                     .map(|version| {
                         !(cx.max_age > 0 && cx.now.saturating_sub(version.created) > cx.max_age)
                             && version.guard == cx.guard
+                            && version_socket_root_mismatch(cx.root, view, version).is_none()
                             && version
                                 .inputs
                                 .iter()
@@ -1777,6 +1838,9 @@ fn version_reasons(
     }
     if version.guard != cx.guard {
         reasons.push("the environment changed".to_owned());
+    }
+    if let Some(mismatch) = version_socket_root_mismatch(cx.root, view, version) {
+        reasons.push(format!("{} {}", safe(&mismatch.path), mismatch.why));
     }
     for &index in &version.inputs {
         let input = &view.table[index as usize];
@@ -2776,9 +2840,13 @@ mod tests {
         let root = TreeDir::new("socket-unit", &[]);
         let socket = root.0.join("s");
         let path = socket.to_str().unwrap();
+        let canonical = fs::canonicalize(&root.0).unwrap();
         let (view, _) = view_of(
-            vec![("a.t", vec![version(1_000, vec![0])])],
-            vec![input(path, crate::input::SOCKET_ABSENT)],
+            vec![("a.t", vec![version(1_000, vec![0, 1])])],
+            vec![
+                input(path, crate::input::SOCKET_ABSENT),
+                input(canonical.to_str().unwrap(), crate::input::SOCKET_ROOT),
+            ],
         );
         let roster = vec!["a.t".to_owned()];
         let cx = Judged {
@@ -2786,6 +2854,26 @@ mod tests {
             ..judged(&roster, 0)
         };
         assert!(Known::new(&cx, &view).valid[0][0]);
+        let other = TreeDir::new("socket-unit-other", &[]);
+        let relocated = Judged {
+            root: &other.0,
+            ..judged(&roster, 0)
+        };
+        let wrong_root = Known::new(&relocated, &view);
+        assert!(!wrong_root.valid[0][0]);
+        let reasons = version_reasons(
+            &relocated,
+            &view,
+            &wrong_root.current,
+            &view.units["a.t"][0],
+        )
+        .0;
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("another checkout")),
+            "{reasons:?}"
+        );
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let known = Known::new(&cx, &view);
         assert!(!known.valid[0][0]);

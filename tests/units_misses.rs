@@ -145,13 +145,12 @@ fn assert_missing_socket_invalidates_unit_proof(ignored: bool) {
     edit_a(&s);
     let subset = s.hook(&environment);
     assert_eq!(code(&subset), 0, "{}", text(&subset.stderr));
-    assert_eq!(
-        s.launches()
-            .iter()
-            .map(|launch| launch.args.join(" "))
-            .collect::<Vec<_>>(),
-        ["tests/a.t"]
+    assert!(
+        text(&subset.stderr).contains("kept unit's socket proof"),
+        "{}",
+        text(&subset.stderr)
     );
+    assert!(s.launches()[0].args.is_empty());
     s.clear_log();
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let appeared = s.hook(&environment);
@@ -172,6 +171,41 @@ fn ignored_socket_absence_invalidates_unit_proofs() {
 #[test]
 fn outside_socket_absence_invalidates_unit_proofs() {
     assert_missing_socket_invalidates_unit_proof(false);
+}
+
+#[test]
+fn a_kept_socket_fact_forces_full_run_before_an_affected_unit_can_change_it() {
+    let s = Suite::new();
+    fs::create_dir_all(s.root.join(".stoop")).unwrap();
+    let live = s.outside.join("live.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tif [ \"$1\" = tests/a.t ] && grep -q 'src/activation.src' \"$ROOT/tests/a.t\"; then\n\t\tln -s \"$LIVE_SOCKET\" \"$ROOT/.stoop/s\"\n\tfi\n\tif [ \"$1\" = tests/b.t ]; then\n\t\tpython3 -c 'import errno,socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(\".stoop/s\") == errno.ENOENT' || exit 1\n\tfi\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    s.write("src/activation.src", "activation\n");
+    let live_name = live.to_str().unwrap();
+    let environment = [("STOOP_SPLIT", "1"), ("LIVE_SOCKET", live_name)];
+    let first = s.hook(&environment);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    let bundle = s.bundle().unwrap();
+    assert!(version_entries(&bundle, "tests/b.t", "inputs")
+        .iter()
+        .any(|entry| entry["id"] == "socket:absent"));
+    s.clear_log();
+    s.write("tests/a.t", "src/shared.src\nsrc/activation.src\n");
+    let result = s.hook(&environment);
+    let stderr = text(&result.stderr);
+    assert_ne!(code(&result), 0, "{stderr}");
+    assert!(stderr.contains("kept unit's socket proof"), "{stderr}");
+    assert!(s.launches()[0].args.is_empty(), "{stderr}");
+    assert!(s.launches()[0]
+        .lines
+        .iter()
+        .any(|line| line == "ran=tests/b.t"));
+    drop(listener);
 }
 
 #[test]

@@ -229,6 +229,48 @@ fn connect_process_relative_aliases_are_refused() {
 }
 
 #[test]
+fn numeric_proc_magic_socket_aliases_are_refused() {
+    let root = scratch("connect-proc-numeric");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let directory = fs::File::open(&root).unwrap();
+    for component in [
+        "cwd".to_owned(),
+        "root".to_owned(),
+        format!("fd/{}", directory.as_raw_fd()),
+    ] {
+        let path = format!("/proc/{}/{component}/missing.sock\0", std::process::id());
+        let address = local_address(path.as_bytes());
+        tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+        assert!(tracer.pending_connect.is_empty(), "{path:?}");
+    }
+    assert_eq!(tracer.t.unsound.len(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_refuses_a_socket_that_appears_before_exit() {
+    let root = scratch("connect-appeared");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let socket = root.join("s");
+    let mut name = socket.as_os_str().as_bytes().to_vec();
+    name.push(0);
+    let address = local_address(&name);
+    tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    tracer.finish_connect(test_tid(), Some(-(libc::ENOENT as i64)));
+    assert!(tracer.t.socket_absences.is_empty());
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    drop(listener);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn replaced_and_drained_pending_connects_are_refused() {
     let root = scratch("connect-pending");
     let ignore = Ignore::new(&[], None, &[]);
@@ -302,9 +344,86 @@ fn changed_connect_address_is_refused_at_exit() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Hold a real tracee at a syscall-exit stop, and ask the decoder about both
-/// its actual status and a fabricated non-stopped status.
-fn traced_connect_exit(compat: bool) -> (u32, i64, Option<i64>, Option<i64>) {
+#[test]
+fn changed_relative_cwd_is_read_again_at_exit() {
+    let root = scratch("connect-cwd-change");
+    let first = root.join("a");
+    let second = root.join("b");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let a = CString::new(first.as_os_str().as_bytes()).unwrap();
+    let b = CString::new(second.as_os_str().as_bytes()).unwrap();
+    let address = local_address(b"missing.sock\0");
+    let mut ready = [0; 2];
+    let mut command = [0; 2];
+    assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { libc::pipe(command.as_mut_ptr()) }, 0);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(command[1]);
+            if libc::chdir(a.as_ptr()) != 0 {
+                libc::_exit(1);
+            }
+            let mut byte = 1u8;
+            libc::write(ready[1], (&byte as *const u8).cast(), 1);
+            libc::read(command[0], (&mut byte as *mut u8).cast(), 1);
+            if libc::chdir(b.as_ptr()) != 0 {
+                libc::_exit(2);
+            }
+            libc::write(ready[1], (&byte as *const u8).cast(), 1);
+            libc::read(command[0], (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(0);
+        }
+    }
+    unsafe {
+        libc::close(ready[1]);
+        libc::close(command[0]);
+    }
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { libc::read(ready[0], (&mut byte as *mut u8).cast(), 1) },
+        1
+    );
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    tracer.check_connect(child, &connect_args(&address, address.len()));
+    let had_pending = tracer.pending_connect.contains_key(&child);
+    assert_eq!(
+        unsafe { libc::write(command[1], (&byte as *const u8).cast(), 1) },
+        1
+    );
+    assert_eq!(
+        unsafe { libc::read(ready[0], (&mut byte as *mut u8).cast(), 1) },
+        1
+    );
+    tracer.finish_connect(child, Some(-(libc::ENOENT as i64)));
+    let no_fact = tracer.t.socket_absences.is_empty();
+    let refused = tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service"));
+    assert_eq!(
+        unsafe { libc::write(command[1], (&byte as *const u8).cast(), 1) },
+        1
+    );
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    unsafe {
+        libc::close(ready[0]);
+        libc::close(command[1]);
+    }
+    assert!(had_pending, "the entry must be inspectable");
+    assert!(no_fact && refused, "a changed cwd must be refused");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Hold a real tracee at an exit stop and vary each wait-status predicate independently.
+fn traced_connect_exit(compat: bool) -> (u32, i64, Option<i64>, Option<i64>, Option<i64>) {
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
@@ -358,7 +477,8 @@ fn traced_connect_exit(compat: bool) -> (u32, i64, Option<i64>, Option<i64>) {
                     arch,
                     result,
                     syscall_exit_result_if_stopped(child, status),
-                    syscall_exit_result_if_stopped(child, 0),
+                    syscall_exit_result_if_stopped(child, (libc::SIGTRAP | 0x80) << 8),
+                    syscall_exit_result_if_stopped(child, (libc::SIGSTOP << 8) | 0x7f),
                 ));
                 break;
             }
@@ -370,16 +490,17 @@ fn traced_connect_exit(compat: bool) -> (u32, i64, Option<i64>, Option<i64>) {
 
 #[test]
 fn connect_exit_requires_the_real_syscall_stop_status() {
-    let (arch, result, stopped, not_stopped) = traced_connect_exit(false);
+    let (arch, result, stopped, not_stopped, wrong_signal) = traced_connect_exit(false);
     assert_eq!(arch, AUDIT_ARCH);
     assert_eq!(stopped, Some(result));
     assert_eq!(not_stopped, None);
+    assert_eq!(wrong_signal, None);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn connect_exit_rejects_a_compat_int80_architecture() {
-    let (arch, _, stopped, _) = traced_connect_exit(true);
+    let (arch, _, stopped, _, _) = traced_connect_exit(true);
     assert_eq!(arch, 0x4000_0003);
     assert_eq!(stopped, None);
 }

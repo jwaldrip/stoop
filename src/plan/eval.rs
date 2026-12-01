@@ -787,14 +787,24 @@ fn evaluate(
                 return $result
             };
         }
+        if let Some(input) = proof
+            .inputs
+            .iter()
+            .find(|input| input.id == crate::input::SOCKET_ABSENT)
+        {
+            stop!(decision(
+                Code::Unplannable,
+                format!(
+                    "step {index}: socket absence {} is host state the planner cannot check",
+                    input.path
+                ),
+            ));
+        }
         for input in &proof.inputs {
-            if input.id == crate::input::SOCKET_ABSENT {
+            if input.id == crate::input::SOCKET_ROOT {
                 stop!(decision(
                     Code::Unplannable,
-                    format!(
-                        "step {index}: socket absence {} is host state the planner cannot check",
-                        input.path
-                    ),
+                    format!("step {index}: socket checkout {}", input.path)
                 ));
             }
             if input.path.contains('\u{fffd}')

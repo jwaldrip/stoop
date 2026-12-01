@@ -527,21 +527,38 @@ mod tests {
     fn imported_socket_absence_remains_a_checked_input() {
         let remote = store("socket-remote");
         let local = store("socket-local");
+        fs::create_dir_all(remote.path()).unwrap();
         let path = remote.path().join("s");
         let mut recorded = proof("a");
-        recorded.inputs = vec![Input {
-            path: path.to_str().unwrap().to_owned(),
-            id: crate::input::SOCKET_ABSENT.into(),
-            oid: None,
-            oid_basis: None,
-        }];
+        recorded.inputs = vec![
+            Input {
+                path: path.to_str().unwrap().to_owned(),
+                id: crate::input::SOCKET_ABSENT.into(),
+                oid: None,
+                oid_basis: None,
+            },
+            Input {
+                path: fs::canonicalize(remote.path())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                id: crate::input::SOCKET_ROOT.into(),
+                oid: None,
+                oid_basis: None,
+            },
+        ];
         remote.save("k", recorded.clone()).unwrap();
         assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 1);
         let imported = local.load("k").remove(0);
         assert_eq!(imported.digest(), recorded.digest());
-        assert!(crate::input::verify(local.path(), &imported.inputs, true).is_empty());
+        assert!(crate::input::verify(remote.path(), &imported.inputs, true).is_empty());
+        assert_eq!(
+            crate::input::verify(local.path(), &imported.inputs, true)[0].why,
+            "socket proof belongs to another checkout"
+        );
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let mismatch = crate::input::verify(local.path(), &imported.inputs, true);
+        let mismatch = crate::input::verify(remote.path(), &imported.inputs, true);
         assert_eq!(mismatch.len(), 1);
         assert_eq!(mismatch[0].path, path.to_str().unwrap());
         drop(listener);

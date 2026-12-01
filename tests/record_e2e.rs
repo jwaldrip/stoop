@@ -3127,6 +3127,18 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
         pairs(&proof, "inputs").contains(&("service.sock".to_owned(), "a".to_owned())),
         "missing socket path must be recorded as absent"
     );
+    assert!(pairs(&proof, "inputs").contains(&(
+        w.root.join("service.sock").to_str().unwrap().to_owned(),
+        "socket:absent".to_owned()
+    )));
+    assert!(pairs(&proof, "inputs").contains(&(
+        fs::canonicalize(&w.root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        "socket:root".to_owned()
+    )));
     let (_, skipped) = w.sh(MISSING_SOCKET_CONNECT);
     assert!(skipped.contains("stoop: skip"), "{skipped}");
     let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
@@ -3137,6 +3149,64 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
     );
     drop(listener);
     w.clean();
+}
+
+#[test]
+fn socket_proof_from_another_checkout_cannot_skip() {
+    let producer = Ws::new("socket-producer");
+    let consumer = Ws::new("socket-consumer");
+    for ws in [&producer, &consumer] {
+        ws.init_git();
+        ws.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/stoop/test.git",
+        ]);
+        fs::create_dir(ws.root.join(".stoop")).unwrap();
+    }
+    let script = r#"python3 -c 'import errno,socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(".stoop/s") == errno.ENOENT'"#;
+    let proof = recorded(&producer, script);
+    assert!(pairs(&proof, "inputs").contains(&(
+        fs::canonicalize(&producer.root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        "socket:root".to_owned()
+    )));
+    let listener = std::os::unix::net::UnixListener::bind(consumer.root.join(".stoop/s")).unwrap();
+    let mut command = support::stoop();
+    clear_git_env(&mut command);
+    let output = command
+        .args(["run", "--root"])
+        .arg(&consumer.root)
+        .args(["--key", "t", "--", "sh", "-c", script])
+        .current_dir(&consumer.root)
+        .env("STOOP_STORE", producer.store())
+        .env("HOME", producer.store().join("home"))
+        .env("XDG_CONFIG_HOME", producer.store().join("xdg"))
+        .env_remove("STOOP_FULL")
+        .env_remove("STOOP_OFF")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("RUNNER_TEMP")
+        .env_remove("STOOP_MATRIX")
+        .env_remove("STOOP_SYNC")
+        .env_remove("STOOP_SYNC_WRITE")
+        .env_remove("STOOP_ENV_SALT")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(!stderr.contains("stoop: skip"), "{stderr}");
+    assert!(
+        stderr.contains("socket proof belongs to another checkout"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(".stoop/s"), "{stderr}");
+    drop(listener);
+    producer.clean();
+    fs::remove_dir_all(&consumer.root).unwrap();
 }
 
 fn socket_script(path: &std::path::Path) -> String {

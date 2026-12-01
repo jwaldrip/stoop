@@ -33,6 +33,27 @@ pub struct Input {
 }
 /// Unlike ordinary absent inputs, this fact follows links and applies outside the root.
 pub(crate) const SOCKET_ABSENT: &str = "socket:absent";
+/// The canonical checkout that owns the absolute socket names in a proof.
+pub(crate) const SOCKET_ROOT: &str = "socket:root";
+
+pub(crate) fn socket_root_mismatch<'a>(
+    root: &Path,
+    inputs: impl Iterator<Item = &'a Input> + Clone,
+) -> Option<Mismatch> {
+    let fact = inputs.clone().find(|input| input.id == SOCKET_ABSENT)?;
+    let mut markers = inputs.filter(|input| input.id == SOCKET_ROOT);
+    let marker = markers.next();
+    let current = fs::canonicalize(root).ok();
+    if markers.next().is_none()
+        && marker.is_some_and(|marker| current.as_deref() == Some(Path::new(&marker.path)))
+    {
+        return None;
+    }
+    Some(Mismatch {
+        path: fact.path.clone(),
+        why: "socket proof belongs to another checkout",
+    })
+}
 
 pub(crate) fn socket_mismatch(input: &Input) -> Option<Mismatch> {
     let path = Path::new(&input.path);
@@ -399,9 +420,15 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 /// Compare recorded inputs with the tree as it is now.
 /// With `all == false` the scan stops at the first difference.
 pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
+        return vec![mismatch];
+    }
     let stop = AtomicBool::new(false);
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if inp.id == SOCKET_ROOT {
             return None;
         }
         if inp.id == SOCKET_ABSENT {
@@ -467,11 +494,17 @@ impl Seen {
 
 /// Reuse identities from earlier misses, recording only reads made by this miss.
 pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
+    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
+        return vec![mismatch];
+    }
     let stop = AtomicBool::new(false);
     let known = &*seen;
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
             return None;
+        }
+        if inp.id == SOCKET_ROOT {
+            return Some((None, None));
         }
         if inp.id == SOCKET_ABSENT {
             let diff = socket_mismatch(inp);
@@ -608,17 +641,24 @@ mod tests {
         let link = d.join("link");
         symlink(&target, &link).unwrap();
         let fact = seen_input(link.to_str().unwrap(), SOCKET_ABSENT);
+        let root = seen_input(fs::canonicalize(&d).unwrap().to_str().unwrap(), SOCKET_ROOT);
+        let inputs = [fact, root];
         let mut seen = Seen::default();
-        assert!(verify(&d, std::slice::from_ref(&fact), true).is_empty());
-        assert!(verify_seen(&d, std::slice::from_ref(&fact), true, &mut seen).is_empty());
+        assert!(verify(&d, &inputs, true).is_empty());
+        assert!(verify_seen(&d, &inputs, true, &mut seen).is_empty());
+        assert_eq!(
+            verify(&d, &inputs[..1], true)[0].why,
+            "socket proof belongs to another checkout"
+        );
+        let other = tmp("socket-other-checkout");
+        assert_eq!(
+            verify_seen(&other, &inputs, true, &mut seen)[0].why,
+            "socket proof belongs to another checkout"
+        );
+        std::fs::remove_dir_all(other).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
         assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                std::slice::from_ref(&fact),
-                true,
-                &mut seen
-            )),
+            seen_diffs(verify_seen(&d, &inputs, true, &mut seen)),
             vec![(link.to_str().unwrap().to_owned(), "appeared")]
         );
         drop(listener);

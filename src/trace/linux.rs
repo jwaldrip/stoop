@@ -2979,6 +2979,9 @@ impl Tracer<'_> {
                 current.push(part);
             }
             let special = proc_magic_link(&current);
+            if special && access == Access::Socket {
+                return None;
+            }
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {}
                 result => {
@@ -3544,7 +3547,7 @@ impl Tracer<'_> {
                 && path.to_str().is_some()
                 && fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         };
-        if connect_address_unchanged(&pending, address, cwd.as_deref()) && missing(&pending.path) {
+        if connect_address_unchanged(&pending, address, cwd.as_deref()) {
             self.touch(pending.path.clone(), true, false);
             if missing(&pending.path) {
                 self.t.socket_absences.insert(pending.path);
