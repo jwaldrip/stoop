@@ -771,7 +771,7 @@ fn evaluate(
     let ignore_text = match tree.tree.entry(".stoopignore").cloned() {
         None => None,
         Some(Entry::Blob { oid, .. }) => {
-            match tree.tree.conversion(".stoopignore") {
+            match tree.tree.conversion_local(".stoopignore") {
                 Ok(Some(reason)) => {
                     return decision(
                         Code::Unplannable,
@@ -779,7 +779,12 @@ fn evaluate(
                     );
                 }
                 Ok(None) => {}
-                Err(error) => return decision(Code::Error, format!("git: {}", error.0)),
+                Err(error) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("cannot read attributes for .stoopignore: {}", error.0),
+                    );
+                }
             }
             let bytes = match tree.tree.blob_bounded(&oid, crate::ignore::FILE_LIMIT) {
                 Ok(bytes) => bytes,
@@ -1548,6 +1553,65 @@ mod tests {
             let result = f.decide(BTreeMap::new());
             assert_eq!(result.code, Code::Unplannable, "{kind}: {}", result.detail);
             assert!(!result.skip, "{kind}");
+        }
+    }
+    #[test]
+    fn missing_local_ignore_objects_are_unplannable() {
+        for kind in ["blob", "attributes"] {
+            let mut f = Fixture::new();
+            fs::write(f.root.join(".stoopignore"), "# local policy\n").unwrap();
+            fs::write(f.root.join(".gitattributes"), "# local attributes\n").unwrap();
+            commit_paths(&mut f, &[".stoopignore", ".gitattributes"]);
+            f.install(vec![proof(vec![])]);
+            let local = f.decide(BTreeMap::new());
+            assert_eq!(local.code, Code::Proved, "{kind}: {}", local.detail);
+            f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+            let path = if kind == "blob" {
+                ".stoopignore"
+            } else {
+                ".gitattributes"
+            };
+            let oid = tree_oid(&f.root, path);
+            git(&f.root, &["config", "remote.origin.promisor", "true"]);
+            drop_loose_blob(&f.root, &oid);
+
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(
+                result.code,
+                Code::Unplannable,
+                "{kind}: missing object did not refuse planning: {}",
+                result.detail
+            );
+            assert!(
+                !result.skip,
+                "{kind}: missing object did not refuse planning"
+            );
+            assert!(
+                result.detail.contains("not available locally"),
+                "{kind}: missing object did not refuse planning: {}",
+                result.detail
+            );
+            let prefix = if kind == "blob" {
+                "cannot read .stoopignore: object "
+            } else {
+                "cannot read attributes for .stoopignore: attributes object "
+            };
+            assert!(
+                result.detail.starts_with(prefix),
+                "{kind}: {}",
+                result.detail
+            );
+            assert_eq!(
+                f.tree.fetched_objects(),
+                0,
+                "{kind}: fetched a missing object"
+            );
+            let hex = oid.trim_start_matches("sha1:");
+            let (dir, file) = hex.split_at(2);
+            assert!(
+                !f.root.join(".git/objects").join(dir).join(file).exists(),
+                "{kind}: fetched a missing object"
+            );
         }
     }
 
