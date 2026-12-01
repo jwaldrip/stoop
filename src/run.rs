@@ -713,7 +713,7 @@ pub(crate) struct Report {
 pub(crate) enum LaunchState {
     Idle,
     Deciding { plain_argv: Vec<OsString> },
-    Running { key: String },
+    Running { key: String, traced: bool },
     Finished { status: i32 },
 }
 
@@ -770,8 +770,23 @@ fn command_started() -> Instant {
         runtime.launched = true;
         runtime.key.clone()
     });
-    set_unless_finished(LaunchState::Running { key });
+    set_unless_finished(LaunchState::Running { key, traced: false });
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before-tracer-promotion") {
+        panic!("injected before tracer promotion");
+    }
     Instant::now()
+}
+
+/// The Linux tracer calls this only after the kernel accepted EXITKILL.
+#[cfg(target_os = "linux")]
+pub(crate) fn tracer_armed() {
+    let mut state = LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let LaunchState::Running { traced, .. } = &mut *state {
+        *traced = true;
+    }
 }
 
 fn command_finished(started: Instant, status: i32) {
@@ -783,7 +798,10 @@ fn command_finished(started: Instant, status: i32) {
             .saturating_add(milliseconds(started));
         runtime.unit_run
     });
-    if !unit_run {
+    if unit_run {
+        let key = RUNTIME.with(|runtime| runtime.borrow().key.clone());
+        set_unless_finished(LaunchState::Running { key, traced: false });
+    } else {
         set_launch_state(LaunchState::Finished { status });
     }
 }
@@ -799,6 +817,7 @@ fn command_not_started(started: Instant, previously_started: bool) {
         set_unless_finished(if previously_started {
             LaunchState::Running {
                 key: runtime.key.clone(),
+                traced: false,
             }
         } else {
             LaunchState::Deciding {
@@ -5125,6 +5144,38 @@ mod launch_state_tests {
         drop(guard);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracer_promotion_only_marks_a_live_attached_command() {
+        if isolated("run::launch_state_tests::tracer_promotion_only_marks_a_live_attached_command")
+        {
+            return;
+        }
+        initialize_runtime(&Opts::default(), true, false, false);
+        set_launch_kind(Launch::Unit);
+        let started = command_started();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: false, .. }
+        ));
+        tracer_armed();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: true, .. }
+        ));
+        command_finished(started, 0);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: false, .. }
+        ));
+        set_launch_state(LaunchState::Finished { status: 7 });
+        tracer_armed();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
+    }
+
     #[test]
     fn hook_template_stays_idle_until_resolved() {
         if isolated("run::launch_state_tests::hook_template_stays_idle_until_resolved") {
@@ -5219,10 +5270,10 @@ mod launch_state_tests {
         });
         let started = command_started();
         command_finished(started, 0);
-        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
         let failed_launch = command_started();
         command_not_started(failed_launch, true);
-        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
         RUNTIME.with(|runtime| *runtime.borrow_mut() = Runtime::default());
         set_launch_state(LaunchState::Idle);
     }

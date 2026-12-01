@@ -31,7 +31,7 @@ impl Journal {
         matrix: Option<&str>,
         publishing: bool,
     ) -> Result<Option<Self>, String> {
-        if !run::env_switch("GITHUB_ACTIONS", true) {
+        if !publishing || !run::env_switch("GITHUB_ACTIONS", true) {
             return Ok(None);
         }
         let temp = run::env_str("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?;
