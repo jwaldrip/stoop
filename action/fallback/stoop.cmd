@@ -1,0 +1,5 @@
+@echo off
+set "STOOP_BASH=%ProgramFiles%\Git\bin\bash.exe"
+if not exist "%STOOP_BASH%" set "STOOP_BASH=bash"
+"%STOOP_BASH%" "%~dp0stoop" %*
+exit /b %errorlevel%

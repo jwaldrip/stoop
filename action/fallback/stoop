@@ -1,0 +1,87 @@
+#!/bin/sh
+# The stoop shim. The action installs it when the pinned release cannot be used, so commands run
+# plainly with the same argument handling as stoop. A failed command in a job that may record
+# leaves a marker, which the post step reads to drop the store.
+
+enabled() {
+  value=$1
+  while :; do
+    case "$value" in
+      [[:space:]]*) value=${value#?} ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$value" in
+      *[[:space:]]) value=${value%?} ;;
+      *) break ;;
+    esac
+  done
+  value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+  case "$value" in
+    ''|0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+run_plain() {
+  if [ "$#" -eq 0 ]; then
+    echo 'stoop: nothing to run' >&2
+    exit 2
+  fi
+  if enabled "${STOOP_OFF-}" || enabled "${STOOP_NO_RECORD-}"; then
+    exec "$@"
+  fi
+  "$@"
+  status=$?
+  if [ "$status" -ne 0 ] && [ -n "${RUNNER_TEMP-}" ]; then
+    mkdir -p "$RUNNER_TEMP/stoop" && : > "$RUNNER_TEMP/stoop/shim-failed"
+  fi
+  exit "$status"
+}
+
+if [ "$#" -eq 0 ]; then
+  exit 0
+fi
+
+command=$1
+case "$command" in
+  explain)
+    echo 'stoop: would run: stoop is not installed'
+    exit 1
+    ;;
+  run | sh)
+    shift
+    ;;
+  summary | prune | store | pull | push | forget | status | ls | plan | mcp | report | help | version | -h | --help | -V | --version)
+    exit 0
+    ;;
+esac
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --)
+      shift
+      break
+      ;;
+    --key | --root | --store | --restore | --outputs-store | --env | --ignore | --ignore-env | --max-age | --probe | --sync | --status-fd)
+      shift
+      [ "$#" -gt 0 ] && shift
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$command" = sh ]; then
+  if [ "$#" -eq 0 ]; then
+    echo 'stoop: sh needs a script path' >&2
+    exit 2
+  fi
+  run_plain bash --noprofile --norc -eo pipefail "$@"
+fi
+run_plain "$@"

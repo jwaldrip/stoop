@@ -1,0 +1,16 @@
+name: Set up stoop
+description: Install stoop and restore its proof store
+inputs:
+  mode:
+    description: on, shadow, off, and optional per-job overrides
+    required: false
+    default: ''
+  binary:
+    description: Path to a locally built stoop binary
+    required: false
+    default: ''
+runs:
+  using: node24
+  main: action/dist/main.cjs
+  post: action/dist/post.cjs
+  post-if: '!cancelled()'

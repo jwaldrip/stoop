@@ -1,0 +1,64 @@
+name: Action
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  action:
+    name: Action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install zstd for the cache round trip
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          else
+            brew list --versions zstd >/dev/null 2>&1 || brew install zstd
+          fi
+      - name: Build, and check that the committed bundles match
+        shell: bash
+        run: |
+          (cd action && npm ci && npm run build)
+          git diff --exit-code action/dist
+          test -z "$(git status --porcelain --untracked-files=all action/dist)"
+      - name: Test
+        working-directory: action
+        run: npm test
+
+  post-after-failure:
+    name: Post runs after a failed step
+    runs-on: ubuntu-latest
+    env:
+      STUB_SUMMARY_MARKER: ${{ runner.temp }}/stoop-summary-ran
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Prepare the stub binary
+        shell: bash
+        run: |
+          printf '#!/bin/sh\nexec node "%s/action/fixtures/stoop-stub.cjs" "$@"\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/stoop-fixture"
+          chmod +x "$RUNNER_TEMP/stoop-fixture"
+      - uses: ./action/fixtures/post-witness
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/stoop-fixture
+      - name: Failing step
+        id: fail
+        continue-on-error: true
+        run: exit 23
+      - name: Confirm the step failed
+        if: always()
+        env:
+          OUTCOME: ${{ steps.fail.outcome }}
+        run: test "$OUTCOME" = failure
