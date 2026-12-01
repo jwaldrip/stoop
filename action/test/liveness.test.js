@@ -15,17 +15,26 @@ const cacheUrl = new URL('../src/lib/cache-backend.js', import.meta.url).href;
 const logUrl = new URL('../src/lib/log.js', import.meta.url).href;
 const POSIX_ONLY = process.platform === 'win32' && 'the test fixture is a POSIX launcher';
 
-async function runChild(code, env, connect = () => {}) {
+async function runChild(code, env, connect) {
   const child = spawn(process.execPath, ['--input-type=module', '-e', code], {env, stdio: ['pipe', 'pipe', 'pipe']});
-  connect(child);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (data) => { stdout += data; });
   child.stderr.on('data', (data) => { stderr += data; });
   let killed = false;
-  const timer = setTimeout(() => { killed = true; child.kill(); }, 5000);
+  let started = false;
+  const stop = () => { killed = true; child.kill(); };
+  // Bound fixture startup separately from the action's post-request deadline.
+  let timer = setTimeout(stop, 30000);
+  connect(child, () => {
+    if (started) return;
+    started = true;
+    clearTimeout(timer);
+    timer = setTimeout(stop, 5000);
+  });
   const [exitCode] = await once(child, 'close');
   clearTimeout(timer);
+  assert.equal(started, true, 'the cache request did not reach the fixture');
   assert.equal(killed, false, 'the action child stayed alive after its deadline');
   assert.equal(exitCode, 0, stderr);
   for (let i = 0; i < 400; i++) {
@@ -48,12 +57,25 @@ async function fixture() {
 const prefix = `for (let i = 0; i < 400; i++) { console.log('before-out-' + i); console.error('before-err-' + i); }`;
 const coreFixture = `const core = {warning: (m) => console.log('::warning title=stoop::' + m), notice: () => {},
   exportVariable: () => {}, addPath: () => {}, saveState: () => {}, getState: () => ''};`;
+// Fire the injected deadline only after the loopback server has accepted the stalled request.
+const controlledDeadline = `
+  const realSetTimeout = globalThis.setTimeout;
+  let expire;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if (ms !== 500 || expire) return realSetTimeout(callback, ms, ...args);
+    const handle = realSetTimeout(() => {}, 30000);
+    expire = () => { clearTimeout(handle); callback(...args); };
+    return handle;
+  };
+  process.stdin.once('data', () => { process.stdin.destroy(); expire(); });
+`;
 
 test('stalled lookup exits after the restore deadline and drains both streams', {skip: POSIX_ONLY}, async () => {
   const f = await fixture();
   let received = 0;
   let child;
-  const server = createServer(() => { received++; child.stdin.write('continue\n'); });
+  let started;
+  const server = createServer(() => { received++; started(); child.stdin.write('continue\n'); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const env = {...process.env, RUNNER_TEMP: f.root, GITHUB_WORKSPACE: f.workspace,
@@ -66,20 +88,13 @@ test('stalled lookup exits after the restore deadline and drains both streams', 
     import {cacheBackend} from ${JSON.stringify(cacheUrl)};
     ${coreFixture}
     ${prefix}
+    ${controlledDeadline}
     const backend = cacheBackend();
-    const resolve = backend.resolve.bind(backend);
-    backend.resolve = async (...args) => {
-      const pending = resolve(...args);
-      console.log('lookup-started');
-      await new Promise((done) => process.stdin.once('data', done));
-      process.stdin.destroy();
-      return pending;
-    };
     await runMain({env: process.env, coreApi: core, cacheApi: backend, actionDir: ${JSON.stringify(actionDir)},
       inputMode: 'on', binary: ${JSON.stringify(f.launcher)}, payload: {repository: {default_branch:'main'}}, limits:{timeoutMs:500}});
   `;
   try {
-    const result = await runChild(code, env, (process) => { child = process; });
+    const result = await runChild(code, env, (process, ready) => { child = process; started = ready; });
     assert.equal(received, 1);
     assert.match(result.stdout, /stoop: store restore timed out after 120 s; running without a store/);
     await assert.rejects(access(f.store));
@@ -95,7 +110,9 @@ test('stalled cache reservation exits after the save deadline and drains both st
   await mkdir(path.dirname(f.store), {recursive: true});
   await writeFile(path.join(path.dirname(f.store), 'shim-failed'), '');
   let received = 0;
-  const server = createServer(() => { received++; });
+  let child;
+  let started;
+  const server = createServer(() => { received++; started(); child.stdin.write('continue\n'); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const env = {...process.env, RUNNER_TEMP: f.root, GITHUB_WORKSPACE: f.workspace,
@@ -106,12 +123,13 @@ test('stalled cache reservation exits after the save deadline and drains both st
     import {cacheBackend} from ${JSON.stringify(cacheUrl)};
     ${coreFixture}
     ${prefix}
+    ${controlledDeadline}
     await runPost({env: process.env, coreApi: core, cacheApi: cacheBackend(), saveTimeoutMs:500,
       state:{mode:'on', shim:true, role:'record', scope:'test', reason:'fixture', base:${JSON.stringify(path.dirname(f.store))},
         store:${JSON.stringify(f.store)}, key:'test-key'}});
   `;
   try {
-    const result = await runChild(code, env);
+    const result = await runChild(code, env, (process, ready) => { child = process; started = ready; });
     assert.equal(received, 1);
     assert.match(result.stdout, /::warning title=stoop::store save timed out after 300 s; not saved/);
     const contents = await import('node:fs/promises').then((fs) => fs.readdir(f.store));
