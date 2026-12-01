@@ -337,7 +337,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     for s in [&source, &relocated] {
         s.executable("t", &runner);
         s.write("tests/b.flag", "ok\n");
-        s.git("main");
+        s.git("feature");
         let status = std::process::Command::new("git")
             .current_dir(&s.root)
             .env_clear()
@@ -359,6 +359,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     let socket = source.outside.join("missing.sock");
     let env = [
         ("STOOP_STORE", store.to_str().unwrap()),
+        ("STOOP_DEFAULT_BRANCH", "main"),
         ("SOCKET_PATH", socket.to_str().unwrap()),
     ];
     let first = source.hook(&env);
@@ -370,6 +371,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
         .arg(&relocated.root)
         .args(["--", "./t", HOOK])
         .env("STOOP_STORE", &store)
+        .env("STOOP_DEFAULT_BRANCH", "main")
         .env("SOCKET_PATH", &socket)
         .output()
         .unwrap();
