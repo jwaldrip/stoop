@@ -1,8 +1,11 @@
 mod support;
 
+#[cfg(unix)]
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
@@ -13,11 +16,13 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "stoop-ledger-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "stoop-ledger-e2e-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -166,6 +171,40 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
     assert_eq!(rows[3]["shadow"], true);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_package_filename_produces_input_reason_code() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("root");
+    let store = fixture.0.join("store");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("package.json"), "first").unwrap();
+    let command = |check: bool| {
+        let mut cmd = support::stoop();
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &fixture.0)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .current_dir(&root)
+            .args(["run", "--key", "package"]);
+        if check {
+            cmd.arg("--no-record");
+        }
+        cmd.args(["--", "sh", "-c", "cat package.json >/dev/null"]);
+        cmd.output().unwrap()
+    };
+    success(&command(false));
+    fs::write(root.join("package.json"), "second").unwrap();
+    success(&command(true));
+    let rows = fixture.ledger();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["reason_code"], "input", "{:?}", rows[1]);
+    assert!(rows[1]["reason"].as_str().unwrap().contains("package.json"));
+}
+
 #[cfg(unix)]
 #[test]
 fn ledger_sixteen_concurrent_processes_append_valid_rows() {
@@ -267,9 +306,11 @@ fn shell_check_role_never_creates_a_publishing_journal() {
     }
 }
 
+#[cfg(unix)]
 fn row(decision: &str, n: usize) -> Value {
     json!({"v":1,"decision":decision,"status":0,"key":format!("key-{n}"),"record":true,"shadow":false,"full":false,"lookup_ms":2,"command_ms":3,"dropped":n,"reason":"no proof yet","dir":".","command":format!("echo row {n}")})
 }
+#[cfg(unix)]
 fn write_rows(fixture: &Fixture, rows: &[Value]) {
     let path = fixture.0.join("stoop");
     fs::create_dir_all(&path).unwrap();
@@ -282,6 +323,7 @@ fn write_rows(fixture: &Fixture, rows: &[Value]) {
     fs::write(path.join("ledger-v1.jsonl"), body).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn summary_counts_every_decision_and_sums_timings() {
     let fixture = Fixture::new();
@@ -302,7 +344,13 @@ fn summary_counts_every_decision_and_sums_timings() {
         &decisions
             .iter()
             .enumerate()
-            .map(|(n, d)| row(d, n))
+            .map(|(n, d)| {
+                let mut value = row(d, n);
+                if *d == "failed" {
+                    value["status"] = json!(1);
+                }
+                value
+            })
             .collect::<Vec<_>>(),
     );
     let summary = fixture.0.join("summary.md");
@@ -344,6 +392,7 @@ fn summary_counts_every_decision_and_sums_timings() {
     assert!(body.contains("echo row 9"));
 }
 
+#[cfg(unix)]
 #[test]
 fn summary_caps_table_and_escapes_markup() {
     let fixture = Fixture::new();
@@ -494,6 +543,67 @@ fn usage_errors_cannot_issue_workflow_commands() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_probe_output_neutralizes_workflow_commands() {
+    let fixture = Fixture::new();
+    let probe = "# ::error::payload ##[error]payload\nexit 1";
+    let out = run(fixture.cmd().env_remove("GITHUB_ACTIONS").args([
+        "run",
+        "--probe",
+        probe,
+        "--",
+        shell(),
+        "-c",
+        "exit 0",
+    ]));
+    success(&out);
+    let output = text(&out);
+    assert!(output.contains("stoop: probe"), "{output}");
+    assert!(!output.contains("::error::"), "{output}");
+    assert!(!output.contains("##["), "{output}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stale_stat_warning_neutralizes_workflow_commands_in_the_path() {
+    let fixture = Fixture::new();
+    let path = "input\n::error::payload##[error]x";
+    let full_path = fixture.0.join(path);
+    fs::write(&full_path, "pass").unwrap();
+    let original_time = fs::metadata(&full_path).unwrap().modified().unwrap();
+    let script = format!("stat -c '%s %Y' '{path}' >/dev/null");
+    let invoke = || {
+        run(fixture.cmd().env_remove("GITHUB_ACTIONS").args([
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "stale",
+            "--",
+            shell(),
+            "-c",
+            &script,
+        ]))
+    };
+    let first = invoke();
+    success(&first);
+    assert!(text(&first).contains("stoop: recorded"), "{}", text(&first));
+    fs::write(&full_path, "fail").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&full_path)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    let second = invoke();
+    success(&second);
+    let output = text(&second);
+    assert!(output.contains("stoop: not recorded:"), "{output}");
+    assert!(!output.contains("::error::"), "{output}");
+    assert!(!output.contains("##["), "{output}");
+}
+
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
 fn oidc_marker_failure_refuses_the_command() {
@@ -511,6 +621,49 @@ fn oidc_marker_failure_refuses_the_command() {
         .env("STOOP_TEST_BLOCK_FAIL", "1"));
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     assert!(!fixture.0.join("must-not-run").exists());
+}
+
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
+fn publishing_shell_panic_refuses_if_marker_is_replaced_by_a_symlink() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.sh");
+    let handshake = fixture.0.join("panic");
+    let marker = fixture.0.join("stoop/journal.blocked");
+    let target = fixture.0.join("outside");
+    fs::write(&script, "printf ran > must-not-run\n").unwrap();
+    let mut command = fixture.cmd();
+    command
+        .arg("sh")
+        .arg(&script)
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
+        .env("STOOP_TEST_PANIC", "before")
+        .env("STOOP_TEST_PANIC_WAIT", &handshake)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !handshake.with_extension("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !handshake.with_extension("ready").exists() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!("panic handshake did not start: {}", text(&output));
+    }
+    if marker.exists() {
+        fs::remove_file(&marker).unwrap();
+    }
+    symlink(&target, &marker).unwrap();
+    fs::write(handshake.with_extension("go"), b"go").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(125), "{}", text(&output));
+    assert!(!fixture.0.join("must-not-run").exists());
+    assert!(!target.exists());
 }
 
 #[test]
@@ -549,19 +702,27 @@ fn store_attestation_refuses_a_symlinked_store_root() {
     let link = fixture.0.join("link");
     fs::create_dir(&real).unwrap();
     symlink(&real, &link).unwrap();
-    let out = run(fixture
-        .cmd()
-        .args(["store", "attest", "--scope", "example", "--store"])
-        .arg(&link));
-    success(&out);
-    assert!(
-        text(&out).contains("store not attested: store is not a directory"),
-        "{}",
-        text(&out)
-    );
+    for route in [
+        link.clone(),
+        PathBuf::from(format!("{}/", link.display())),
+        link.join("."),
+    ] {
+        let out = run(fixture
+            .cmd()
+            .args(["store", "attest", "--scope", "example", "--store"])
+            .arg(&route));
+        success(&out);
+        assert!(
+            text(&out).contains("store not attested: store is not a directory"),
+            "route {}: {}",
+            route.display(),
+            text(&out)
+        );
+    }
     assert!(!real.join("attest-v1.json").exists());
 }
 
+#[cfg(unix)]
 fn proof_file(dir: &Path, key: &str, timestamps: &[u64]) {
     fs::create_dir_all(dir.join("proofs")).unwrap();
     fs::create_dir_all(dir.join("stats")).unwrap();
@@ -576,6 +737,7 @@ fn proof_file(dir: &Path, key: &str, timestamps: &[u64]) {
     .unwrap();
     fs::write(dir.join("stats").join(format!("{key}.json")), "{}").unwrap();
 }
+#[cfg(unix)]
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -583,6 +745,28 @@ fn now() -> u64 {
         .as_secs()
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_store_operand_named_local_does_not_enable_local_prune() {
+    let fixture = Fixture::new();
+    let store = fixture.0.join("--local");
+    proof_file(&store, "old", &[1]);
+    let out = run(fixture
+        .cmd()
+        .args(["prune", "--store", "--local", "--max-age", "1s"]));
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("no remote configured"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        store.join("proofs/old.json").exists(),
+        "operand triggered local deletion"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn prune_by_age_removes_expired_proofs_and_their_stats() {
     let fixture = Fixture::new();
@@ -600,6 +784,7 @@ fn prune_by_age_removes_expired_proofs_and_their_stats() {
     assert!(store.join("stats/mixed.json").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn prune_by_size_removes_oldest_keys_and_stats() {
     let fixture = Fixture::new();
@@ -651,15 +836,17 @@ fn prune_by_size_removes_oldest_keys_and_stats() {
     assert!(!store.join("proofs/new.json").exists());
     assert!(!store.join("stats/new.json").exists());
     assert!(
-        !store.join("extra-cache-data").exists(),
-        "oversized store was not emptied"
+        store.join("extra-cache-data").exists(),
+        "unknown data was removed"
     );
+    assert!(text(&out).contains("stoop: store is still 2 KiB over the 0 KiB limit (kept: unrecognized files, locked keys)"), "{}", text(&out));
     let invalid = run(fixture
         .cmd()
         .args(["prune", "--local", "--max-size", "fish"]));
     assert_eq!(invalid.status.code(), Some(2));
 }
 
+#[cfg(unix)]
 #[test]
 fn prune_refuses_repository_root_and_ancestors() {
     let fixture = Fixture::new();
@@ -689,6 +876,21 @@ fn panic_before_runs_resolved_command_and_preserves_status() {
 
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
+fn panic_before_explain_never_launches_the_command() {
+    let fixture = Fixture::new();
+    let out = run(fixture
+        .cmd()
+        .args(["explain", "--", shell(), "-c", "printf x >> count"])
+        .env("STOOP_TEST_PANIC", "before"));
+    assert_eq!(out.status.code(), Some(125), "{}", text(&out));
+    assert!(
+        !fixture.0.join("count").exists(),
+        "explain launched a command"
+    );
+}
+
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
 fn panic_idle_refuses_to_guess_a_command() {
     let fixture = Fixture::new();
     let marker = fixture.0.join("marker");
@@ -709,11 +911,22 @@ fn panic_after_keeps_both_command_statuses_without_relaunch() {
     for status in [0, 7] {
         let out = run(fixture
             .cmd()
-            .args(["run", "--", shell(), "-c", &format!("exit {status}")])
+            .args([
+                "run",
+                "--",
+                shell(),
+                "-c",
+                &format!("printf x >> count; exit {status}"),
+            ])
             .env("STOOP_NO_RECORD", "1")
             .env("STOOP_TEST_PANIC", "after"));
         assert_eq!(out.status.code(), Some(status), "{}", text(&out));
         assert!(text(&out).contains("internal error after the command finished"));
+        assert_eq!(
+            fs::read(fixture.0.join("count")).unwrap().len(),
+            if status == 0 { 1 } else { 2 },
+            "finished command relaunched"
+        );
     }
 }
 

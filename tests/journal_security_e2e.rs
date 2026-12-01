@@ -1,0 +1,288 @@
+#![cfg(unix)]
+
+mod support;
+
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture {
+    base: PathBuf,
+    runner: PathBuf,
+    script: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-journal-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&base).unwrap();
+        let runner = base.join("runner");
+        fs::create_dir(&runner).unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = base.join("step.sh");
+        fs::write(
+            &script,
+            "printf ran > child-ran\ntest -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n",
+        )
+        .unwrap();
+        Self {
+            base,
+            runner,
+            script,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = support::stoop();
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.base)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &self.runner)
+            .env("STOOP_SYNC", "git")
+            .env("STOOP_SYNC_WRITE", "1")
+            .env("STOOP_STORE", self.base.join("store"))
+            .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-secret")
+            .current_dir(&self.base)
+            .args(["sh", "--allow-id-token"])
+            .arg(&self.script);
+        command
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.runner.join("stoop")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn fifo(path: &Path) {
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is NUL-terminated and points inside the test fixture.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+fn lock(file: &File, operation: libc::c_int) {
+    // SAFETY: the file owns a valid descriptor for the duration of the operation.
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), operation) }, 0);
+}
+
+#[test]
+fn oidc_shell_publishes_private_marker_before_launch() {
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.runner, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.command().output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(fixture.base.join("child-ran")).unwrap(), b"ran");
+    let runner = fs::metadata(&fixture.runner).unwrap();
+    let dir = fs::metadata(fixture.dir()).unwrap();
+    let marker = fs::symlink_metadata(fixture.dir().join("journal.blocked")).unwrap();
+    let journal_lock = fs::symlink_metadata(fixture.dir().join("journal.lock")).unwrap();
+    assert_eq!(runner.mode() & 0o7777, 0o755);
+    assert_eq!(dir.mode() & 0o7777, 0o700);
+    assert!(marker.file_type().is_file());
+    assert!(journal_lock.file_type().is_file());
+    assert_eq!(marker.mode() & 0o7777, 0o600);
+    assert_eq!(journal_lock.mode() & 0o7777, 0o600);
+    // SAFETY: geteuid has no preconditions.
+    assert_eq!(marker.uid(), unsafe { libc::geteuid() });
+    assert!(!fixture.dir().join("journal.json").exists());
+}
+
+#[test]
+fn unsafe_marker_inodes_refuse_launch_without_touching_target() {
+    for kind in ["symlink", "fifo"] {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.dir()).unwrap();
+        fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = fixture.dir().join("journal.blocked");
+        let victim = fixture.base.join("victim");
+        fs::write(&victim, b"unchanged").unwrap();
+        if kind == "symlink" {
+            symlink(&victim, &marker).unwrap();
+        } else {
+            fifo(&marker);
+        }
+        let mut child = fixture
+            .command()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{kind} marker caused the shell to block");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success(), "{kind} marker permitted the launch");
+        assert!(!fixture.base.join("child-ran").exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
+    }
+}
+
+#[test]
+fn shell_waits_for_the_stable_journal_lock() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.dir()).unwrap();
+    fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.dir().join("journal.lock"))
+        .unwrap();
+    lock(&guard, libc::LOCK_EX);
+    let mut child = fixture
+        .command()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "shell did not wait for the journal lock"
+    );
+    assert!(!fixture.dir().join("journal.blocked").exists());
+    assert!(!fixture.base.join("child-ran").exists());
+    lock(&guard, libc::LOCK_UN);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(fixture.base.join("child-ran")).unwrap(), b"ran");
+    assert!(fixture.dir().join("journal.lock").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let fixture = Fixture::new();
+    let script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f first-go ]; do sleep 0.01; done\nfi\n";
+    fs::write(&fixture.script, script).unwrap();
+    let mut hash = blake3::Hasher::new();
+    for field in [script.as_slice(), b"", b"", b""] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    let key = format!("sh-{}", &hash.finalize().to_hex()[..20]);
+    fs::create_dir(fixture.dir()).unwrap();
+    fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = serde_json::json!({
+        "path": fixture.dir().join("journal.json"),
+        "key": "job-test",
+        "expected": [key],
+        "record": {"created": 0, "status": "running", "steps": []},
+        "blocked": false,
+        "claim": null
+    });
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.dir().join("journal.json"))
+        .unwrap();
+    file.write_all(journal.to_string().as_bytes()).unwrap();
+    drop(file);
+    let mut first = fixture
+        .command()
+        .env_remove("STOOP_PASS_ENV")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture.base.join("first-ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !fixture.base.join("first-ready").exists() {
+        let _ = first.kill();
+        let output = first.wait_with_output().unwrap();
+        panic!(
+            "first shell did not start: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let second = fixture
+        .command()
+        .env_remove("STOOP_PASS_ENV")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env("SECOND", "1")
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(fixture.dir().join("journal.blocked").is_file());
+    assert!(fixture.base.join("second-ran").exists());
+    fs::write(fixture.base.join("first-go"), b"go").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.dir().join("journal.json")).unwrap()).unwrap();
+    assert!(
+        journal["claim"].is_string(),
+        "active claim was cleared after overlap"
+    );
+    assert!(
+        !fixture.base.join("store/jobs").exists(),
+        "overlap published a job record"
+    );
+}
+
+#[test]
+fn symlinked_runner_temp_refuses_untraced_launch() {
+    let fixture = Fixture::new();
+    let alias = fixture.base.join("runner-alias");
+    symlink(&fixture.runner, &alias).unwrap();
+    let output = fixture
+        .command()
+        .env("RUNNER_TEMP", &alias)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!fixture.base.join("child-ran").exists());
+    assert!(!fixture.dir().join("journal.blocked").exists());
+}

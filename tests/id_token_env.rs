@@ -208,21 +208,28 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
             .env("RUNNER_TEMP", temp);
     };
     let baseline_temp = f.0.join("baseline");
+    fs::create_dir(&baseline_temp).unwrap();
     let mut baseline = f.command(&["sh", script.to_str().unwrap()]);
     context(&mut baseline, &baseline_temp);
     let baseline = baseline.output().unwrap();
-    assert_eq!(
-        baseline.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&baseline.stderr)
-    );
-    assert!(
-        baseline_temp.join("stoop/journal.json").is_file(),
-        "the normal journal did not open: {}",
-        String::from_utf8_lossy(&baseline.stderr)
-    );
-    assert!(!baseline_temp.join("stoop/journal.blocked").exists());
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            baseline.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        assert!(
+            baseline_temp.join("stoop/journal.json").is_file(),
+            "the normal journal did not open: {}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        assert!(!baseline_temp.join("stoop/journal.blocked").exists());
+    } else {
+        success(&baseline);
+        assert!(baseline_temp.join("stoop/journal.blocked").is_file());
+        assert!(!baseline_temp.join("stoop/journal.json").exists());
+    }
     let mut allowed = f.command(&["sh", "--allow-id-token", script.to_str().unwrap()]);
     context(&mut allowed, &f.0);
     allowed.env("STOOP_PASS_ENV", TOKEN);
@@ -287,8 +294,11 @@ fn blocked_journal_initialization_warns_once() {
         success(&out);
         errors.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    let message =
-        "stoop: job record not written: job workflow ref differs from caller workflow ref";
+    let message = if cfg!(target_os = "linux") {
+        "stoop: job record not written: job workflow ref differs from caller workflow ref"
+    } else {
+        "stoop: job record not written: tracing is unavailable"
+    };
     assert_eq!(
         errors.lines().filter(|line| *line == message).count(),
         1,
@@ -305,10 +315,10 @@ fn blocked_journal_initialization_warns_once() {
 }
 
 #[test]
-fn missing_runner_temp_warns_each_step_without_creating_a_marker() {
+fn missing_runner_temp_refuses_publishing_shell_without_launch() {
     let f = Fixture::new();
     let script = f.0.join("step.sh");
-    fs::write(&script, "true\n").unwrap();
+    fs::write(&script, "printf ran > child-ran\n").unwrap();
     for allow_token in [false, true] {
         let args = if allow_token {
             vec!["sh", "--allow-id-token", script.to_str().unwrap()]
@@ -329,27 +339,13 @@ fn missing_runner_temp_warns_each_step_without_creating_a_marker() {
             command.env("STOOP_PASS_ENV", TOKEN);
         }
         let out = command.output().unwrap();
-        success(&out);
+        assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let reason = if allow_token {
-            "OIDC request credentials passed"
-        } else {
-            "missing RUNNER_TEMP"
-        };
-        let message = format!("stoop: job record not written: {reason}");
-        assert_eq!(
-            stderr.lines().filter(|line| *line == message).count(),
-            1,
+        assert!(
+            stderr.contains("cannot open job state: missing RUNNER_TEMP"),
             "{stderr}"
         );
-        assert_eq!(
-            stderr
-                .lines()
-                .filter(|line| *line == format!("::warning::{message}"))
-                .count(),
-            1,
-            "{stderr}"
-        );
+        assert!(!f.0.join("child-ran").exists());
     }
     let markers: Vec<_> = fs::read_dir(&f.0)
         .unwrap()
@@ -417,7 +413,11 @@ fn blocked_job_spec_warns_once_with_an_annotation() {
         success(&output);
         errors.push_str(&String::from_utf8_lossy(&output.stderr));
     }
-    let message = "stoop: job record not written: job outputs are not supported";
+    let message = if cfg!(target_os = "linux") {
+        "stoop: job record not written: job outputs are not supported"
+    } else {
+        "stoop: job record not written: tracing is unavailable"
+    };
     assert_eq!(
         errors.lines().filter(|line| *line == message).count(),
         1,
@@ -503,7 +503,11 @@ fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
         annotations.iter().all(|line| !line.contains(SECRET)),
         "secret leaked in Actions annotations: {annotations:?}"
     );
-    let message = "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2";
+    let message = if cfg!(target_os = "linux") {
+        "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2"
+    } else {
+        "stoop: job record not written: tracing is unavailable"
+    };
     assert!(stderr.lines().any(|line| line == message), "{stderr}");
     assert_eq!(annotations, vec![format!("::warning::{message}")]);
 }

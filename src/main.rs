@@ -1,3 +1,6 @@
+#[cfg(all(feature = "fault-injection", not(debug_assertions)))]
+compile_error!("fault-injection is not available in release builds");
+
 mod attest;
 mod gc;
 #[allow(dead_code)]
@@ -32,6 +35,35 @@ use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+type PanicGate = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+enum PanicIntent {
+    Refuse,
+    Run,
+    PublishingShell(Option<PanicGate>),
+}
+
+static PANIC_INTENT: std::sync::Mutex<PanicIntent> = std::sync::Mutex::new(PanicIntent::Refuse);
+
+fn set_panic_intent(intent: PanicIntent) {
+    *PANIC_INTENT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = intent;
+}
+
+fn panic_may_launch() -> bool {
+    let intent = match PANIC_INTENT.try_lock() {
+        Ok(intent) => intent.clone(),
+        Err(_) => return false,
+    };
+    match intent {
+        PanicIntent::Run => true,
+        PanicIntent::PublishingShell(Some(gate)) => gate().is_ok(),
+        PanicIntent::Refuse | PanicIntent::PublishingShell(None) => false,
+    }
+}
+
 const HELP: &str = "\
 stoop: run only what matters.
 
@@ -49,6 +81,12 @@ USAGE
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
+                          keeps unrecognized files and locked keys if still over size
+                          uses pinned no-follow directories. A same-user rename of a
+                          pinned directory may cause a recognized proof or stats file
+                          to be deleted, or prune's lock directory, key lock or temp
+                          file to be created there. Substituted links cannot redirect
+                          operations into another inode.
   stoop summary                                 print job totals and summary
   stoop store attest --store DIR --scope SCOPE  attest the local store
   stoop store verify --store DIR --scope SCOPE  verify a store attestation
@@ -112,6 +150,9 @@ GITHUB ACTIONS
     defaults:
       run:
         shell: stoop sh {0}
+  The CI ledger, summary, and local prune are unavailable on Windows.
+  Windows shells run normally without publishing job records.
+  Ledger rows are trusted only as much as other steps in the same job.
 
 SHARING PROOFS
   --sync git[:REMOTE]  fetch proofs from the repository's git remote on a miss
@@ -180,10 +221,18 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
             eprintln!("stoop: summary takes no arguments");
             return 2;
         }
-        summary::print();
-        return 0;
+        #[cfg(windows)]
+        {
+            eprintln!("stoop: summary is not available on Windows");
+            return 2;
+        }
+        #[cfg(not(windows))]
+        {
+            summary::print();
+            return 0;
+        }
     }
-    if cmd == "prune" && args.iter().any(|arg| arg == "--local") {
+    if cmd == "prune" && local_prune_requested(&args) {
         return local_prune(&args);
     }
     if cmd == "plan" {
@@ -460,6 +509,9 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
         }
         c => {
             o.argv = rest;
+            if c == "run" {
+                set_panic_intent(PanicIntent::Run);
+            }
             match o.status_fd.take() {
                 Some(fd) if c == "run" => report_run(o, fd),
                 _ if c == "explain" => run::run(o, true),
@@ -495,6 +547,10 @@ fn install_panic_hook() {
                 std::process::exit(125);
             }
             run::LaunchState::Deciding { plain_argv } if !plain_argv.is_empty() => {
+                if !panic_may_launch() {
+                    eprintln!("stoop: internal error before the command started: {message}; refusing to launch without a safe intent and journal");
+                    std::process::exit(125);
+                }
                 eprintln!("stoop: internal error before the command started: {message}; running it plainly");
                 let mut command = std::process::Command::new(&plain_argv[0]);
                 command.args(&plain_argv[1..]);
@@ -541,33 +597,15 @@ fn install_panic_hook() {
     }));
 }
 
-fn block_journal(path: &std::path::Path, reason: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+#[cfg(unix)]
+fn block_job_locked(state: &journal::JobState, reason: &str) -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
-    if reason == b"OIDC request credentials passed"
+    if reason == "OIDC request credentials passed"
         && std::env::var_os("STOOP_TEST_BLOCK_FAIL").is_some()
     {
-        return Err(std::io::Error::other("injected marker failure"));
+        return Err("injected marker failure".into());
     }
-    std::fs::create_dir_all(path.parent().expect("journal marker has a parent"))?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => file.write_all(reason),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(path)?.file_type().is_file() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "journal marker is not a regular file",
-                ))
-            }
-        }
-        Err(error) => Err(error),
-    }
+    state.block_locked(reason.as_bytes())
 }
 
 fn run_and_record(o: Opts, observe_runners: bool) -> i32 {
@@ -668,6 +706,8 @@ fn store_command(args: &[OsString]) -> i32 {
     } else {
         cwd.join(selected)
     };
+    // Remove trailing separators and dot components without resolving symlinks.
+    let store: PathBuf = store.components().collect();
     if action == "attest" {
         match attest::attest_store(&store, scope) {
             Ok(digest) => println!("stoop: store attested ({})", safe_workflow(&digest)),
@@ -693,6 +733,48 @@ fn store_command(args: &[OsString]) -> i32 {
     }
 }
 
+fn local_prune_requested(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--local" {
+            return true;
+        }
+        let Some(flag) = arg.to_str() else {
+            break;
+        };
+        if flag == "--" || !flag.starts_with("--") {
+            break;
+        }
+        if matches!(
+            flag,
+            "--key"
+                | "--root"
+                | "--store"
+                | "--restore"
+                | "--outputs-store"
+                | "--grace"
+                | "--env"
+                | "--ignore"
+                | "--ignore-env"
+                | "--max-age"
+                | "--max-size"
+                | "--probe"
+                | "--sync"
+                | "--status-fd"
+        ) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn local_prune(_args: &[OsString]) -> i32 {
+    eprintln!("stoop: prune --local is not available on Windows");
+    2
+}
+
+#[cfg(not(windows))]
 fn local_prune(args: &[OsString]) -> i32 {
     let mut options = Opts::default();
     let mut max_size = None;
@@ -750,9 +832,21 @@ fn local_prune(args: &[OsString]) -> i32 {
         }
         i += 1;
     }
+    if !local {
+        eprintln!("stoop: prune requires --local");
+        return 2;
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(&options, &cwd);
-    let store = store_for(&options);
+    let selected = options
+        .store
+        .or_else(|| run::env_str("STOOP_STORE").map(PathBuf::from))
+        .unwrap_or_else(|| root.join(".stoop"));
+    let store = if selected.is_absolute() {
+        selected
+    } else {
+        cwd.join(selected)
+    };
     gc::prune(&store, options.max_age, max_size, &root);
     0
 }
@@ -910,76 +1004,159 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
     argv.extend(rest.iter().cloned());
     o.argv = argv;
     let remote = sync_for(o).ok();
-    let publishing = !o.no_record
+    let publishing = run::env_switch("GITHUB_ACTIONS", true)
+        && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
         && !run::env_switch("STOOP_OFF", true)
         && remote.as_ref().is_some_and(|remote| remote.write);
     if !publishing {
+        set_panic_intent(PanicIntent::Run);
         return run_and_record(std::mem::take(o), false);
     }
-    let blocked =
-        run::env_str("RUNNER_TEMP").map(|t| PathBuf::from(t).join("stoop/journal.blocked"));
-    if !o.pass_env.is_empty() {
-        if run::env_switch("GITHUB_ACTIONS", true) {
-            if let Some(path) = &blocked {
-                let already_blocked = path.exists();
-                let result = block_journal(path, b"OIDC request credentials passed");
-                if let Err(error) = result {
-                    eprintln!("stoop: cannot block job journal before passing OIDC request credentials: {error}");
-                    return 2;
-                }
-                if !already_blocked {
-                    warn_job_record("OIDC request credentials passed");
-                }
-            } else {
-                warn_job_record("OIDC request credentials passed");
-            }
-        }
-        return run_and_record(std::mem::take(o), false);
+    #[cfg(not(unix))]
+    {
+        eprintln!("stoop: job records are not published from Windows");
+        set_panic_intent(PanicIntent::Run);
+        run_and_record(std::mem::take(o), false)
     }
-    let mut journal = if blocked.as_ref().is_some_and(|p| p.exists()) {
-        None
-    } else {
-        match journal::Journal::open(
-            &root,
-            matrix.as_deref(),
-            remote.as_ref().is_some_and(|r| r.write),
-        ) {
-            Ok(journal) => journal,
-            Err(error) => {
-                warn_job_record(&error);
-                if let Some(path) = &blocked {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                        let _ = std::fs::write(path, b"blocked");
-                    }
-                }
-                None
-            }
+    #[cfg(unix)]
+    {
+        shell_publishing(o, &root, matrix.as_deref(), remote.as_ref())
+    }
+}
+
+#[cfg(unix)]
+fn shell_publishing(
+    o: &mut Opts,
+    root: &std::path::Path,
+    matrix: Option<&str>,
+    remote: Option<&sync::Remote>,
+) -> i32 {
+    set_panic_intent(PanicIntent::PublishingShell(None));
+    let state = match journal::JobState::open() {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("stoop: cannot open job state: {}", safe_workflow(&error));
+            return 2;
         }
     };
-    let journal_error = journal
-        .as_mut()
-        .and_then(|j| j.before(o.key.as_deref().unwrap_or_default()).err());
-    if let Some(error) = journal_error {
-        eprintln!("stoop: journal: {error}; continuing");
-        journal = None;
+    let panic_state = std::sync::Arc::clone(&state);
+    set_panic_intent(PanicIntent::PublishingShell(Some(std::sync::Arc::new(
+        move || panic_state.try_block(b"internal error before command launch"),
+    ))));
+    let plain_state = std::sync::Arc::clone(&state);
+    if !run::install_plain_guard(std::sync::Arc::new(move || {
+        plain_state.block(b"unrecorded plain command")
+    })) {
+        eprintln!("stoop: cannot install job journal guard");
+        return 2;
     }
+    let lock = match state.lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("stoop: cannot lock job journal: {}", safe_workflow(&error));
+            return 2;
+        }
+    };
+    let admitted = (|| -> Result<Option<String>, String> {
+        if state.blocked()? {
+            state.block_locked(b"job record already blocked")?;
+            return Ok(None);
+        }
+        let reason = if !o.pass_env.is_empty() {
+            Some("OIDC request credentials passed")
+        } else if !trace::supported() {
+            Some("tracing is unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            block_job_locked(&state, reason)?;
+            warn_job_record(reason);
+            return Ok(None);
+        }
+        let mut journal = match journal::Journal::open_in(root, matrix, &state) {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                block_job_locked(&state, "job journal unavailable")?;
+                return Ok(None);
+            }
+            Err(error) => {
+                block_job_locked(&state, "job journal unavailable")?;
+                warn_job_record(&error);
+                return Ok(None);
+            }
+        };
+        if journal.claim().is_some() {
+            block_job_locked(&state, "overlapping job commands")?;
+            warn_job_record("overlapping job commands");
+            return Ok(None);
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let claim = format!("{}-{stamp}", std::process::id());
+        journal.set_claim(Some(claim.clone()));
+        if let Err(error) = journal.before(o.key.as_deref().unwrap_or_default()) {
+            block_job_locked(&state, "cannot save job journal")?;
+            warn_job_record(&error);
+            return Ok(None);
+        }
+        if !journal.eligible() {
+            block_job_locked(&state, "job step does not match workflow")?;
+            return Ok(None);
+        }
+        Ok(Some(claim))
+    })();
+    drop(lock);
+    let claim = match admitted {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return run_and_record(std::mem::take(o), false),
+        Err(error) => {
+            eprintln!("stoop: cannot block job journal: {}", safe_workflow(&error));
+            return 2;
+        }
+    };
     let proofs = store_for(o);
     let jobs = jobs_for(o);
-    o.defer_push =
-        journal.as_ref().is_some_and(|j| j.eligible()) && remote.as_ref().is_some_and(|r| r.write);
+    o.defer_push = true;
     let cwd = std::env::current_dir().unwrap_or_default();
-    let root = run::root_for(o, &cwd);
     let argv = o.argv.clone();
     let outcome = run::run_outcome(std::mem::take(o), false);
     #[cfg(feature = "fault-injection")]
     inject_after();
-    ledger::append(&outcome, &argv, &root, &cwd);
-    if let Some(journal) = &mut journal {
-        if let Err(error) = journal.after(&outcome, &jobs, &proofs, remote.as_ref()) {
-            eprintln!("stoop: journal: {error}; continuing");
+    ledger::append(&outcome, &argv, root, &cwd);
+    let finished = (|| -> Result<(), String> {
+        let _lock = state.lock()?;
+        if state.blocked()? {
+            state.block_locked(b"job record already blocked")?;
+            return Ok(());
         }
+        let mut journal = match journal::Journal::reload_in(&state) {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                block_job_locked(&state, "job journal disappeared")?;
+                return Ok(());
+            }
+            Err(error) => {
+                block_job_locked(&state, "cannot reload job journal")?;
+                warn_job_record(&error);
+                return Ok(());
+            }
+        };
+        if journal.claim() != Some(claim.as_str()) || outcome.report.decision.is_none() {
+            block_job_locked(&state, "job command was not journaled")?;
+            return Ok(());
+        }
+        if let Err(error) = journal.after(&outcome, &jobs, &proofs, remote) {
+            block_job_locked(&state, "cannot finish job journal")?;
+            warn_job_record(&error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = finished {
+        warn_job_record(&error);
     }
     outcome.status
 }
@@ -1126,5 +1303,89 @@ mod workflow_reason_tests {
         assert!(!line.contains("::error::x"), "{line:?}");
         assert!(!line.contains("##[error]x"), "{line:?}");
         assert!(!line.contains('\u{1b}'), "{line:?}");
+    }
+}
+
+#[cfg(test)]
+mod prune_option_tests {
+    use super::*;
+
+    #[test]
+    fn local_is_a_flag_not_an_option_operand() {
+        let words = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!local_prune_requested(&words(&["--store", "--local"])));
+        assert!(!local_prune_requested(&words(&["--root", "--local"])));
+        assert!(!local_prune_requested(&words(&["--", "--local"])));
+        assert!(local_prune_requested(&words(&[
+            "--store", "--local", "--local"
+        ])));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_ci_tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn isolated(name: &str, mode: &str) -> Option<PathBuf> {
+        const CHILD: &str = "STOOP_TEST_WINDOWS_CI_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("stoop-win-ci-{}-{mode}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sentinel"), "keep").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &dir)
+            .env("GITHUB_STEP_SUMMARY", dir.join("summary"))
+            .env("STOOP_STORE", &dir)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!dir.join("summary").exists());
+        assert!(!dir.join("stoop").exists());
+        assert_eq!(fs::read_to_string(dir.join("sentinel")).unwrap(), "keep");
+        Some(dir)
+    }
+
+    #[test]
+    fn summary_refuses_without_opening_files() {
+        if let Some(dir) = isolated(
+            "windows_ci_tests::summary_refuses_without_opening_files",
+            "summary",
+        ) {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(real_main(vec!["summary".into()]), 2);
+    }
+
+    #[test]
+    fn local_prune_refuses_without_deleting() {
+        if let Some(dir) = isolated(
+            "windows_ci_tests::local_prune_refuses_without_deleting",
+            "prune",
+        ) {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(
+            real_main(vec![
+                "prune".into(),
+                "--local".into(),
+                "--max-size".into(),
+                "0".into()
+            ]),
+            2
+        );
     }
 }

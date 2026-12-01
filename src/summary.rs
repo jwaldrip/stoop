@@ -1,12 +1,18 @@
+#[cfg(unix)]
 use crate::ledger::{self, Row};
+#[cfg(unix)]
 use crate::run;
+#[cfg(unix)]
 use serde::Serialize;
+#[cfg(unix)]
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 
+#[cfg(unix)]
 const SUMMARY_LIMIT: usize = 512 * 1024;
 
+#[cfg(unix)]
 #[derive(Serialize)]
 struct Totals {
     v: u8,
@@ -32,12 +38,13 @@ struct Totals {
     command_ms: u64,
 }
 
+#[cfg(unix)]
 impl Totals {
     fn new() -> Self {
         let store = run::env_str("STOOP_STORE_STATE").unwrap_or_default();
         Self {
             v: 1,
-            job: run::env_str("GITHUB_JOB").unwrap_or_default(),
+            job: crate::safe_workflow(&run::env_str("GITHUB_JOB").unwrap_or_default()),
             mode: if run::env_switch("STOOP_OFF", true) {
                 "off"
             } else if run::env_switch("STOOP_SHADOW", true) {
@@ -79,25 +86,31 @@ impl Totals {
     fn add(&mut self, row: &Row) {
         self.commands = self.commands.saturating_add(1);
         let count = match row.decision.as_str() {
-            "skipped" => &mut self.skipped,
-            "would-skip" => &mut self.would_skip,
-            "would-skip-failed" => &mut self.would_skip_failed,
-            "ran" => &mut self.ran,
-            "recorded" => &mut self.recorded,
-            "unrecorded" => &mut self.unrecorded,
-            "failed" => &mut self.failed,
-            "untraced" => &mut self.untraced,
-            "plain" => &mut self.plain,
-            "off" => &mut self.off,
+            "skipped" => Some(&mut self.skipped),
+            "would-skip" => Some(&mut self.would_skip),
+            "would-skip-failed" => Some(&mut self.would_skip_failed),
+            "ran" => Some(&mut self.ran),
+            "recorded" => Some(&mut self.recorded),
+            "unrecorded" => Some(&mut self.unrecorded),
+            "failed" => None,
+            "untraced" => Some(&mut self.untraced),
+            "plain" => Some(&mut self.plain),
+            "off" => Some(&mut self.off),
             _ => return,
         };
-        *count = count.saturating_add(1);
+        if let Some(count) = count {
+            *count = count.saturating_add(1);
+        }
+        if row.status != 0 {
+            self.failed = self.failed.saturating_add(1);
+        }
         self.dropped = self.dropped.saturating_add(row.dropped as u64);
         self.lookup_ms = self.lookup_ms.saturating_add(row.lookup_ms);
         self.command_ms = self.command_ms.saturating_add(row.command_ms);
     }
 }
 
+#[cfg(unix)]
 fn markdown(text: &str) -> String {
     let mut result = String::new();
     for ch in text.chars() {
@@ -108,39 +121,25 @@ fn markdown(text: &str) -> String {
             '|' => result.push_str("&#124;"),
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
-            c if c.is_control() => result.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                ) =>
+            {
+                result.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            // Entities decode as text after Markdown parsing, so punctuation cannot form
+            // links, images, autolinks, emphasis, code, headings, or table separators.
+            c if c.is_ascii_punctuation() => result.push_str(&format!("&#{};", c as u32)),
             c => result.push(c),
         }
     }
     result
 }
 
-fn category(reason: &str) -> &'static str {
-    let reason = reason.to_ascii_lowercase();
-    if reason.contains("no proof") {
-        "no proof yet"
-    } else if reason.contains("input") && reason.contains("changed") {
-        "input changed"
-    } else if reason.contains("env") && reason.contains("changed") {
-        "env changed"
-    } else if reason.contains("expir") || reason.contains("age") {
-        "expired"
-    } else if reason.contains("output") && reason.contains("missing") {
-        "output missing"
-    } else if reason.contains("probe") {
-        "probe"
-    } else if reason.contains("not traced") || reason.contains("no tracer") {
-        "not traced"
-    } else if reason.contains("plain")
-        || reason.contains("not installed")
-        || reason.contains("explain")
-    {
-        "running plainly"
-    } else {
-        "other"
-    }
-}
-
+#[cfg(unix)]
 fn report(rows: &[Row], totals: &Totals) -> String {
     let mut text = format!(
         "## stoop\n\nCommands: {}. Skipped: {}. Would skip: {}. Would skip but failed: {}. Ran: {}. Recorded: {}. Unrecorded: {}. Failed: {}. Untraced: {}. Plain: {}. Off: {}.\n\n",
@@ -153,7 +152,9 @@ fn report(rows: &[Row], totals: &Totals) -> String {
             row.decision.as_str(),
             "ran" | "unrecorded" | "plain" | "untraced"
         ) {
-            *misses.entry(category(&row.reason)).or_default() += 1;
+            *misses
+                .entry(ledger::reason_code(&row.reason_code))
+                .or_default() += 1;
         }
     }
     if !misses.is_empty() {
@@ -189,45 +190,48 @@ fn report(rows: &[Row], totals: &Totals) -> String {
     text
 }
 
+#[cfg(unix)]
 pub(crate) fn print() {
-    let mut rows = Vec::new();
-    if let Some(dir) = ledger::directory() {
-        match std::fs::File::open(dir.join("ledger-v1.jsonl")) {
-            Ok(file) => {
-                for line in BufReader::new(file).lines() {
-                    match line
-                        .ok()
-                        .and_then(|line| serde_json::from_str::<Row>(&line).ok())
-                    {
-                        Some(row)
-                            if row.v == 1
-                                && matches!(
-                                    row.decision.as_str(),
-                                    "skipped"
-                                        | "would-skip"
-                                        | "would-skip-failed"
-                                        | "ran"
-                                        | "recorded"
-                                        | "unrecorded"
-                                        | "failed"
-                                        | "untraced"
-                                        | "plain"
-                                        | "off"
-                                ) =>
-                        {
-                            rows.push(row)
-                        }
-                        _ => eprintln!("stoop: ledger: invalid row; continuing"),
-                    }
+    let rows = match ledger::with_reader(|file| {
+        let mut rows = Vec::new();
+        for line in BufReader::new(file).lines() {
+            match line
+                .ok()
+                .and_then(|line| serde_json::from_str::<Row>(&line).ok())
+            {
+                Some(row)
+                    if row.v == 1
+                        && matches!(
+                            row.decision.as_str(),
+                            "skipped"
+                                | "would-skip"
+                                | "would-skip-failed"
+                                | "ran"
+                                | "recorded"
+                                | "unrecorded"
+                                | "failed"
+                                | "untraced"
+                                | "plain"
+                                | "off"
+                        ) =>
+                {
+                    rows.push(row)
                 }
+                _ => eprintln!("stoop: ledger: invalid row; continuing"),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
+        }
+        rows
+    }) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            eprintln!(
                 "stoop: ledger: {}; continuing",
                 crate::safe_workflow(&error.to_string())
-            ),
+            );
+            Vec::new()
         }
-    }
+    };
     let mut totals = Totals::new();
     for row in &rows {
         totals.add(row);
@@ -237,10 +241,7 @@ pub(crate) fn print() {
         serde_json::to_string(&totals).expect("totals serialize")
     );
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) {
-        let result = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        let result = ledger::open_summary_file(std::path::Path::new(&path))
             .and_then(|mut file| file.write_all(report(&rows, &totals).as_bytes()));
         if let Err(error) = result {
             eprintln!(
@@ -250,3 +251,7 @@ pub(crate) fn print() {
         }
     }
 }
+
+#[allow(dead_code)]
+#[cfg(windows)]
+pub(crate) fn print() {}

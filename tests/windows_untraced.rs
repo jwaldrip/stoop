@@ -169,6 +169,49 @@ fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
 }
 
 #[test]
+fn publishing_shell_runs_without_publishing_job_records() {
+    let git_bin = std::path::Path::new(r"C:\Program Files\Git\bin");
+    assert!(
+        git_bin.join("bash.exe").exists(),
+        "Git for Windows bash is required"
+    );
+    let w = Work::new("publishing-sh");
+    let script = w.dir.join("step.sh");
+    fs::write(&script, "echo windows-shell-ran\nexit 4\n").unwrap();
+    let path = format!(
+        "{};{}",
+        git_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args(["sh", &script.to_str().unwrap().replace('\\', "/")])
+        .current_dir(&w.dir)
+        .env("STOOP_STORE", w.dir.join("store"))
+        .env("RUNNER_TEMP", &w.dir)
+        .env("GITHUB_ACTIONS", "true")
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
+        .env("PATH", path)
+        .env_remove("STOOP_OFF")
+        .env_remove("STOOP_NO_RECORD")
+        .output()
+        .unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert!(text(&out.stdout).contains("windows-shell-ran"));
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line == "stoop: job records are not published from Windows")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!w.dir.join("stoop/journal.json").exists());
+    assert!(!w.dir.join("stoop/journal.blocked").exists());
+}
+
+#[test]
 fn mcp_and_the_status_descriptor_are_refused_plainly() {
     let w = Work::new("mcp");
     let out = w.stoop(&["mcp"]);

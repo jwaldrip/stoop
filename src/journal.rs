@@ -9,6 +9,507 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+
+pub struct JobState {
+    path: PathBuf,
+    #[cfg(unix)]
+    runner_path: PathBuf,
+    #[cfg(unix)]
+    runner: std::fs::File,
+    #[cfg(unix)]
+    directory: std::fs::File,
+}
+#[cfg(unix)]
+static NEXT_JOURNAL_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+impl JobState {
+    pub fn open() -> Result<Arc<Self>, String> {
+        let temp = std::env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?;
+        Self::open_at(PathBuf::from(temp))
+    }
+
+    fn open_at(temp: PathBuf) -> Result<Arc<Self>, String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let name = CString::new(temp.as_os_str().as_bytes()).map_err(|_| "invalid RUNNER_TEMP")?;
+        // SAFETY: name is NUL-terminated and open returns a new owned descriptor.
+        let fd = unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err("cannot open RUNNER_TEMP as a private directory".into());
+        }
+        // SAFETY: fd was returned by open and is now owned by this File.
+        let runner = unsafe { std::fs::File::from_raw_fd(fd) };
+        safe_runner_directory(&runner)?;
+        // SAFETY: the directory descriptor and constant NUL-terminated name are valid.
+        let created =
+            unsafe { libc::mkdirat(runner.as_raw_fd(), b"stoop\0".as_ptr().cast(), 0o700) };
+        if created < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return Err("cannot create job state directory".into());
+        }
+        // SAFETY: openat is relative to the pinned runner directory and does not follow links.
+        let fd = unsafe {
+            libc::openat(
+                runner.as_raw_fd(),
+                b"stoop\0".as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err("cannot open job state directory".into());
+        }
+        // SAFETY: fd was returned by openat and is now owned by this File.
+        let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+        private_directory(&directory)?;
+        if created == 0 {
+            runner
+                .sync_all()
+                .map_err(|_| "cannot sync runner directory")?;
+        }
+        Ok(Arc::new(Self {
+            path: temp.join("stoop/journal.json"),
+            runner_path: temp,
+            runner,
+            directory,
+        }))
+    }
+
+    pub fn lock(&self) -> Result<std::fs::File, String> {
+        self.acquire_lock(false)
+    }
+
+    pub fn try_lock(&self) -> Result<std::fs::File, String> {
+        self.acquire_lock(true)
+    }
+
+    fn ensure_directory(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let runner = self
+            .runner
+            .metadata()
+            .map_err(|_| "cannot inspect runner directory")?;
+        let current = std::fs::symlink_metadata(&self.runner_path)
+            .map_err(|_| "runner directory was replaced")?;
+        let directory = self
+            .directory
+            .metadata()
+            .map_err(|_| "cannot inspect job state directory")?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !current.is_dir()
+            || runner.dev() != current.dev()
+            || runner.ino() != current.ino()
+            || runner.uid() != uid
+            || runner.mode() & 0o022 != 0
+            || !directory.is_dir()
+            || directory.uid() != uid
+            || directory.mode() & 0o7777 != 0o700
+        {
+            return Err("job state directory is no longer private".into());
+        }
+        let mut child = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the parent descriptor, constant name, and stat storage are valid.
+        if unsafe {
+            libc::fstatat(
+                self.runner.as_raw_fd(),
+                b"stoop\0".as_ptr().cast(),
+                child.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err("job state directory was replaced".into());
+        }
+        // SAFETY: successful fstatat initialized child.
+        let child = unsafe { child.assume_init() };
+        if child.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || child.st_dev as u64 != directory.dev()
+            || child.st_ino as u64 != directory.ino()
+        {
+            return Err("job state directory was replaced".into());
+        }
+        Ok(())
+    }
+
+    fn acquire_lock(&self, nonblocking: bool) -> Result<std::fs::File, String> {
+        use std::os::unix::io::AsRawFd;
+
+        let file = self
+            .open_regular(b"journal.lock\0", libc::O_RDWR | libc::O_CREAT)?
+            .ok_or("cannot open journal lock")?;
+        let mut operation = libc::LOCK_EX;
+        if nonblocking {
+            operation |= libc::LOCK_NB;
+        }
+        loop {
+            // SAFETY: file owns this descriptor for the entire lock operation.
+            if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+                self.ensure_entry_matches(b"journal.lock\0", &file)?;
+                return Ok(file);
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return Err(if nonblocking {
+                    "cannot acquire journal lock immediately".into()
+                } else {
+                    "cannot acquire journal lock".into()
+                });
+            }
+        }
+    }
+
+    pub fn blocked(&self) -> Result<bool, String> {
+        Ok(self.entry(b"journal.blocked\0")?.is_some())
+    }
+
+    pub fn block_locked(&self, reason: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let name = b"journal.blocked\0";
+        let existing = self.entry(name)?;
+        if let Some(metadata) = existing.as_ref() {
+            regular_entry(metadata)?;
+        }
+        // SAFETY: the name is NUL-terminated and the file is opened exclusively.
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr().cast(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        let (mut file, created) = if fd >= 0 {
+            // SAFETY: fd was returned by openat and is now owned by this File.
+            (unsafe { std::fs::File::from_raw_fd(fd) }, true)
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+            (
+                self.open_regular(name, libc::O_RDWR)?
+                    .ok_or("journal marker disappeared")?,
+                false,
+            )
+        } else {
+            return Err("cannot create journal marker".into());
+        };
+        private_regular(&file)?;
+        if created {
+            file.write_all(reason)
+                .map_err(|_| "cannot write journal marker")?;
+        }
+        file.sync_all().map_err(|_| "cannot sync journal marker")?;
+        self.ensure_entry_matches(name, &file)?;
+        self.directory
+            .sync_all()
+            .map_err(|_| "cannot sync job state directory")?;
+        self.ensure_entry_matches(name, &file)
+    }
+
+    pub fn block(&self, reason: &[u8]) -> Result<(), String> {
+        let _guard = self.lock()?;
+        self.block_locked(reason)
+    }
+
+    pub fn try_block(&self, reason: &[u8]) -> Result<(), String> {
+        let _guard = self.try_lock()?;
+        self.block_locked(reason)
+    }
+
+    fn entry(&self, name: &[u8]) -> Result<Option<libc::stat>, String> {
+        use std::os::unix::io::AsRawFd;
+        self.ensure_directory()?;
+
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: name is NUL-terminated and metadata points to writable stat storage.
+        let result = unsafe {
+            libc::fstatat(
+                self.directory.as_raw_fd(),
+                name.as_ptr().cast(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == 0 {
+            // SAFETY: successful fstatat initialized metadata.
+            Ok(Some(unsafe { metadata.assume_init() }))
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err("cannot inspect job state entry".into())
+        }
+    }
+
+    fn ensure_entry_matches(&self, name: &[u8], file: &std::fs::File) -> Result<(), String> {
+        private_mode(file, false, false)?;
+        use std::os::unix::fs::MetadataExt;
+        let entry = self.entry(name)?.ok_or("job state file disappeared")?;
+        regular_entry(&entry)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "cannot inspect job state file")?;
+        if entry.st_dev as u64 != metadata.dev() || entry.st_ino as u64 != metadata.ino() {
+            return Err("job state file was replaced".into());
+        }
+        Ok(())
+    }
+
+    fn open_regular(
+        &self,
+        name: &[u8],
+        flags: libc::c_int,
+    ) -> Result<Option<std::fs::File>, String> {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        if let Some(metadata) = self.entry(name)? {
+            regular_entry(&metadata)?;
+        }
+        // SAFETY: name is NUL-terminated and openat never follows the final component.
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr().cast(),
+                flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+                && flags & libc::O_CREAT == 0
+            {
+                Ok(None)
+            } else {
+                Err("cannot open job state file".into())
+            };
+        }
+        // SAFETY: fd was returned by openat and is now owned by this File.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if flags & libc::O_ACCMODE == libc::O_RDONLY && flags & libc::O_CREAT == 0 {
+            private_mode(&file, false, false)?;
+        } else {
+            private_regular(&file)?;
+        }
+        Ok(Some(file))
+    }
+
+    fn read_journal(&self) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+
+        let Some(mut file) = self.open_regular(b"journal.json\0", libc::O_RDONLY)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| "cannot read job journal")?;
+        self.ensure_entry_matches(b"journal.json\0", &file)?;
+        Ok(Some(bytes))
+    }
+
+    fn write_journal(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::sync::atomic::Ordering;
+        self.ensure_directory()?;
+        for _ in 0..128 {
+            let name = CString::new(format!(
+                "journal.{}.{}.tmp",
+                std::process::id(),
+                NEXT_JOURNAL_TEMP.fetch_add(1, Ordering::Relaxed)
+            ))
+            .map_err(|_| "invalid journal temporary name")?;
+            // SAFETY: the generated name is NUL-terminated and O_EXCL prevents reuse.
+            let fd = unsafe {
+                libc::openat(
+                    self.directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                    continue;
+                }
+                return Err("cannot create temporary journal".into());
+            }
+            // SAFETY: fd was returned by openat and is now owned by this File.
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let result = (|| {
+                private_regular(&file)?;
+                file.write_all(bytes).map_err(|_| "cannot write journal")?;
+                file.sync_all().map_err(|_| "cannot sync journal")?;
+                self.ensure_entry_matches(name.as_bytes_with_nul(), &file)?;
+                if let Some(metadata) = self.entry(b"journal.json\0")? {
+                    regular_entry(&metadata)?;
+                    self.open_regular(b"journal.json\0", libc::O_RDONLY)?
+                        .ok_or("journal disappeared before replacement")?;
+                }
+                // SAFETY: both names are relative to the same pinned directory.
+                if unsafe {
+                    libc::renameat(
+                        self.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        b"journal.json\0".as_ptr().cast(),
+                    )
+                } != 0
+                {
+                    return Err("cannot replace journal".into());
+                }
+                self.ensure_entry_matches(b"journal.json\0", &file)?;
+                self.directory
+                    .sync_all()
+                    .map_err(|_| "cannot sync job state directory")?;
+                Ok(())
+            })();
+            if result.is_err() {
+                if self
+                    .ensure_entry_matches(name.as_bytes_with_nul(), &file)
+                    .is_ok()
+                {
+                    // SAFETY: the name still identifies the file created by this call.
+                    unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+                }
+            }
+            return result;
+        }
+        Err("cannot allocate a unique journal temporary file".into())
+    }
+}
+
+#[cfg(unix)]
+fn regular_entry(metadata: &libc::stat) -> Result<(), String> {
+    // SAFETY: geteuid has no preconditions.
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFREG
+        || metadata.st_uid != unsafe { libc::geteuid() }
+        || metadata.st_nlink != 1
+    {
+        return Err("job state entry is not a private owned regular file".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn safe_runner_directory(file: &std::fs::File) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect runner directory")?;
+    // SAFETY: geteuid has no preconditions.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err("runner directory is not owned and protected from writes".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_directory(file: &std::fs::File) -> Result<(), String> {
+    private_mode(file, true, true)
+}
+
+#[cfg(unix)]
+fn private_regular(file: &std::fs::File) -> Result<(), String> {
+    private_mode(file, false, true)
+}
+
+#[cfg(unix)]
+fn private_mode(file: &std::fs::File, directory: bool, repair: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let metadata = file.metadata().map_err(|_| "cannot inspect job state")?;
+    // SAFETY: geteuid has no preconditions.
+    if metadata.uid() != unsafe { libc::geteuid() }
+        || if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file() || metadata.nlink() != 1
+        }
+    {
+        return Err("job state has an unsafe type or owner".into());
+    }
+    let mode = if directory { 0o700 } else { 0o600 };
+    if metadata.mode() & 0o7777 != mode {
+        if !repair {
+            return Err("job state permissions are not private".into());
+        }
+        // SAFETY: ownership and type have been checked on this open descriptor.
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err("cannot secure job state permissions".into());
+        }
+        if file
+            .metadata()
+            .map_err(|_| "cannot inspect job state")?
+            .mode()
+            & 0o7777
+            != mode
+        {
+            return Err("job state permissions are not private".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+impl JobState {
+    pub fn open() -> Result<Arc<Self>, String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn lock(&self) -> Result<std::fs::File, String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn try_lock(&self) -> Result<std::fs::File, String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn blocked(&self) -> Result<bool, String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn block_locked(&self, _reason: &[u8]) -> Result<(), String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn block(&self, _reason: &[u8]) -> Result<(), String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    pub fn try_block(&self, _reason: &[u8]) -> Result<(), String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    fn read_journal(&self) -> Result<Option<Vec<u8>>, String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+
+    fn write_journal(&self, _bytes: &[u8]) -> Result<(), String> {
+        Err("private job state is unavailable on this platform".into())
+    }
+}
 
 /// Strict action policy is an opt-in that only adds caution. An unreadable value turns it on, so a
 /// non-UTF-8 value can never switch strictness off.
@@ -23,9 +524,14 @@ pub struct Journal {
     expected: Vec<String>,
     record: JobRecord,
     blocked: bool,
+    #[serde(default)]
+    claim: Option<String>,
+    #[serde(skip)]
+    state: Option<Arc<JobState>>,
 }
 
 impl Journal {
+    #[cfg(test)]
     pub fn open(
         root: &Path,
         matrix: Option<&str>,
@@ -34,18 +540,23 @@ impl Journal {
         if !publishing || !run::env_switch("GITHUB_ACTIONS", true) {
             return Ok(None);
         }
-        let temp = run::env_str("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?;
+        let state = JobState::open()?;
+        let _guard = state.lock()?;
+        Self::open_in(root, matrix, &state)
+    }
+
+    pub fn open_in(
+        root: &Path,
+        matrix: Option<&str>,
+        state: &Arc<JobState>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(journal) = Self::reload_in(state)? {
+            return Ok(Some(journal));
+        }
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
             .unwrap_or_else(|_| now().saturating_mul(1000));
-        let path = PathBuf::from(temp).join("stoop/journal.json");
-        if path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-            return serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("invalid journal: {e}"));
-        }
         let repository = run::env_str("GITHUB_REPOSITORY").ok_or("missing GITHUB_REPOSITORY")?;
         let workflow_ref =
             run::env_str("GITHUB_WORKFLOW_REF").ok_or("missing GITHUB_WORKFLOW_REF")?;
@@ -88,11 +599,7 @@ impl Journal {
         }
         let key = spec.key.ok_or("job has no key")?;
         let refs = spec.actions.clone();
-        let actions = if publishing {
-            record_actions(&refs, &resolve::Git::from_env(root), strict_actions())
-        } else {
-            BTreeMap::new()
-        };
+        let actions = record_actions(&refs, &resolve::Git::from_env(root), strict_actions());
         let expected = spec
             .steps
             .into_iter()
@@ -138,10 +645,12 @@ impl Journal {
             _ => return Err("missing run identity".into()),
         };
         Ok(Some(Self {
-            path,
+            path: state.path.clone(),
             key,
             expected,
             blocked: false,
+            claim: None,
+            state: Some(Arc::clone(state)),
             record: JobRecord {
                 created: 0,
                 started,
@@ -160,16 +669,37 @@ impl Journal {
         }))
     }
 
+    pub fn reload_in(state: &Arc<JobState>) -> Result<Option<Self>, String> {
+        let Some(bytes) = state.read_journal()? else {
+            return Ok(None);
+        };
+        let mut journal: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid job journal")?;
+        journal.path = state.path.clone();
+        journal.state = Some(Arc::clone(state));
+        Ok(Some(journal))
+    }
+
+    pub fn claim(&self) -> Option<&str> {
+        self.claim.as_deref()
+    }
+
+    pub fn set_claim(&mut self, claim: Option<String>) {
+        self.claim = claim;
+    }
+
     fn save(&self) -> Result<(), String> {
-        std::fs::create_dir_all(self.path.parent().ok_or("invalid journal path")?)
-            .map_err(|e| e.to_string())?;
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(self).map_err(|_| "cannot serialize job journal")?;
+        self.state
+            .as_ref()
+            .ok_or("job journal has no pinned state")?
+            .write_journal(&bytes)
     }
 
     pub fn before(&mut self, key: &str) -> Result<(), String> {
+        if self.record.status == Some(RecordStatus::Failed) {
+            self.blocked = true;
+        }
         if !self.blocked
             && self
                 .expected
@@ -193,6 +723,13 @@ impl Journal {
         proofs: &Store,
         remote: Option<&Remote>,
     ) -> Result<(), String> {
+        self.claim = None;
+        if !self.blocked
+            && outcome.status != 0
+            && matches!(&outcome.how, How::Skipped { .. } | How::Recorded { .. })
+        {
+            self.blocked = true;
+        }
         if self.blocked {
             return self.save();
         }
@@ -247,6 +784,8 @@ impl Journal {
             let timestamp = now().max(self.record.created.saturating_add(1));
             self.record.created = timestamp;
             self.record.attest = attest::mint(&self.key, &self.record);
+            // Persist the observed outcome before publishing it to the remote.
+            self.save()?;
             if publish_proof && run::env_salt().is_none() {
                 eprintln!("stoop: sync: publishing environment hashes without {}. In a public repository set it from a repository secret so low-entropy values cannot be guessed offline.", run::SALT_VAR);
             }
@@ -308,7 +847,10 @@ fn record_actions(
     match actions::capture(refs, &memo, strict) {
         Ok(actions) => actions,
         Err(reason) => {
-            eprintln!("stoop: action unverifiable at journal open: {reason}");
+            eprintln!(
+                "stoop: action unverifiable at journal open: {}",
+                run::safe(&reason)
+            );
             BTreeMap::new()
         }
     }
@@ -464,6 +1006,9 @@ mod tests {
             std::env::set_var(name, value);
         }
         let capture = |temp: &Path| {
+            std::fs::create_dir_all(temp).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::env::set_var("RUNNER_TEMP", temp);
             let mut journal = Journal::open(&root, None, true).unwrap().unwrap();
             let key = journal.expected.first().unwrap().clone();
@@ -508,5 +1053,413 @@ mod strict_tests {
         assert!(strict_actions());
         std::env::remove_var(NAME);
         assert!(!strict_actions());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        temp: PathBuf,
+        state: Arc<JobState>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = std::env::temp_dir().join(format!(
+                "stoop-journal-security-{}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&temp).unwrap();
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o700)).unwrap();
+            let state = JobState::open_at(temp.clone()).unwrap();
+            Self { temp, state }
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.temp.join("stoop")
+        }
+
+        fn journal(&self) -> Journal {
+            Journal {
+                path: self.state.path.clone(),
+                key: "job-key".into(),
+                expected: vec!["step-key".into()],
+                record: serde_json::from_value(serde_json::json!({
+                    "created": 0,
+                    "status": "running",
+                    "steps": []
+                }))
+                .unwrap(),
+                blocked: false,
+                claim: None,
+                state: Some(Arc::clone(&self.state)),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.temp);
+        }
+    }
+
+    fn fifo(path: &Path) {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is NUL-terminated and points inside the test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn runner_permissions_stay_unchanged_and_writable_roots_are_refused() {
+        let fixture = Fixture::new();
+        fs::set_permissions(&fixture.temp, fs::Permissions::from_mode(0o755)).unwrap();
+        let state = JobState::open_at(fixture.temp.clone()).unwrap();
+        assert!(!state.blocked().unwrap());
+        assert_eq!(fs::metadata(&fixture.temp).unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(fs::metadata(fixture.dir()).unwrap().mode() & 0o7777, 0o700);
+
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&fixture.temp, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(JobState::open_at(fixture.temp.clone()).is_err());
+            assert!(state.blocked().is_err());
+            assert_eq!(fs::metadata(&fixture.temp).unwrap().mode() & 0o7777, mode);
+        }
+    }
+
+    #[test]
+    fn lock_excludes_other_admissions_and_panic_block_is_nonblocking() {
+        let fixture = Fixture::new();
+        let guard = fixture.state.lock().unwrap();
+        assert!(fixture.state.try_lock().is_err());
+        assert!(fixture.state.try_block(b"panic").is_err());
+        assert!(!fixture.state.blocked().unwrap());
+
+        let state = Arc::clone(&fixture.state);
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _guard = state.lock().unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(guard);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        waiter.join().unwrap();
+        assert!(fixture.state.try_lock().is_ok());
+    }
+
+    #[test]
+    fn blocker_is_private_regular_durable_and_idempotent() {
+        let fixture = Fixture::new();
+        assert!(!fixture.state.blocked().unwrap());
+        fixture.state.block(b"first reason").unwrap();
+        fixture.state.block(b"second reason").unwrap();
+        assert!(fixture.state.blocked().unwrap());
+        let marker = fixture.dir().join("journal.blocked");
+        let meta = fs::symlink_metadata(&marker).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(fs::read(marker).unwrap(), b"first reason");
+        let reopened = JobState::open_at(fixture.temp.clone()).unwrap();
+        assert!(reopened.blocked().unwrap());
+    }
+
+    #[test]
+    fn symlink_and_fifo_markers_block_without_being_followed() {
+        let fixture = Fixture::new();
+        let marker = fixture.dir().join("journal.blocked");
+        let victim = fixture.temp.join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, &marker).unwrap();
+        assert!(fixture.state.blocked().unwrap());
+        assert!(fixture.state.block(b"no").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        fs::remove_file(&marker).unwrap();
+        fifo(&marker);
+        assert!(fixture.state.blocked().unwrap());
+        assert!(fixture.state.block(b"no").is_err());
+        fs::remove_file(&marker).unwrap();
+        symlink(fixture.temp.join("missing-target"), &marker).unwrap();
+        assert!(fixture.state.blocked().unwrap());
+        assert!(fixture.state.block(b"no").is_err());
+    }
+
+    #[test]
+    fn symlink_fifo_and_hard_link_state_files_are_rejected() {
+        let fixture = Fixture::new();
+        let victim = fixture.temp.join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        for name in ["journal.lock", "journal.json"] {
+            let path = fixture.dir().join(name);
+            symlink(&victim, &path).unwrap();
+            if name == "journal.lock" {
+                assert!(fixture.state.try_lock().is_err());
+            } else {
+                assert!(Journal::reload_in(&fixture.state).is_err());
+            }
+            fs::remove_file(&path).unwrap();
+            fifo(&path);
+            if name == "journal.lock" {
+                assert!(fixture.state.try_lock().is_err());
+            } else {
+                assert!(Journal::reload_in(&fixture.state).is_err());
+            }
+            fs::remove_file(&path).unwrap();
+            fs::hard_link(&victim, &path).unwrap();
+            if name == "journal.lock" {
+                assert!(fixture.state.try_lock().is_err());
+            } else {
+                assert!(Journal::reload_in(&fixture.state).is_err());
+            }
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn journal_saves_refuse_symlink_and_fifo_destinations() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        let victim = fixture.temp.join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        let path = fixture.dir().join("journal.json");
+        let mut journal = fixture.journal();
+        journal.set_claim(Some("claim".into()));
+        symlink(&victim, &path).unwrap();
+        assert!(journal.before("step-key").is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_file(&path).unwrap();
+        fifo(&path);
+        assert!(journal.before("step-key").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn reload_refuses_insecure_journal_without_changing_its_permissions() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        let mut journal = fixture.journal();
+        journal.before("step-key").unwrap();
+        let path = fixture.dir().join("journal.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Journal::reload_in(&fixture.state).is_err());
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o644);
+    }
+
+    #[test]
+    fn reload_preserves_claim_then_after_clears_it_and_completes() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        assert!(Journal::reload_in(&fixture.state).unwrap().is_none());
+        assert!(!fixture.dir().join("journal.json").exists());
+        let mut journal = fixture.journal();
+        journal.set_claim(Some("claim-1".into()));
+        journal.before("step-key").unwrap();
+        let mut reloaded = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert_eq!(reloaded.claim(), Some("claim-1"));
+        let disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.dir().join("journal.json")).unwrap()).unwrap();
+        assert_eq!(disk["claim"], "claim-1");
+        assert!(disk.get("state").is_none());
+        let outcome = Outcome {
+            status: 0,
+            key: "step-key".into(),
+            report: Default::default(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+        };
+        reloaded
+            .after(
+                &outcome,
+                &JobStore::new(fixture.temp.join("jobs")),
+                &Store::new(fixture.temp.join("proofs")),
+                None,
+            )
+            .unwrap();
+        let final_journal = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert_eq!(final_journal.claim(), None);
+        assert_eq!(final_journal.record.status, Some(RecordStatus::Passed));
+    }
+
+    #[test]
+    fn older_journals_default_claim_and_unsafe_outcomes_cannot_pass() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        let mut older = serde_json::to_value(fixture.journal()).unwrap();
+        older.as_object_mut().unwrap().remove("claim");
+        fixture
+            .state
+            .write_journal(&serde_json::to_vec(&older).unwrap())
+            .unwrap();
+        let mut journal = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert_eq!(journal.claim(), None);
+        journal.set_claim(Some("claim-2".into()));
+        journal.before("step-key").unwrap();
+        let outcome = Outcome {
+            status: 7,
+            key: "step-key".into(),
+            report: Default::default(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+        };
+        journal
+            .after(
+                &outcome,
+                &JobStore::new(fixture.temp.join("jobs")),
+                &Store::new(fixture.temp.join("proofs")),
+                None,
+            )
+            .unwrap();
+        let reloaded = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert!(!reloaded.eligible());
+        assert_ne!(reloaded.record.status, Some(RecordStatus::Passed));
+    }
+
+    #[test]
+    fn a_failed_step_cannot_be_replaced_by_a_later_success() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        let mut journal = fixture.journal();
+        journal.set_claim(Some("first".into()));
+        journal.before("step-key").unwrap();
+        let jobs = JobStore::new(fixture.temp.join("jobs"));
+        let proofs = Store::new(fixture.temp.join("proofs"));
+        let failure = Outcome {
+            status: 17,
+            key: "step-key".into(),
+            report: Default::default(),
+            how: How::Failed,
+        };
+        journal.after(&failure, &jobs, &proofs, None).unwrap();
+        let mut later = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        later.set_claim(Some("second".into()));
+        later.before("step-key").unwrap();
+        assert!(!later.eligible());
+        let success = Outcome {
+            status: 0,
+            key: "step-key".into(),
+            report: Default::default(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+        };
+        later.after(&success, &jobs, &proofs, None).unwrap();
+        let saved = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert_eq!(saved.record.status, Some(RecordStatus::Failed));
+    }
+
+    #[test]
+    fn scoped_outcome_key_remains_eligible() {
+        let fixture = Fixture::new();
+        let _guard = fixture.state.lock().unwrap();
+        let mut journal = fixture.journal();
+        journal.set_claim(Some("claim".into()));
+        journal.before("step-key").unwrap();
+        let outcome = Outcome {
+            status: 0,
+            key: crate::stepkey::scoped("step-key", Some("shared-store")),
+            report: Default::default(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+        };
+        journal
+            .after(
+                &outcome,
+                &JobStore::new(fixture.temp.join("jobs")),
+                &Store::new(fixture.temp.join("proofs")),
+                None,
+            )
+            .unwrap();
+        let reloaded = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        assert!(reloaded.eligible());
+        assert_eq!(reloaded.record.status, Some(RecordStatus::Passed));
+        assert_eq!(
+            reloaded.record.steps[0].key,
+            crate::stepkey::scoped("step-key", Some("shared-store"))
+        );
+    }
+
+    #[test]
+    fn unique_temporary_saves_do_not_follow_existing_names() {
+        let fixture = Fixture::new();
+        let victim = fixture.temp.join("victim");
+        fs::write(&victim, b"unchanged").unwrap();
+        symlink(&victim, fixture.dir().join("journal.tmp")).unwrap();
+        let start = NEXT_JOURNAL_TEMP.load(Ordering::Relaxed);
+        let mut decoys = Vec::new();
+        for n in start..start + 16 {
+            let path = fixture
+                .dir()
+                .join(format!("journal.{}.{}.tmp", std::process::id(), n));
+            symlink(&victim, &path).unwrap();
+            decoys.push(path);
+        }
+        let _guard = fixture.state.lock().unwrap();
+        let mut journal = fixture.journal();
+        journal.set_claim(Some("one".into()));
+        journal.before("step-key").unwrap();
+        let mut reloaded = Journal::reload_in(&fixture.state).unwrap().unwrap();
+        reloaded.set_claim(Some("two".into()));
+        reloaded.before("step-key").unwrap();
+        assert_eq!(
+            Journal::reload_in(&fixture.state).unwrap().unwrap().claim(),
+            Some("two")
+        );
+        assert_eq!(fs::read(victim).unwrap(), b"unchanged");
+        assert!(decoys
+            .iter()
+            .all(|path| fs::symlink_metadata(path).unwrap().file_type().is_symlink()));
+    }
+
+    #[test]
+    fn renamed_or_replaced_state_directory_fails_closed() {
+        let fixture = Fixture::new();
+        let original = fixture.temp.join("original");
+        fs::rename(fixture.dir(), &original).unwrap();
+        fs::create_dir(fixture.dir()).unwrap();
+        fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.state.blocked().is_err());
+        assert!(fixture.state.try_lock().is_err());
+        assert!(fixture.state.block(b"blocked").is_err());
+        assert!(!fixture.dir().join("journal.blocked").exists());
+        assert!(!original.join("journal.blocked").exists());
+    }
+
+    #[test]
+    fn runner_and_child_directory_symlinks_are_refused() {
+        let fixture = Fixture::new();
+        let alias = fixture.temp.with_extension("alias");
+        symlink(&fixture.temp, &alias).unwrap();
+        assert!(JobState::open_at(alias.clone()).is_err());
+        fs::remove_file(alias).unwrap();
+
+        let existing = fixture.temp.join("old-stoop");
+        fs::rename(fixture.dir(), &existing).unwrap();
+        symlink(&existing, fixture.dir()).unwrap();
+        assert!(JobState::open_at(fixture.temp.clone()).is_err());
     }
 }

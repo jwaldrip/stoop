@@ -468,13 +468,17 @@ pub fn run_probes(probes: &[String], cwd: &Path, quiet: bool) -> Option<BTreeMap
             }
             Ok(o) => {
                 if !quiet {
-                    eprintln!("stoop: probe `{p}` failed ({})", o.status);
+                    eprintln!("stoop: probe `{}` failed ({})", safe(p), o.status);
                 }
                 return None;
             }
             Err(e) => {
                 if !quiet {
-                    eprintln!("stoop: cannot run probe `{p}`: {e}");
+                    eprintln!(
+                        "stoop: cannot run probe `{}`: {}",
+                        safe(p),
+                        safe(&e.to_string())
+                    );
                 }
                 return None;
             }
@@ -582,18 +586,9 @@ pub fn parse_age(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("cannot read {s:?} as a duration (try 90s, 30m, 12h, 7d)"))
 }
 
-/// A path or probe name as explain prints it. Control characters become `\u{..}`, so a name cannot
-/// start a line of its own on stderr, where the MCP server reads explain's lines.
+/// A path or probe name safe for one line of runner output.
 fn shown_text(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
-        } else {
-            shown.push(ch);
-        }
-    }
-    shown
+    safe(text)
 }
 
 fn ago(created: u64) -> String {
@@ -606,7 +601,23 @@ fn ago(created: u64) -> String {
     }
 }
 
+type PlainGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+static PLAIN_GUARD: OnceLock<PlainGuard> = OnceLock::new();
+
+pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
+    PLAIN_GUARD.set(guard).is_ok()
+}
+
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    if let Some(guard) = PLAIN_GUARD.get() {
+        if let Err(error) = guard() {
+            eprintln!(
+                "stoop: cannot block job journal before a plain command: {}",
+                safe(&error)
+            );
+            return 2;
+        }
+    }
     let started = command_started();
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
@@ -706,6 +717,7 @@ pub(crate) struct Report {
     pub(crate) command_ms: u64,
     pub(crate) dropped: usize,
     pub(crate) reason: String,
+    pub(crate) reason_code: &'static str,
 }
 
 #[allow(dead_code)]
@@ -1180,6 +1192,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
+    pub(crate) reason_code: &'static str,
     pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
     restore: Option<crate::outputs::RestorePlan>,
@@ -1532,6 +1545,14 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     });
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before") {
+        if let Some(path) = std::env::var_os("STOOP_TEST_PANIC_WAIT") {
+            let path = PathBuf::from(path);
+            let _ = std::fs::write(path.with_extension("ready"), b"ready");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !path.with_extension("go").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         panic!("injected before panic");
     }
     if let Some(error) = restore_usage_error {
@@ -1835,6 +1856,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         let mut runtime = runtime.borrow_mut();
         runtime.report.lookup_ms = milliseconds(lookup.t0);
         runtime.report.reason.clone_from(&lookup.why);
+        runtime.report.reason_code = lookup.reason_code;
     });
     units::profile::record("run.lookup", started);
     let started = units::profile::start();
@@ -2011,6 +2033,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     ) = decision
     {
         lookup.why = reason;
+        lookup.reason_code = "other";
     }
     // The one call that dispatches an attribution pass (spec 3.1). Removing this statement returns every hooked run
     // to the legacy path. A full decision of the engine skips it. Under the switch no attribution pass decides a
@@ -2181,16 +2204,19 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
     let mut pulled = false;
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
     let mut why;
+    let mut reason_code;
     let mut first_changed_input;
     let mut hit_idx: Option<usize>;
     let mut restore = None;
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
+        reason_code = "no-proof";
         first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
+            let mut candidate_reason = "other";
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
@@ -2202,10 +2228,13 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
             } else if &p.scope != scope {
                 vec![("repository".to_string(), "changed")]
             } else if expired {
+                candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
             } else if &p.env != env_now {
+                candidate_reason = "environment";
                 vec![("env".to_string(), "changed")]
             } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
+                candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
@@ -2213,6 +2242,9 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 } else {
                     verify(root, &p.inputs, explain)
                 };
+                if !input_diffs.is_empty() {
+                    candidate_reason = "input";
+                }
                 if i == 0 {
                     first_is_changed_input = input_diffs
                         .first()
@@ -2230,8 +2262,12 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     let fresh =
                         probe_now.get_or_insert_with(|| run_probes(&o.probes, cwd, o.quiet));
                     match fresh {
-                        None => d.push(("probe".to_string(), "failed")),
+                        None => {
+                            candidate_reason = "probe";
+                            d.push(("probe".to_string(), "failed"));
+                        }
                         Some(values) if *values != p.probes => {
+                            candidate_reason = "probe";
                             let which = values
                                 .keys()
                                 .chain(p.probes.keys())
@@ -2262,7 +2298,10 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                         proof: p,
                     }) {
                         Ok(plan) => candidate = Some(plan),
-                        Err(error) => d.push((error, "")),
+                        Err(error) => {
+                            candidate_reason = "output";
+                            d.push((error, ""));
+                        }
                     }
                 }
                 if d.is_empty() {
@@ -2279,6 +2318,9 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                             })
                             .collect();
                     }
+                    if !d.is_empty() {
+                        candidate_reason = "output";
+                    }
                 }
                 d
             };
@@ -2286,8 +2328,12 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| run_probes(&o.probes, cwd, o.quiet));
                 match fresh {
-                    None => diffs.push(("probe".to_string(), "failed")),
+                    None => {
+                        candidate_reason = "probe";
+                        diffs.push(("probe".to_string(), "failed"));
+                    }
                     Some(m) if *m != p.probes => {
+                        candidate_reason = "probe";
                         let which = m
                             .keys()
                             .chain(p.probes.keys())
@@ -2335,6 +2381,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 break;
             }
             if i == 0 {
+                reason_code = candidate_reason;
                 let first = &diffs[0];
                 let more = if diffs.len() > 1 {
                     format!(" (+{} more)", diffs.len() - 1)
@@ -2382,6 +2429,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
         proofs,
         hit_idx,
         why,
+        reason_code,
         first_changed_input,
         seen,
         restore,
@@ -2449,6 +2497,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
+        reason_code,
         first_changed_input,
         seen,
         restore,
@@ -2541,6 +2590,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
+            *reason_code = "other";
         }
     }
     if explain {
@@ -2568,7 +2618,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             None => eprintln!("stoop: run {key}: {why}"),
         }
     }
-    RUNTIME.with(|runtime| runtime.borrow_mut().report.reason.clone_from(why));
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.report.reason.clone_from(why);
+        runtime.report.reason_code = *reason_code;
+    });
     if o.no_record {
         return Outcome {
             status: plain(&o.argv, &[]),
@@ -2825,7 +2879,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             });
             if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
                 if !o.quiet {
-                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
+                    eprintln!("stoop: not recorded: {} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record", safe(&path));
                 }
                 return Outcome {
                     status,
@@ -4055,6 +4109,12 @@ mod tests {
             "in\\u{a}stoop: skip forged-key: x\\u{d}\\u{7}"
         );
         assert_eq!(shown_text("it's a/path"), "it's a/path");
+        for path in ["input::error::x", "input##[error]x", "input\n::warning::x"] {
+            let rendered = shown_text(path);
+            assert!(!rendered.contains("::"), "{rendered}");
+            assert!(!rendered.contains("##["), "{rendered}");
+            assert_eq!(rendered.lines().count(), 1, "{rendered}");
+        }
     }
 }
 
@@ -4875,6 +4935,7 @@ mod restored_lookup_tests {
             proofs: vec![proof],
             hit_idx: Some(0),
             why: String::new(),
+            reason_code: "unknown",
             first_changed_input: None,
             seen: Seen::default(),
             restore: Some(plan),

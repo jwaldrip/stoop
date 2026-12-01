@@ -43,6 +43,13 @@ jobs:
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
           cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_refuses_the_command
+      - name: Refuse fault injection in release builds
+        run: |
+          if cargo check --release --features fault-injection --bin stoop > "$RUNNER_TEMP/fault-release.log" 2>&1; then
+            echo "release build unexpectedly accepted fault injection"
+            exit 1
+          fi
+          grep -F 'fault-injection is not available in release builds' "$RUNNER_TEMP/fault-release.log"
       - name: Verify blob IDs above 2 GiB
         run: cargo test --release --test record_e2e sparse_input_over_two_gib_keeps_its_blob_oid -- --ignored --nocapture
       - name: Changed-unit hook in a run step (brace and environment spellings)
