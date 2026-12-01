@@ -568,18 +568,21 @@ fn unsupported_proof_after_lock_is_not_evicted() {
     let sidecar_before = fs::read(&sidecar_path).unwrap();
     let for_hook = proof_path.clone();
     let replacement = expected.clone();
-    let mut ranked = false;
+    let mut replaced = false;
     gc::set_test_hook(move |phase| {
-        if phase == "ranked" {
-            ranked = true;
-        } else if phase == "locked" && ranked {
+        if phase == "locked" && !replaced {
             fs::write(&for_hook, &replacement).unwrap();
-            ranked = false;
+            replaced = true;
         }
     });
 
-    gc::prune(&store, Some(0), Some(0), &fixture.work);
-    assert_eq!(fs::read(proof_path).unwrap(), expected);
+    // Exercise eviction on the first lock, rather than relying on a later size-pass lock.
+    gc::prune(&store, Some(1), Some(u64::MAX), &fixture.work);
+    let after = fs::read(proof_path);
+    assert!(
+        matches!(&after, Ok(bytes) if bytes == &expected),
+        "the unsupported replacement was not preserved: {after:?}"
+    );
     assert_eq!(fs::read(sidecar_path).unwrap(), sidecar_before);
 }
 
