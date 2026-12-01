@@ -876,6 +876,8 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         #[serde(default)]
         env_learned: Option<Vec<String>>,
         ignore: Option<Vec<String>>,
+        #[serde(default)]
+        allow_network: Option<bool>,
         priors: Option<Vec<Input>>,
         unplannable: Vec<String>,
         cwd: Option<String>,
@@ -920,6 +922,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 &p.probes,
                 &p.env_excluded,
                 &p.ignore,
+                &p.allow_network,
                 &p.priors,
                 &p.unplannable,
                 &p.cwd,
@@ -972,6 +975,8 @@ fn concurrent_proof_race(proof_only: bool) {
         #[serde(default)]
         env_learned: Option<Vec<String>>,
         ignore: Option<Vec<String>>,
+        #[serde(default)]
+        allow_network: Option<bool>,
         priors: Option<Vec<Input>>,
         unplannable: Vec<String>,
         cwd: Option<String>,
@@ -1044,6 +1049,7 @@ fn concurrent_proof_race(proof_only: bool) {
             &p.probes,
             &p.env_excluded,
             &p.ignore,
+            &p.allow_network,
             &p.priors,
             &p.unplannable,
             &p.cwd,
