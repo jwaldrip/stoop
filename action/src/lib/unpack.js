@@ -197,8 +197,8 @@ async function readEntries(reader, stage, prefix, limits, signal) {
     checkChecksum(header);
     const type = header[156];
     const declared = octal(header, 124, 12, 'entry size');
-    if (type === TYPE_GLOBAL_PAX) refuse('global pax headers are not allowed');
-    if (type === TYPE_PAX || type === TYPE_LONG_NAME) {
+    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
+      if (type === TYPE_GLOBAL_PAX) refuse('global pax headers are not allowed');
       if (declared > MAX_METADATA_BYTES) refuse('a metadata entry is too large');
       const data = await reader.take(declared);
       await reader.take(padding(declared));
@@ -284,6 +284,7 @@ export async function unpack(archive, stage, store, workspace, overrides = {}) {
     signal.throwIfAborted();
     await mkdir(stage, {mode: 0o700});
     created = true;
+    signal.throwIfAborted();
     input = createReadStream(archive);
     decompressor = compression === 'gzip'
       ? createGunzip()

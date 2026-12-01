@@ -69,7 +69,7 @@ async function verified(file, env, staged) {
  * any record run, or a check run that `stoop store verify` accepts. Every failure leaves the store absent.
  * @returns {Promise<{storeState: string, restoredKey?: string}>}
  */
-async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, file, limits}) {
+async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack}) {
   let work;
   let restoredKey;
   try {
@@ -79,15 +79,17 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
     const staged = path.join(work, 'store');
     const entry = await bounded(async (signal) => {
       const found = await cacheApi.resolve(keys, [store]);
+      signal.throwIfAborted();
       if (!found) return null;
+      restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes, timeoutMs: limits.timeoutMs, signal,
       });
-      await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
+      signal.throwIfAborted();
+      await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
       return found;
     }, limits.timeoutMs);
     if (!entry) return {storeState: 'cold'};
-    restoredKey = entry.key;
     if (role !== 'record' && !(await verified(file, env, staged))) return {storeState: 'untrusted', restoredKey};
     await rename(staged, store);
     return {storeState: role === 'record' ? 'restored' : 'verified', restoredKey};
@@ -104,7 +106,13 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
     warn(coreApi, `cache restore failed: ${describe(error)}`);
     return {storeState: 'cold'};
   } finally {
-    if (work) await rm(work, {recursive: true, force: true}).catch(() => {});
+    if (work) {
+      try {
+        await rm(work, {recursive: true, force: true});
+      } catch (error) {
+        warn(coreApi, `cache staging cleanup failed: ${describe(error)}`);
+      }
+    }
   }
 }
 
@@ -125,11 +133,11 @@ function exportEnvironment(coreApi, env, state) {
 }
 
 /**
- * Installs stoop, restores the store, and records what the post step needs. Any failure, including a
- * failure after the install, installs the shim with a warning and returns normally, so the job's
- * commands still run and find stoop on PATH.
+ * Installs stoop, restores the store, and records what the post step needs. An installation or
+ * fingerprint failure falls back to the shim, preserving the installed version's cache scope.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
- *          binary: string, manifest?: object, payload?: object, testBaseUrl?: string, limits?: object}} options
+ *          binary: string, manifest?: object, payload?: object, testBaseUrl?: string, limits?: object,
+ *          unpackArchive?: Function}} options
  */
 export async function setup(options) {
   const {env, coreApi, cacheApi, actionDir, inputMode, binary} = options;
@@ -152,14 +160,16 @@ export async function setup(options) {
     state = {...common, ...installed, ...keys};
     if (!installed.shim && resolved.mode !== 'off' && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state, await restoreStore({cacheApi, coreApi, env, keys, store, base, role: role.role,
-        file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}}));
+        file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive}));
     }
     state.fingerprint = await fingerprint(store);
   } catch (error) {
     warn(coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
+    const version = state?.version ?? null;
+    const target = state?.target ?? 'unknown';
     const file = await installShim(actionDir, binDir, env.RUNNER_OS === 'Windows');
-    state = {...common, shim: true, file, reason: describe(error), version: null, target: 'unknown',
-      ...cacheKeys('unreleased', env)};
+    state = {...common, shim: true, file, reason: describe(error), version, target,
+      ...cacheKeys(version ?? 'unreleased', env)};
   }
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state);

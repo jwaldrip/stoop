@@ -23,7 +23,6 @@ let baseUrl;
 let served = Buffer.alloc(0);
 let counter = 0;
 let requests = [];
-let delayRedirects = false;
 
 async function installFrom(bytes, manifest) {
   served = bytes;
@@ -45,18 +44,6 @@ test.before(async () => {
   await writeFile(path.join(root, 'fixture-stoop'), script('0.4.0'), {mode: 0o755});
   server = createServer((request, response) => {
     requests.push(request.url);
-    if (delayRedirects && request.url.startsWith('/v0.4.0/')) {
-      setTimeout(() => response.writeHead(302, {location: '/redirect-1'}).end(), 80);
-      return;
-    }
-    if (delayRedirects && request.url === '/redirect-1') {
-      setTimeout(() => response.writeHead(302, {location: '/redirect-2'}).end(), 80);
-      return;
-    }
-    if (delayRedirects && request.url === '/redirect-2') {
-      response.end(served);
-      return;
-    }
     if (!request.url.startsWith('/v0.4.0/stoop-0.4.0-') || !request.url.endsWith('.tar.gz')) {
       response.writeHead(404).end();
       return;
@@ -104,37 +91,48 @@ test('the release packager member and all four target asset names install', {ski
   }
 });
 
-test('each release attempt has one deadline across redirects', {skip: POSIX_ONLY}, async () => {
+test('each release attempt uses one deadline across redirects', async () => {
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
-  served = bytes;
-  requests = [];
-  delayRedirects = true;
+  const originalFetch = globalThis.fetch;
+  const signals = [];
+  globalThis.fetch = async (_url, {signal}) => {
+    signals.push(signal);
+    if (signals.length === 1) return new Response(null, {status: 302, headers: {location: '/redirect'}});
+    if (signal.aborted) throw signal.reason;
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, {once: true}));
+    throw signal.reason;
+  };
   try {
     const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
       binDir: path.join(root, 'redirect-deadline'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
-      testDownloadOptions: {timeoutMs: 125, pauses: [0, 0, 0]}});
+      testDownloadOptions: {timeoutMs: 30, pauses: []}});
     assert.equal(result.shim, true);
     assert.match(result.reason, /abort|timeout/i);
-    assert.equal(requests.filter((url) => url.startsWith('/v0.4.0/')).length, 4);
+    assert.equal(signals.length, 2);
+    assert.equal(signals[0], signals[1], 'redirects must share the attempt deadline');
   } finally {
-    delayRedirects = false;
+    globalThis.fetch = originalFetch;
   }
 });
 
 test('release redirects are followed to the archive within one attempt deadline', {skip: POSIX_ONLY}, async () => {
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
-  served = bytes;
-  requests = [];
-  delayRedirects = true;
+  const originalFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(url);
+    if (urls.length === 1) return new Response(null, {status: 302, headers: {location: '/redirect'}});
+    return new Response(bytes);
+  };
   try {
     const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
       binDir: path.join(root, 'redirect-success'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
       testDownloadOptions: {timeoutMs: 2000, pauses: []}});
     assert.equal(result.shim, false);
     assert.equal(result.version, '0.4.0');
-    assert.equal(requests.filter((url) => url.startsWith('/v0.4.0/')).length, 1);
+    assert.deepEqual(urls, [`${baseUrl}/v0.4.0/stoop-0.4.0-${TARGET}.tar.gz`, `${baseUrl}/redirect`]);
   } finally {
-    delayRedirects = false;
+    globalThis.fetch = originalFetch;
   }
 });
 

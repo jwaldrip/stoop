@@ -69560,8 +69560,8 @@ async function readEntries(reader, stage, prefix2, limits, signal) {
     checkChecksum(header);
     const type = header[156];
     const declared = octal(header, 124, 12, "entry size");
-    if (type === TYPE_GLOBAL_PAX) refuse("global pax headers are not allowed");
-    if (type === TYPE_PAX || type === TYPE_LONG_NAME) {
+    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
+      if (type === TYPE_GLOBAL_PAX) refuse("global pax headers are not allowed");
       if (declared > MAX_METADATA_BYTES) refuse("a metadata entry is too large");
       const data = await reader.take(declared);
       await reader.take(padding(declared));
@@ -69633,6 +69633,7 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
     signal.throwIfAborted();
     await (0, import_promises4.mkdir)(stage, { mode: 448 });
     created = true;
+    signal.throwIfAborted();
     input = (0, import_node_fs2.createReadStream)(archive);
     decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
     input.on("error", (error2) => decompressor.destroy(error2));
@@ -69686,7 +69687,7 @@ async function verified(file, env, staged) {
     return false;
   }
 }
-async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, file, limits }) {
+async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, file, limits, unpackArchive = unpack }) {
   let work;
   let restoredKey;
   try {
@@ -69696,17 +69697,19 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
     const staged = import_node_path4.default.join(work, "store");
     const entry = await bounded(async (signal) => {
       const found = await cacheApi.resolve(keys, [store]);
+      signal.throwIfAborted();
       if (!found) return null;
+      restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes,
         timeoutMs: limits.timeoutMs,
         signal
       });
-      await unpack(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
+      signal.throwIfAborted();
+      await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
       return found;
     }, limits.timeoutMs);
     if (!entry) return { storeState: "cold" };
-    restoredKey = entry.key;
     if (role !== "record" && !await verified(file, env, staged)) return { storeState: "untrusted", restoredKey };
     await (0, import_promises5.rename)(staged, store);
     return { storeState: role === "record" ? "restored" : "verified", restoredKey };
@@ -69723,8 +69726,13 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
     warn(coreApi, `cache restore failed: ${describe(error2)}`);
     return { storeState: "cold" };
   } finally {
-    if (work) await (0, import_promises5.rm)(work, { recursive: true, force: true }).catch(() => {
-    });
+    if (work) {
+      try {
+        await (0, import_promises5.rm)(work, { recursive: true, force: true });
+      } catch (error2) {
+        warn(coreApi, `cache staging cleanup failed: ${describe(error2)}`);
+      }
+    }
   }
 }
 function exportEnvironment(coreApi, env, state3) {
@@ -69777,21 +69785,24 @@ async function setup(options) {
         base,
         role: role.role,
         file: installed.file,
-        limits: { ...RESTORE_LIMITS, ...options.limits }
+        limits: { ...RESTORE_LIMITS, ...options.limits },
+        unpackArchive: options.unpackArchive
       }));
     }
     state3.fingerprint = await fingerprint(store);
   } catch (error2) {
     warn(coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
+    const version3 = state3?.version ?? null;
+    const target = state3?.target ?? "unknown";
     const file = await installShim(actionDir, binDir, env.RUNNER_OS === "Windows");
     state3 = {
       ...common,
       shim: true,
       file,
       reason: describe(error2),
-      version: null,
-      target: "unknown",
-      ...cacheKeys("unreleased", env)
+      version: version3,
+      target,
+      ...cacheKeys(version3 ?? "unreleased", env)
     };
   }
   coreApi.addPath(binDir);

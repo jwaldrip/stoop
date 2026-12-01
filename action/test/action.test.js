@@ -423,6 +423,7 @@ test('unsafe cache archives are refused without changing outside sentinels', asy
       let state;
       const lines = await capture(async () => { state = await setup(ctx); });
       assert.equal(state.storeState, 'untrusted', name);
+      assert.equal(state.restoredKey, 'unsafe');
       assert.ok(lines.includes(`stoop: store archive refused: ${reason}`), `${name}: ${lines.join(' | ')}`);
       await assert.rejects(access(store));
       assert.equal(await readFile(workspaceSentinel, 'utf8'), 'workspace sentinel');
@@ -457,34 +458,66 @@ test('stalled cache downloads fail open within their deadline', async () => {
   await assert.rejects(access(state.store));
 });
 
-test('the restore deadline covers unpacking as well as the download', async () => {
+test('a cache lookup resolving after its deadline cannot start a download', async () => {
   const ctx = await context();
-  ctx.limits = {timeoutMs: 1};
-  const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
-  const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
-  const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
-  ctx.cacheApi = cacheFixture(async () => ({key: 'slow-unpack', location: async (file) => {
-    await writeFile(file, archive);
-    const until = Date.now() + 20;
-    while (Date.now() < until) { /* hold the event loop past the deadline before unpacking starts */ }
-  }}));
+  ctx.limits = {timeoutMs: 20};
+  let releaseLookup;
+  let downloads = 0;
+  ctx.cacheApi.resolve = () => new Promise((resolve) => { releaseLookup = resolve; });
+  ctx.cacheApi.download = async () => { downloads++; };
   const state = await setup(ctx);
+  assert.equal(state.storeState, 'cold');
+  releaseLookup({key: 'late', location: 'unused'});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(downloads, 0);
+});
+
+test('the restore deadline aborts an unpack already in progress', async () => {
+  const ctx = await context();
+  ctx.limits = {timeoutMs: 25};
+  let started = false;
+  let aborted = false;
+  ctx.cacheApi = cacheFixture(async () => ({key: 'slow-unpack', location: async () => {}}));
+  ctx.unpackArchive = async (_archive, stage, _store, _workspace, {signal}) => {
+    started = true;
+    const finished = new Promise((resolve) => {
+      const fallback = setTimeout(resolve, 250);
+      signal.addEventListener('abort', () => {
+        aborted = true;
+        clearTimeout(fallback);
+        resolve();
+      }, {once: true});
+    });
+    await mkdir(stage);
+    if (signal.aborted) return;
+    await writeFile(path.join(stage, 'proof'), 'cached');
+    await finished;
+  };
+  const state = await setup(ctx);
+  assert.equal(started, true, 'the deadline must fire after unpack starts');
+  assert.equal(aborted, true, 'unpack must receive the abort signal');
   assert.equal(state.storeState, 'cold');
   assert.ok(ctx.coreApi.warnings.some((line) => line.includes('cache restore failed: cache operation timed out')));
   await assert.rejects(access(state.store));
 });
 
-test('a failure after the install installs the shim and still exports the job state', async () => {
-  const ctx = await context({ACTIONS_CACHE_MODE: 'none'});
+test('a fingerprint failure falls back to the shim without changing its cache scope', async () => {
+  const ctx = await context({ACTIONS_CACHE_MODE: 'write-only'});
   const base = path.join(ctx.env.RUNNER_TEMP, 'stoop');
   await mkdir(base, {recursive: true});
   await writeFile(path.join(base, 'store'), 'a regular file where the store directory belongs');
   const state = await setup(ctx);
   assert.equal(state.shim, true);
+  assert.equal(state.version, '0.4.0-test');
+  assert.match(state.key, /^stoop-0\.4\.0-test-/);
   assert.ok(ctx.coreApi.warnings.some((line) => line.includes('stoop not installed')));
   assert.deepEqual(ctx.coreApi.paths, [path.join(base, 'bin')]);
   assert.equal(ctx.coreApi.vars.STOOP_STORE, path.join(base, 'store'));
   assert.equal(await readFile(state.file, 'utf8'), await readFile(path.join(actionDir, 'fallback', 'stoop'), 'utf8'));
+  await writeFile(path.join(base, 'shim-failed'), '');
+  await finish({...ctx, state});
+  assert.equal(ctx.cacheApi.saves.length, 1);
+  assert.equal(ctx.cacheApi.saves[0].key, state.key);
 });
 
 test('unpack stops at once when its signal is already aborted and leaves no staging directory', async () => {
