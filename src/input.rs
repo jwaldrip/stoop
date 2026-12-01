@@ -686,9 +686,22 @@ mod tests {
         fs::remove_dir_all(other).unwrap();
         assert!(route_is_symlink_free(&d.join("missing-parent/s")));
         assert!(!route_is_symlink_free(Path::new("relative.sock")));
-        assert!(!route_is_symlink_free(Path::new(
-            "/tmp/../proc/self/missing"
-        )));
+        #[cfg(target_os = "linux")]
+        {
+            // The proc policy, not a symlink or an unrelated I/O error, rejects these paths.
+            assert!(fs::symlink_metadata("/proc").unwrap().is_dir());
+            assert!(fs::symlink_metadata("/proc/1").unwrap().is_dir());
+            let missing = Path::new("/proc/1/stoop-socket-proof-missing");
+            assert_eq!(
+                fs::symlink_metadata(missing).unwrap_err().raw_os_error(),
+                Some(libc::ENOENT)
+            );
+            assert!(!route_is_symlink_free(missing));
+            assert!(fs::symlink_metadata("/tmp").unwrap().is_dir());
+            assert!(!route_is_symlink_free(Path::new(
+                "/tmp/../proc/1/stoop-socket-proof-missing"
+            )));
+        }
         assert!(socket_mismatch(&seen_input(
             d.join("missing-parent/s").to_str().unwrap(),
             SOCKET_ABSENT

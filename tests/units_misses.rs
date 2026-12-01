@@ -329,6 +329,8 @@ fn legacy_attribution_refuses_socket_backed_and_missing_whole_proofs() {
     }
 }
 
+// This checks the relocated switch-off wiring. Its socket fact also triggers the
+// socket-presence refusal; the marker-only bundle unit test isolates the root check.
 #[test]
 fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     let source = Suite::new();
