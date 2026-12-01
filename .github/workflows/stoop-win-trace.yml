@@ -1,0 +1,16 @@
+name: Windows shim trace
+on:
+  push:
+    branches: [probe/stoop-win-trace]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Trace cmd, PowerShell, and Git Bash
+        run: node action/fixtures/windows-shell-probe.cjs
