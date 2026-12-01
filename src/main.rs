@@ -32,8 +32,6 @@ use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-static FALLBACK_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 const HELP: &str = "\
 stoop: run only what matters.
 
@@ -146,21 +144,8 @@ fn main() {
     run::capture_id_token_env();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "fault-injection")]
-    inject_before(&args);
-    let fallback = fallback_command(&args);
-    let status = real_main(args);
-    let status = if status == 2
-        && !FALLBACK_DENIED.load(std::sync::atomic::Ordering::Relaxed)
-        && run::env_switch("GITHUB_ACTIONS", true)
-        && matches!(
-            run::launch_state(),
-            run::LaunchState::Idle | run::LaunchState::Deciding { .. }
-        ) {
-        fallback.map_or(status, run_usage_fallback)
-    } else {
-        status
-    };
-    std::process::exit(status);
+    inject_before();
+    std::process::exit(real_main(args));
 }
 
 fn real_main(mut args: Vec<OsString>) -> i32 {
@@ -556,147 +541,6 @@ fn install_panic_hook() {
     }));
 }
 
-struct Fallback {
-    argv: Vec<OsString>,
-    options: Opts,
-    is_shell: bool,
-}
-
-fn fallback_command(args: &[OsString]) -> Option<Fallback> {
-    let first = args.first()?.to_str()?;
-    let (is_shell, words) = match first {
-        "run" => (false, &args[1..]),
-        "sh" => (true, &args[1..]),
-        "explain" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp" | "summary" | "store"
-        | "help" | "--help" | "-h" | "--version" | "-V" | "version" => return None,
-        _ => (false, args),
-    };
-    let separator = words.iter().position(|word| word == "--");
-    let argv = if is_shell {
-        let script = words.last()?;
-        std::fs::File::open(script).ok()?;
-        vec![
-            sys::bash(),
-            "--noprofile".into(),
-            "--norc".into(),
-            "-eo".into(),
-            "pipefail".into(),
-            script.clone(),
-        ]
-    } else {
-        let start = separator? + 1;
-        if start >= words.len() {
-            return None;
-        }
-        words[start..].to_vec()
-    };
-    let mut options = Opts::default();
-    let prefix = &words[..separator.unwrap_or(words.len())];
-    let mut i = 0;
-    while i < prefix.len() {
-        if prefix[i] == "--no-record" {
-            options.no_record = true;
-        } else if prefix[i] == "--allow-id-token" {
-            options.allow_id_token = true;
-        } else if prefix[i] == "--status-fd" {
-            // The descriptor marks an MCP child, whose process does not write a ledger.
-            options.status_fd = Some(0);
-        } else if prefix[i] == "--sync-write" {
-            options.sync_write = true;
-        } else if prefix[i] == "--sync" {
-            if let Some(value) = prefix.get(i + 1).and_then(|value| value.to_str()) {
-                options.sync = Some(value.to_owned());
-                i += 1;
-            }
-        } else if prefix[i] == "--store" || prefix[i] == "--root" {
-            if let Some(value) = prefix.get(i + 1) {
-                if prefix[i] == "--store" {
-                    options.store = Some(PathBuf::from(value));
-                } else {
-                    options.root = Some(PathBuf::from(value));
-                }
-                i += 1;
-            }
-        }
-        i += 1;
-    }
-    Some(Fallback {
-        argv,
-        options,
-        is_shell,
-    })
-}
-
-fn run_usage_fallback(fallback: Fallback) -> i32 {
-    if fallback.is_shell
-        && !fallback.options.no_record
-        && !run::env_switch("STOOP_NO_RECORD", true)
-        && !run::env_switch("STOOP_OFF", true)
-        && sync_for(&fallback.options).is_ok_and(|remote| remote.write)
-    {
-        let marker = std::env::var_os("RUNNER_TEMP")
-            .filter(|value| !value.is_empty())
-            .map(|temp| PathBuf::from(temp).join("stoop/journal.blocked"));
-        let Some(marker) = marker else {
-            eprintln!("stoop: cannot block job journal at $RUNNER_TEMP/stoop/journal.blocked: missing RUNNER_TEMP; refusing to run");
-            return 2;
-        };
-        if let Err(error) = block_journal(&marker, b"usage fallback") {
-            eprintln!(
-                "stoop: cannot block job journal at {}: {}; refusing to run",
-                safe_workflow(&marker.display().to_string()),
-                safe_workflow(&error.to_string())
-            );
-            return 2;
-        }
-    }
-    eprintln!("stoop: usage or configuration error; running the command plainly");
-    eprintln!("::warning title=stoop::usage or configuration error; running the command plainly");
-    let started = std::time::Instant::now();
-    let pass_env = run::parse_pass_env(
-        std::env::var_os("STOOP_PASS_ENV").as_deref(),
-        fallback.options.allow_id_token,
-    )
-    .unwrap_or_default();
-    let status = run::plain(&fallback.argv, &pass_env);
-    let record = !fallback.options.no_record && !run::env_switch("STOOP_NO_RECORD", true);
-    let off = run::env_switch("STOOP_OFF", true);
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let root = run::root_for(&fallback.options, &cwd);
-    if status != 0 && record && !off && pass_env.is_empty() {
-        let store = run::store_for(&fallback.options, &cwd, &root);
-        let proofs = store.join("proofs");
-        let result = match std::fs::symlink_metadata(&proofs) {
-            Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&proofs),
-            Ok(_) => std::fs::remove_dir_all(&proofs),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(()) => eprintln!("stoop: dropped every proof in {} because a command failed before stoop could name it", safe_workflow(&store.display().to_string())),
-            Err(error) => eprintln!("stoop: cannot drop proofs: {}", safe_workflow(&error.to_string())),
-        }
-    }
-    let outcome = run::Outcome {
-        status,
-        key: String::new(),
-        how: run::How::Untraced,
-        report: run::Report {
-            decision: Some(run::Decision::Plain),
-            record,
-            shadow: run::env_switch("STOOP_SHADOW", true),
-            full: run::env_switch("STOOP_FULL", true),
-            command_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            reason: "usage or configuration error".into(),
-            ..run::Report::default()
-        },
-    };
-    if fallback.options.status_fd.is_none() {
-        ledger::append(&outcome, &fallback.argv, &root, &cwd);
-    }
-    status
-}
-
 fn block_journal(path: &std::path::Path, reason: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(feature = "fault-injection")]
@@ -742,16 +586,9 @@ fn run_and_record(o: Opts, observe_runners: bool) -> i32 {
 }
 
 #[cfg(feature = "fault-injection")]
-fn inject_before(args: &[OsString]) {
+fn inject_before() {
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
         Ok("idle") => panic!("injected idle panic"),
-        Ok("before") => {
-            let fallback = fallback_command(args).expect("test command is known");
-            run::set_launch_state(run::LaunchState::Deciding {
-                plain_argv: fallback.argv,
-            });
-            panic!("injected before panic");
-        }
         Ok("during-untraced") | Ok("during-traced") => {
             let traced = std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("during-traced");
             std::thread::spawn(move || loop {
@@ -1088,7 +925,6 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
                 let already_blocked = path.exists();
                 let result = block_journal(path, b"OIDC request credentials passed");
                 if let Err(error) = result {
-                    FALLBACK_DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("stoop: cannot block job journal before passing OIDC request credentials: {error}");
                     return 2;
                 }

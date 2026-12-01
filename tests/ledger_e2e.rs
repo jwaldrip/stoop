@@ -368,90 +368,106 @@ fn summary_caps_table_and_escapes_markup() {
 
 #[cfg(unix)]
 #[test]
-fn actions_usage_fallback_preserves_command_status_and_invalidates_only_recorders() {
+fn actions_usage_errors_never_launch_or_remove_proofs() {
     let fixture = Fixture::new();
     let proofs = fixture.0.join("store/proofs");
     fs::create_dir_all(&proofs).unwrap();
     fs::write(proofs.join("old.json"), "old proof").unwrap();
-    let success_out = run(fixture
-        .cmd()
-        .args(["run", "--unknown", "--", shell(), "-c", "exit 0"]));
-    success(&success_out);
-    assert!(text(&success_out).contains("running the command plainly"));
-    assert!(proofs.exists());
-    let child_two = run(fixture
-        .cmd()
-        .args(["run", "--", shell(), "-c", "exit 2"])
-        .env("STOOP_NO_RECORD", "1"));
-    assert_eq!(child_two.status.code(), Some(2));
-    assert!(!text(&child_two).contains("running the command plainly"));
-    let checked = run(fixture.cmd().args([
-        "run",
-        "--no-record",
-        "--unknown",
-        "--",
-        shell(),
-        "-c",
-        "exit 9",
-    ]));
-    assert_eq!(checked.status.code(), Some(9));
-    assert!(proofs.exists());
-    let failed = run(fixture
-        .cmd()
-        .args(["run", "--unknown", "--", shell(), "-c", "exit 7"]));
-    assert_eq!(failed.status.code(), Some(7));
-    assert!(text(&failed).contains("dropped every proof"));
-    assert!(!proofs.exists());
-    let ordinary = run(fixture
-        .cmd()
-        .args(["run", "--unknown", "--", shell(), "-c", "exit 0"])
-        .env_remove("GITHUB_ACTIONS"));
-    assert_eq!(ordinary.status.code(), Some(2));
-    assert!(!text(&ordinary).contains("running the command plainly"));
-}
-
-#[cfg(unix)]
-#[test]
-fn actions_invalid_restore_declaration_runs_the_original_command() {
-    let fixture = Fixture::new();
-    let out = run(fixture.cmd().args([
-        "run",
-        "--restore",
-        "../outside",
-        "--",
-        shell(),
-        "-c",
-        "printf ran > marker",
-    ]));
-    success(&out);
-    assert!(text(&out).contains("running the command plainly"));
-    assert_eq!(fs::read_to_string(fixture.0.join("marker")).unwrap(), "ran");
-}
-
-#[cfg(unix)]
-#[test]
-fn usage_fallback_preserves_explicit_oidc_opt_in_without_dropping_proofs() {
-    let fixture = Fixture::new();
-    let proofs = fixture.0.join("store/proofs");
-    fs::create_dir_all(&proofs).unwrap();
-    fs::write(proofs.join("old.json"), "old proof").unwrap();
-    let out = run(fixture
-        .cmd()
-        .args([
+    for action in [true, false] {
+        let mut command = fixture.cmd();
+        if !action {
+            command.env_remove("GITHUB_ACTIONS");
+        }
+        let out = run(command.args([
             "run",
-            "--allow-id-token",
             "--unknown",
             "--",
             shell(),
             "-c",
-            "[ \"$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" = fixture-token ] || exit 99; exit 7",
+            "printf ran > marker",
+        ]));
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(
+            !fixture.0.join("marker").exists(),
+            "usage error launched a child"
+        );
+        assert_eq!(fs::read(proofs.join("old.json")).unwrap(), b"old proof");
+    }
+    let child = run(fixture
+        .cmd()
+        .args(["run", "--", shell(), "-c", "printf x >> count; exit 2"])
+        .env("STOOP_NO_RECORD", "1"));
+    assert_eq!(child.status.code(), Some(2));
+    assert_eq!(
+        fs::read(fixture.0.join("count")).unwrap(),
+        b"x",
+        "child was relaunched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn actions_invalid_restore_and_descriptor_refuse_before_launch() {
+    let fixture = Fixture::new();
+    for options in [&["--restore", "../outside"][..], &["--status-fd", "1"][..]] {
+        let out = run(fixture.cmd().arg("run").args(options).args([
+            "--",
+            shell(),
+            "-c",
+            "printf ran > marker",
+        ]));
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(
+            !fixture.0.join("marker").exists(),
+            "a refusal launched the child"
+        );
+        assert!(!fixture.0.join("stoop/journal.json").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn option_operand_cannot_authorize_oidc_or_launch_a_child() {
+    let fixture = Fixture::new();
+    let out = run(fixture
+        .cmd()
+        .args([
+            "run",
+            "--key",
+            "--allow-id-token",
+            "--",
+            shell(),
+            "-c",
+            "printf ran > marker",
         ])
         .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token"));
-    assert_eq!(out.status.code(), Some(7), "{}", text(&out));
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     assert!(
-        proofs.join("old.json").exists(),
-        "OIDC-passing run dropped proofs"
+        !fixture.0.join("marker").exists(),
+        "an option operand authorized a child"
+    );
+    assert!(!text(&out).contains("fixture-token"));
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_usage_error_does_not_guess_the_trailing_script() {
+    let fixture = Fixture::new();
+    let intended = fixture.0.join("intended.sh");
+    let trailing = fixture.0.join("trailing.sh");
+    fs::write(&intended, "printf intended > intended-ran\n").unwrap();
+    fs::write(&trailing, "printf trailing > trailing-ran\n").unwrap();
+    let out = run(fixture
+        .cmd()
+        .args(["sh", "--bad"])
+        .arg(&intended)
+        .arg(&trailing));
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!fixture.0.join("intended-ran").exists());
+    assert!(
+        !fixture.0.join("trailing-ran").exists(),
+        "trailing script was guessed"
     );
 }
 
@@ -465,9 +481,10 @@ fn usage_errors_cannot_issue_workflow_commands() {
         "--",
         shell(),
         "-c",
-        "exit 0",
+        "printf ran > marker",
     ]));
-    success(&out);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!fixture.0.join("marker").exists());
     let output = text(&out);
     assert!(
         output
@@ -477,109 +494,9 @@ fn usage_errors_cannot_issue_workflow_commands() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn mcp_child_usage_fallback_writes_no_ledger() {
-    let fixture = Fixture::new();
-    let out = run(fixture
-        .cmd()
-        .args(["run", "--status-fd", "1", "--", shell(), "-c", "exit 0"]));
-    success(&out);
-    assert!(!fixture.0.join("stoop/ledger-v1.jsonl").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn actions_shell_usage_fallback_runs_the_readable_script() {
-    let fixture = Fixture::new();
-    let script = fixture.0.join("script.sh");
-    fs::write(&script, "exit 3\n").unwrap();
-    let out = run(fixture.cmd().args(["sh", "--bad"]).arg(script));
-    assert_eq!(out.status.code(), Some(3));
-    assert!(text(&out).contains("running the command plainly"));
-}
-
-#[cfg(unix)]
-#[test]
-fn publishing_shell_fallback_blocks_journal_before_launch() {
-    let fixture = Fixture::new();
-    let script = fixture.0.join("script.sh");
-    fs::write(
-        &script,
-        "test -f \"$RUNNER_TEMP/stoop/journal.blocked\" || exit 98\nprintf ran > ran\n",
-    )
-    .unwrap();
-    let out = run(fixture
-        .cmd()
-        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
-        .arg(&script));
-    assert!(
-        out.status.success(),
-        "publishing fallback ran before the journal was blocked: {}",
-        text(&out)
-    );
-    assert!(fixture.0.join("stoop/journal.blocked").is_file());
-    assert_eq!(fs::read_to_string(fixture.0.join("ran")).unwrap(), "ran");
-    let later = run(fixture
-        .cmd()
-        .arg("sh")
-        .arg(&script)
-        .env("STOOP_SYNC", "git")
-        .env("STOOP_SYNC_WRITE", "1"));
-    success(&later);
-    assert!(!fixture.0.join("stoop/journal.json").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn publishing_shell_fallback_refuses_when_marker_cannot_be_written() {
-    let fixture = Fixture::new();
-    let script = fixture.0.join("script.sh");
-    let bad_temp = fixture.0.join("not-a-directory");
-    fs::write(&script, "printf ran > must-not-run\n").unwrap();
-    fs::write(&bad_temp, "file").unwrap();
-    let out = run(fixture
-        .cmd()
-        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
-        .arg(&script)
-        .env("RUNNER_TEMP", &bad_temp));
-    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
-    assert!(
-        !fixture.0.join("must-not-run").exists(),
-        "unsafe fallback ran"
-    );
-    let message = text(&out);
-    assert!(message.contains("journal.blocked"), "{message}");
-    assert!(message.contains("refusing to run"), "{message}");
-}
-
-#[cfg(unix)]
-#[test]
-fn publishing_shell_fallback_refuses_a_symlinked_journal_marker() {
-    use std::os::unix::fs::symlink;
-    let fixture = Fixture::new();
-    let script = fixture.0.join("script.sh");
-    let target = fixture.0.join("sentinel");
-    fs::write(&script, "printf ran > must-not-run\n").unwrap();
-    fs::write(&target, "keep").unwrap();
-    fs::create_dir_all(fixture.0.join("stoop")).unwrap();
-    symlink(&target, fixture.0.join("stoop/journal.blocked")).unwrap();
-    let out = run(fixture
-        .cmd()
-        .args(["sh", "--sync", "git", "--sync-write", "--bad"])
-        .arg(&script));
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "symlinked journal marker was accepted"
-    );
-    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-    assert!(!fixture.0.join("must-not-run").exists());
-}
-
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
-fn oidc_marker_failure_cannot_fall_back_even_if_retry_would_succeed() {
+fn oidc_marker_failure_refuses_the_command() {
     let fixture = Fixture::new();
     let script = fixture.0.join("script.sh");
     fs::write(&script, "printf ran > must-not-run\n").unwrap();
@@ -592,16 +509,8 @@ fn oidc_marker_failure_cannot_fall_back_even_if_retry_would_succeed() {
         .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token")
         .env("STOOP_TEST_BLOCK_FAIL", "1"));
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "OIDC safety refusal fell back: {}",
-        text(&out)
-    );
-    assert!(
-        !fixture.0.join("must-not-run").exists(),
-        "OIDC safety refusal ran the command"
-    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!fixture.0.join("must-not-run").exists());
 }
 
 #[test]

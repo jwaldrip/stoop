@@ -509,7 +509,7 @@ fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
 }
 
 #[test]
-fn invalid_passthrough_refuses_outside_actions_and_falls_back_without_credentials() {
+fn invalid_passthrough_is_rejected_before_running_or_opening_the_journal() {
     let f = Fixture::new();
     let marker = f.0.join("marker");
     let script = format!("touch {}", marker.display());
@@ -533,7 +533,7 @@ fn invalid_passthrough_refuses_outside_actions_and_falls_back_without_credential
         assert!(!marker.exists());
     }
     let file = f.0.join("step.sh");
-    fs::write(&file, format!("{script}\n/usr/bin/env > child.env\n")).unwrap();
+    fs::write(&file, &script).unwrap();
     let out = f
         .command(&["sh", file.to_str().unwrap()])
         .env("GITHUB_ACTIONS", "true")
@@ -541,13 +541,8 @@ fn invalid_passthrough_refuses_outside_actions_and_falls_back_without_credential
         .env("STOOP_PASS_ENV", TOKEN)
         .output()
         .unwrap();
-    success(&out);
-    assert!(marker.exists());
-    let child_env = fs::read(f.0.join("child.env")).unwrap();
-    assert!(!env_has(&child_env, TOKEN, TOKEN_VALUE));
-    assert!(!env_has(&child_env, URL, URL_VALUE.as_bytes()));
-    assert!(env_has(&child_env, "STOOP_TEST_OTHER", OTHER_VALUE));
-    fs::remove_file(&marker).unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!marker.exists());
     assert!(!f.0.join("stoop/journal.json").exists());
     let out = f
         .command(&["run", "--allow-id-token", "--", "/bin/sh", "-c", &script])

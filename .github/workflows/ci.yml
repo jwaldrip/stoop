@@ -42,7 +42,7 @@ jobs:
       - name: Test panic recovery with fault injection
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
-          cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_cannot_fall_back
+          cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_refuses_the_command
       - name: Verify blob IDs above 2 GiB
         run: cargo test --release --test record_e2e sparse_input_over_two_gib_keeps_its_blob_oid -- --ignored --nocapture
       - name: Changed-unit hook in a run step (brace and environment spellings)

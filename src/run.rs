@@ -1530,6 +1530,10 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before") {
+        panic!("injected before panic");
+    }
     if let Some(error) = restore_usage_error {
         let matching_record = Store::new(store_path.clone())
             .load(&key)

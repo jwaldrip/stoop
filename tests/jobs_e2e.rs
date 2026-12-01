@@ -400,9 +400,9 @@ fn a_trusted_job_publishes_a_passed_record() {
 }
 
 #[test]
-fn shell_usage_fallback_blocks_later_job_publication() {
+fn shell_usage_refusal_does_not_publish_or_launch() {
     let first = "true\n";
-    let fallback = "test -f \"$RUNNER_TEMP/stoop/journal.blocked\" && printf ran > \"$RUNNER_TEMP/fallback-ran\"\n";
+    let fallback = "printf ran > \"$RUNNER_TEMP/should-not-run\"\n";
     let last = "echo last\n";
     let w = Ws::new("usage-fallback", &[first, fallback, last]);
     let out = w.run(first, "1");
@@ -417,16 +417,13 @@ fn shell_usage_fallback_blocks_later_job_publication() {
         .command_with_options(fallback, "1", &["--unknown"])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
+    assert_eq!(
+        out.status.code(),
+        Some(2),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(w.temp.join("stoop/journal.blocked").exists());
-    assert_eq!(
-        fs::read_to_string(w.temp.join("fallback-ran")).unwrap(),
-        "ran"
-    );
+    assert!(!w.temp.join("should-not-run").exists());
     assert_eq!(w.records(), before, "fallback published a job record");
     let out = w.run(last, "1");
     assert!(
