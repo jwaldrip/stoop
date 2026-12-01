@@ -1,0 +1,321 @@
+//! Store attestations use the same test-only RSA keys as job records. No network is used.
+
+use super::tests::{header, pair, published, token, Fixed, KEY_1, NOW, OWNER_ID, REPO, REPO_ID};
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Store(PathBuf);
+
+impl Store {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "stoop-attest-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("proofs")).unwrap();
+        fs::write(path.join("proofs/a.json"), b"original proof").unwrap();
+        Self(path)
+    }
+
+    fn attest(&self, edit_header: impl FnOnce(&mut Value), edit_claims: impl FnOnce(&mut Value)) {
+        attest_store_with(&self.0, |audience| {
+            let mut header = header("test-key-1");
+            let mut claims = json!({
+                "iss": ISSUER,
+                "aud": audience,
+                "repository": REPO,
+                "repository_id": REPO_ID,
+                "repository_owner_id": OWNER_ID,
+                "ref": "refs/heads/main",
+                "event_name": "push",
+                "iat": NOW,
+            });
+            edit_header(&mut header);
+            edit_claims(&mut claims);
+            Ok(token(&header, &claims, &pair(KEY_1)))
+        })
+        .unwrap();
+    }
+
+    fn verify(&self) -> Result<VerifiedStore, String> {
+        let verifier = Verifier::new(
+            Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+            Fixed(published()),
+            NOW,
+            STORE_MAX_AGE,
+        );
+        verify_store_with(&verifier, &self.0)
+    }
+
+    fn refuses(&self, expected: &str) {
+        let reason = match self.verify() {
+            Ok(_) => panic!("expected store refusal: {expected}"),
+            Err(reason) => reason,
+        };
+        assert!(
+            reason.contains(expected),
+            "{reason:?} does not contain {expected:?}"
+        );
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn valid_signed_store_is_accepted_without_record_only_claims() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    let verified = store
+        .verify()
+        .unwrap_or_else(|reason| panic!("valid store: {reason}"));
+    assert_eq!(verified.event, "push");
+    assert_eq!(verified.git_ref, "refs/heads/main");
+    assert_eq!(verified.issued_at, "2025-11-17T17:20:00Z");
+}
+
+#[test]
+fn changed_byte_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    fs::write(store.0.join("proofs/a.json"), b"original proog").unwrap();
+    store.refuses("store digest does not match attestation");
+}
+
+#[test]
+fn added_file_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    fs::write(store.0.join("proofs/added.json"), b"additional proof").unwrap();
+    store.refuses("store digest does not match attestation");
+}
+
+#[test]
+fn pull_request_ref_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |claims| claims["ref"] = json!("refs/pull/1/merge"));
+    store.refuses("refs/pull/1/merge is not a trusted branch");
+}
+
+#[test]
+fn pull_request_target_event_is_refused() {
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| claims["event_name"] = json!("pull_request_target"),
+    );
+    store.refuses("event pull_request_target may not publish job records");
+}
+
+#[test]
+fn different_repository_id_is_refused() {
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| claims["repository_id"] = json!("different"),
+    );
+    store.refuses("repository_id does not match the trusted repository");
+}
+
+#[test]
+fn expired_iat_is_refused() {
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| claims["iat"] = json!(NOW - STORE_MAX_AGE - 1),
+    );
+    store.refuses("token issue time is outside the store window");
+}
+
+#[test]
+fn unknown_kid_is_refused() {
+    let store = Store::new();
+    store.attest(|header| header["kid"] = json!("unknown"), |_| {});
+    store.refuses("signing key unknown is no longer published");
+}
+
+#[test]
+fn jwk_header_is_refused() {
+    let store = Store::new();
+    store.attest(|header| header["jwk"] = json!({}), |_| {});
+    store.refuses("token declares its own key");
+}
+
+#[test]
+fn non_rs256_algorithm_is_refused() {
+    let store = Store::new();
+    store.attest(|header| header["alg"] = json!("HS256"), |_| {});
+    store.refuses("token algorithm is not RS256");
+}
+
+#[cfg(unix)]
+#[test]
+fn store_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+    let store = Store::new();
+    store.attest(|_| {}, |_| {});
+    symlink("a.json", store.0.join("proofs/link.json")).unwrap();
+    store.refuses("is a symlink");
+}
+
+#[test]
+fn digest_hashes_sorted_relative_paths_size_and_file_content() {
+    let store = Store::new();
+    fs::write(store.0.join("z"), b"z").unwrap();
+    let first = format!(
+        "proofs/a.json\0{}\0{}\n",
+        14,
+        blake3::hash(b"original proof").to_hex()
+    );
+    let second = format!("z\0{}\0{}\n", 1, blake3::hash(b"z").to_hex());
+    let expected = blake3::hash(format!("{first}{second}").as_bytes()).to_hex();
+    assert_eq!(
+        store_digest(&store.0).unwrap(),
+        format!("s-{}", &expected[..32])
+    );
+}
+
+#[test]
+fn lock_contents_and_existing_attestation_do_not_change_digest() {
+    let store = Store::new();
+    let before = store_digest(&store.0).unwrap();
+    fs::create_dir(store.0.join("locks")).unwrap();
+    fs::write(store.0.join("locks/active"), b"lock").unwrap();
+    store.attest(|_| {}, |_| {});
+    assert_eq!(store_digest(&store.0).unwrap(), before);
+    store
+        .verify()
+        .unwrap_or_else(|reason| panic!("valid store with locks: {reason}"));
+}
+
+#[test]
+fn token_audience_must_match_even_when_document_digest_matches() {
+    let store = Store::new();
+    store.attest(|_| {}, |claims| claims["aud"] = json!("stoop:s-wrong"));
+    store.refuses("token audience does not match the store");
+}
+
+#[test]
+fn untrusted_issuer_is_refused() {
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| claims["iss"] = json!("https://example.invalid"),
+    );
+    store.refuses("token issuer is not GitHub Actions");
+}
+
+#[test]
+fn signature_from_wrong_key_is_refused() {
+    let store = Store::new();
+    let digest = store_digest(&store.0).unwrap();
+    let claims = json!({"iss": ISSUER, "aud": format!("stoop:{digest}")});
+    let token = token(&header("test-key-1"), &claims, &pair(super::tests::KEY_2));
+    let record = StoreAttestation {
+        v: 1,
+        digest,
+        token,
+    };
+    fs::write(
+        store.0.join(STORE_ATTESTATION),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    store.refuses("token signature does not verify");
+}
+
+#[test]
+fn iat_window_is_inclusive_at_both_boundaries() {
+    for iat in [NOW - STORE_MAX_AGE, NOW + 300] {
+        let store = Store::new();
+        store.attest(|_| {}, |claims| claims["iat"] = json!(iat));
+        assert!(store.verify().is_ok(), "iat {iat}");
+    }
+}
+
+#[test]
+fn future_iat_is_refused() {
+    let store = Store::new();
+    store.attest(|_| {}, |claims| claims["iat"] = json!(NOW + 301));
+    store.refuses("token issue time is outside the store window");
+}
+
+#[test]
+fn iso_time_formats_epoch_and_leap_day() {
+    assert_eq!(iso_time(0).unwrap(), "1970-01-01T00:00:00Z");
+    assert_eq!(iso_time(951_782_400).unwrap(), "2000-02-29T00:00:00Z");
+}
+
+#[test]
+fn github_environment_and_event_select_the_default_branch() {
+    if std::env::var_os("STOOP_TEST_STORE_POLICY").is_some() {
+        let policy = store_policy().unwrap();
+        assert_eq!(policy.repository, "example/project");
+        assert_eq!(policy.repository_id, "11");
+        assert_eq!(policy.repository_owner_id, "22");
+        assert_eq!(policy.refs, ["refs/heads/trunk"]);
+        return;
+    }
+    let store = Store::new();
+    let event = store.0.join("event.json");
+    fs::write(&event, br#"{"repository":{"default_branch":"trunk"}}"#).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "attest::store_tests::github_environment_and_event_select_the_default_branch",
+        ])
+        .env("STOOP_TEST_STORE_POLICY", "1")
+        .env("GITHUB_REPOSITORY", "example/project")
+        .env("GITHUB_REPOSITORY_ID", "11")
+        .env("GITHUB_REPOSITORY_OWNER_ID", "22")
+        .env("GITHUB_EVENT_PATH", event)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn repository_name_and_owner_id_are_both_required() {
+    for field in ["repository", "repository_owner_id"] {
+        let store = Store::new();
+        store.attest(|_| {}, |claims| claims[field] = json!("different"));
+        store.refuses(&format!("{field} does not match the trusted repository"));
+    }
+}
+
+#[test]
+fn other_trusted_events_and_unprotected_runners_are_accepted() {
+    for event in ["schedule", "workflow_dispatch"] {
+        let store = Store::new();
+        store.attest(
+            |_| {},
+            |claims| {
+                claims["event_name"] = json!(event);
+                claims["ref_protected"] = json!("false");
+                claims["runner_environment"] = json!("self-hosted");
+                claims["workflow_ref"] = json!("a different workflow");
+            },
+        );
+        assert!(store.verify().is_ok(), "{event}");
+    }
+}
+
+#[test]
+fn token_mint_failure_does_not_create_an_attestation() {
+    let store = Store::new();
+    let result = attest_store_with(&store.0, |_| Err("mint unavailable".into()));
+    assert_eq!(result, Err("mint unavailable".into()));
+    assert!(!store.0.join(STORE_ATTESTATION).exists());
+}
