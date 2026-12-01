@@ -364,6 +364,11 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     ];
     let first = source.hook(&env);
     assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    assert!(
+        text(&first.stderr).contains("stoop: recorded "),
+        "{}",
+        text(&first.stderr)
+    );
     relocated.write("src/shared.src", "changed\n");
     let explained = relocated
         .stoop(&relocated.root)
