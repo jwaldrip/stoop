@@ -1236,7 +1236,15 @@ fn rejected_push_retries_three_times_without_failing_step() {
     assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 3);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr)
-            .matches("stoop: job record not written:")
+            .lines()
+            .filter(|line| line.starts_with("stoop: job record not written:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|line| line.starts_with("::warning::stoop: job record not written:"))
             .count(),
         1
     );
