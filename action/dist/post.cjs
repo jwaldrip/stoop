@@ -69131,7 +69131,7 @@ function describe(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
 function safe(value) {
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :");
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :").replace(/##\[/g, "#%23[");
 }
 function warn(coreApi, message) {
   coreApi.warning(safe(message), { title: "stoop" });
@@ -69147,6 +69147,7 @@ function echo(output) {
 var import_node_child_process = require("node:child_process");
 var import_node_util5 = require("node:util");
 var execFile = (0, import_node_util5.promisify)(import_node_child_process.execFile);
+var MAX_RELEASE_BYTES = 64 * 1024 * 1024;
 function runBinary(file, args, options) {
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
     const line = `"${[file, ...args].map((word) => `"${word}"`).join(" ")}"`;
@@ -69210,14 +69211,22 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   let timer;
   const operation = Promise.resolve().then(() => cacheApi.save(paths, key));
   try {
+    const timeout = /* @__PURE__ */ Symbol("save timed out");
     const saved = await Promise.race([
-      operation.then(() => true),
+      operation,
       new Promise((resolve3) => {
-        timer = setTimeout(() => resolve3(false), timeoutMs);
+        timer = setTimeout(() => resolve3(timeout), timeoutMs);
       })
     ]);
-    if (!saved) warn(coreApi, "store save timed out after 300 s; not saved");
-    return saved;
+    if (saved === timeout) {
+      warn(coreApi, "store save timed out after 300 s; not saved");
+      return false;
+    }
+    if (typeof saved !== "number" || !Number.isFinite(saved) || saved <= 0) {
+      warn(coreApi, "store save returned no positive id; not saved");
+      return false;
+    }
+    return true;
   } finally {
     clearTimeout(timer);
   }

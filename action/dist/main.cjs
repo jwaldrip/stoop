@@ -69129,7 +69129,7 @@ function describe(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
 function safe(value) {
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :");
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/::/g, ": :").replace(/##\[/g, "#%23[");
 }
 function warn(coreApi, message) {
   coreApi.warning(safe(message), { title: "stoop" });
@@ -69155,8 +69155,11 @@ function validScope(scope) {
 }
 function cacheKeys(version3, env) {
   const scope = cacheScope(env);
-  const prefix2 = `stoop-${version3}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}-`;
+  const prefix2 = `stoop-${version3}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
   return { scope, prefix: prefix2, key: `${prefix2}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}` };
+}
+function matchesCacheKey(prefix2, key) {
+  return typeof key === "string" && key.startsWith(prefix2) && /^\d+-\d+$/.test(key.slice(prefix2.length));
 }
 
 // src/lib/install.js
@@ -69193,6 +69196,7 @@ var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "[::1]"]);
 var REDIRECT_STATUS = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
 var MAX_REDIRECTS = 5;
 var REQUEST_TIMEOUT_MS = 3e4;
+var MAX_RELEASE_BYTES = 64 * 1024 * 1024;
 var COMMAND_TIMEOUT_MS = 3e4;
 var PAUSES_MS = [2e3, 4e3, 6e3];
 function runBinary(file, args, options) {
@@ -69217,47 +69221,136 @@ function checkUrl(url2, test) {
   }
   return parsed;
 }
-async function fetchFollowingRedirects(url2, test, signal) {
+var ReleaseSizeError = class extends Error {
+  constructor() {
+    super("release download exceeds size limit or has an invalid content length");
+  }
+};
+async function fetchFollowingRedirects(url2, test, signal, maxBytes) {
   let current = url2;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     checkUrl(current, test);
-    const response = await fetch(current, { redirect: "manual", signal });
+    const response = await fetch(current, { redirect: "manual", signal, headers: { "accept-encoding": "identity" } });
     if (REDIRECT_STATUS.has(response.status)) {
       const location = response.headers.get("location");
-      await response.body?.cancel().catch(() => {
+      void response.body?.cancel().catch(() => {
       });
       if (!location) throw new Error("release redirect has no location");
       current = new URL(location, current).href;
       continue;
     }
-    if (!response.ok) throw new Error(`release download returned HTTP ${response.status}`);
-    return Buffer.from(await response.arrayBuffer());
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {
+      });
+      throw new Error(`release download returned HTTP ${response.status}`);
+    }
+    const declared = response.headers.get("content-length");
+    if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes)) {
+      void response.body?.cancel().catch(() => {
+      });
+      throw new ReleaseSizeError();
+    }
+    if (!response.body) return Buffer.alloc(0);
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) {
+          void reader.cancel().catch(() => {
+          });
+          throw new ReleaseSizeError();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, size);
   }
   throw new Error("too many release redirects");
 }
-async function download(url2, test, { timeoutMs = REQUEST_TIMEOUT_MS, pauses = PAUSES_MS } = {}) {
+async function download(url2, test, {
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  pauses = PAUSES_MS,
+  maxBytes = MAX_RELEASE_BYTES
+} = {}) {
   let failure;
   for (let attempt = 0; attempt <= pauses.length; attempt++) {
     try {
-      return await fetchFollowingRedirects(url2, test, AbortSignal.timeout(timeoutMs));
+      return await fetchFollowingRedirects(url2, test, AbortSignal.timeout(timeoutMs), maxBytes);
     } catch (error2) {
+      if (error2 instanceof ReleaseSizeError) throw error2;
       failure = error2;
       if (attempt < pauses.length) await new Promise((resolve3) => setTimeout(resolve3, pauses[attempt]));
     }
   }
   throw failure;
 }
+var LAUNCHERS = ["stoop", "stoop.exe", "stoop.com", "stoop.bat", "stoop.cmd", "stoop.ps1"];
+async function clearLaunchers(binDir, keep, windows = false) {
+  const normalize = (file) => windows ? import_node_path.default.resolve(file).toLowerCase() : import_node_path.default.resolve(file);
+  const keepPath = keep && normalize(keep);
+  for (const name of LAUNCHERS) {
+    const candidate = import_node_path.default.join(binDir, name);
+    if (keepPath && normalize(candidate) === keepPath) continue;
+    await (0, import_promises2.rm)(candidate, { force: true, recursive: true });
+  }
+}
 async function installShim(actionDir, binDir, windows) {
   await (0, import_promises2.mkdir)(binDir, { recursive: true });
+  await clearLaunchers(binDir);
   const file = import_node_path.default.join(binDir, "stoop");
-  await (0, import_promises2.rm)(file, { force: true });
   await (0, import_promises2.copyFile)(import_node_path.default.join(actionDir, "fallback", "stoop"), file);
   await (0, import_promises2.chmod)(file, 365);
   if (windows) {
-    await (0, import_promises2.rm)(import_node_path.default.join(binDir, "stoop.cmd"), { force: true });
-    await (0, import_promises2.copyFile)(import_node_path.default.join(actionDir, "fallback", "stoop.cmd"), import_node_path.default.join(binDir, "stoop.cmd"));
+    const shim = import_node_path.default.join(import_node_path.default.dirname(binDir), "shim.cjs");
+    await (0, import_promises2.copyFile)(import_node_path.default.join(actionDir, "dist", "shim.cjs"), shim);
+    await (0, import_promises2.writeFile)(import_node_path.default.join(binDir, "stoop.cmd"), cmdLauncher(process.execPath, shim));
+    await (0, import_promises2.writeFile)(import_node_path.default.join(binDir, "stoop.ps1"), psLauncher(process.execPath, shim));
   }
   return file;
+}
+function cmdLauncher(node, shim) {
+  if (/[^\x20-\x7e]/.test(node + shim)) {
+    return "@echo off\r\necho stoop: shim path cannot be represented by cmd 1>&2\r\nexit /b 1\r\n";
+  }
+  const quote = (value) => `"${value.replace(/%/g, "%%")}"`;
+  return [
+    "@echo off",
+    "setlocal EnableDelayedExpansion",
+    'set "STOOP_SHIM_NODE_OPTIONS=!NODE_OPTIONS!"',
+    'set "STOOP_SHIM_NODE_V8_COVERAGE=!NODE_V8_COVERAGE!"',
+    'set "NODE_OPTIONS="',
+    'set "NODE_V8_COVERAGE="',
+    "setlocal DisableDelayedExpansion",
+    `${quote(node)} ${quote(shim)} %*`,
+    ""
+  ].join("\r\n");
+}
+function psLauncher(node, shim) {
+  const quote = (value) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+  return "\uFEFF" + [
+    "$stoopOptions = $env:NODE_OPTIONS",
+    "$stoopCoverage = $env:NODE_V8_COVERAGE",
+    "$env:STOOP_SHIM_NODE_OPTIONS = $stoopOptions",
+    "$env:STOOP_SHIM_NODE_V8_COVERAGE = $stoopCoverage",
+    "Remove-Item Env:NODE_OPTIONS, Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue",
+    "$global:LASTEXITCODE = 127",
+    "try {",
+    `  if ($MyInvocation.ExpectingInput) { $input | & ${quote(node)} ${quote(shim)} @args }`,
+    `  else { & ${quote(node)} ${quote(shim)} @args }`,
+    "} finally {",
+    "  $env:NODE_OPTIONS = $stoopOptions",
+    "  $env:NODE_V8_COVERAGE = $stoopCoverage",
+    "  Remove-Item Env:STOOP_SHIM_NODE_OPTIONS, Env:STOOP_SHIM_NODE_V8_COVERAGE -ErrorAction SilentlyContinue",
+    "}",
+    "exit $global:LASTEXITCODE",
+    ""
+  ].join("\r\n");
 }
 async function shimResult(actionDir, binDir, windows, fields) {
   const file = await installShim(actionDir, binDir, windows);
@@ -69270,7 +69363,8 @@ async function installSupplied(binary, env, binDir, windows, target) {
   const version3 = match3[1].replace(/[^A-Za-z0-9._-]/g, "_");
   const extension = windows && /\.(exe|cmd|bat)$/i.test(binary) ? import_node_path.default.extname(binary).toLowerCase() : "";
   const file = import_node_path.default.join(binDir, `stoop${extension}`);
-  if (import_node_path.default.resolve(binary) !== import_node_path.default.resolve(file)) {
+  await clearLaunchers(binDir, binary, windows);
+  if ((windows ? import_node_path.default.resolve(binary).toLowerCase() : import_node_path.default.resolve(binary)) !== (windows ? import_node_path.default.resolve(file).toLowerCase() : import_node_path.default.resolve(file))) {
     await (0, import_promises2.rm)(file, { force: true });
     await (0, import_promises2.copyFile)(binary, file);
   }
@@ -69297,6 +69391,7 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
     const { stdout } = await runBinary(extracted, ["--version"], { timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (stdout.trim() !== `stoop ${release.version}`) throw new Error("release version mismatch");
     const file = import_node_path.default.join(binDir, "stoop");
+    await clearLaunchers(binDir);
     await (0, import_promises2.rm)(file, { force: true });
     await (0, import_promises2.copyFile)(extracted, file);
     await (0, import_promises2.chmod)(file, 365);
@@ -69459,6 +69554,7 @@ function field(header, start, length) {
   return decode(end === -1 ? bytes : bytes.subarray(0, end));
 }
 function octal(header, start, length, label) {
+  if ((header[start] & 128) !== 0) refuse(`invalid ${label}`);
   const text = field(header, start, length).trim();
   if (text === "") return 0;
   if (!/^[0-7]+$/.test(text)) refuse(`invalid ${label}`);
@@ -69528,6 +69624,12 @@ var ChunkReader = class {
       filled += count;
     }
     return out;
+  }
+  async finish() {
+    for (; ; ) {
+      this.#signal.throwIfAborted();
+      if ((await this.#chunks.next()).done) return;
+    }
   }
 };
 function memberName(header, pax, longName, limits) {
@@ -69674,13 +69776,17 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
     decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
     input.on("error", (error2) => decompressor.destroy(error2));
     input.pipe(decompressor);
-    await readEntries(new ChunkReader(decompressor, signal), stage, prefix2, limits, signal);
+    const reader = new ChunkReader(decompressor, signal);
+    await readEntries(reader, stage, prefix2, limits, signal);
+    await reader.finish();
     signal.throwIfAborted();
   } catch (error2) {
     if (created) await (0, import_promises4.rm)(stage, { recursive: true, force: true });
     if (signal.aborted) throw new ArchiveRefusal("cache unpack was cancelled");
     if (error2 instanceof ArchiveRefusal) throw error2;
-    throw new ArchiveRefusal(`cannot read the archive: ${error2.message}`);
+    const code = error2?.code;
+    const suffix = typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? `: ${code}` : "";
+    throw new ArchiveRefusal(`cannot read the archive${suffix}`);
   } finally {
     signal.removeEventListener("abort", stop);
     input?.destroy();
@@ -69760,7 +69866,7 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       const staged = import_node_path4.default.join(work, "store");
       const found = await cacheApi.resolve(keys, [store]);
       check(signal);
-      if (!found) return { storeState: "cold" };
+      if (!found || !matchesCacheKey(keys.prefix, found.key)) return { storeState: "cold" };
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes,
@@ -69770,9 +69876,9 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
       check(signal);
-      if (role !== "record" && !await verified(file, env, staged, keys.scope, signal)) {
+      if ((role !== "record" || env.ACTIONS_ID_TOKEN_REQUEST_URL !== void 0) && !await verified(file, env, staged, keys.scope, signal)) {
         check(signal);
-        return { storeState: "untrusted", restoredKey };
+        return { storeState: role === "record" ? "cold" : "untrusted", restoredKey };
       }
       await beforePublish(staged);
       if (status !== "pending") throw new Error("cache operation abandoned");
@@ -69840,6 +69946,7 @@ async function setup(options) {
   if (resolved.warning) warn(coreApi, resolved.warning);
   const role = resolveRole(env, options.payload ?? await eventPayload(env));
   const common = { mode: resolved.mode, ...role, base, binDir, store, storeState: "none", fingerprint: "" };
+  await clearStore(store);
   let state3;
   try {
     const installed = await install({
@@ -69878,6 +69985,7 @@ async function setup(options) {
     }
     state3.fingerprint = await fingerprint(store);
   } catch (error2) {
+    await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
     const version3 = state3?.version ?? null;
     const target = state3?.target ?? "unknown";

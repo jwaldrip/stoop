@@ -3,12 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/main.js src/post.js --bundle --platform=node --target=node24 --format=cjs --outdir=dist --out-extension:.js=.cjs",
+    "build": "esbuild src/main.js src/post.js src/shim.js --bundle --platform=node --target=node24 --format=cjs --outdir=dist --out-extension:.js=.cjs",
     "test": "node --test"
   },
   "dependencies": {
     "@actions/cache": "6.3.0",
-    "@actions/core": "3.0.1"
+    "@actions/core": "3.0.1",
+    "cross-spawn": "8.0.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

@@ -16,12 +16,20 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   let timer;
   const operation = Promise.resolve().then(() => cacheApi.save(paths, key));
   try {
+    const timeout = Symbol('save timed out');
     const saved = await Promise.race([
-      operation.then(() => true),
-      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      operation,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(timeout), timeoutMs); }),
     ]);
-    if (!saved) warn(coreApi, 'store save timed out after 300 s; not saved');
-    return saved;
+    if (saved === timeout) {
+      warn(coreApi, 'store save timed out after 300 s; not saved');
+      return false;
+    }
+    if (typeof saved !== 'number' || !Number.isFinite(saved) || saved <= 0) {
+      warn(coreApi, 'store save returned no positive id; not saved');
+      return false;
+    }
+    return true;
   } finally {
     clearTimeout(timer);
   }

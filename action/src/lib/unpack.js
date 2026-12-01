@@ -40,6 +40,7 @@ function field(header, start, length) {
 }
 
 function octal(header, start, length, label) {
+  if ((header[start] & 0x80) !== 0) refuse(`invalid ${label}`);
   const text = field(header, start, length).trim();
   if (text === '') return 0;
   if (!/^[0-7]+$/.test(text)) refuse(`invalid ${label}`);
@@ -121,6 +122,13 @@ class ChunkReader {
       filled += count;
     }
     return out;
+  }
+
+  async finish() {
+    for (;;) {
+      this.#signal.throwIfAborted();
+      if ((await this.#chunks.next()).done) return;
+    }
   }
 }
 
@@ -291,13 +299,18 @@ export async function unpack(archive, stage, store, workspace, overrides = {}) {
       : createZstdDecompress({params: {[constants.ZSTD_d_windowLogMax]: 30}});
     input.on('error', (error) => decompressor.destroy(error));
     input.pipe(decompressor);
-    await readEntries(new ChunkReader(decompressor, signal), stage, prefix, limits, signal);
+    const reader = new ChunkReader(decompressor, signal);
+    await readEntries(reader, stage, prefix, limits, signal);
+    // The tar terminator can precede a truncated or corrupt compression trailer.
+    await reader.finish();
     signal.throwIfAborted();
   } catch (error) {
     if (created) await rm(stage, {recursive: true, force: true});
     if (signal.aborted) throw new ArchiveRefusal('cache unpack was cancelled');
     if (error instanceof ArchiveRefusal) throw error;
-    throw new ArchiveRefusal(`cannot read the archive: ${error.message}`);
+    const code = error?.code;
+    const suffix = typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? `: ${code}` : '';
+    throw new ArchiveRefusal(`cannot read the archive${suffix}`);
   } finally {
     signal.removeEventListener('abort', stop);
     input?.destroy();

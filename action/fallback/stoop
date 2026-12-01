@@ -41,7 +41,11 @@ run_plain() {
     exit 2
   fi
   if enabled "${STOOP_OFF-}" || enabled "${STOOP_NO_RECORD-}"; then
-    exec "$@"
+    # Some shells parse a leading dash as an option to exec.
+    case "$1" in
+      -*) "$@"; exit $? ;;
+      *) exec "$@" ;;
+    esac
   fi
   "$@"
   status=$?
@@ -64,7 +68,13 @@ case "$command" in
   run | sh)
     shift
     ;;
-  summary | prune | store | pull | push | forget | status | ls | plan | mcp | report | help | version | -h | --help | -V | --version)
+  store)
+    case "${2-}" in
+      verify | attest) exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  summary | prune | pull | push | forget | status | ls | plan | mcp | report | help | version | -h | --help | -V | --version)
     exit 0
     ;;
 esac
@@ -79,7 +89,7 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] && shift
       ;;
-    -*)
+    --*)
       shift
       ;;
     *)

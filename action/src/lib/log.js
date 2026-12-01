@@ -5,7 +5,7 @@ export function describe(error) {
 
 /** Makes untrusted output one line and prevents it from becoming a workflow command. */
 export function safe(value) {
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/::/g, ': :');
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/::/g, ': :').replace(/##\[/g, '#%23[');
 }
 
 /** Emits a `stoop` warning annotation. */

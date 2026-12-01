@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {install} from '../src/lib/install.js';
+import {gzipSync} from 'node:zlib';
+import {install, installShim} from '../src/lib/install.js';
 import {tarArchive} from '../fixtures/tar-fixture.mjs';
 
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
@@ -184,5 +185,214 @@ test('a test download base must be loopback', async () => {
     assert.equal(attempted, false);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('shim replaces every stale launcher before writing Windows launchers', async () => {
+  const fakeAction = path.join(root, 'fake-action');
+  const bin = path.join(root, 'stale-bin');
+  await mkdir(path.join(fakeAction, 'fallback'), {recursive: true});
+  await mkdir(path.join(fakeAction, 'dist'), {recursive: true});
+  await mkdir(bin, {recursive: true});
+  await copyFile(path.join(actionDir, 'fallback', 'stoop'), path.join(fakeAction, 'fallback', 'stoop'));
+  await writeFile(path.join(fakeAction, 'dist', 'shim.cjs'), 'shim bundle');
+  for (const name of ['stoop', 'stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
+    await writeFile(path.join(bin, name), 'stale');
+  }
+  const installed = await installShim(fakeAction, bin, true);
+  assert.deepEqual(await readFile(installed), await readFile(path.join(actionDir, 'fallback', 'stoop')));
+  for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat']) {
+    await assert.rejects(access(path.join(bin, name)), {code: 'ENOENT'}, `${name} survived shim installation`);
+  }
+  const cmd = await readFile(path.join(bin, 'stoop.cmd'), 'utf8');
+  const ps = await readFile(path.join(bin, 'stoop.ps1'), 'utf8');
+  assert.ok(cmd.includes(process.execPath), 'cmd must use the absolute action Node path');
+  assert.ok(!cmd.includes('bash'), 'cmd must not use Git Bash');
+  assert.ok(!cmd.includes('%errorlevel%'), 'cmd must not read a shadowed ERRORLEVEL variable');
+  assert.ok(cmd.includes('DisableDelayedExpansion'), 'cmd must preserve exclamation marks');
+  assert.ok(ps.startsWith('\ufeff'), 'Windows PowerShell must read UTF-8 paths');
+  assert.ok(ps.includes('$global:LASTEXITCODE = 127'), 'PowerShell launch failure must not inherit stale status');
+  assert.ok(ps.includes('$input | &'), 'PowerShell must forward piped input');
+  assert.equal(await readFile(path.join(root, 'shim.cjs'), 'utf8'), 'shim bundle');
+});
+
+test('Windows launcher quotes paths and refuses unrepresentable cmd paths', async () => {
+  const fakeAction = path.join(root, 'launcher-action');
+  await mkdir(path.join(fakeAction, 'fallback'), {recursive: true});
+  await mkdir(path.join(fakeAction, 'dist'), {recursive: true});
+  await copyFile(path.join(actionDir, 'fallback', 'stoop'), path.join(fakeAction, 'fallback', 'stoop'));
+  await writeFile(path.join(fakeAction, 'dist', 'shim.cjs'), '');
+  const ascii = path.join(root, "space%and'quote", 'bin');
+  await installShim(fakeAction, ascii, true);
+  const cmd = await readFile(path.join(ascii, 'stoop.cmd'), 'utf8');
+  const ps = await readFile(path.join(ascii, 'stoop.ps1'), 'utf8');
+  assert.ok(cmd.includes("space%%and'quote"), 'cmd must escape percent in paths');
+  assert.ok(ps.includes("space%and''quote"), 'PowerShell must escape apostrophes in paths');
+  const unicode = path.join(root, 'curly\u2019quote', 'bin');
+  await installShim(fakeAction, unicode, true);
+  const refused = await readFile(path.join(unicode, 'stoop.cmd'), 'utf8');
+  assert.match(refused, /shim path cannot be represented by cmd/);
+  assert.match(refused, /exit \/b 1/);
+  assert.ok((await readFile(path.join(unicode, 'stoop.ps1'), 'utf8')).includes('curly\u2019\u2019quote'));
+});
+
+test('supplied binary removes stale shell launchers without deleting the supplied file', {skip: POSIX_ONLY}, async () => {
+  const binDir = path.join(root, 'supplied-bin');
+  await mkdir(binDir, {recursive: true});
+  const binary = path.join(binDir, 'stoop');
+  await writeFile(binary, script('0.4.0'), {mode: 0o755});
+  for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
+    await writeFile(path.join(binDir, name), 'stale');
+  }
+  const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir, binDir, binary, mode: 'on'});
+  assert.equal(result.shim, false);
+  assert.equal(result.file, binary);
+  assert.match(await readFile(binary, 'utf8'), /0\.4\.0/);
+  for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
+    await assert.rejects(access(path.join(binDir, name)), {code: 'ENOENT'}, `${name} survived binary installation`);
+  }
+});
+
+test('release size cap rejects oversized declarations without waiting or retrying', async () => {
+  const originalFetch = globalThis.fetch;
+  for (const declared of ['5', 'invalid', String(64 * 1024 * 1024 + 1)]) {
+    let calls = 0;
+    let canceled = false;
+    let encoding;
+    globalThis.fetch = async (_url, options) => {
+      calls++;
+      encoding = options.headers['accept-encoding'];
+      return new Response(new ReadableStream({
+        start(controller) {
+          options.signal.addEventListener('abort', () => {
+            try { controller.error(options.signal.reason); } catch {}
+          }, {once: true});
+        },
+        cancel() { canceled = true; },
+      }), {headers: {'content-length': declared}});
+    };
+    try {
+      const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+        binDir: path.join(root, `declared-${declared}`), mode: 'on', manifest: manifestFor(Buffer.alloc(0)),
+        testBaseUrl: baseUrl, testDownloadOptions: {timeoutMs: 200, pauses: [1], maxBytes: 4}});
+      assert.equal(result.reason, 'release download exceeds size limit or has an invalid content length');
+      assert.equal(calls, 1, 'a size refusal must not retry');
+      assert.equal(canceled, true, 'oversized response must be canceled');
+      assert.equal(encoding, 'identity');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+test('release size cap rejects excess streamed bytes and permits exactly the cap', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const [length, expected] of [[5, 'release download exceeds size limit or has an invalid content length'],
+      [4, 'release digest mismatch']]) {
+      let canceled = false;
+      globalThis.fetch = async (_url, options) => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(length));
+          options.signal.addEventListener('abort', () => {
+            try { controller.error(options.signal.reason); } catch {}
+          }, {once: true});
+        },
+        cancel() { canceled = true; },
+        pull(controller) { if (length <= 4) controller.close(); },
+      }));
+      const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+        binDir: path.join(root, `stream-${length}`), mode: 'on', manifest: manifestFor(Buffer.from('other')),
+        testBaseUrl: baseUrl, testDownloadOptions: {timeoutMs: 200, pauses: [], maxBytes: 4}});
+      assert.equal(result.reason, expected);
+      assert.equal(canceled, length > 4);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('release cap counts decoded bytes even when the server sends compressed content', async () => {
+  const bytes = gzipSync(Buffer.alloc(1024));
+  let count = 0;
+  const source = createServer((_request, response) => {
+    count++;
+    response.writeHead(200, {'content-encoding': 'gzip', 'content-length': String(bytes.length)});
+    response.end(bytes);
+  });
+  await new Promise((resolve) => source.listen(0, '127.0.0.1', resolve));
+  try {
+    const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+      binDir: path.join(root, 'decoded-cap'), mode: 'on', manifest: manifestFor(bytes),
+      testBaseUrl: `http://127.0.0.1:${source.address().port}`, testDownloadOptions: {maxBytes: 128, pauses: []}});
+    assert.equal(result.reason, 'release download exceeds size limit or has an invalid content length');
+    assert.equal(count, 1);
+  } finally {
+    source.closeAllConnections();
+    await new Promise((resolve, reject) => source.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test('an oversized streamed release closes the loopback response', async () => {
+  let closed;
+  const closing = new Promise((resolve) => { closed = resolve; });
+  const source = createServer((_request, response) => {
+    response.on('close', closed);
+    response.writeHead(200, {'transfer-encoding': 'chunked'});
+    response.write(Buffer.alloc(5));
+  });
+  await new Promise((resolve) => source.listen(0, '127.0.0.1', resolve));
+  try {
+    const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+      binDir: path.join(root, 'stream-close'), mode: 'on', manifest: manifestFor(Buffer.alloc(0)),
+      testBaseUrl: `http://127.0.0.1:${source.address().port}`, testDownloadOptions: {maxBytes: 4, pauses: []}});
+    assert.equal(result.reason, 'release download exceeds size limit or has an invalid content length');
+    let timer;
+    try {
+      await Promise.race([closing, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('oversized response was not closed')), 2000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    source.closeAllConnections();
+    await new Promise((resolve, reject) => source.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test('default release cap is 64 MiB', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => new Response(new ReadableStream({
+    start(controller) {
+      options.signal.addEventListener('abort', () => {
+        try { controller.error(options.signal.reason); } catch {}
+      }, {once: true});
+    },
+  }), {headers: {'content-length': String(64 * 1024 * 1024 + 1)}});
+  try {
+    const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir,
+      binDir: path.join(root, 'default-cap'), mode: 'on', manifest: manifestFor(Buffer.alloc(0)),
+      testBaseUrl: baseUrl, testDownloadOptions: {timeoutMs: 200, pauses: []}});
+    assert.equal(result.reason, 'release download exceeds size limit or has an invalid content length');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pinned release removes stale launcher candidates', {skip: POSIX_ONLY}, async () => {
+  const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
+  served = bytes;
+  const binDir = path.join(root, 'release-stale');
+  await mkdir(binDir, {recursive: true});
+  for (const name of ['stoop', 'stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
+    await writeFile(path.join(binDir, name), 'stale');
+  }
+  const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir, binDir,
+    mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl});
+  assert.equal(result.shim, false);
+  assert.match(await readFile(result.file, 'utf8'), /stoop 0\.4\.0/);
+  for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
+    await assert.rejects(access(path.join(binDir, name)), {code: 'ENOENT'}, `${name} survived release installation`);
   }
 });

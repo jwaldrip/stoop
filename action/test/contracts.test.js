@@ -48,7 +48,7 @@ test('keys use job, matrix hash, runner, run and attempt', () => {
   const env = {GITHUB_JOB: 'test.job', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2'};
   assert.equal(cacheScope(env), 'test_job');
   assert.deepEqual(cacheKeys('0.4.0', env), {
-    scope: 'test_job', prefix: 'stoop-0.4.0-Linux-X64-test_job-', key: 'stoop-0.4.0-Linux-X64-test_job-123-2',
+    scope: 'test_job', prefix: 'stoop-0.4.0-Linux-X64-test_job.', key: 'stoop-0.4.0-Linux-X64-test_job.123-2',
   });
   const matrix = '{"runner":"a"}';
   const hash = createHash('sha256').update(matrix).digest('hex').slice(0, 8);

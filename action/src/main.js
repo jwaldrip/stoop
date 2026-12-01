@@ -6,7 +6,7 @@ import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
 import {exitAfterDrain} from './lib/exit.js';
 import {describe, echo, safe, warn} from './lib/log.js';
-import {cacheKeys, validScope} from './lib/key.js';
+import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
@@ -102,7 +102,7 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
       const staged = path.join(work, 'store');
       const found = await cacheApi.resolve(keys, [store]);
       check(signal);
-      if (!found) return {storeState: 'cold'};
+      if (!found || !matchesCacheKey(keys.prefix, found.key)) return {storeState: 'cold'};
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
         maxBytes: limits.maxCompressedBytes, timeoutMs: limits.timeoutMs, signal,
@@ -110,9 +110,10 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
       check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
       check(signal);
-      if (role !== 'record' && !(await verified(file, env, staged, keys.scope, signal))) {
+      if ((role !== 'record' || env.ACTIONS_ID_TOKEN_REQUEST_URL !== undefined)
+        && !(await verified(file, env, staged, keys.scope, signal))) {
         check(signal);
-        return {storeState: 'untrusted', restoredKey};
+        return {storeState: role === 'record' ? 'cold' : 'untrusted', restoredKey};
       }
       await beforePublish(staged);
       if (status !== 'pending') throw new Error('cache operation abandoned');
@@ -190,6 +191,8 @@ export async function setup(options) {
   if (resolved.warning) warn(coreApi, resolved.warning);
   const role = resolveRole(env, options.payload ?? (await eventPayload(env)));
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: ''};
+  // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
+  await clearStore(store);
   let state;
   try {
     const installed = await install({env, actionDir, binDir, binary, mode: resolved.mode,
@@ -211,6 +214,7 @@ export async function setup(options) {
     }
     state.fingerprint = await fingerprint(store);
   } catch (error) {
+    await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
     const version = state?.version ?? null;
     const target = state?.target ?? 'unknown';

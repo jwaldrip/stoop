@@ -16,6 +16,11 @@ export function validScope(scope) {
 /** @param {string} version @param {NodeJS.ProcessEnv} env */
 export function cacheKeys(version, env) {
   const scope = cacheScope(env);
-  const prefix = `stoop-${version}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}-`;
+  const prefix = `stoop-${version}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
   return {scope, prefix, key: `${prefix}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`};
+}
+
+/** Only the run and attempt may follow the exact job-scoped prefix. */
+export function matchesCacheKey(prefix, key) {
+  return typeof key === 'string' && key.startsWith(prefix) && /^\d+-\d+$/.test(key.slice(prefix.length));
 }

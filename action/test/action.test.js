@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile as execFileCallback} from 'node:child_process';
-import {access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
@@ -41,6 +41,7 @@ function cacheFixture(restore) {
     },
     async save(paths, key) {
       this.saves.push({paths, key});
+      return 1;
     },
   };
 }
@@ -113,35 +114,6 @@ test('Windows shim preserves failure status and honors the no-record switch', {s
   }
 });
 
-test('Windows shim passes unchanged arguments through cmd, PowerShell and Git Bash', {skip: process.platform !== 'win32'}, async () => {
-  const ctx = await context();
-  ctx.binary = '';
-  const state = await setup(ctx);
-  const command = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'bin', 'stoop.cmd');
-  const argsFile = path.join(ctx.env.RUNNER_TEMP, 'arguments.json');
-  const args = ['alpha', 'value with spaces', 'marks&more'];
-  const script = `require('node:fs').writeFileSync(process.env.ARGUMENTS, JSON.stringify(process.argv.slice(1))); process.exit(7)`;
-  const nativeArgs = ['run', '--', process.execPath, '-e', script, ...args];
-  const cmdline = `"${[command, ...nativeArgs].map((word) => `"${word}"`).join(' ')}"`;
-  const psQuote = (word) => `'${word.replace(/'/g, "''")}'`;
-  const ps = `& ${[command, ...nativeArgs].map(psQuote).join(' ')}; exit $LASTEXITCODE`;
-  const shQuote = (word) => `'${word.replace(/'/g, "'\\''")}'`;
-  const bash = path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe');
-  const bashCommand = `/${command[0].toLowerCase()}${command.slice(2).replace(/\\/g, '/')}`;
-  const env = {...ctx.env, STOOP_NO_RECORD: '1', ARGUMENTS: argsFile};
-  for (const [name, file, argv, options] of [
-    ['cmd', process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdline], {windowsVerbatimArguments: true}],
-    ['powershell', 'pwsh.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ps], {}],
-    ['git-bash', bash, ['--noprofile', '--norc', '-c', [bashCommand, ...nativeArgs].map(shQuote).join(' ')], {}],
-  ]) {
-    await rm(argsFile, {force: true});
-    let result;
-    try { await execFile(file, argv, {...options, env, timeout: 30000, windowsHide: true}); }
-    catch (error) { result = error; }
-    assert.equal(result?.code, 7, `${name} exit`);
-    assert.deepEqual(JSON.parse(await readFile(argsFile, 'utf8')), args, `${name} arguments`);
-  }
-});
 
 test('exports the required environment for each mode and role', async () => {
   for (const mode of ['on', 'shadow', 'off']) {
@@ -202,7 +174,7 @@ test('record restores a hit; check verifies or discards a hit', async () => {
     ctx.env.STUB_VERIFY_PROBE = path.join(ctx.env.RUNNER_TEMP, 'verify.json');
     const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, ctx.env.STUB_FINAL_STORE).split(path.sep).join('/');
     const archive = tarArchive([{name: prefix + '/', type: '5'}, {name: prefix + '/proof', data: 'cached'}]);
-    ctx.cacheApi = cacheFixture(async () => ({key: 'matched-key', location: archive}));
+    ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
     const state = await setup(ctx);
     if (event === 'pull_request') {
       const probe = JSON.parse(await readFile(ctx.env.STUB_VERIFY_PROBE, 'utf8'));
@@ -219,7 +191,7 @@ test('record restores a hit; check verifies or discards a hit', async () => {
 
 test('download failure removes partial contents and leaves the job cold', async () => {
   const ctx = await context();
-  ctx.cacheApi = cacheFixture(async () => ({key: 'matched', location: async (file) => {
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async (file) => {
     await writeFile(file, 'partial');
     throw new Error('cache unavailable');
   }}));
@@ -279,13 +251,13 @@ test('attest and verify use the exact job and matrix scope from the cache key', 
   const attest = (await readFile(record.env.STUB_LOG, 'utf8')).trim().split('\n').map(JSON.parse)
     .find((args) => args[0] === 'store' && args[1] === 'attest');
   assert.equal(attest[attest.indexOf('--scope') + 1], recorded.scope);
-  assert.ok(recorded.prefix.endsWith(`-${recorded.scope}-`));
+  assert.ok(recorded.prefix.endsWith(`-${recorded.scope}.`));
 
   const check = await context({GITHUB_EVENT_NAME: 'pull_request', GITHUB_JOB: 'job.name', STOOP_MATRIX: matrix});
   check.env.STUB_LOG = path.join(check.env.RUNNER_TEMP, 'commands.log');
   const store = path.join(check.env.RUNNER_TEMP, 'stoop', 'store');
   const prefix = path.relative(check.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
-  check.cacheApi = cacheFixture(async () => ({key: 'matched', location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
+  check.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
   const checked = await setup(check);
   const verify = (await readFile(check.env.STUB_LOG, 'utf8')).trim().split('\n').map(JSON.parse)
     .find((args) => args[0] === 'store' && args[1] === 'verify');
@@ -314,9 +286,9 @@ test('cache scope enforces its exact 128-byte boundary', async () => {
 });
 
 test('untrusted reasons and keys cannot emit workflow commands', async () => {
-  const payload = 'bad\n::error title=x::y\n::stop-commands::k';
+  const payload = 'bad\n::error title=x::y\n::stop-commands::k ##[error] ##[add-mask]';
   const ctx = await context({RUNNER_OS: payload});
-  ctx.cacheApi = cacheFixture(async () => ({key: payload, location: tarArchive([{name: '/escape'}])}));
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: '/escape'}])}));
   let state;
   const lines = await capture(async () => { state = await setup(ctx); });
   const postLines = await capture(() => finish({...ctx, state: {...state, shim: true, reason: payload}}));
@@ -325,7 +297,7 @@ test('untrusted reasons and keys cannot emit workflow commands', async () => {
   verify.env.STUB_VERIFY_CODE = '1';
   const store = path.join(verify.env.RUNNER_TEMP, 'stoop', 'store');
   const prefix = path.relative(verify.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
-  verify.cacheApi = cacheFixture(async () => ({key: payload, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
+  verify.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
   const output = [];
   const originalWrite = process.stdout.write;
   process.stdout.write = (chunk) => { output.push(String(chunk)); return true; };
@@ -335,8 +307,10 @@ test('untrusted reasons and keys cannot emit workflow commands', async () => {
     assert.equal(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(line), false);
     assert.equal(line.startsWith('::'), false);
     assert.equal(line.includes('::'), false);
+    assert.equal(line.includes('##['), false);
   }
   assert.ok(lines.some((line) => line.includes(': :error title=x: :y')));
+  assert.ok(lines.some((line) => line.includes('#%23[error]') && line.includes('#%23[add-mask]')));
   assert.ok(output.some((line) => line.includes(': :stop-commands: :k')));
 });
 
@@ -476,7 +450,7 @@ test('read-only cache never saves a changed record store', async () => {
 test('cache download receives its two-minute timeout and compressed limit', async () => {
   const ctx = await context();
   let received;
-  ctx.cacheApi = cacheFixture(async () => ({key: 'matched', location: async (_file, limits) => {
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async (_file, limits) => {
     received = limits;
     throw new Error('fixture stop');
   }}));
@@ -558,11 +532,11 @@ test('unsafe cache archives are refused without changing outside sentinels', asy
       await writeFile(tempSentinel, 'temp sentinel');
       ctx.limits = name === 'entry limit' ? {maxEntries: 2}
         : name === 'size limit' ? {maxUnpackedBytes: 4} : name === 'path limit' ? {maxPathBytes: 20} : {};
-      ctx.cacheApi = cacheFixture(async () => ({key: 'unsafe', location: tarArchive(members(prefix))}));
+      ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive(members(prefix))}));
       let state;
       const lines = await capture(async () => { state = await setup(ctx); });
       assert.equal(state.storeState, 'untrusted', name);
-      assert.equal(state.restoredKey, 'unsafe');
+      assert.equal(state.restoredKey, ctx.cacheApi.restores[0].keys.key);
       assert.ok(lines.includes(`stoop: store archive refused: ${reason}`), `${name}: ${lines.join(' | ')}`);
       await assert.rejects(access(store));
       assert.equal(await readFile(workspaceSentinel, 'utf8'), 'workspace sentinel');
@@ -587,7 +561,7 @@ test('stalled cache downloads fail open within their deadline', async () => {
   const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
   const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
   const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
-  ctx.cacheApi = cacheFixture(async () => ({key: 'stall', location: async (file) => {
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async (file) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     await writeFile(file, archive);
   }}));
@@ -618,7 +592,7 @@ test('publication and deadline are ordered at the final rename', async () => {
     ctx.limits = {timeoutMs: timeoutFirst ? 30 : 1000};
     const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
     const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
-    ctx.cacheApi = cacheFixture(async () => ({key: 'matched', location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
+    ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
     let release;
     let releaseCompleted;
     const released = new Promise((resolve) => { releaseCompleted = resolve; });
@@ -657,7 +631,7 @@ test('the restore deadline aborts an unpack already in progress', async () => {
   ctx.limits = {timeoutMs: 25};
   let started = false;
   let aborted = false;
-  ctx.cacheApi = cacheFixture(async () => ({key: 'slow-unpack', location: async () => {}}));
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async () => {}}));
   ctx.unpackArchive = async (_archive, stage, _store, _workspace, {signal}) => {
     started = true;
     const finished = new Promise((resolve) => {
@@ -682,18 +656,84 @@ test('the restore deadline aborts an unpack already in progress', async () => {
   await assert.rejects(access(state.store));
 });
 
-test('a fingerprint failure falls back to the shim without changing its cache scope', async () => {
+test('setup clears a planted store before install in every cache mode and role', async () => {
+  for (const event of ['push', 'pull_request']) {
+    for (const mode of [undefined, 'read', 'write', 'write-only', 'none']) {
+      const ctx = await context({GITHUB_EVENT_NAME: event, ACTIONS_CACHE_MODE: mode});
+      const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+      await mkdir(store, {recursive: true});
+      await writeFile(path.join(store, 'proof'), 'untrusted');
+      const state = await setup(ctx);
+      await assert.rejects(access(path.join(state.store, 'proof')), `${event} ${mode}`);
+    }
+  }
+  for (const kind of ['off', 'shim', 'invalid-scope']) {
+    const ctx = await context(kind === 'invalid-scope' ? {GITHUB_JOB: ''} : {});
+    if (kind === 'off') ctx.inputMode = 'off';
+    if (kind === 'shim') ctx.binary = '';
+    const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+    await mkdir(store, {recursive: true});
+    await writeFile(path.join(store, 'proof'), 'untrusted');
+    const state = await setup(ctx);
+    await assert.rejects(access(path.join(state.store, 'proof')), kind);
+  }
+});
+
+test('setup clears the store before the supplied binary is installed', async () => {
+  const ctx = await context({ACTIONS_CACHE_MODE: 'none'});
+  const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+  const probe = path.join(ctx.env.RUNNER_TEMP, 'probe.cjs');
+  const observed = path.join(ctx.env.RUNNER_TEMP, 'before-install');
+  await mkdir(store, {recursive: true});
+  await writeFile(path.join(store, 'proof'), 'untrusted');
+  await writeFile(probe, "const fs = require('node:fs'); fs.writeFileSync(process.env.PROBE_FILE, fs.existsSync(process.env.PROBE_STORE) ? 'present' : 'absent'); console.log('stoop 1.0.0');\n");
+  ctx.env.PROBE_FILE = observed;
+  ctx.env.PROBE_STORE = store;
+  ctx.binary = path.join(ctx.env.RUNNER_TEMP, process.platform === 'win32' ? 'probe.cmd' : 'probe');
+  const source = process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${probe}" %*\r\n`
+    : `#!/bin/sh\nexec '${process.execPath}' '${probe}' "$@"\n`;
+  await writeFile(ctx.binary, source, {mode: 0o755});
+  const state = await setup(ctx);
+  assert.equal(state.shim, false);
+  assert.equal(await readFile(observed, 'utf8'), 'absent', 'store removed before installation');
+});
+
+test('setup removes a file or symlink at the store path without following the link', async () => {
+  for (const kind of ['file', ...(process.platform === 'win32' ? [] : ['symlink'])]) {
+    const ctx = await context({ACTIONS_CACHE_MODE: 'none'});
+    const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+    const target = path.join(ctx.env.RUNNER_TEMP, 'target');
+    await mkdir(path.dirname(store), {recursive: true});
+    await writeFile(target, 'keep');
+    if (kind === 'file') await writeFile(store, 'untrusted');
+    else await symlink(target, store);
+    await setup(ctx);
+    await assert.rejects(access(store), kind);
+    assert.equal(await readFile(target, 'utf8'), 'keep', kind);
+  }
+});
+
+test('a fingerprint failure clears the store and retains the installed version in the shim scope', async () => {
   const ctx = await context({ACTIONS_CACHE_MODE: 'write-only'});
   const base = path.join(ctx.env.RUNNER_TEMP, 'stoop');
-  await mkdir(base, {recursive: true});
-  await writeFile(path.join(base, 'store'), 'a regular file where the store directory belongs');
+  const store = path.join(base, 'store');
+  const probe = path.join(ctx.env.RUNNER_TEMP, 'corrupt-store.cjs');
+  ctx.env.CORRUPT_STORE = store;
+  await writeFile(probe, "require('node:fs').writeFileSync(process.env.CORRUPT_STORE, 'not a directory'); console.log('stoop 0.4.0-test');\n");
+  ctx.binary = path.join(ctx.env.RUNNER_TEMP, process.platform === 'win32' ? 'corrupt.cmd' : 'corrupt');
+  const source = process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${probe}" %*\r\n`
+    : `#!/bin/sh\nexec '${process.execPath}' '${probe}' "$@"\n`;
+  await writeFile(ctx.binary, source, {mode: 0o755});
   const state = await setup(ctx);
   assert.equal(state.shim, true);
   assert.equal(state.version, '0.4.0-test');
   assert.match(state.key, /^stoop-0\.4\.0-test-/);
   assert.ok(ctx.coreApi.warnings.some((line) => line.includes('stoop not installed')));
   assert.deepEqual(ctx.coreApi.paths, [path.join(base, 'bin')]);
-  assert.equal(ctx.coreApi.vars.STOOP_STORE, path.join(base, 'store'));
+  assert.equal(ctx.coreApi.vars.STOOP_STORE, store);
+  await assert.rejects(access(store), 'failed fingerprint must not leave the store exposed');
   assert.equal(await readFile(state.file, 'utf8'), await readFile(path.join(actionDir, 'fallback', 'stoop'), 'utf8'));
   await writeFile(path.join(base, 'shim-failed'), '');
   await finish({...ctx, state});
@@ -731,7 +771,7 @@ async function verifiedRestoreContext(code) {
   ctx.env.STUB_VERIFY_PROBE = path.join(ctx.env.RUNNER_TEMP, 'verify.json');
   const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, ctx.env.STUB_FINAL_STORE).split(path.sep).join('/');
   const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
-  ctx.cacheApi = cacheFixture(async () => ({key: 'matched', location: archive}));
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
   return ctx;
 }
 
@@ -751,3 +791,86 @@ test('failed staged verification leaves no final store', async () => {
   assert.equal(state.storeState, 'untrusted');
   await assert.rejects(access(state.store));
 });
+
+for (const [kind, suffix, accepted] of [
+  ['exact', '.12-3', true], ['sibling scope', '-docs.12-3', false],
+  ['missing attempt', '.12', false], ['extra suffix', '.12-3x', false],
+  ['extra component', '.12-3-4', false], ['newline', '.12-3\n', false],
+  ['unicode separator', '.12-3\u2028', false], ['legacy command', '.##[error]##[add-mask]12-3', false],
+]) {
+  test(`cache hit validation: ${kind}`, async () => {
+    const ctx = await context({GITHUB_JOB: 'lint'});
+    const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+    const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+    const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
+    let downloads = 0;
+    ctx.cacheApi.resolve = async (keys) => ({key: `${keys.prefix.slice(0, -1)}${suffix}`, location: archive});
+    ctx.cacheApi.download = async (location, destination) => { downloads++; await writeFile(destination, location); };
+    let state;
+    const lines = await capture(async () => { state = await setup(ctx); });
+    assert.equal(downloads, accepted ? 1 : 0, `${kind}: rejected before download`);
+    assert.equal(state.storeState, accepted ? 'restored' : 'cold', kind);
+    assert.equal(lines.some((line) => line.includes('##[')), false, `${kind}: no workflow command`);
+  });
+}
+
+test('record role verifies restored stores when OIDC is available', async () => {
+  for (const [url, code, expected] of [
+    ['https://oidc.example', '0', 'restored'], ['https://oidc.example', '1', 'cold'],
+    ['', '1', 'cold'], [undefined, '1', 'restored'],
+  ]) {
+    const oidc = url !== undefined;
+    const ctx = await context({ACTIONS_ID_TOKEN_REQUEST_URL: url, STUB_VERIFY_CODE: code});
+    ctx.env.STUB_LOG = path.join(ctx.env.RUNNER_TEMP, 'commands.log');
+    ctx.env.STUB_FINAL_STORE = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+    ctx.env.STUB_VERIFY_PROBE = path.join(ctx.env.RUNNER_TEMP, 'verify.json');
+    const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, ctx.env.STUB_FINAL_STORE).split(path.sep).join('/');
+    ctx.cacheApi = cacheFixture(async (_paths, keys) => ({
+      key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}]),
+    }));
+    const state = await setup(ctx);
+    const commands = (await readFile(ctx.env.STUB_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    const verify = commands.find((args) => args[0] === 'store' && args[1] === 'verify');
+    assert.equal(Boolean(verify), oidc, `verify requested when OIDC ${oidc}`);
+    if (verify) assert.equal(verify[verify.indexOf('--scope') + 1], state.scope);
+    assert.equal(state.storeState, expected, `OIDC ${oidc}, verify ${code}`);
+    const proof = await readFile(path.join(state.store, 'proof'), 'utf8').catch(() => null);
+    assert.equal(proof, expected === 'restored' ? 'cached' : null);
+    if (oidc) {
+      const probe = JSON.parse(await readFile(ctx.env.STUB_VERIFY_PROBE, 'utf8'));
+      assert.equal(probe.finalExists, false, 'verification precedes publication');
+      assert.equal(probe.stagedContents, 'cached');
+    }
+  }
+});
+
+test('shim installation never looks up or downloads a cache', async () => {
+  const ctx = await context({GITHUB_EVENT_NAME: 'pull_request'});
+  ctx.binary = '';
+  let lookups = 0;
+  let downloads = 0;
+  ctx.cacheApi.resolve = async () => { lookups++; return {key: 'unexpected', location: 'unexpected'}; };
+  ctx.cacheApi.download = async () => { downloads++; };
+  const state = await setup(ctx);
+  assert.equal(state.shim, true);
+  assert.equal(lookups, 0, 'shim must not look up a cache');
+  assert.equal(downloads, 0, 'shim must not download a cache');
+});
+
+for (const shim of [false, true]) {
+  test(`post warns instead of claiming a failed ${shim ? 'shim invalidation' : 'record'} save`, async () => {
+    for (const id of [-1, 0, undefined, 42]) {
+      const ctx = await context();
+      if (shim) ctx.binary = '';
+      const state = await setup(ctx);
+      await mkdir(state.store, {recursive: true});
+      await writeFile(path.join(state.store, 'proof'), 'changed');
+      if (shim) await writeFile(path.join(state.base, 'shim-failed'), '');
+      ctx.cacheApi.save = async () => id;
+      const lines = await capture(() => finish({...ctx, state}));
+      assert.equal(lines.some((line) => line.startsWith('stoop: saved ')), id === 42, `shim ${shim}, id ${id}`);
+      assert.equal(ctx.coreApi.warnings.some((line) => line.includes('no positive id; not saved')), id !== 42,
+        `shim ${shim}, id ${id}: missing save warning`);
+    }
+  });
+}
