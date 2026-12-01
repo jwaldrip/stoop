@@ -789,18 +789,13 @@ fn evaluate(
         }
         for input in &proof.inputs {
             if input.id == crate::input::SOCKET_ABSENT {
-                evidence.inputs += 1;
-                if let Some(mismatch) = crate::input::socket_mismatch(input) {
-                    let mut result = decision(
-                        Code::InputChanged,
-                        format!("step {index}: {} {}", mismatch.path, mismatch.why),
-                    );
-                    result
-                        .mismatches
-                        .push((*index, mismatch.path, mismatch.why.into()));
-                    stop!(result);
-                }
-                continue;
+                stop!(decision(
+                    Code::Unplannable,
+                    format!(
+                        "step {index}: socket absence {} is host state the planner cannot check",
+                        input.path
+                    ),
+                ));
             }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
@@ -1421,20 +1416,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn socket_absence_is_checked_against_the_live_path() {
-        let mut f = Fixture::new();
-        let socket = f.root.join("s");
+    fn assert_socket_absence_is_unplannable(mut f: Fixture, socket: std::path::PathBuf) {
         let name = socket.to_str().unwrap().to_owned();
-        f.install(vec![proof(vec![input(&name, crate::input::SOCKET_ABSENT)])]);
+        let mut inputs = vec![input(&name, crate::input::SOCKET_ABSENT)];
+        if socket.parent() == Some(f.root.as_path()) {
+            inputs.push(input("s", "a"));
+        }
+        f.install(vec![proof(inputs)]);
         let missing = f.decide(BTreeMap::new());
-        assert!(missing.skip, "{}", missing.detail);
+        assert!(!missing.skip);
+        assert_eq!(missing.code, Code::Unplannable);
+        assert!(missing.detail.contains(&name), "{}", missing.detail);
+        assert!(missing
+            .detail
+            .contains("host state the planner cannot check"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let appeared = f.decide(BTreeMap::new());
         assert!(!appeared.skip);
-        assert_eq!(appeared.code, Code::InputChanged);
+        assert_eq!(appeared.code, Code::Unplannable);
         assert!(appeared.detail.contains(&name), "{}", appeared.detail);
         drop(listener);
+        fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn outside_socket_absence_is_unplannable() {
+        let f = Fixture::new();
+        let socket = f.root.with_extension("sock");
+        assert_socket_absence_is_unplannable(f, socket);
+    }
+
+    #[test]
+    fn in_repository_socket_absence_is_unplannable() {
+        let f = Fixture::new();
+        let socket = f.root.join("s");
+        assert_socket_absence_is_unplannable(f, socket);
     }
 
     #[test]
