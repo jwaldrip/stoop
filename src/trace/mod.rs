@@ -94,11 +94,64 @@ pub struct ExecEvent {
 pub struct AtomicLanding {
     pub stat: identity::FileStat,
 }
+/// Checkout identity captured immediately before a traced launch.
+#[derive(Clone, Debug)]
+pub(crate) struct SocketRootSnapshot {
+    pub(crate) path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl SocketRootSnapshot {
+    pub(crate) fn capture(root: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = std::fs::canonicalize(root).ok()?;
+            let named = std::fs::metadata(root).ok()?;
+            let physical = std::fs::metadata(&path).ok()?;
+            if !named.is_dir() || (named.dev(), named.ino()) != (physical.dev(), physical.ino()) {
+                return None;
+            }
+            Some(Self {
+                path,
+                dev: named.dev(),
+                ino: named.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+            None
+        }
+    }
+
+    pub(crate) fn still_names(&self, root: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::canonicalize(root).is_ok_and(|path| path == self.path)
+                && std::fs::metadata(root).is_ok_and(|metadata| {
+                    metadata.is_dir() && (metadata.dev(), metadata.ino()) == (self.dev, self.ino)
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+            false
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
     pub touched: HashMap<PathBuf, Touch>,
+    /// Unix socket names observed absent at connect exit, independent of ignore rules.
+    pub socket_absences: BTreeSet<PathBuf>,
+    pub(crate) socket_root_snapshot: Option<SocketRootSnapshot>,
     /// File versions whose descriptor offsets provide whole-file read evidence.
     pub consumed: HashSet<identity::FileStat>,
     /// First observations are present only for Linux runs with a recording scope.
