@@ -253,7 +253,7 @@ fn record_probe_before_command_times_out_and_runs_plainly() {
     assert!(started.elapsed() < Duration::from_secs(8));
     assert!(
         err(&out).contains("running plainly without a proof"),
-        "{}",
+        "pre-run probe timeout did not run plainly: {}",
         err(&out)
     );
     assert!(
@@ -273,7 +273,7 @@ fn record_probe_after_command_times_out_without_changing_status() {
     assert!(started.elapsed() < Duration::from_secs(8));
     assert!(
         err(&out).contains("not recorded: a probe timed out after the command"),
-        "{}",
+        "post-run probe timeout did not refuse recording: {}",
         err(&out)
     );
     assert!(
