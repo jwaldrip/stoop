@@ -396,6 +396,8 @@ mod unix {
             const { std::cell::RefCell::new(None) };
         static BLOB_UNLINK_PROBE: std::cell::RefCell<Option<BlobUnlinkProbe>> =
             const { std::cell::RefCell::new(None) };
+        static REVERSE_INVENTORY_FOR_TEST: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
     }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -502,10 +504,10 @@ mod unix {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn mkdir_at(parent: &File, name: &OsStr) -> io::Result<bool> {
+    fn mkdir_at(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<bool> {
         let name = c_name(name)?;
         // SAFETY: parent is an open descriptor and name is NUL-terminated.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } == 0 {
             parent.sync_all()?;
             return Ok(true);
         }
@@ -538,7 +540,7 @@ mod unix {
         match open_at(parent, name, flags, 0) {
             Ok(file) => Ok(file),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                let made = mkdir_at(parent, name)?;
+                let made = mkdir_at(parent, name, 0o700)?;
                 let file = match open_at(
                     parent,
                     name,
@@ -634,14 +636,30 @@ mod unix {
                 &owned
             }
         };
-        dir_at(
-            root,
-            OsStr::new("proofs"),
-            true,
-            true,
-            format_args!("{}/proofs", proof_store.display()),
-        )
-        .map_err(store_error)?;
+        if proof_root.is_some() {
+            dir_at(
+                root,
+                OsStr::new("proofs"),
+                true,
+                true,
+                format_args!("{}/proofs", proof_store.display()),
+            )
+            .map_err(store_error)?;
+        } else {
+            let name = OsStr::new("proofs");
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            match open_at(root, name, flags, 0) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let made = mkdir_at(root, name, 0o777).map_err(store_error)?;
+                    let dir = open_at(root, name, flags, 0).map_err(store_error)?;
+                    if made {
+                        dir.sync_all().map_err(store_error)?;
+                    }
+                }
+                Err(error) => return Err(store_error(error)),
+            }
+        }
         Ok(())
     }
 
@@ -2471,7 +2489,15 @@ mod unix {
             }
         }
         // `names` sorts both shard names and the names within each shard.
-        debug_assert!(result.windows(2).all(|pair| pair[0].hash <= pair[1].hash));
+        #[cfg(test)]
+        REVERSE_INVENTORY_FOR_TEST.with(|probe| {
+            if probe.get() == Some(manifest) {
+                result.reverse();
+            }
+        });
+        if result.windows(2).any(|pair| pair[0].hash > pair[1].hash) {
+            return Err(store_error("outputs store inventory is not sorted"));
+        }
         Ok(result)
     }
 
@@ -3665,6 +3691,7 @@ mod unix {
             fn drop(&mut self) {
                 CAPTURE_PUBLISH_PROBE.with(|probe| probe.borrow_mut().take());
                 BLOB_UNLINK_PROBE.with(|probe| probe.borrow_mut().take());
+                REVERSE_INVENTORY_FOR_TEST.with(|probe| probe.set(None));
             }
         }
 
@@ -3809,6 +3836,122 @@ mod unix {
             );
             assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
             assert!(!object(&fixture, b"linked proofs").exists());
+        }
+
+        fn proof_directory_mode_child(mode: &str) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "outputs::unix::tests::capture_proof_directory_mode_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("STOOP_TEST_PROOFS_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        #[test]
+        fn explicit_root_proof_directory_obeys_umask() {
+            proof_directory_mode_child("explicit");
+        }
+
+        #[test]
+        fn implicit_root_proof_directory_is_private() {
+            proof_directory_mode_child("implicit");
+        }
+
+        #[test]
+        #[ignore = "run in an isolated child process"]
+        fn capture_proof_directory_mode_child() {
+            let mode = std::env::var("STOOP_TEST_PROOFS_MODE").unwrap();
+            // SAFETY: this child executes no other tests concurrently.
+            unsafe { libc::umask(0o002) };
+            let fixture = Fixture::new();
+            let explicit = mode == "explicit";
+            let proof_store = fixture
+                .0
+                .join(if explicit { "shared-proofs" } else { ".stoop" });
+            let outputs = if explicit {
+                fs::create_dir(&proof_store).unwrap();
+                fs::set_permissions(&proof_store, fs::Permissions::from_mode(0o775)).unwrap();
+                fixture.0.join("outputs")
+            } else {
+                proof_store.join("outputs")
+            };
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"proof directory mode").unwrap();
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &outputs,
+                explicit,
+                implicit_proof: !explicit,
+                key: "mode",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            crate::proof::Store::new(proof_store.clone())
+                .save("mode", proof)
+                .unwrap();
+            drop(captured);
+            let actual = fs::metadata(proof_store.join("proofs")).unwrap().mode() & 0o777;
+            let expected = if explicit { 0o775 } else { 0o700 };
+            assert_eq!(
+                actual, expected,
+                "expected {mode} proofs/ mode {expected:04o}, got {actual:04o}"
+            );
+        }
+
+        #[test]
+        fn explicit_root_refuses_linked_and_non_directory_proofs() {
+            for linked in [true, false] {
+                let fixture = Fixture::new();
+                let proof_store = fixture.0.join("shared-proofs");
+                let elsewhere = fixture.0.join("elsewhere");
+                let outputs = fixture.0.join("outputs");
+                fs::create_dir(&proof_store).unwrap();
+                fs::create_dir(&elsewhere).unwrap();
+                if linked {
+                    std::os::unix::fs::symlink(&elsewhere, proof_store.join("proofs")).unwrap();
+                } else {
+                    fs::write(proof_store.join("proofs"), b"not a directory").unwrap();
+                }
+                let prepared = fixture.prepared();
+                fs::create_dir(fixture.0.join("out")).unwrap();
+                fs::write(fixture.0.join("out/file"), b"explicit refusal").unwrap();
+                let proof = Fixture::proof();
+                let result = capture_impl(Capture {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: true,
+                    implicit_proof: false,
+                    key: "linked",
+                    proof: &proof,
+                    prepared: &prepared,
+                    trace: &fixture.trace(),
+                });
+                assert!(result.is_err(), "accepted linked={linked} proofs/");
+                assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+                let hash = blake3::hash(b"explicit refusal").to_hex().to_string();
+                assert!(!outputs
+                    .join("v1/objects")
+                    .join(&hash[..2])
+                    .join(&hash[2..])
+                    .exists());
+            }
         }
 
         #[test]
@@ -4204,6 +4347,37 @@ mod unix {
         }
 
         #[test]
+        fn unordered_inventories_refuse_before_any_deletion() {
+            for manifest in [true, false] {
+                let fixture = Fixture::new();
+                let live = capture_for_prune(&fixture, "live", b"live inventory", true);
+                let orphan = capture_for_prune(&fixture, "orphan", b"orphan inventory", false);
+                let proof_store = fixture.0.join(".stoop");
+                let _reset = ProbeReset;
+                REVERSE_INVENTORY_FOR_TEST.with(|probe| probe.set(Some(manifest)));
+                let result = prune(
+                    &fixture.0,
+                    &proof_store,
+                    &proof_store.join("outputs"),
+                    false,
+                    0,
+                );
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some(
+                        "could not write the outputs store: outputs store inventory is not sorted"
+                    ),
+                    "prune must refuse the unordered {} inventory",
+                    if manifest { "manifest" } else { "object" }
+                );
+                assert!(manifest_path(&fixture, &live).exists());
+                assert!(manifest_path(&fixture, &orphan).exists());
+                assert!(object(&fixture, b"live inventory").exists());
+                assert!(object(&fixture, b"orphan inventory").exists());
+            }
+        }
+
+        #[test]
         fn mutant_reopening_linked_shard_for_unlink() {
             let fixture = Fixture::new();
             capture_for_prune(&fixture, "orphan", b"linked shard", false);
@@ -4214,8 +4388,10 @@ mod unix {
             let moved = outputs.join("v1/objects/moved-aside");
             let elsewhere = fixture.0.join("elsewhere");
             fs::create_dir(&elsewhere).unwrap();
+            fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
             let bystander = elsewhere.join(&hash[2..]);
             fs::write(&bystander, b"bystander").unwrap();
+            fs::set_permissions(&bystander, fs::Permissions::from_mode(0o600)).unwrap();
             let (swap_shard, swap_moved, target) = (shard, moved.clone(), elsewhere);
             let probe: Box<dyn FnMut()> = Box::new(move || {
                 // The inventory is already taken: the shard holding the orphan becomes a link.
@@ -4224,10 +4400,14 @@ mod unix {
             });
             let _reset = ProbeReset;
             BLOB_UNLINK_PROBE.with(|slot| *slot.borrow_mut() = Some(probe));
-            let result = prune(&fixture.0, &proof_store, &outputs, false, 0);
+            let error = prune(&fixture.0, &proof_store, &outputs, false, 0)
+                .err()
+                .expect("a shard replaced by a link was unlinked through it");
+            let link_loop = store_error(io::Error::from_raw_os_error(libc::ELOOP));
+            let not_directory = store_error(io::Error::from_raw_os_error(libc::ENOTDIR));
             assert!(
-                result.is_err(),
-                "a shard replaced by a link was unlinked through it"
+                error == link_loop || error == not_directory,
+                "expected refusal when reopening a linked shard, got {error}"
             );
             assert_eq!(fs::read(&bystander).unwrap(), b"bystander");
             assert!(moved.join(&hash[2..]).exists());
