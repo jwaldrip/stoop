@@ -189,6 +189,8 @@ struct SavedProof {
     #[serde(default)]
     env_learned: Option<Vec<String>>,
     ignore: Option<Vec<String>>,
+    #[serde(default)]
+    allow_network: Option<bool>,
     priors: Option<Vec<SavedInput>>,
     unplannable: Vec<String>,
     cwd: Option<String>,
@@ -217,6 +219,7 @@ fn digest_saved_proof(path: &Path) -> String {
         proof.probes,
         proof.env_excluded,
         proof.ignore,
+        proof.allow_network,
         proof.priors,
         proof.unplannable,
         proof.cwd,
