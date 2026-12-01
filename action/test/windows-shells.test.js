@@ -12,7 +12,7 @@ const actionDir = fileURLToPath(new URL('..', import.meta.url));
 const probe = path.join(actionDir, 'fixtures', 'argv-probe.cjs');
 const forward = path.join(actionDir, 'fixtures', 'forward-argv.cmd');
 const samples = ['alpha', 'value with spaces', 'marks&more', "it's", '"double quotes"',
-  '*', '?', 'bang!name', 'caret^name', 'pipe|name', 'angle<name>', 'percent%PATH%', 'trailing\\'];
+  '*', '?', 'bang!name', 'caret^name', 'pipe|name', 'angle<name>', 'percent%STOOP_TEST_PERCENT%', 'trailing\\'];
 const sq = (word) => `'${String(word).replace(/'/g, "''")}'`;
 const sh = (word) => `'${String(word).replace(/'/g, "'\\''")}'`;
 const cmd = (word) => `"${String(word).replace(/%/g, '%%')}"`;
@@ -47,11 +47,11 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
           `set "STOOP_ARGV_OUTPUT=${direct}"`, `call ${cmd(process.execPath)} ${cmd(probe)} ${words}`,
           `set "STOOP_ARGV_OUTPUT=${actual}"`, `call stoop run -- ${cmd(process.execPath)} ${cmd(probe)} ${words}`,
           ...[0, 7, 256].flatMap((status) => [
-            `call ${cmd(process.execPath)} -e "process.exit(${status})"`, `echo %errorlevel%>>${cmd(statusFile)}`,
-            `call stoop run -- ${cmd(process.execPath)} -e "process.exit(${status})"`, `echo %errorlevel%>>${cmd(statusFile)}`,
+            `call ${cmd(process.execPath)} -e "process.exit(${status})"`, `>>${cmd(statusFile)} echo %errorlevel%`,
+            `call stoop run -- ${cmd(process.execPath)} -e "process.exit(${status})"`, `>>${cmd(statusFile)} echo %errorlevel%`,
           ]),
-          `call ${cmd(cmdExit)}`, `echo %errorlevel%>>${cmd(statusFile)}`,
-          `call stoop run -- ${cmd(cmdExit)}`, `echo %errorlevel%>>${cmd(statusFile)}`,
+          `call ${cmd(cmdExit)}`, `>>${cmd(statusFile)} echo %errorlevel%`,
+          `call stoop run -- ${cmd(cmdExit)}`, `>>${cmd(statusFile)} echo %errorlevel%`,
           'exit /b 0', '',
         ].join('\r\n');
         file = process.env.ComSpec || 'cmd.exe';
@@ -67,6 +67,8 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
             `${sh(process.execPath)} -e 'process.exit(${status})'`, `echo $? >> ${sh(statusFile)}`,
             `stoop run -- ${sh(process.execPath)} -e 'process.exit(${status})'`, `echo $? >> ${sh(statusFile)}`,
           ]),
+          `${sh(cmdExit)}`, `echo $? >> ${sh(statusFile)}`,
+          `stoop run -- ${sh(cmdExit)}`, `echo $? >> ${sh(statusFile)}`,
           'exit 0', '',
         ].join('\n');
         file = path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe');
@@ -95,7 +97,7 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
       await writeFile(filename, text);
       const result = spawnSync(file, args, {...options, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true, env: {...process.env, PATH: `${bin};${process.env.PATH}`, RUNNER_TEMP: root,
-          STOOP_NO_RECORD: '1', STOOP_TEST_NODE: process.execPath, STOOP_TEST_PROBE: probe}});
+          STOOP_NO_RECORD: '1', STOOP_TEST_NODE: process.execPath, STOOP_TEST_PROBE: probe, STOOP_TEST_PERCENT: 'expanded'}});
       assert.ifError(result.error);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       const resolved = (await readFile(resolution, 'utf8')).replace(/^\ufeff/, '').trim().split(/\r?\n/)[0];
@@ -114,7 +116,7 @@ for (const shell of ['cmd', 'pwsh', 'powershell', 'bash']) {
       }
       const statuses = (await readFile(statusFile, 'utf8')).replace(/^\ufeff/, '').trim().split(/\s+/).map(Number);
       console.log(`${shell} direct and stoop statuses: ${JSON.stringify(statuses)}`);
-      assert.deepEqual(statuses, shell === 'bash' ? [0, 0, 7, 7, 0, 0] : [0, 0, 7, 7, 256, 256, 3, 3]);
+      assert.deepEqual(statuses, shell === 'bash' ? [0, 0, 7, 7, 0, 0, 3, 3] : [0, 0, 7, 7, 256, 256, 3, 3]);
       if (shell === 'cmd') {
         const command = `"call stoop run -- "${process.execPath}" -e "process.exit(7)""`;
         const shadow = spawnSync(file, ['/d', '/v:off', '/s', '/c', command], {

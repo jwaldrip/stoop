@@ -99,8 +99,9 @@ test('Node shim restores startup variables only for the child', async () => {
   const hook = path.join(root, 'load-hook.cjs');
   const count = path.join(root, 'load-count');
   await writeFile(hook, `require('fs').appendFileSync(${JSON.stringify(count)}, 'x')`);
+  const hookOption = hook.split(path.sep).join('/');
   const result = run(shims[0][1], ['run', '--', process.execPath, probe],
-    {STOOP_SHIM_NODE_OPTIONS: `--require="${hook}"`, NODE_OPTIONS: ''});
+    {STOOP_SHIM_NODE_OPTIONS: `--require="${hookOption}"`, NODE_OPTIONS: ''});
   assert.equal(result.status, 0, result.stderr);
   assert.equal(await readFile(count, 'utf8'), 'x', 'hook must run only in the child');
   assert.equal(JSON.parse(result.stdout).helper, null);
