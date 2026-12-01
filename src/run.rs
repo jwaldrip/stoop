@@ -2019,6 +2019,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     };
     if let Some(reason) = lookup.ignore_error.take() {
         let reason = safe(&reason);
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.report.lookup_ms = milliseconds(lookup.t0);
+            runtime.report.reason = "unsafe .stoopignore".into();
+        });
         eprintln!(
             "stoop: .stoopignore cannot be used ({reason}); {}",
             if explain {
@@ -2031,7 +2036,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
             key,
             report: Report::default(),
-            how: How::Unrecorded("unsafe .stoopignore".into()),
+            how: if o.no_record {
+                How::Untraced
+            } else {
+                How::Unrecorded("unsafe .stoopignore".into())
+            },
         };
     }
     RUNTIME.with(|runtime| {
@@ -3105,7 +3114,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             status,
             key,
             report: Report::default(),
-            how: How::Unrecorded(".stoopignore changed or unreadable".into()),
+            how: How::Unrecorded(".stoopignore changed during the run".into()),
         };
     }
 
@@ -5777,6 +5786,70 @@ mod lookup_deadline_tests {
         let result = lookup_until(&cx, "k", false, 1);
         writer.join().unwrap();
         assert!(result.is_none(), "blocked lookup did not time out");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_ignore_before_launch_runs_without_recording() {
+        if super::launch_state_tests::isolated(
+            "run::lookup_deadline_tests::changed_ignore_before_launch_runs_without_recording",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("stoop-ignore-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let expected = units::universe::catalog_ignore(&root, &[], &[])
+            .unwrap()
+            .patterns();
+        std::fs::write(root.join(".stoopignore"), "new-pattern\n").unwrap();
+        let o = Opts {
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            ..Opts::default()
+        };
+        let rel_cwd = String::new();
+        let scope = None;
+        let hook = None;
+        let full_reason = None;
+        let salt = None;
+        let store = Store::new(root.join("store"));
+        let cx = RunCx {
+            o: &o,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let mut lookup = Lookup {
+            proofs: vec![],
+            hit_idx: None,
+            why: "no proof yet".into(),
+            first_changed_input: None,
+            seen: Seen::default(),
+            restore: None,
+            ignore_patterns: Some(expected),
+            ignore_error: None,
+            t0: Instant::now(),
+        };
+        let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
+        assert_eq!(outcome.status, 0);
+        assert!(
+            matches!(&outcome.how, How::Unrecorded(reason) if reason == ".stoopignore changed or unreadable"),
+            "changed ignore before launch did not refuse recording"
+        );
+        assert!(!store.path().join("proofs/k.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

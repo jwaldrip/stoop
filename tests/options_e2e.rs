@@ -211,7 +211,7 @@ fn ignore_changed_during_command_is_not_recorded() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("not recorded: .stoopignore changed"),
-        "{}",
+        "changed ignore was recorded or not reported: {}",
         stderr(&output)
     );
     assert!(
