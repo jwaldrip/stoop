@@ -1184,33 +1184,35 @@ fn blocked_job_reports_initialization_error_only_once() {
 }
 
 #[test]
-fn missing_runner_temp_reports_each_missing_record() {
-    let w = Ws::new("missing-temp", &["true\n", "echo second\n"]);
+fn missing_runner_temp_refuses_publishing_without_launch() {
+    let w = Ws::new(
+        "missing-temp",
+        &["printf ran >> marker\n", "echo second >> marker\n"],
+    );
     let mut errors = String::new();
-    for script in ["true\n", "echo second\n"] {
+    for script in ["printf ran >> marker\n", "echo second >> marker\n"] {
         let out = w
             .command(script, "1")
             .env_remove("RUNNER_TEMP")
             .env("TMPDIR", &w.temp)
             .output()
             .unwrap();
-        assert!(out.status.success());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         errors.push_str(&String::from_utf8_lossy(&out.stderr));
     }
     assert_eq!(
         errors
             .lines()
-            .filter(|line| *line == "stoop: job record not written: missing RUNNER_TEMP")
+            .filter(|line| *line == "stoop: cannot open job state: missing RUNNER_TEMP")
             .count(),
         2
     );
-    assert_eq!(
-        errors
-            .lines()
-            .filter(|line| *line == "::warning::stoop: job record not written: missing RUNNER_TEMP")
-            .count(),
-        2
-    );
+    assert!(!w.root.join("marker").exists());
     assert!(w.records().is_empty());
 }
 
@@ -1234,10 +1236,11 @@ fn rejected_push_retries_three_times_without_failing_step() {
     assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 3);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr)
-            .matches("stoop: journal:")
+            .matches("stoop: job record not written:")
             .count(),
         1
     );
+    assert!(w.temp.join("stoop/journal.blocked").is_file());
     assert!(w.records().is_empty());
 }
 
