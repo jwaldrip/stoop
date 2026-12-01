@@ -142,6 +142,7 @@ mod unix {
         check_file(file).map(|_| ())
     }
 
+    #[allow(clippy::unnecessary_cast)] // mode_t differs between Unix platforms.
     fn same_entry(parent: &File, name: &OsStr, file: &File) -> io::Result<()> {
         let stat = stat_at(parent, name)?;
         let meta = file.metadata()?;

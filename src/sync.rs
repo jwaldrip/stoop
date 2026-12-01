@@ -185,6 +185,7 @@ impl Remote {
         Ok(Some((oid, blob)))
     }
 
+    #[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
     pub fn push_job(
         &self,
         key: &str,

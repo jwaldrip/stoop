@@ -601,14 +601,18 @@ fn ago(created: u64) -> String {
     }
 }
 
+#[cfg(unix)]
 type PlainGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+#[cfg(unix)]
 static PLAIN_GUARD: OnceLock<PlainGuard> = OnceLock::new();
 
+#[cfg(unix)]
 pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
     PLAIN_GUARD.set(guard).is_ok()
 }
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    #[cfg(unix)]
     if let Some(guard) = PLAIN_GUARD.get() {
         if let Err(error) = guard() {
             eprintln!(
@@ -674,6 +678,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
 
 pub enum How {
     Skipped {
+        #[cfg_attr(windows, allow(dead_code))] // Windows cannot publish this proof.
         proof: String,
         restored: Option<crate::outputs::Restored>,
     },

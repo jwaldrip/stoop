@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct JobState {
     path: PathBuf,
     #[cfg(unix)]
@@ -486,6 +487,7 @@ fn private_mode(file: &std::fs::File, directory: bool, repair: bool) -> Result<(
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 impl JobState {
     pub fn open() -> Result<Arc<Self>, String> {
         Err("private job state is unavailable on this platform".into())
@@ -530,6 +532,7 @@ pub(crate) fn strict_actions() -> bool {
     run::env_switch("STOOP_STRICT_ACTIONS", true)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Serialize, Deserialize)]
 pub struct Journal {
     path: PathBuf,
@@ -543,6 +546,7 @@ pub struct Journal {
     state: Option<Arc<JobState>>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl Journal {
     #[cfg(test)]
     pub fn open(
@@ -851,6 +855,7 @@ impl Journal {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn record_actions(
     refs: &[String],
     resolver: &dyn resolve::Resolver,

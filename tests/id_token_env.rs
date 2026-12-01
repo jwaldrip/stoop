@@ -224,7 +224,8 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
             "the normal journal did not open: {}",
             String::from_utf8_lossy(&baseline.stderr)
         );
-        assert!(!baseline_temp.join("stoop/journal.blocked").exists());
+        // No fixture remote exists, so publishing the failed step blocks the journal afterwards.
+        assert!(baseline_temp.join("stoop/journal.blocked").is_file());
     } else {
         success(&baseline);
         assert!(baseline_temp.join("stoop/journal.blocked").is_file());

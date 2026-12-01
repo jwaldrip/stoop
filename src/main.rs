@@ -35,12 +35,14 @@ use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+#[cfg(unix)]
 type PanicGate = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 enum PanicIntent {
     Refuse,
     Run,
+    #[cfg(unix)]
     PublishingShell(Option<PanicGate>),
 }
 
@@ -59,8 +61,11 @@ fn panic_may_launch() -> bool {
     };
     match intent {
         PanicIntent::Run => true,
+        #[cfg(unix)]
         PanicIntent::PublishingShell(Some(gate)) => gate().is_ok(),
-        PanicIntent::Refuse | PanicIntent::PublishingShell(None) => false,
+        #[cfg(unix)]
+        PanicIntent::PublishingShell(None) => false,
+        PanicIntent::Refuse => false,
     }
 }
 
@@ -1161,6 +1166,7 @@ fn shell_publishing(
     outcome.status
 }
 
+#[cfg(unix)]
 fn warn_job_record(error: &str) {
     let message = plan::output::escape(&format!("stoop: job record not written: {error}"));
     eprintln!("{message}");
