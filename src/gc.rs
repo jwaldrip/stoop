@@ -43,12 +43,16 @@ mod unix {
 
     // The callbacks exist only in test builds, to exercise races at deterministic boundaries.
     #[cfg(test)]
+    type TestHook = Box<dyn FnMut(&str)>;
+
+    #[cfg(test)]
     thread_local! {
-        static TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
-            std::cell::RefCell::new(None);
+        static TEST_HOOK: std::cell::RefCell<Option<TestHook>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // The integration test includes this module; the binary test does not use it.
     pub(crate) fn set_test_hook(hook: impl FnMut(&str) + 'static) {
         TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }

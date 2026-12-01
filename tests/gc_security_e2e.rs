@@ -295,6 +295,7 @@ fn held_writer_lock_and_unrecognized_data_survive_age_and_size_pruning() {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .unwrap();
     lock.lock().unwrap();
