@@ -412,6 +412,24 @@ fn actions_usage_fallback_preserves_command_status_and_invalidates_only_recorder
 
 #[cfg(unix)]
 #[test]
+fn actions_invalid_restore_declaration_runs_the_original_command() {
+    let fixture = Fixture::new();
+    let out = run(fixture.cmd().args([
+        "run",
+        "--restore",
+        "../outside",
+        "--",
+        shell(),
+        "-c",
+        "printf ran > marker",
+    ]));
+    success(&out);
+    assert!(text(&out).contains("running the command plainly"));
+    assert_eq!(fs::read_to_string(fixture.0.join("marker")).unwrap(), "ran");
+}
+
+#[cfg(unix)]
+#[test]
 fn usage_fallback_preserves_explicit_oidc_opt_in_without_dropping_proofs() {
     let fixture = Fixture::new();
     let proofs = fixture.0.join("store/proofs");
