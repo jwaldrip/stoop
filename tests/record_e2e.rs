@@ -3162,7 +3162,7 @@ fn connect_refused_socket_without_listener_is_refused() {
 fn connect_nonblocking_live_listener_is_refused() {
     let w = Ws::new("connect-nonblocking");
     let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); s.setblocking(False); assert s.connect_ex("service.sock") in (0, errno.EINPROGRESS, errno.EAGAIN); s.close()'"#;
+    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); s.setblocking(False); assert s.connect_ex("service.sock") in (0, errno.EINPROGRESS); s.close()'"#;
     let (code, err) = w.sh(script);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains(LOCAL_CONNECT_REFUSAL), "{err}");
