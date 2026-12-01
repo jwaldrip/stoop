@@ -75,8 +75,8 @@ function recordFailure(env) {
   }
 }
 
-export function shellExitStatus(status, bash) {
-  if (bash && status !== 0 && (status & 0xff) === 0) {
+export function shellExitStatus(status, bash, platform = process.platform) {
+  if (platform === 'win32' && bash && status !== 0 && (status & 0xff) === 0) {
     console.error(`stoop: the command exited ${status}, which bash would report as 0; exiting 1`);
     return 1;
   }

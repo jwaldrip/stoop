@@ -415,8 +415,8 @@ function recordFailure(env) {
   } catch {
   }
 }
-function shellExitStatus(status2, bash) {
-  if (bash && status2 !== 0 && (status2 & 255) === 0) {
+function shellExitStatus(status2, bash, platform = process.platform) {
+  if (platform === "win32" && bash && status2 !== 0 && (status2 & 255) === 0) {
     console.error(`stoop: the command exited ${status2}, which bash would report as 0; exiting 1`);
     return 1;
   }
@@ -480,4 +480,4 @@ function runShim(argv, env = process.env) {
 
 // src/shim.js
 var status = runShim(process.argv.slice(2));
-process.exit(shellExitStatus(status, process.platform === "win32" && process.env.STOOP_SHIM_BASH === "1"));
+process.exit(shellExitStatus(status, process.env.STOOP_SHIM_BASH === "1"));

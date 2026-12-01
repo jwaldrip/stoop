@@ -101,9 +101,12 @@ test('Windows bash keeps nonzero statuses that would truncate to zero', () => {
   const original = console.error;
   console.error = (message) => messages.push(message);
   try {
-    for (const [status, bash, expected] of [[0, true, 0], [7, true, 7], [256, true, 1],
-      [257, true, 257], [512, true, 1], [256, false, 256]]) {
-      assert.equal(shellExitStatus(status, bash), expected, `status ${status}, bash ${bash}`);
+    for (const [status, bash, platform, expected] of [
+      [0, true, 'win32', 0], [7, true, 'win32', 7], [256, true, 'win32', 1],
+      [257, true, 'win32', 257], [512, true, 'win32', 1], [256, false, 'win32', 256],
+      [256, true, 'linux', 256], [256, true, 'darwin', 256],
+    ]) {
+      assert.equal(shellExitStatus(status, bash, platform), expected, `status ${status}, bash ${bash}, ${platform}`);
     }
   } finally {
     console.error = original;
