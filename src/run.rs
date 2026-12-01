@@ -7,7 +7,7 @@ pub(crate) use units::hook::safe;
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
-use crate::proof::{now, sanitize, Proof, SeenStat, Store};
+use crate::proof::{now, sanitize, Proof, SeenStat, Store, MAX_PROOFS};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
@@ -16,8 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -699,18 +698,34 @@ struct Runtime {
     matched: Option<u64>,
 }
 
+static LAUNCH_STATE: Mutex<LaunchState> = Mutex::new(LaunchState::Idle);
+
 thread_local! {
-    static LAUNCH_STATE: RefCell<LaunchState> = const { RefCell::new(LaunchState::Idle) };
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
 }
 
 #[allow(dead_code)]
 pub(crate) fn launch_state() -> LaunchState {
-    LAUNCH_STATE.with(|state| state.borrow().clone())
+    match LAUNCH_STATE.try_lock() {
+        Ok(state) => state.clone(),
+        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Err(TryLockError::WouldBlock) => LaunchState::Idle,
+    }
 }
 
 pub(crate) fn set_launch_state(value: LaunchState) {
-    LAUNCH_STATE.with(|state| *state.borrow_mut() = value);
+    *LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = value;
+}
+
+fn set_unless_finished(value: LaunchState) {
+    let mut state = LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !matches!(*state, LaunchState::Finished { .. }) {
+        *state = value;
+    }
 }
 
 fn milliseconds(started: Instant) -> u64 {
@@ -723,7 +738,7 @@ fn command_started() -> Instant {
         runtime.launched = true;
         runtime.key.clone()
     });
-    set_launch_state(LaunchState::Running { key });
+    set_unless_finished(LaunchState::Running { key });
     Instant::now()
 }
 
@@ -749,7 +764,7 @@ fn command_not_started(started: Instant, previously_started: bool) {
             .command_ms
             .saturating_add(milliseconds(started));
         runtime.launched = previously_started;
-        set_launch_state(if previously_started {
+        set_unless_finished(if previously_started {
             LaunchState::Running {
                 key: runtime.key.clone(),
             }
@@ -1120,14 +1135,7 @@ pub(crate) struct Lookup {
     t0: Instant,
 }
 
-fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
-    o.no_record |= env_switch("STOOP_NO_RECORD", true);
-    let off = env_switch("STOOP_OFF", true) && !explain;
-    let record = !o.no_record;
-    let shadow = env_switch("STOOP_SHADOW", true);
-    let full = env_switch("STOOP_FULL", true);
-    let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
-    let may_record = record && !off && o.pass_env.is_empty() && !explain;
+fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
     RUNTIME.with(|runtime| {
         *runtime.borrow_mut() = Runtime {
             report: Report {
@@ -1141,13 +1149,19 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             ..Runtime::default()
         };
     });
-    set_launch_state(if o.argv.is_empty() {
-        LaunchState::Idle
-    } else {
-        LaunchState::Deciding {
-            plain_argv: o.argv.clone(),
-        }
-    });
+    set_launch_state(LaunchState::Idle);
+}
+
+fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+    o.no_record |= env_switch("STOOP_NO_RECORD", true);
+    let off = env_switch("STOOP_OFF", true) && !explain;
+    let record = !o.no_record;
+    let shadow = env_switch("STOOP_SHADOW", true);
+    let full = env_switch("STOOP_FULL", true);
+    let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
+    let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
+    let may_record = record && !off && o.pass_env.is_empty() && !explain;
+    initialize_runtime(&o, record, shadow, full);
     let mut outcome = run_core(o, explain, observe_runners);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
     if let Some(created) = runtime.matched.filter(|_| outcome.status != 0) {
@@ -1176,15 +1190,21 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 match store.forget(&outcome.key) {
                     Ok(true) => {
                         runtime.report.dropped = count;
-                        let reason = if drop_on_failure {
-                            "the command failed"
-                        } else {
+                        let reason = if matched_failure {
                             "the command failed although its inputs matched a proof"
+                        } else {
+                            "the command failed"
                         };
                         eprintln!(
                             "stoop: dropped {count} proofs for {} because {reason}",
                             outcome.key
                         );
+                        if sync_configured {
+                            eprintln!(
+                                "stoop: dropped {count} proofs for {} here; copies on the sync remote remain and will be used again",
+                                outcome.key
+                            );
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -1203,6 +1223,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             }
         } else if off && runtime.launched {
             Some(Decision::Off)
+        } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
+            Some(Decision::Ran)
         } else if runtime.launched && outcome.status != 0 {
             Some(Decision::Failed)
         } else {
@@ -1620,7 +1642,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return outcome;
             }
         }
-        if !o.quiet && !o.no_record {
+        if !o.quiet {
             match &hook {
                 Some(h) => eprintln!(
                     "stoop: run full {key} (no compatible tracer): removed {}",
@@ -1637,11 +1659,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             status: plain(&o.argv, &[]),
             key,
             report: Report::default(),
-            how: if o.no_record {
-                How::Unrecorded("recording disabled".into())
-            } else {
-                How::Untraced
-            },
+            how: How::Untraced,
         };
     }
     let full_reason = if env_switch("STOOP_FULL", true) {
@@ -1999,6 +2017,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     units::profile::record("run.total", profile_started);
     units::profile::print();
     let outcome = legacy_finish(&cx, key, &mut lookup);
+    if RUNTIME.with(|runtime| runtime.borrow().launched)
+        || matches!(outcome.how, How::Skipped { .. } | How::UnitsSkipped)
+    {
+        set_launch_state(LaunchState::Finished {
+            status: outcome.status,
+        });
+    }
     for line in suite_lines.into_iter().flatten() {
         eprintln!("{line}");
     }
@@ -2148,7 +2173,6 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                 let mut d: Vec<(String, &'static str)> =
                     input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
                 if d.is_empty()
-                    && cx.full_reason.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -2172,7 +2196,6 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                     }
                 }
                 if d.is_empty()
-                    && cx.full_reason.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -2323,17 +2346,21 @@ fn pull_without_recording(
     key: &str,
     proofs: &mut Vec<Proof>,
 ) -> Result<bool, String> {
+    let Some((_, bytes)) = remote.pull_job(key)? else {
+        return Ok(false);
+    };
+    merge_remote_proofs(key, &bytes, proofs)
+}
+
+fn merge_remote_proofs(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> Result<bool, String> {
     #[derive(serde::Deserialize)]
     struct Snapshot {
         v: u32,
         key: String,
         proofs: Vec<Proof>,
     }
-    let Some((_, bytes)) = remote.pull_job(key)? else {
-        return Ok(false);
-    };
     let snapshot: Snapshot =
-        serde_json::from_slice(&bytes).map_err(|_| "not a proof file for this key".to_owned())?;
+        serde_json::from_slice(bytes).map_err(|_| "not a proof file for this key".to_owned())?;
     if snapshot.key != key || snapshot.v > trace::version::PROOF_VERSION {
         return Err("not a proof file for this key".into());
     }
@@ -2352,7 +2379,7 @@ fn pull_without_recording(
     }
     if added {
         proofs.sort_by_key(|proof| std::cmp::Reverse(proof.created));
-        proofs.truncate(8);
+        proofs.truncate(MAX_PROOFS);
     }
     Ok(added)
 }
@@ -2487,7 +2514,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             status: plain(&o.argv, &[]),
             key,
             report: Report::default(),
-            how: How::Unrecorded("recording disabled".into()),
+            how: How::Untraced,
         };
     }
 
@@ -2879,6 +2906,10 @@ fn trace_scope<'a>(
     }
 }
 
+fn set_launch_kind(kind: Launch) {
+    RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = matches!(kind, Launch::Unit));
+}
+
 /// One traced launch of `argv`; units omit the Git attribute snapshot.
 pub(crate) fn launch_traced(
     cx: &RunCx<'_>,
@@ -2891,9 +2922,7 @@ pub(crate) fn launch_traced(
 ) -> std::io::Result<Trace> {
     let trace_scope = (!cx.o.no_record)
         .then(|| trace_scope(cx.root, real_root, ignore, kind, consumption_candidates));
-    if matches!(kind, Launch::Unit) {
-        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
-    }
+    set_launch_kind(kind);
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let result = trace::run(
@@ -4893,7 +4922,55 @@ mod role_fallback_tests {
     }
 
     #[test]
+    fn unreadable_role_switches_fail_safe() {
+        use std::os::unix::ffi::OsStringExt;
+        if let Some(name) = std::env::var_os("STOOP_BAD_SWITCH_CHILD") {
+            let name = name.to_str().unwrap();
+            let fixture = Fixture::new();
+            let outcome = fixture.run(
+                false,
+                if name == "STOOP_DROP_ON_FAILURE" {
+                    "exit 7"
+                } else {
+                    "exit 0"
+                },
+            );
+            match name {
+                "STOOP_NO_RECORD" => assert!(!outcome.report.record),
+                "STOOP_SHADOW" => assert!(outcome.report.shadow),
+                "STOOP_DROP_ON_FAILURE" => assert_eq!(outcome.report.dropped, 1),
+                _ => unreachable!(),
+            }
+            return;
+        }
+        for name in ["STOOP_NO_RECORD", "STOOP_SHADOW", "STOOP_DROP_ON_FAILURE"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::role_fallback_tests::unreadable_role_switches_fail_safe",
+                    "--nocapture",
+                ])
+                .env("STOOP_BAD_SWITCH_CHILD", name)
+                .env(name, OsString::from_vec(vec![0xff]))
+                .env_remove("STOOP_OFF")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{name}: {}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn failed_untraced_record_keeps_prior_proofs_by_default() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::failed_untraced_record_keeps_prior_proofs_by_default",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(false, "exit 7");
@@ -4926,7 +5003,7 @@ mod role_fallback_tests {
         assert_eq!(f.bytes(), before);
         assert_eq!(outcome.report.dropped, 0);
         assert!(!outcome.report.record);
-        assert_eq!(outcome.report.decision, Some(Decision::Failed));
+        assert_eq!(outcome.report.decision, Some(Decision::Ran));
     }
 
     #[test]
@@ -4942,6 +5019,11 @@ mod role_fallback_tests {
 
     #[test]
     fn passing_untraced_check_reports_a_run() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::passing_untraced_check_reports_a_run",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(true, "exit 0");
@@ -4959,8 +5041,128 @@ mod role_fallback_tests {
 mod launch_state_tests {
     use super::*;
 
+    pub(super) fn isolated(name: &str) -> bool {
+        if std::env::var_os("STOOP_LAUNCH_STATE_TEST_CHILD").is_some() {
+            return false;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("STOOP_LAUNCH_STATE_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn state_is_process_wide_and_hook_safe() {
+        if isolated("run::launch_state_tests::state_is_process_wide_and_hook_safe") {
+            return;
+        }
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: vec!["resolved".into()],
+        });
+        assert!(std::thread::spawn(|| matches!(
+            launch_state(), LaunchState::Deciding { plain_argv } if plain_argv == vec![OsString::from("resolved")]
+        )).join().unwrap());
+        let guard = LAUNCH_STATE.lock().unwrap();
+        assert!(
+            std::thread::spawn(|| matches!(launch_state(), LaunchState::Idle))
+                .join()
+                .unwrap()
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn hook_template_stays_idle_until_resolved() {
+        if isolated("run::launch_state_tests::hook_template_stays_idle_until_resolved") {
+            return;
+        }
+        let opts = Opts {
+            argv: vec!["runner".into(), "{changed}".into()],
+            ..Opts::default()
+        };
+        initialize_runtime(&opts, true, false, false);
+        assert!(matches!(launch_state(), LaunchState::Idle));
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: vec!["runner".into()],
+        });
+        assert!(
+            matches!(launch_state(), LaunchState::Deciding { plain_argv } if plain_argv == vec![OsString::from("runner")])
+        );
+    }
+
+    #[test]
+    fn completed_command_status_survives_later_unit_launches() {
+        if isolated(
+            "run::launch_state_tests::completed_command_status_survives_later_unit_launches",
+        ) {
+            return;
+        }
+        initialize_runtime(&Opts::default(), true, false, false);
+        set_launch_state(LaunchState::Finished { status: 7 });
+        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
+        let started = command_started();
+        command_finished(started, 0);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
+        let failed_launch = command_started();
+        command_not_started(failed_launch, true);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untraced_unit_fallback_does_not_latch_a_partial_status() {
+        if isolated(
+            "run::launch_state_tests::untraced_unit_fallback_does_not_latch_a_partial_status",
+        ) {
+            return;
+        }
+        initialize_runtime(&Opts::default(), true, false, false);
+        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
+        let argv = vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
+        assert_eq!(plain(&argv, &[]), 0);
+        assert!(matches!(launch_state(), LaunchState::Running { .. }));
+    }
+
+    #[test]
+    fn whole_launch_after_unit_can_finish_the_command() {
+        if isolated("run::launch_state_tests::whole_launch_after_unit_can_finish_the_command") {
+            return;
+        }
+        initialize_runtime(&Opts::default(), true, false, false);
+        set_launch_kind(Launch::Unit);
+        let unit = command_started();
+        command_finished(unit, 0);
+        assert!(matches!(launch_state(), LaunchState::Running { .. }));
+        set_launch_kind(Launch::Whole);
+        let whole = command_started();
+        command_finished(whole, 7);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
+    }
+
     #[test]
     fn unit_launch_is_not_a_finished_command_until_the_run_returns() {
+        if isolated(
+            "run::launch_state_tests::unit_launch_is_not_a_finished_command_until_the_run_returns",
+        ) {
+            return;
+        }
+        set_launch_state(LaunchState::Idle);
         RUNTIME.with(|runtime| {
             *runtime.borrow_mut() = Runtime {
                 key: "suite".into(),
@@ -4976,5 +5178,67 @@ mod launch_state_tests {
         assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
         RUNTIME.with(|runtime| *runtime.borrow_mut() = Runtime::default());
         set_launch_state(LaunchState::Idle);
+    }
+}
+
+#[cfg(test)]
+mod remote_merge_tests {
+    use super::*;
+
+    fn proof(n: u64) -> Proof {
+        serde_json::from_value(serde_json::json!({
+            "created": n, "argv": [], "env": {"WITNESS": n.to_string()}, "inputs": []
+        }))
+        .unwrap()
+    }
+
+    fn snapshot(key: &str, version: u32, proofs: &[Proof]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "key": key, "v": version, "proofs": proofs
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_merge_refuses_another_key() {
+        let bytes = snapshot("a_b", trace::version::PROOF_VERSION, &[proof(2)]);
+        let mut local = vec![proof(1)];
+        assert!(merge_remote_proofs("a.b", &bytes, &mut local).is_err());
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn remote_merge_refuses_a_newer_version() {
+        let bytes = snapshot("k", trace::version::PROOF_VERSION + 1, &[proof(2)]);
+        let mut local = vec![proof(1)];
+        assert!(merge_remote_proofs("k", &bytes, &mut local).is_err());
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn remote_merge_ignores_an_older_version() {
+        let bytes = snapshot("k", trace::version::PROOF_VERSION - 1, &[proof(2)]);
+        let mut local = vec![proof(1)];
+        assert!(!merge_remote_proofs("k", &bytes, &mut local).unwrap());
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn remote_merge_deduplicates_orders_and_bounds_proofs() {
+        let mut local = vec![proof(1), proof(2)];
+        let remote: Vec<_> = (2..=(MAX_PROOFS as u64 + 3)).map(proof).collect();
+        let bytes = snapshot("k", trace::version::PROOF_VERSION, &remote);
+        assert!(merge_remote_proofs("k", &bytes, &mut local).unwrap());
+        assert_eq!(local.len(), MAX_PROOFS);
+        assert_eq!(
+            local.iter().map(|proof| proof.created).collect::<Vec<_>>(),
+            (4..=(MAX_PROOFS as u64 + 3)).rev().collect::<Vec<_>>()
+        );
+        assert!(!merge_remote_proofs(
+            "k",
+            &snapshot("k", trace::version::PROOF_VERSION, &local.clone()),
+            &mut local
+        )
+        .unwrap());
     }
 }

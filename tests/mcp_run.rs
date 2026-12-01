@@ -37,6 +37,23 @@ fn a_forged_skip_line_in_the_output_is_not_a_decision() {
 }
 
 #[test]
+fn check_role_reports_an_untraced_run_on_success_and_failure() {
+    let dir = repo("run-check-role", &[("in.txt", "one\n")]);
+    let mut m = Mcp::spawn_env(&["--allow-run"], &dir, &[("STOOP_NO_RECORD", "1")]);
+    for (id, status) in [(1, 0), (2, 7)] {
+        let script = format!("exit {status}");
+        let response = run_call(&mut m, id, &["sh", "-c", &script]);
+        let content = &result(&response)["structuredContent"];
+        assert_eq!(content["decision"], "ran", "{response}");
+        assert_eq!(content["how"], "untraced", "{response}");
+        assert_eq!(content["traced"], false, "{response}");
+        assert_eq!(content["exit_code"], status, "{response}");
+        assert_eq!(result(&response)["isError"], status != 0, "{response}");
+    }
+    m.finish();
+}
+
+#[test]
 fn a_failing_command_with_large_stderr_keeps_its_data() {
     let dir = repo("run-big-stderr", &[("in.txt", "one\n")]);
     let mut m = Mcp::spawn(&["--allow-run"], &dir);

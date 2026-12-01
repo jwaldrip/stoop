@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// Proofs kept per key, newest first. Several are kept so that switching
 /// between branches does not evict the proof the other branch still matches.
-const MAX_PROOFS: usize = 8;
+pub(crate) const MAX_PROOFS: usize = 8;
 
 use crate::trace::version::PROOF_VERSION;
 

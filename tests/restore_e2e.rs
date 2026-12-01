@@ -1286,6 +1286,20 @@ fn probe_that_starts_a_restoring_stoop_returns() {
         serde_json::from_slice(&fs::read(work.0.join(".stoop/proofs/inner.json")).unwrap())
             .unwrap();
     assert!(inner["proofs"][0]["restore"].is_object(), "{inner}");
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let forced = bounded_with(
+        &work,
+        &flags,
+        RESTORE_SCRIPT,
+        &[("STOOP_TEST_BIN", binary), ("STOOP_FULL", "1")],
+    );
+    passed(&forced);
+    assert!(
+        !stderr(&forced).contains("stoop: skip"),
+        "{}",
+        stderr(&forced)
+    );
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
 }
 
 #[test]
