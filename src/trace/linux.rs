@@ -2968,6 +2968,11 @@ impl Tracer<'_> {
             if current == Path::new("/proc")
                 && (part.as_bytes() == b"self" || part.as_bytes() == b"thread-self")
             {
+                // These names refer to the tracee, but a later stat would refer to
+                // stoop itself or to a different process. They cannot form a socket fact.
+                if access == Access::Socket {
+                    return None;
+                }
                 current.push(pid.to_string());
             } else {
                 current.push(part);

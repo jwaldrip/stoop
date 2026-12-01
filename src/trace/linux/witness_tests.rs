@@ -203,6 +203,28 @@ fn connect_unresolvable_name_gets_the_local_refusal() {
 }
 
 #[test]
+fn connect_process_relative_aliases_are_refused() {
+    let root = scratch("connect-proc-self");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    for name in [
+        &b"/proc/self/missing.sock\0"[..],
+        &b"/proc/thread-self/missing.sock\0"[..],
+    ] {
+        let address = local_address(name);
+        tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+        assert!(tracer.pending_connect.is_empty());
+    }
+    assert_eq!(tracer.t.unsound.len(), 2);
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .all(|reason| reason.contains("local service")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn replaced_and_drained_pending_connects_are_refused() {
     let root = scratch("connect-pending");
     let ignore = Ignore::new(&[], None, &[]);
