@@ -195,20 +195,23 @@ jobs:
           python3 .github/release-commit.py "$VERSION" dist
           cd dist
           sha256sum stoop-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/*
       - name: Commit and push release tag
         shell: bash
         run: |
+          # The release commit takes the source commit's date. Re-running this job
+          # then rebuilds the same commit, and pushing its tag again changes nothing.
+          source_date="$(git log -1 --format=%cI)"
+          export GIT_AUTHOR_DATE="$source_date" GIT_COMMITTER_DATE="$source_date"
           git add -- action/release.json
           git -c user.name='github-actions[bot]' \
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             -c commit.gpgsign=false commit -m "Release v$VERSION"
           test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
           python3 .github/check-release-version.py "v$VERSION"
-          git tag "v$VERSION"
-          git push origin "refs/tags/v$VERSION"
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-path: dist/*
+          git push origin "HEAD:refs/tags/v$VERSION"
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
