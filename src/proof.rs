@@ -516,6 +516,17 @@ mod tests {
         });
         assert_ne!(original.digest(), with_socket.digest());
         assert!(!same_proof(&original, &with_socket));
+        let mut bound = with_socket.clone();
+        bound.inputs.push(Input {
+            path: "/checkout/one".into(),
+            id: crate::input::SOCKET_ROOT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        let mut relocated = bound.clone();
+        relocated.inputs.last_mut().unwrap().path = "/checkout/two".into();
+        assert_ne!(bound.digest(), relocated.digest());
+        assert!(!same_proof(&bound, &relocated));
         let saved = serde_json::to_vec(&with_socket).unwrap();
         let decoded: Proof = serde_json::from_slice(&saved).unwrap();
         assert_eq!(decoded.digest(), with_socket.digest());

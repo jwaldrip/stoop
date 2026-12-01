@@ -958,10 +958,18 @@ fn socket_facts_match_the_reference_for_skips_and_subsets() {
     saved.whole = digest;
     let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
     let env = BTreeMap::new();
-    let context = cx(&root, &roster, &proofs, &env, guard);
+    let context = cx(&root, &roster, &proofs, &env, guard.clone());
     let initial = judge(&context, &saved);
     assert_eq!(initial, reference::judgment(&context, &saved));
     assert!(matches!(initial.decision, Decision::Skip(_)));
+    let other = Tree::new("socket-oracle-relocated");
+    let other_root = other.reset();
+    let relocated = cx(&other_root, &roster, &proofs, &env, guard);
+    let decision = judge(&relocated, &saved);
+    assert_eq!(decision, reference::judgment(&relocated, &saved));
+    assert!(
+        matches!(decision.decision, Decision::Full(Some(reason)) if reason.contains("another checkout"))
+    );
     fs::write(root.join("tests/a.t"), "changed").unwrap();
     let changed = judge(&context, &saved);
     assert_eq!(changed, reference::judgment(&context, &saved));
