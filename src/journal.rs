@@ -25,9 +25,14 @@ pub struct JobState {
 static NEXT_JOURNAL_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(all(test, unix))]
+type AfterStatHook = Box<dyn FnOnce()>;
+
+#[cfg(all(test, unix))]
 std::thread_local! {
     static MARKER_SYNC_FAILURE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    static OPEN_REGULAR_AFTER_STAT: std::cell::RefCell<Option<AfterStatHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(unix)]
@@ -296,6 +301,10 @@ impl JobState {
 
         if let Some(metadata) = self.entry(name)? {
             regular_entry(&metadata)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = OPEN_REGULAR_AFTER_STAT.with(|hook| hook.borrow_mut().take()) {
+            hook();
         }
         // SAFETY: name is NUL-terminated and openat never follows the final component.
         let fd = unsafe {
@@ -1152,6 +1161,86 @@ mod security_tests {
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path is NUL-terminated and points inside the test directory.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn open_regular_rejects_symlink_swapped_after_stat() {
+        let fixture = Fixture::new();
+        let path = fixture.dir().join("candidate");
+        let victim = fixture.temp.join("victim");
+        fs::write(&path, b"regular").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&victim, b"unchanged").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let swapped_path = path.clone();
+        let swapped_victim = victim.clone();
+        OPEN_REGULAR_AFTER_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&swapped_path).unwrap();
+                symlink(&swapped_victim, &swapped_path).unwrap();
+            }));
+        });
+        assert!(fixture
+            .state
+            .open_regular(b"candidate\0", libc::O_RDWR | libc::O_TRUNC)
+            .is_err());
+        assert_eq!(fs::read(victim).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn open_regular_rejects_fifo_swapped_after_stat_without_blocking() {
+        const CHILD: &str = "STOOP_TEST_FIFO_SWAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "journal::security_tests::open_regular_rejects_fifo_swapped_after_stat_without_blocking",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    panic!(
+                        "opening a swapped FIFO blocked: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let path = fixture.dir().join("candidate");
+        fs::write(&path, b"regular").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        OPEN_REGULAR_AFTER_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&path).unwrap();
+                fifo(&path);
+            }));
+        });
+        assert!(fixture
+            .state
+            .open_regular(b"candidate\0", libc::O_RDONLY)
+            .is_err());
     }
 
     #[test]

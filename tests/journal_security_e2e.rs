@@ -68,6 +68,283 @@ impl Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn seed_journal(fixture: &Fixture, script: &[u8]) {
+    use std::io::Write;
+
+    let mut hash = blake3::Hasher::new();
+    for field in [script, b"", b"", b""] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    let key = format!("sh-{}", &hash.finalize().to_hex()[..20]);
+    fs::create_dir(fixture.dir()).unwrap();
+    fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = serde_json::json!({
+        "path": fixture.dir().join("journal.json"),
+        "key": "job-test",
+        "expected": [key],
+        "record": {"created": 0, "status": "running", "steps": []},
+        "blocked": false,
+        "claim": null
+    });
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.dir().join("journal.json"))
+        .unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    file.write_all(journal.to_string().as_bytes()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn git_output(home: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
+    let output = support::command("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[cfg(target_os = "linux")]
+struct JournaledShell {
+    fixture: Fixture,
+    remote: PathBuf,
+    child: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl JournaledShell {
+    fn start() -> Self {
+        use std::time::Instant;
+
+        let fixture = Fixture::new();
+        let work = fixture.base.join("work");
+        let remote = fixture.base.join("remote.git");
+        fs::create_dir(&work).unwrap();
+        git_output(
+            &fixture.base,
+            &fixture.base,
+            &["init", "--bare", "-q", remote.to_str().unwrap()],
+        );
+        git_output(&fixture.base, &work, &["init", "-q"]);
+        git_output(
+            &fixture.base,
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        fs::write(work.join("tracked"), b"fixture\n").unwrap();
+        git_output(&fixture.base, &work, &["add", "tracked"]);
+        git_output(
+            &fixture.base,
+            &work,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+
+        let script = b"cat tracked >/dev/null\nprintf ready > \"$RUNNER_TEMP/first-ready\"\nIFS= read -r resume\n";
+        fs::write(&fixture.script, script).unwrap();
+        seed_journal(&fixture, script);
+        let child = fixture
+            .command()
+            .current_dir(&work)
+            .env_remove("STOOP_PASS_ENV")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("LC_ALL", "C")
+            .env("STOOP_TEST_HOOK_DIR", &fixture.base)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut run = Self {
+            fixture,
+            remote,
+            child: Some(child),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !run.fixture.runner.join("first-ready").exists() {
+            if run.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+                let output = run.child.take().unwrap().wait_with_output().unwrap();
+                panic!(
+                    "journaled shell exited before admission: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "journaled shell did not reach the admission barrier"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.journal_path()).unwrap()).unwrap();
+        assert!(
+            journal["claim"].is_string(),
+            "the shell was not admitted with a claim"
+        );
+        assert!(
+            !run.fixture.dir().join("journal.blocked").exists(),
+            "shell ran outside the journal"
+        );
+        assert_eq!(run.remote_job_ref(), "");
+        run
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.fixture.dir().join("journal.json")
+    }
+
+    fn remote_job_ref(&self) -> String {
+        let output = git_output(
+            &self.fixture.base,
+            &self.fixture.base,
+            &[
+                "--git-dir",
+                self.remote.to_str().unwrap(),
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/stoop/job-test",
+            ],
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn finish(&mut self) {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let mut child = self.child.take().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"continue\n").unwrap();
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "journaled shell did not finish: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn assert_blocked_without_publication(&self, reason: &[u8]) {
+        let marker = self.fixture.dir().join("journal.blocked");
+        assert!(marker.is_file(), "finalization did not create a blocker");
+        let metadata = fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read(marker).unwrap(), reason);
+        assert_eq!(
+            self.remote_job_ref(),
+            "",
+            "a job record was published to the fixture remote"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for JournaledShell {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn modified_claim_blocks_final_publication() {
+    let mut run = JournaledShell::start();
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.journal_path()).unwrap()).unwrap();
+    journal["claim"] = "different-claim".into();
+    fs::write(run.journal_path(), serde_json::to_vec(&journal).unwrap()).unwrap();
+    run.finish();
+    run.assert_blocked_without_publication(b"job command was not journaled");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn removed_journal_blocks_final_publication() {
+    let mut run = JournaledShell::start();
+    fs::remove_file(run.journal_path()).unwrap();
+    run.finish();
+    run.assert_blocked_without_publication(b"job journal disappeared");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corrupt_journal_blocks_final_publication() {
+    let mut run = JournaledShell::start();
+    fs::write(run.journal_path(), b"{").unwrap();
+    run.finish();
+    run.assert_blocked_without_publication(b"cannot reload job journal");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_job_push_holds_the_journal_lock() {
+    let mut run = JournaledShell::start();
+    let hook = run.remote.join("hooks/update");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nif [ \"$1\" = refs/stoop/job-test ]; then\n  printf ran > \"$STOOP_TEST_HOOK_DIR/hook-ran\"\n  flock -n -E 76 \"$RUNNER_TEMP/stoop/journal.lock\" -c true\n  status=$?\n  case \"$status\" in\n    0) printf acquired > \"$STOOP_TEST_HOOK_DIR/hook-result\" ;;\n    76) printf blocked > \"$STOOP_TEST_HOOK_DIR/hook-result\" ;;\n    *) exit \"$status\" ;;\n  esac\nfi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    run.finish();
+    assert!(
+        run.fixture.base.join("hook-ran").is_file(),
+        "job push did not run the update hook"
+    );
+    assert_eq!(
+        fs::read(run.fixture.base.join("hook-result")).unwrap(),
+        b"blocked"
+    );
+    assert_eq!(run.remote_job_ref(), "refs/stoop/job-test");
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
@@ -189,36 +466,12 @@ fn shell_waits_for_the_stable_journal_lock() {
 #[cfg(target_os = "linux")]
 #[test]
 fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
-    use std::io::Write;
     use std::time::Instant;
 
     let fixture = Fixture::new();
     let script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f first-go ]; do sleep 0.01; done\nfi\n";
     fs::write(&fixture.script, script).unwrap();
-    let mut hash = blake3::Hasher::new();
-    for field in [script.as_slice(), b"", b"", b""] {
-        hash.update(&(field.len() as u64).to_le_bytes());
-        hash.update(field);
-    }
-    let key = format!("sh-{}", &hash.finalize().to_hex()[..20]);
-    fs::create_dir(fixture.dir()).unwrap();
-    fs::set_permissions(fixture.dir(), fs::Permissions::from_mode(0o700)).unwrap();
-    let journal = serde_json::json!({
-        "path": fixture.dir().join("journal.json"),
-        "key": "job-test",
-        "expected": [key],
-        "record": {"created": 0, "status": "running", "steps": []},
-        "blocked": false,
-        "claim": null
-    });
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(fixture.dir().join("journal.json"))
-        .unwrap();
-    file.write_all(journal.to_string().as_bytes()).unwrap();
-    drop(file);
+    seed_journal(&fixture, script);
     let mut first = fixture
         .command()
         .env_remove("STOOP_PASS_ENV")
