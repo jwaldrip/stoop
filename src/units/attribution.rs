@@ -126,6 +126,7 @@ pub(crate) fn pass(
     Some(Outcome {
         status,
         key: key.to_owned(),
+        report: Default::default(),
         how: How::Units,
     })
 }

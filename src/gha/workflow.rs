@@ -139,12 +139,12 @@ fn stoop_settings(layers: &[Option<&Value>]) -> Result<Option<u64>, String> {
     let mut effective = Map::new();
     for layer in layers {
         for (k, v) in object(*layer, "env")? {
-            if ["STOOP_FULL", "STOOP_OFF", "STOOP_MAX_AGE"].contains(&k.as_str()) {
+            if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_MAX_AGE"].contains(&k.as_str()) {
                 effective.insert(k.clone(), v.clone());
             }
         }
     }
-    for name in ["STOOP_FULL", "STOOP_OFF"] {
+    for name in ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"] {
         if let Some(v) = effective.get(name) {
             let s = match v {
                 Value::String(s) => s.clone(),
@@ -326,7 +326,7 @@ fn static_workflow_settings(w: &Workflow) -> Result<Value, String> {
                 validate_stoop_expression(text, false).map_err(|e| format!("{name}: {e}"))?;
             }
         }
-        if ["STOOP_FULL", "STOOP_OFF", "STOOP_MAX_AGE"].contains(&name.as_str())
+        if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_MAX_AGE"].contains(&name.as_str())
             && !value.as_str().is_some_and(|s| s.contains("${{"))
         {
             settings.insert(name.clone(), value.clone());
@@ -358,6 +358,7 @@ fn plan_job_override(w: &Workflow, plan_job: &str) -> Result<Option<String>, Str
         for name in [
             "STOOP_FULL",
             "STOOP_OFF",
+            "STOOP_SHADOW",
             "STOOP_MAX_AGE",
             "STOOP_STRICT_ACTIONS",
         ] {
@@ -1066,6 +1067,46 @@ mod tests {
         let s = spec(text);
         assert!(s.blocked.is_none(), "{:?}", s.blocked);
         s.key.unwrap()
+    }
+
+    #[test]
+    fn shadow_in_plan_job_is_an_override() {
+        let text = "name: fixture\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    env: {STOOP_SHADOW: '0'}\n    steps: []\n";
+        let workflow = parse("ci.yml", text).unwrap();
+        assert_eq!(
+            plan_job_override(&workflow, "stoop-plan").unwrap(),
+            Some("plan job overrides STOOP_SHADOW".into())
+        );
+    }
+
+    #[test]
+    fn shadow_in_workflow_job_or_step_blocks_planning() {
+        let base = fixture("", RUN);
+        let cases = [
+            base.replacen(
+                "name: fixture\n",
+                "name: fixture\nenv: {STOOP_SHADOW: '1'}\n",
+                1,
+            ),
+            fixture("    env: {STOOP_SHADOW: '1'}\n", RUN),
+            fixture(
+                "",
+                "      - run: cargo test\n        env: {STOOP_SHADOW: '1'}\n",
+            ),
+        ];
+        for text in cases {
+            let blocked = spec(&text).blocked.expect("shadow job must not be planned");
+            assert!(
+                blocked.detail.contains("STOOP_SHADOW is enabled"),
+                "{blocked:?}"
+            );
+        }
+        let disabled = base.replacen(
+            "name: fixture\n",
+            "name: fixture\nenv: {STOOP_SHADOW: '0'}\n",
+            1,
+        );
+        assert!(spec(&disabled).blocked.is_none());
     }
     const RUN: &str = "      - run: cargo test\n";
 

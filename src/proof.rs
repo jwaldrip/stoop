@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// Proofs kept per key, newest first. Several are kept so that switching
 /// between branches does not evict the proof the other branch still matches.
-const MAX_PROOFS: usize = 8;
+pub(crate) const MAX_PROOFS: usize = 8;
 
 use crate::trace::version::PROOF_VERSION;
 
@@ -153,6 +153,8 @@ pub struct ProofSummary {
     pub platforms: Vec<String>,
     /// Names the newest proof leaves out of its environment (see `Proof::env_excluded`).
     pub ignored: Vec<String>,
+    /// Captured output counts in the newest proof.
+    pub restore: Option<(u64, u64)>,
 }
 
 pub struct Store {
@@ -373,6 +375,53 @@ impl Store {
         Ok(removed)
     }
 
+    /// Older proof formats contribute no marks, but must still have a valid envelope.
+    /// Current proofs use the same decoder as a lookup. Future versions refuse.
+    #[cfg(unix)]
+    pub(crate) fn visit_manifest_references(
+        bytes: &[u8],
+        filename: &str,
+        mut mark: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            v: u32,
+            #[serde(rename = "key")]
+            _key: String,
+            #[serde(rename = "proofs")]
+            _proofs: Vec<serde::de::IgnoredAny>,
+        }
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid proof file");
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if envelope.v < PROOF_VERSION {
+            return Ok(());
+        }
+        if envelope.v > PROOF_VERSION {
+            return Err(invalid());
+        }
+        let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if format!("{}.json", sanitize(&file.key)) != filename {
+            return Err(invalid());
+        }
+        for proof in file.proofs {
+            let Some(restore) = proof.restore else {
+                continue;
+            };
+            let hash = restore
+                .manifest
+                .strip_prefix("m-")
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                .ok_or_else(invalid)?;
+            mark(hash)?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<ProofSummary> {
         let mut out = Vec::new();
         let Ok(rd) = fs::read_dir(self.dir.join("proofs")) else {
@@ -415,6 +464,10 @@ impl Store {
                         dirs,
                         platforms,
                         ignored: p.env_excluded.clone(),
+                        restore: p
+                            .restore
+                            .as_ref()
+                            .map(|restore| (restore.entries, restore.bytes)),
                     });
                 }
             }

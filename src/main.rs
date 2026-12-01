@@ -39,11 +39,12 @@ USAGE
   stoop run [options] -- <command> [args...]    skip or run (the default)
   stoop explain [options] -- <command> [args...] say what would run and why
   stoop sh <script> [args...]                   shell mode for CI (see below)
-  stoop ls [--store DIR]                        list recorded proofs and suites
+  stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
   stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
   stoop plan [options]                          plan experimental job skips
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
+  stoop prune --outputs [--grace DUR]            remove unused local outputs
 
 OPTIONS
   --key NAME        name the proof (default: derived from the command)
@@ -51,6 +52,8 @@ OPTIONS
   --store DIR       where proofs live (default: <root>/.stoop, or $STOOP_STORE)
   --restore PATH    capture and restore a declared output on a skip (repeatable)
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
+  --outputs        prune the local outputs store instead of remote proofs
+  --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
   --env NAME        also require this variable (the whole environment already counts)
   --ignore-env NAME exempt a variable that changes without mattering
   --no-learn-volatile  do not learn variables that change on every run (see BLIND SPOTS)
@@ -180,6 +183,14 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
         eprintln!("stoop: --units is for stoop forget only");
         return 2;
     }
+    if o.prune_outputs && cmd != "prune" {
+        eprintln!("stoop: --outputs is for stoop prune only");
+        return 2;
+    }
+    if o.grace.is_some() && (cmd != "prune" || !o.prune_outputs) {
+        eprintln!("stoop: --grace requires stoop prune --outputs");
+        return 2;
+    }
     if matches!(cmd.as_str(), "run" | "explain" | "sh") {
         match run::parse_pass_env(
             std::env::var_os("STOOP_PASS_ENV").as_deref(),
@@ -219,8 +230,11 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 } else {
                     format!("\tignores {ignored}")
                 };
+                let restore = proof.restore.map_or_else(String::new, |(entries, bytes)| {
+                    format!("\trestore {entries} outputs {bytes} bytes")
+                });
                 println!(
-                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}",
+                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}{restore}",
                     proof.key, proof.count, proof.inputs, proof.created
                 );
             }
@@ -239,6 +253,26 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 println!("{line}");
                 if let Some(warning) = warning {
                     eprintln!("{warning}");
+                }
+            }
+            let (root, proof_store, outputs, explicit) = match run::upkeep_paths(&o) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    eprintln!("stoop: {}", run::safe(&error));
+                    return 1;
+                }
+            };
+            match outputs::store_counts(&root, &proof_store, &outputs, explicit) {
+                Ok(counts) => println!(
+                    "outputs store {}: {} manifests, {} objects, {} bytes",
+                    run::safe(&outputs.to_string_lossy()),
+                    counts.manifests,
+                    counts.objects,
+                    counts.bytes
+                ),
+                Err(error) => {
+                    eprintln!("stoop: {}", run::safe(&error));
+                    return 1;
                 }
             }
             0
@@ -332,6 +366,36 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 }
             },
         },
+        "prune" if o.prune_outputs => {
+            let (root, proof_store, outputs, explicit) = match run::upkeep_paths(&o) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    eprintln!("stoop: {}", run::safe(&error));
+                    return 1;
+                }
+            };
+            match outputs::prune(
+                &root,
+                &proof_store,
+                &outputs,
+                explicit,
+                o.grace.unwrap_or(3600),
+            ) {
+                Ok(result) => {
+                    if !o.quiet {
+                        eprintln!(
+                            "stoop: removed {} manifests and {} objects from the outputs store",
+                            result.manifests, result.objects
+                        );
+                    }
+                    0
+                }
+                Err(error) => {
+                    eprintln!("stoop: {}", run::safe(&error));
+                    1
+                }
+            }
+        }
         "prune" => match sync_for(&o) {
             Err(e) => {
                 eprintln!("stoop: {e}");
@@ -443,6 +507,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
                 o.restore.push(value.to_owned());
             }
             "--outputs-store" => o.outputs_store = Some(PathBuf::from(val("--outputs-store")?)),
+            "--outputs" => o.prune_outputs = true,
+            "--grace" => o.grace = Some(run::parse_age(&val("--grace")?)?),
             "--env" => o.env.push(val("--env")?),
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,

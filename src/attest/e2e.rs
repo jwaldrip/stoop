@@ -276,6 +276,7 @@ impl Repo {
         let outcome = Outcome {
             status: 0,
             key,
+            report: Default::default(),
             how: How::Skipped {
                 proof: "p-0000000000000000000000000000000000000000".into(),
                 restored: None,

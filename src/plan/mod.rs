@@ -216,6 +216,7 @@ fn plan_override(w: &gha::workflow::Workflow, id: &str) -> Result<(), String> {
         for name in [
             "STOOP_FULL",
             "STOOP_OFF",
+            "STOOP_SHADOW",
             "STOOP_MAX_AGE",
             "STOOP_STRICT_ACTIONS",
         ] {
@@ -243,7 +244,7 @@ pub fn cmd(args: &[std::ffi::OsString]) -> i32 {
         .clone()
         .unwrap_or_else(|| run::find_root(&std::env::current_dir().unwrap_or_default()));
     let path = workflow_path(&o).unwrap_or_default();
-    let mut plan = json!({"schema":"stoop.plan/1","workflow":"","path":path,"rev":"","plan_job":o.plan_job,"full":run::env_switch("STOOP_FULL", true),"skip":[],"jobs":[]});
+    let mut plan = json!({"schema":"stoop.plan/1","workflow":"","path":path,"rev":"","plan_job":o.plan_job,"full":run::env_switch("STOOP_FULL", true) || run::env_switch("STOOP_SHADOW", true),"skip":[],"jobs":[]});
     let mut refusals = Vec::new();
     let result = build(
         &o,
@@ -548,9 +549,16 @@ fn build<S: attest::KeySource>(
             .as_ref()
             .is_none_or(|(code, _)| *code != Code::NotGated);
         let decision = if !graph_error
-            && (run::env_switch("STOOP_FULL", true) || run::env_switch("STOOP_OFF", true))
+            && (run::env_switch("STOOP_FULL", true)
+                || run::env_switch("STOOP_OFF", true)
+                || run::env_switch("STOOP_SHADOW", true))
         {
-            run_decision(Code::Full, "STOOP_FULL or STOOP_OFF enabled")
+            let reason = if run::env_switch("STOOP_SHADOW", true) {
+                "STOOP_SHADOW enabled"
+            } else {
+                "STOOP_FULL or STOOP_OFF enabled"
+            };
+            run_decision(Code::Full, reason)
         } else if let Some(error) = &global_error {
             run_decision(Code::Error, error.clone())
         } else if (spec.blocked.is_some() || spec.key.is_none())
@@ -601,6 +609,22 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn shadow_override_in_plan_job_blocks_planning() {
+        for location in [
+            "    env: {STOOP_SHADOW: '0'}\n    steps: []\n",
+            "    steps:\n      - run: echo x\n        env: {STOOP_SHADOW: '0'}\n",
+        ] {
+            let text = format!(
+                "name: fixture\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n{location}"
+            );
+            let workflow = gha::workflow::parse("ci.yml", &text).unwrap();
+            assert_eq!(
+                plan_override(&workflow, "stoop-plan").unwrap_err(),
+                "plan job overrides STOOP_SHADOW"
+            );
+        }
+    }
+    #[test]
     fn injected_planner_proves_an_attested_record() {
         if let Some(root) = std::env::var_os("STOOP_TEST_PLAN_CHILD") {
             let root = PathBuf::from(root);
@@ -628,14 +652,20 @@ mod tests {
                 },
             )
             .unwrap();
-            if std::env::var_os("STOOP_TEST_NO_RECORD").is_some() {
+            if std::env::var_os("STOOP_TEST_SHADOW").is_some() {
+                assert_eq!(plan["skip"], json!([]));
+                assert_eq!(plan["jobs"][0]["code"], "full");
+                assert_eq!(plan["jobs"][0]["detail"], "STOOP_SHADOW enabled");
+            } else if std::env::var_os("STOOP_TEST_NO_RECORD").is_some() {
                 assert_eq!(plan["skip"], json!([]));
                 assert_eq!(plan["jobs"][0]["code"], "no-record");
             } else {
                 assert_eq!(plan["skip"], json!(["a"]));
                 assert_eq!(plan["jobs"][0]["code"], "proved");
             }
-            if std::env::var_os("STOOP_TEST_NO_RECORD").is_none() {
+            if std::env::var_os("STOOP_TEST_NO_RECORD").is_none()
+                && std::env::var_os("STOOP_TEST_SHADOW").is_none()
+            {
                 let checked = &plan["jobs"][0]["legs"][0]["checked"];
                 let counts = (
                     checked["by_oid"].as_u64(),
@@ -821,6 +851,8 @@ mod tests {
                 .env("no_proxy", "127.0.0.1,localhost")
                 .env_remove("STOOP_SYNC")
                 .env_remove("STOOP_FULL")
+                .env_remove("STOOP_SHADOW")
+                .env_remove("STOOP_OFF")
                 .env_remove("STOOP_ENV_SALT")
                 .env_remove("STOOP_ENV_SALT");
             command
@@ -831,6 +863,17 @@ mod tests {
             "{}\n{}",
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
+        );
+        let shadow = child_command()
+            .env("STOOP_TEST_SHADOW", "1")
+            .env("STOOP_SHADOW", "1")
+            .output()
+            .unwrap();
+        assert!(
+            shadow.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&shadow.stdout),
+            String::from_utf8_lossy(&shadow.stderr)
         );
         for mode in ["on", "off", "check"] {
             let child = child_command()

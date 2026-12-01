@@ -1,0 +1,108 @@
+#!/bin/sh
+# The stoop shim. The action installs it when the pinned release cannot be used, so commands run
+# plainly with the same argument handling as stoop. A failed command in a job that may record
+# leaves a marker, which the post step reads to drop the store.
+
+enabled() (
+  # Rust's str::trim recognises Unicode White_Space, regardless of the shell locale.
+  LC_ALL=C
+  export LC_ALL
+  value=$1
+  unicode_spaces=$(printf '\302\205|\302\240|\341\232\200|\342\200\200|\342\200\201|\342\200\202|\342\200\203|\342\200\204|\342\200\205|\342\200\206|\342\200\207|\342\200\210|\342\200\211|\342\200\212|\342\200\250|\342\200\251|\342\200\257|\342\201\237|\343\200\200')
+  IFS='|'
+  while :; do
+    before=$value
+    case "$value" in
+      [[:space:]]*) value=${value#?} ;;
+    esac
+    case "$value" in
+      *[[:space:]]) value=${value%?} ;;
+    esac
+    for space in $unicode_spaces; do
+      case "$value" in
+        "$space"*) value=${value#"$space"} ;;
+      esac
+      case "$value" in
+        *"$space") value=${value%"$space"} ;;
+      esac
+    done
+    [ "$value" = "$before" ] && break
+  done
+  value=$(printf '%s' "$value" | tr 'A-Z' 'a-z')
+  case "$value" in
+    ''|0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+)
+
+run_plain() {
+  if [ "$#" -eq 0 ]; then
+    echo 'stoop: nothing to run' >&2
+    exit 2
+  fi
+  if enabled "${STOOP_OFF-}" || enabled "${STOOP_NO_RECORD-}"; then
+    # Some shells parse a leading dash as an option to exec.
+    case "$1" in
+      -*) "$@"; exit $? ;;
+      *) exec "$@" ;;
+    esac
+  fi
+  "$@"
+  status=$?
+  if [ "$status" -ne 0 ] && [ -n "${RUNNER_TEMP-}" ]; then
+    mkdir -p "$RUNNER_TEMP/stoop" && : > "$RUNNER_TEMP/stoop/shim-failed"
+  fi
+  exit "$status"
+}
+
+if [ "$#" -eq 0 ]; then
+  exit 0
+fi
+
+command=$1
+case "$command" in
+  explain)
+    echo 'stoop: would run: stoop is not installed'
+    exit 1
+    ;;
+  run | sh)
+    shift
+    ;;
+  store)
+    case "${2-}" in
+      verify | attest) exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  summary | prune | pull | push | forget | status | ls | plan | mcp | report | help | version | -h | --help | -V | --version)
+    exit 0
+    ;;
+esac
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --)
+      shift
+      break
+      ;;
+    --key | --root | --store | --restore | --outputs-store | --env | --ignore | --ignore-env | --max-age | --probe | --sync | --status-fd)
+      shift
+      [ "$#" -gt 0 ] && shift
+      ;;
+    --*)
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$command" = sh ]; then
+  if [ "$#" -eq 0 ]; then
+    echo 'stoop: sh needs a script path' >&2
+    exit 2
+  fi
+  run_plain bash --noprofile --norc -eo pipefail "$@"
+fi
+run_plain "$@"
