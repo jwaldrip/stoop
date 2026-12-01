@@ -3275,7 +3275,7 @@ fn connect_missing_outside_path_is_checked() {
 }
 
 #[test]
-fn connect_dangling_link_to_outside_socket_is_checked() {
+fn connect_dangling_link_to_outside_socket_is_refused() {
     use std::os::unix::fs::symlink;
     let w = Ws::new("connect-link");
     let outside = w.root.with_extension("socket-target");
@@ -3284,24 +3284,38 @@ fn connect_dangling_link_to_outside_socket_is_checked() {
     let link = w.root.join("service.sock");
     symlink(&target, &link).unwrap();
     let script = socket_script(&link);
-    let proof = recorded(&w, &script);
+    let (code, stderr) = w.sh(&script);
+    assert_eq!(code, 0, "{stderr}");
     assert!(
-        pairs(&proof, "inputs").contains(&(
-            link.to_str().unwrap().to_owned(),
-            "socket:absent".to_owned()
-        )),
-        "{proof}"
+        stderr.contains("not recorded") && stderr.contains("local service"),
+        "{stderr}"
     );
-    assert!(w.sh(&script).1.contains("stoop: skip"));
-    let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
-    let (_, missed) = w.sh(&script);
-    assert!(
-        !missed.contains("stoop: skip") && missed.contains("service.sock"),
-        "{missed}"
-    );
-    drop(listener);
     fs::remove_dir_all(outside).unwrap();
-    w.clean();
+    fs::remove_dir_all(&w.root).unwrap();
+    let _ = fs::remove_dir_all(w.store());
+}
+
+#[test]
+fn socket_absence_refuses_a_rebound_checkout_root() {
+    let w = Ws::new("connect-root-rebound");
+    let moved = w.root.with_extension("moved");
+    let replacement = w.root.with_extension("replacement");
+    fs::create_dir_all(&replacement).unwrap();
+    let script = format!(
+        "python3 -c 'import errno,os,socket,sys; os.rename(sys.argv[1],sys.argv[2]); os.symlink(sys.argv[3],sys.argv[1]); s=socket.socket(socket.AF_UNIX); assert s.connect_ex(\"service.sock\") == errno.ENOENT' '{}' '{}' '{}'",
+        w.root.display(), moved.display(), replacement.display()
+    );
+    let (code, stderr) = w.sh(&script);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("not recorded") && stderr.contains("local service"),
+        "{stderr}"
+    );
+    fs::remove_file(&w.root).unwrap();
+    fs::rename(&moved, &w.root).unwrap();
+    fs::remove_dir_all(replacement).unwrap();
+    fs::remove_dir_all(&w.root).unwrap();
+    let _ = fs::remove_dir_all(w.store());
 }
 
 #[test]

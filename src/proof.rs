@@ -539,7 +539,7 @@ mod tests {
         let remote = store("socket-remote");
         let local = store("socket-local");
         fs::create_dir_all(remote.path()).unwrap();
-        let path = remote.path().join("s");
+        let path = fs::canonicalize(remote.path()).unwrap().join("s");
         let mut recorded = proof("a");
         recorded.inputs = vec![
             Input {

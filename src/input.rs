@@ -19,7 +19,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -54,17 +54,47 @@ pub(crate) fn socket_root_mismatch<'a>(
         why: "socket proof belongs to another checkout",
     })
 }
+/// Check each named component without following symlinks.
+pub(crate) fn route_is_symlink_free(path: &Path) -> bool {
+    if !path.is_absolute() || path.starts_with("/proc") {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        if component == std::path::Component::ParentDir {
+            prefix.pop();
+        } else {
+            prefix.push(component.as_os_str());
+        }
+        if prefix.starts_with("/proc") {
+            return false;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn socket_stat_mismatch(result: io::Result<fs::Metadata>) -> Option<&'static str> {
+    match result {
+        Ok(_) => Some("appeared"),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
+        Err(_) => Some("unreadable"),
+    }
+}
 
 pub(crate) fn socket_mismatch(input: &Input) -> Option<Mismatch> {
     let path = Path::new(&input.path);
     let why = if !path.is_absolute() {
         "unreadable"
+    } else if !route_is_symlink_free(path) {
+        "route changed"
     } else {
-        match fs::metadata(path) {
-            Ok(_) => "appeared",
-            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return None,
-            Err(_) => "unreadable",
-        }
+        socket_stat_mismatch(fs::metadata(path))?
     };
     Some(Mismatch {
         path: input.path.clone(),
@@ -634,14 +664,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn socket_absence_follows_links_and_requires_enoent() {
+    fn socket_absence_requires_a_clean_route_and_enoent() {
         use std::os::unix::fs::symlink;
-        let d = tmp("socket-absence");
-        let target = d.join("target");
-        let link = d.join("link");
-        symlink(&target, &link).unwrap();
-        let fact = seen_input(link.to_str().unwrap(), SOCKET_ABSENT);
-        let root = seen_input(fs::canonicalize(&d).unwrap().to_str().unwrap(), SOCKET_ROOT);
+        let d = fs::canonicalize(tmp("socket-absence")).unwrap();
+        let socket = d.join("s");
+        let fact = seen_input(socket.to_str().unwrap(), SOCKET_ABSENT);
+        let root = seen_input(d.to_str().unwrap(), SOCKET_ROOT);
         let inputs = [fact, root];
         let mut seen = Seen::default();
         assert!(verify(&d, &inputs, true).is_empty());
@@ -655,17 +683,42 @@ mod tests {
             verify_seen(&other, &inputs, true, &mut seen)[0].why,
             "socket proof belongs to another checkout"
         );
-        std::fs::remove_dir_all(other).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+        fs::remove_dir_all(other).unwrap();
+        assert!(route_is_symlink_free(&d.join("missing-parent/s")));
+        assert!(!route_is_symlink_free(Path::new(
+            "/tmp/../proc/self/missing"
+        )));
+        assert!(socket_mismatch(&seen_input(
+            d.join("missing-parent/s").to_str().unwrap(),
+            SOCKET_ABSENT
+        ))
+        .is_none());
+        symlink("/proc/self/cwd/s", &socket).unwrap();
+        assert_eq!(verify(&d, &inputs, true)[0].why, "route changed");
+        fs::remove_file(&socket).unwrap();
+        symlink(d.join("missing-target"), &socket).unwrap();
+        assert_eq!(socket_mismatch(&inputs[0]).unwrap().why, "route changed");
+        fs::remove_file(&socket).unwrap();
+        fs::create_dir(d.join("other")).unwrap();
+        symlink(d.join("other"), d.join("parent")).unwrap();
+        let parent_link = seen_input(d.join("parent/s").to_str().unwrap(), SOCKET_ABSENT);
+        assert_eq!(socket_mismatch(&parent_link).unwrap().why, "route changed");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert_eq!(
             seen_diffs(verify_seen(&d, &inputs, true, &mut seen)),
-            vec![(link.to_str().unwrap().to_owned(), "appeared")]
+            vec![(socket.to_str().unwrap().to_owned(), "appeared")]
         );
         drop(listener);
-        fs::remove_file(&target).unwrap();
-        fs::write(&target, b"not a directory").unwrap();
-        let nested = seen_input(target.join("socket").to_str().unwrap(), SOCKET_ABSENT);
-        assert_eq!(socket_mismatch(&nested).unwrap().why, "unreadable");
+        fs::remove_file(&socket).unwrap();
+        fs::write(&socket, b"not a directory").unwrap();
+        let nested = seen_input(socket.join("s").to_str().unwrap(), SOCKET_ABSENT);
+        assert_eq!(socket_mismatch(&nested).unwrap().why, "route changed");
+        for error in [libc::ENOTDIR, libc::EACCES] {
+            assert_eq!(
+                socket_stat_mismatch(Err(io::Error::from_raw_os_error(error))),
+                Some("unreadable")
+            );
+        }
         assert_eq!(
             socket_mismatch(&seen_input("relative.sock", SOCKET_ABSENT))
                 .unwrap()

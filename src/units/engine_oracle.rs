@@ -935,8 +935,12 @@ fn rvw_outside_mutation_is_checked_again_for_fresh_judgment() {
 fn socket_facts_match_the_reference_for_skips_and_subsets() {
     let tree = Tree::new("socket-oracle");
     let root = tree.reset();
-    let socket = root.join("service.sock");
     let canonical = fs::canonicalize(&root).unwrap();
+    let socket_dir = fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("stoop-oracle-{}", std::process::id()));
+    fs::create_dir_all(&socket_dir).unwrap();
+    let socket = socket_dir.join("s");
     let table = vec![
         entry(&root, "tests/a.t", false),
         entry(&root, "tests/b.t", false),
@@ -974,7 +978,7 @@ fn socket_facts_match_the_reference_for_skips_and_subsets() {
     let changed = judge(&context, &saved);
     assert_eq!(changed, reference::judgment(&context, &saved));
     assert!(
-        matches!(changed.decision, Decision::Full(Some(reason)) if reason.contains("kept unit's socket proof"))
+        matches!(changed.decision, Decision::Full(Some(reason)) if reason.contains("whole command's socket proof"))
     );
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     assert_eq!(
@@ -982,4 +986,5 @@ fn socket_facts_match_the_reference_for_skips_and_subsets() {
         reference::judgment(&context, &saved)
     );
     drop(listener);
+    fs::remove_dir_all(socket_dir).unwrap();
 }

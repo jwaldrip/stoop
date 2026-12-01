@@ -870,6 +870,20 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         profile::record("judge.plan", started);
         return verdict(Decision::Skip(skip), shown, clean);
     }
+    if let Some(input) = proof
+        .inputs
+        .iter()
+        .find(|input| input.id == crate::input::SOCKET_ABSENT)
+    {
+        return verdict(
+            Decision::Full(Some(format!(
+                "{} belongs to the whole command's socket proof",
+                safe(&input.path)
+            ))),
+            shown,
+            clean,
+        );
+    }
     if affected.len() < cx.roster.len() {
         if let Some(path) = kept_socket_path(cx, view, &affected) {
             return verdict(
@@ -2838,9 +2852,9 @@ mod tests {
     #[test]
     fn socket_absence_is_checked_for_each_unit_version() {
         let root = TreeDir::new("socket-unit", &[]);
-        let socket = root.0.join("s");
-        let path = socket.to_str().unwrap();
         let canonical = fs::canonicalize(&root.0).unwrap();
+        let socket = canonical.join("s");
+        let path = socket.to_str().unwrap();
         let (view, _) = view_of(
             vec![("a.t", vec![version(1_000, vec![0, 1])])],
             vec![

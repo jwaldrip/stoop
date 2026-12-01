@@ -2537,15 +2537,21 @@ pub(crate) fn launch_traced(
     observe_execs: bool,
     (kind, consumption_candidates): (Launch, Option<&HashSet<String>>),
 ) -> std::io::Result<Trace> {
+    let root_snapshot = (!cx.o.no_record)
+        .then(|| trace::SocketRootSnapshot::capture(cx.root))
+        .flatten()
+        .filter(|snapshot| snapshot.path == real_root);
     let trace_scope = (!cx.o.no_record)
         .then(|| trace_scope(cx.root, real_root, ignore, kind, consumption_candidates));
-    trace::run(
+    let mut observed = trace::run(
         argv,
         cx.cwd,
         allow_network,
         trace_scope.as_ref(),
         observe_execs,
-    )
+    )?;
+    observed.socket_root_snapshot = root_snapshot;
+    Ok(observed)
 }
 
 struct RecordedStat {
@@ -2685,6 +2691,20 @@ pub(crate) fn assemble_with(
     ignore: &Ignore,
     root_listing: RootListing,
 ) -> Result<Assembled, NotRecorded> {
+    // A connect's absence is external state even when its name is ignored or
+    // the planner evaluates a Git tree rather than this working tree.
+    if let Some(path) = trace.socket_absences.first() {
+        if !trace
+            .socket_root_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.still_names(root))
+        {
+            return Err(format!(
+                "it connected to a local service ({}), whose behavior a file trace cannot see; pass --allow-network to record it anyway",
+                path.display()
+            ).into());
+        }
+    }
     let mut phys = Physical::new(root, real_root);
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
     let BuiltInputs {
@@ -2692,8 +2712,6 @@ pub(crate) fn assemble_with(
         reasons: read_reasons,
         stats,
     } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
-    // A connect's absence is external state even when its name is ignored or
-    // the planner evaluates a Git tree rather than this working tree.
     for path in &trace.socket_absences {
         let Some(name) = path.to_str() else {
             return Err("it connected to a local service with an unrepresentable path".into());
@@ -2710,8 +2728,11 @@ pub(crate) fn assemble_with(
         inputs.push(input);
     }
     if !trace.socket_absences.is_empty() {
-        let canonical = std::fs::canonicalize(real_root)
-            .map_err(|_| "it could not resolve the socket proof checkout")?;
+        let canonical = &trace
+            .socket_root_snapshot
+            .as_ref()
+            .expect("socket root checked")
+            .path;
         let Some(name) = canonical.to_str() else {
             return Err("the socket proof checkout is not valid UTF-8".into());
         };
@@ -3901,6 +3922,7 @@ mod read_identity_tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let mut trace = Trace::default();
         trace.socket_absences.insert(socket.clone());
+        trace.socket_root_snapshot = crate::trace::SocketRootSnapshot::capture(&root);
         let ignore = Ignore::new(&[], None, &[]);
         let reason = assemble(
             &root,
@@ -3914,6 +3936,36 @@ mod read_identity_tests {
         assert!(reason.contains(socket.to_str().unwrap()), "{reason}");
         drop(listener);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_root_replaced_during_the_launch_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("stoop-root-rebound-{}", std::process::id()));
+        let root = base.join("root");
+        let moved = base.join("moved");
+        let replacement = base.join("replacement");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&replacement).unwrap();
+        let snapshot = crate::trace::SocketRootSnapshot::capture(&root).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        symlink(&replacement, &root).unwrap();
+        let mut trace = Trace::default();
+        trace.socket_absences.insert(moved.join("s"));
+        trace.socket_root_snapshot = Some(snapshot.clone());
+        let ignore = Ignore::new(&[], None, &[]);
+        for mode in [RootListing::Drop, RootListing::Record] {
+            let reason = assemble_with(&root, &snapshot.path, &trace, &ignore, mode)
+                .err()
+                .expect("a rebound root must not record a socket proof")
+                .to_string();
+            assert!(
+                reason.contains("it connected to a local service"),
+                "{mode:?}: {reason}"
+            );
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

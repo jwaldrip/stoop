@@ -47,7 +47,7 @@ pub(crate) fn pass(
     let ignore = ignore_for(cx, store);
     let guard = guard_of(cx, &ignore, pending);
     let quiet = cx.o.quiet;
-    let bundle_pass: Pass = match bundle::start(store, pending, key, guard) {
+    let mut bundle_pass: Pass = match bundle::start(store, pending, key, guard) {
         Start::Pass(bundle_pass) => bundle_pass,
         Start::Busy => {
             say(
@@ -61,6 +61,13 @@ pub(crate) fn pass(
         }
         Start::No => return None,
     };
+    if !bundle_pass.admit_attribution(&cx.store.load(key), cx.root) {
+        say(
+            quiet,
+            format!("stoop: {}; running the full command", Refusal::SocketProof),
+        );
+        return None;
+    }
     let mut bundle_pass = if pending.unit_env().is_empty() {
         bundle_pass
     } else {
@@ -793,6 +800,8 @@ pub(crate) enum Refusal {
     Unrecordable,
     /// No earlier run left a proof for the command.
     NoProof,
+    /// The bundle's whole proof is missing, foreign, or depends on a socket.
+    SocketProof,
     /// A CI job keeps the full command, and a CI reader never writes a suite.
     Ci,
     /// A descriptor inherited by the command can supply data that a file trace cannot see.
@@ -834,6 +843,7 @@ impl fmt::Display for Refusal {
             Self::NoProof => {
                 "no earlier run left a proof for this command, so the first run is the full command"
             }
+            Self::SocketProof => "the saved whole proof is missing, foreign, or depends on a socket",
             Self::Ci => "CI is set, so the run keeps the full command",
             Self::Descriptor(inherited) => return write!(f, "{inherited}"),
             Self::Disabled => "splitting is turned off by enabled = false",
@@ -944,7 +954,7 @@ pub(crate) fn explain_lines(
         suite.pending.as_ref().map_err(|refusal| *refusal),
     )
     .and_then(|pending| {
-        bundle::probe(store, pending, key)?;
+        bundle::probe_attribution(store, pending, key, &cx.store.load(key), cx.root)?;
         if !super::engine::singleton_fit(
             cx,
             pending,

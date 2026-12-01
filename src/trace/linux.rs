@@ -3547,7 +3547,9 @@ impl Tracer<'_> {
                 && path.to_str().is_some()
                 && fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         };
-        if connect_address_unchanged(&pending, address, cwd.as_deref()) {
+        if connect_address_unchanged(&pending, address, cwd.as_deref())
+            && crate::input::route_is_symlink_free(&pending.path)
+        {
             self.touch(pending.path.clone(), true, false);
             if missing(&pending.path) {
                 self.t.socket_absences.insert(pending.path);

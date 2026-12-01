@@ -1503,6 +1503,16 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
+    /// Check the bundle's own whole proof while holding its suite lock.
+    pub(crate) fn admit_attribution(&mut self, proofs: &[Proof], root: &Path) -> bool {
+        let allowed = attribution_admissible(&self.bundle, proofs, root);
+        if !allowed {
+            // `start` has only reset this in memory; a refused pass must not write it.
+            self.dirty = false;
+        }
+        allowed
+    }
+
     /// A new launch directory for one launch's list files, made under the suite lock (spec 3.7).
     pub(crate) fn scratch(&self) -> io::Result<Scratch> {
         Scratch::create(&self.area, &self.bundle.suite)
@@ -2087,6 +2097,34 @@ fn recorded(bundle: &SuiteBundleV1, digest: &str) -> bool {
         && bundle.whole_key_digest == digest
 }
 
+fn attribution_admissible(bundle: &SuiteBundleV1, proofs: &[Proof], root: &Path) -> bool {
+    let Some(proof) = bundle
+        .whole
+        .as_deref()
+        .and_then(|whole| proofs.iter().find(|proof| proof.digest() == whole))
+    else {
+        return false;
+    };
+    if proof.provenance.as_ref() != Some(&bundle.provenance)
+        || proof
+            .inputs
+            .iter()
+            .any(|input| input.id == crate::input::SOCKET_ABSENT)
+    {
+        return false;
+    }
+    let mut markers = proof
+        .inputs
+        .iter()
+        .filter(|input| input.id == crate::input::SOCKET_ROOT);
+    let Some(first) = markers.next() else {
+        return true;
+    };
+    let current = fs::canonicalize(root).ok();
+    current.as_deref() == Some(Path::new(&first.path))
+        && markers.all(|marker| current.as_deref() == Some(Path::new(&marker.path)))
+}
+
 /// The bundle as a pass needs it: current, recorded for this command, not disabled, and with no unit proof for any
 /// unit of the roster. The refusal names the first condition that fails. A disabled suite is refused before the
 /// rest of the bundle is judged, so its state holds whatever the command (spec 3.6).
@@ -2115,13 +2153,20 @@ fn ready(area: &Area, pending: &Pending, digest: &str) -> Result<SuiteBundleV1, 
     Ok(bundle)
 }
 
-/// Check 8 of spec 3.1 without the lock, for `stoop explain`: `Ok` when `start` would find the
-/// bundle ready. It reads the store and creates nothing.
-pub(crate) fn probe(store: &Path, pending: &Pending, key: &str) -> Result<(), Refusal> {
+pub(crate) fn probe_attribution(
+    store: &Path,
+    pending: &Pending,
+    key: &str,
+    proofs: &[Proof],
+    root: &Path,
+) -> Result<(), Refusal> {
     let Ok(Some(area)) = Area::open(store, false) else {
         return Err(Refusal::NoBundle);
     };
-    ready(&area, pending, &digest_text("stoop whole key v1", key))?;
+    let bundle = ready(&area, pending, &digest_text("stoop whole key v1", key))?;
+    if !attribution_admissible(&bundle, proofs, root) {
+        return Err(Refusal::SocketProof);
+    }
     area.writable_dir().then_some(()).ok_or(Refusal::Unwritable)
 }
 
