@@ -3942,30 +3942,39 @@ mod read_identity_tests {
     #[test]
     fn socket_root_replaced_during_the_launch_is_refused() {
         use std::os::unix::fs::symlink;
-        let base = std::env::temp_dir().join(format!("stoop-root-rebound-{}", std::process::id()));
-        let root = base.join("root");
-        let moved = base.join("moved");
-        let replacement = base.join("replacement");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&replacement).unwrap();
-        let snapshot = crate::trace::SocketRootSnapshot::capture(&root).unwrap();
-        std::fs::rename(&root, &moved).unwrap();
-        symlink(&replacement, &root).unwrap();
-        let mut trace = Trace::default();
-        trace.socket_absences.insert(moved.join("s"));
-        trace.socket_root_snapshot = Some(snapshot.clone());
-        let ignore = Ignore::new(&[], None, &[]);
-        for mode in [RootListing::Drop, RootListing::Record] {
-            let reason = assemble_with(&root, &snapshot.path, &trace, &ignore, mode)
-                .err()
-                .expect("a rebound root must not record a socket proof")
-                .to_string();
-            assert!(
-                reason.contains("it connected to a local service"),
-                "{mode:?}: {reason}"
-            );
+        for as_link in [false, true] {
+            let base = std::env::temp_dir().join(format!(
+                "stoop-root-rebound-{}-{as_link}",
+                std::process::id()
+            ));
+            let root = base.join("root");
+            let moved = base.join("moved");
+            let replacement = base.join("replacement");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&replacement).unwrap();
+            let snapshot = crate::trace::SocketRootSnapshot::capture(&root).unwrap();
+            std::fs::rename(&root, &moved).unwrap();
+            if as_link {
+                symlink(&replacement, &root).unwrap();
+            } else {
+                std::fs::create_dir(&root).unwrap();
+            }
+            let mut trace = Trace::default();
+            trace.socket_absences.insert(moved.join("s"));
+            trace.socket_root_snapshot = Some(snapshot.clone());
+            let ignore = Ignore::new(&[], None, &[]);
+            for mode in [RootListing::Drop, RootListing::Record] {
+                let reason = assemble_with(&root, &snapshot.path, &trace, &ignore, mode)
+                    .err()
+                    .expect("a rebound root must not record a socket proof")
+                    .to_string();
+                assert!(
+                    reason.contains("it connected to a local service"),
+                    "{as_link}, {mode:?}: {reason}"
+                );
+            }
+            std::fs::remove_dir_all(base).unwrap();
         }
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

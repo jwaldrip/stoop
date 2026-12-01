@@ -685,6 +685,7 @@ mod tests {
         );
         fs::remove_dir_all(other).unwrap();
         assert!(route_is_symlink_free(&d.join("missing-parent/s")));
+        assert!(!route_is_symlink_free(Path::new("relative.sock")));
         assert!(!route_is_symlink_free(Path::new(
             "/tmp/../proc/self/missing"
         )));

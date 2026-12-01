@@ -4190,6 +4190,64 @@ mod pass_tests {
         }
     }
 
+    #[test]
+    fn attribution_requires_its_own_whole_proof_and_local_socket_free_root() {
+        let roster = ["tests/a.t"];
+        let pending = pending_for(&roster);
+        let mut bundle = bundle_for(pending_for(&roster), "key");
+        let clean = whole_proof(&[]);
+        bundle.whole = Some(clean.digest());
+        let dir = seed("attribution-socket-admission", &bundle);
+        assert!(attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&clean),
+            &dir
+        ));
+        assert!(!attribution_admissible(&bundle, &[], &dir));
+        let mut foreign = clean.clone();
+        foreign.inputs.push(Input {
+            path: "/different-checkout".into(),
+            id: crate::input::SOCKET_ROOT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        bundle.whole = Some(foreign.digest());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&foreign),
+            &dir
+        ));
+        let mut socket = clean;
+        socket.inputs.push(Input {
+            path: "/outside/missing.sock".into(),
+            id: crate::input::SOCKET_ABSENT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        bundle.whole = Some(socket.digest());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&socket),
+            &dir
+        ));
+        bundle.residue = Residue {
+            state: ResidueState::Provisional,
+            paths: vec!["previous".into()],
+            count: 1,
+            whole: bundle.whole.clone(),
+        };
+        fs::write(bundle_file(&dir, pending.suite()), encode(&bundle).unwrap()).unwrap();
+        let before = fs::read(bundle_file(&dir, pending.suite())).unwrap();
+        let mut pass = pass_of(start(&dir, &pending, "key", guard()));
+        assert!(!pass.admit_attribution(&[socket], &dir));
+        drop(pass);
+        assert_eq!(
+            fs::read(bundle_file(&dir, pending.suite())).unwrap(),
+            before
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The suite bundle stored in `dir` under `id`, which must be current.
     fn stored(dir: &Path, id: &str) -> SuiteBundleV1 {
         let area = Area::open(dir, false).unwrap().unwrap();
