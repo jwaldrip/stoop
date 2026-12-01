@@ -469,7 +469,6 @@ fn action_class(name: &str) -> Option<&'static str> {
         "denoland/setup-deno",
         "erlef/setup-beam",
         "jdx/mise-action",
-        "jwaldrip/stoop",
     ]
     .contains(&n.as_str())
     {
@@ -572,11 +571,13 @@ fn ignore_disjoint(name: &str, with: &Map<String, Value>) -> Result<(), String> 
     .any(|action| name.eq_ignore_ascii_case(action))
     {
         if let Some(value) = input(name, with, "path")? {
-            for path in value
-                .lines()
-                .map(str::trim)
-                .filter(|path| !path.is_empty() && !path.starts_with('!'))
-            {
+            for path in value.lines().map(str::trim).filter(|path| !path.is_empty()) {
+                if let Some(rest) = path.strip_prefix('!') {
+                    if rest.trim().starts_with('!') {
+                        return Err(refusal(name, "path", "ambiguous negation"));
+                    }
+                    continue;
+                }
                 check(name, "path", path, None)?;
             }
         }
@@ -1121,6 +1122,16 @@ fn step_key(
         }
         (name, reference)
     };
+    let mut action_parts = name.split('/');
+    if action_parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("jwaldrip"))
+        && action_parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("stoop"))
+    {
+        return Err("jobs that use the stoop action are not plannable".into());
+    }
     let class = action_class(&name);
     let user_allowed = allowed.iter().any(|entry| {
         let (path, r) = entry
@@ -1430,6 +1441,111 @@ mod tests {
             assert!(
                 blocked.detail.contains("invalid --ignore value"),
                 "{option}: {:?}",
+                blocked.detail
+            );
+        }
+    }
+
+    #[test]
+    fn cache_repeated_negation_cannot_hide_ignore_policy() {
+        for action in [
+            "actions/cache",
+            "actions/cache/restore",
+            "actions/cache/save",
+        ] {
+            for path in [
+                "!!.stoopignore",
+                "! !.stoopignore",
+                "!!.",
+                "!!!.stoopignore",
+                "! \t ! .stoopignore",
+                "!!safe",
+            ] {
+                let steps = format!(
+                    "      - uses: {action}@v1\n        with: {}\n{RUN}",
+                    json!({"path": format!("target\n{path}")})
+                );
+                let planned = spec(&fixture("", &steps));
+                let blocked = planned
+                    .blocked
+                    .unwrap_or_else(|| panic!("{action} {path}: repeated negation was admitted"));
+                assert!(
+                    blocked.detail.contains("ambiguous negation"),
+                    "{action} {path}: {}",
+                    blocked.detail
+                );
+            }
+            for path in ["!.stoopignore", "! .stoopignore", "!target"] {
+                let steps = format!(
+                    "      - uses: {action}@v1\n        with: {}\n{RUN}",
+                    json!({"path": format!("target\n{path}")})
+                );
+                let planned = spec(&fixture("", &steps));
+                assert!(
+                    planned.blocked.is_none(),
+                    "{action} {path}: single exclusion was refused: {:?}",
+                    planned.blocked
+                );
+                assert!(planned.key.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn stoop_action_is_never_plannable() {
+        let cases = [
+            (
+                "allowed",
+                "jwaldrip/stoop@v1",
+                "",
+                "    env: {STOOP_ALLOW_USES: jwaldrip/stoop}\n",
+                "",
+            ),
+            ("default", "jwaldrip/stoop@v1", "", "", ""),
+            (
+                "binary",
+                "jwaldrip/stoop@v1",
+                "        with: {binary: ./stoop}\n",
+                "",
+                "",
+            ),
+            (
+                "shadow",
+                "jwaldrip/stoop@v1",
+                "        with: {mode: shadow}\n",
+                "",
+                "",
+            ),
+            ("uppercase", "JWALDRIP/STOOP@v1", "", "", ""),
+            ("subpath", "jwaldrip/stoop/action/setup@abc123", "", "", ""),
+            (
+                "allowed-subpath-neutral",
+                "JWALDRIP/STOOP/action/setup@v3",
+                "",
+                "    env: {STOOP_ALLOW_USES: jwaldrip/stoop}\n",
+                "        env: {STOOP_PLAN: neutral}\n",
+            ),
+            (
+                "neutral",
+                "jwaldrip/stoop@v2",
+                "",
+                "",
+                "        env: {STOOP_PLAN: neutral}\n",
+            ),
+        ];
+        for (label, action, with, env, marker) in cases {
+            let steps = format!("      - uses: {action}\n{with}{marker}{RUN}");
+            let workflow = parse("ci.yml", &fixture(env, &steps)).unwrap();
+            let cx = GhCtx::from_parts(BTreeMap::new(), Value::Null);
+            let planned = job_specs(&workflow, &cx, "plan").remove(0);
+            let blocked = planned
+                .blocked
+                .unwrap_or_else(|| panic!("{label}: stoop action was admitted"));
+            assert!(
+                blocked
+                    .detail
+                    .contains("jobs that use the stoop action are not plannable"),
+                "{label}: {}",
                 blocked.detail
             );
         }
