@@ -337,6 +337,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     for s in [&source, &relocated] {
         s.executable("t", &runner);
         s.write("tests/b.flag", "ok\n");
+        s.write(".stoopignore", ".git\n");
         s.git("feature");
         let status = std::process::Command::new("git")
             .current_dir(&s.root)
