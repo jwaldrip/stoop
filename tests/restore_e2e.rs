@@ -1733,7 +1733,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
     passed(&restored);
     assert!(
         stderr(&restored).contains("restored 2 outputs"),
-        "{}",
+        "prune removed the newly referenced capture: {}",
         stderr(&restored)
     );
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"value");
