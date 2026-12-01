@@ -1951,7 +1951,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
                         proof: p,
                     }) {
                         Ok(plan) => candidate = Some(plan),
-                        Err(error) => d.push((error, "")),
+                        Err(error) => drop(error),
                     }
                 }
                 if d.is_empty() {
