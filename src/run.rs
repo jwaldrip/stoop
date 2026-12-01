@@ -1346,6 +1346,8 @@ pub(crate) struct Lookup {
     pub(crate) why: String,
     pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
+    ignore_patterns: Option<Vec<String>>,
+    ignore_error: Option<String>,
     restore: Option<crate::outputs::RestorePlan>,
     t0: Instant,
 }
@@ -2015,6 +2017,23 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Untraced,
         };
     };
+    if let Some(reason) = lookup.ignore_error.take() {
+        let reason = safe(&reason);
+        eprintln!(
+            "stoop: .stoopignore cannot be used ({reason}); {}",
+            if explain {
+                "would run plainly without a proof"
+            } else {
+                "running plainly without a proof"
+            }
+        );
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            report: Report::default(),
+            how: How::Unrecorded("unsafe .stoopignore".into()),
+        };
+    }
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.report.lookup_ms = milliseconds(lookup.t0);
@@ -2317,6 +2336,13 @@ fn exclusions_match(
         })
 }
 
+fn same_ignore_patterns(expected: &Option<Vec<String>>, actual: &Ignore) -> bool {
+    let actual = actual.patterns();
+    expected.as_ref().is_some_and(|expected| {
+        expected.iter().collect::<BTreeSet<_>>() == actual.iter().collect::<BTreeSet<_>>()
+    })
+}
+
 fn verify_outside_restore(
     root: &Path,
     outputs: &[Input],
@@ -2548,10 +2574,28 @@ fn lookup_worker(
     let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
     let excluded_now: BTreeSet<&String> = env_excluded.iter().collect();
-    let patterns =
-        Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient).patterns();
-    let patterns: BTreeSet<_> = patterns.iter().collect();
     let t0 = Instant::now();
+    let patterns = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
+        Ok(ignore) => ignore.patterns(),
+        Err(error) => {
+            return LookupResult {
+                lookup: Lookup {
+                    proofs: Vec::new(),
+                    hit_idx: None,
+                    why: "unsafe .stoopignore".into(),
+                    first_changed_input: None,
+                    seen: Seen::default(),
+                    restore: None,
+                    ignore_patterns: None,
+                    ignore_error: Some(error),
+                    t0,
+                },
+                pending_restore: None,
+                remote_import: None,
+            }
+        }
+    };
+    let patterns_set: BTreeSet<_> = patterns.iter().collect();
     let mut proofs = if bypass { Vec::new() } else { store.load(key) };
     let mut pulled = false;
     let mut probe_now: Option<Option<BTreeMap<String, String>>> = None;
@@ -2586,7 +2630,7 @@ fn lookup_worker(
             } else if p.allow_network != Some(o.allow_network)
                 || p.ignore
                     .as_ref()
-                    .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns)
+                    .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set)
             {
                 vec![("options".to_string(), "changed")]
             } else {
@@ -2751,6 +2795,8 @@ fn lookup_worker(
             first_changed_input,
             seen,
             restore: None,
+            ignore_patterns: Some(patterns),
+            ignore_error: None,
             t0,
         },
         pending_restore,
@@ -2784,6 +2830,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         first_changed_input,
         seen,
         restore,
+        ignore_patterns,
+        ignore_error: _,
         t0,
     } = lookup;
     let o = cx.o;
@@ -2910,15 +2958,27 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         };
     }
 
+    // The ignore rules must still be those used by the lookup before tracing.
+    let ignore = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
+        Ok(ignore) if same_ignore_patterns(ignore_patterns, &ignore) => ignore,
+        _ => {
+            if !o.quiet {
+                eprintln!("stoop: .stoopignore changed or cannot be read; running plainly without a proof");
+            }
+            return Outcome {
+                status: plain(&o.argv, &[]),
+                key,
+                report: Report::default(),
+                how: How::Unrecorded(".stoopignore changed or unreadable".into()),
+            };
+        }
+    };
     // 2. Run it, watched. Anything that stops the watch from working just runs the command.
     let probes_before = if o.probes.is_empty() {
         Some(BTreeMap::new())
     } else {
         run_probes(&o.probes, cwd, o.quiet)
     };
-    // Declaring a probe is declaring the external dependency, so network use is accepted.
-    // The ignore set and the scope are fixed before the run: priors are recorded against them.
-    let ignore = Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
     // Only a witnessed file already known to differ can earn a read exemption.
     // Unknown files still fail closed if the later record check detects staleness.
@@ -3033,6 +3093,21 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             before
         }
     };
+    if !units::universe::catalog_ignore(root, &o.ignore, &o.transient)
+        .is_ok_and(|current| same_ignore_patterns(ignore_patterns, &current))
+    {
+        if !o.quiet {
+            eprintln!(
+                "stoop: not recorded: .stoopignore changed or became unreadable during the run"
+            );
+        }
+        return Outcome {
+            status,
+            key,
+            report: Report::default(),
+            how: How::Unrecorded(".stoopignore changed or unreadable".into()),
+        };
+    }
 
     // 3. It passed: write down what it read, what it wrote, and what each written path held before.
     match assemble(root, &real_root, &trace, &ignore) {
@@ -5214,6 +5289,8 @@ mod restored_lookup_tests {
             first_changed_input: None,
             seen: Seen::default(),
             restore: Some(plan),
+            ignore_patterns: None,
+            ignore_error: None,
             t0: Instant::now(),
         };
         cx.explain = true;

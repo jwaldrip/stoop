@@ -153,6 +153,73 @@ fn legacy_options_missing_in_proof_always_miss() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ignore_fifo_runs_plainly_and_never_records() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let work = Work::new("ignore-fifo");
+    let path = CString::new(work.root.join(".stoopignore").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let output = work
+        .command()
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "options",
+            "--",
+            "sh",
+            "-c",
+            "printf ran; exit 37",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(37), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"ran");
+    assert!(
+        stderr(&output).contains(".stoopignore") && stderr(&output).contains("running plainly"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !work.store.join("proofs/options.json").exists(),
+        "unsafe ignore file produced a proof"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ignore_changed_during_command_is_not_recorded() {
+    let work = Work::new("ignore-changed-during-run");
+    let output = work
+        .command()
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "options",
+            "--",
+            "sh",
+            "-c",
+            "printf ignored > .stoopignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not recorded: .stoopignore changed"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !work.store.join("proofs/options.json").exists(),
+        "changed ignore file produced a proof"
+    );
+}
+
 fn git_config(work: &Work, off: bool, no_record: bool) -> Output {
     let mut command = work.command();
     command
