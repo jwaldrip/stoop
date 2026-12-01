@@ -465,6 +465,20 @@ impl GitTree {
         }
         Ok(Some(result))
     }
+    pub(crate) fn blob_bounded(&mut self, oid: &str, limit: u64) -> Result<Vec<u8>, GitError> {
+        self.consume(oid, |reader| {
+            let mut bytes = Vec::new();
+            reader
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| GitError(e.to_string()))?;
+            if bytes.len() as u64 > limit {
+                return Err(GitError("blob exceeds size limit".into()));
+            }
+            Ok(bytes)
+        })
+    }
+
     pub fn file_id(&mut self, oid: &str, exec: bool) -> Result<String, GitError> {
         if let Some(hash) = self.hashes.get(oid) {
             return Ok(crate::input::file_id(exec, hash));

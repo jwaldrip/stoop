@@ -178,6 +178,7 @@ impl Fixture {
                 index: 1,
                 key: proof_key.into(),
                 max_age: None,
+                ignore: vec![],
             }],
             blocked: None,
             actions: vec![],

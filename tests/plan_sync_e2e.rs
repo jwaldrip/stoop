@@ -171,7 +171,21 @@ impl Fixture {
         let version = tracer_version::TRACER_VERSION;
         let provenance =
             json!({"os":"linux", "arch":"x86_64", "tracer":"ptrace-seccomp", "version":version});
-        let digest_bytes = format!("[[],[],[],{{}},{{}},[],[],false,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
+        let ignore = json!([
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/tmp",
+            "/var/tmp",
+            "/var/run",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/hostname",
+            "/etc/mtab",
+            ".stoop"
+        ]);
+        let digest_bytes = format!("[[],[],[],{{}},{{}},[],{ignore},false,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
         let digest = format!(
             "p-{}",
             &blake3::hash(digest_bytes.as_bytes()).to_hex()[..32]
@@ -184,7 +198,7 @@ impl Fixture {
             let mut steps = Vec::new();
             for n in 1..=2 {
                 let key = sh_key(&format!("echo {id}{n}"), id);
-                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"inputs":[],"outputs":[],"removed":[],"ignore":[],"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
+                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
                 put_ref(
                     &self.remote,
                     &key,

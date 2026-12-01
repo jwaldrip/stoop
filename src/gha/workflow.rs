@@ -407,12 +407,13 @@ fn cwd_key(s: &str) -> Result<String, String> {
     }
     Ok(parts.join("/").replace('%', "%25"))
 }
-fn shell(s: &str) -> Result<Option<u64>, String> {
+fn shell(s: &str) -> Result<(Option<u64>, Vec<String>), String> {
     let words: Vec<_> = s.split_whitespace().collect();
     if words.len() < 3 || words[0] != "stoop" || words[1] != "sh" || words.last() != Some(&"{0}") {
         return Err("run step is not using stoop sh {0}".into());
     }
     let mut age = None;
+    let mut ignore = Vec::new();
     let mut i = 2;
     while i + 1 < words.len() {
         let opt = words[i];
@@ -429,12 +430,15 @@ fn shell(s: &str) -> Result<Option<u64>, String> {
                 if opt == "--max-age" {
                     age = Some(crate::run::parse_age(words[i + 1])?);
                 }
+                if opt == "--ignore" {
+                    ignore.push(words[i + 1].to_string());
+                }
                 i += 2;
             }
             _ => return Err(format!("unknown shell option {opt}")),
         }
     }
-    Ok(age)
+    Ok((age, ignore))
 }
 fn action_class(name: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
@@ -940,7 +944,8 @@ fn step_key(
     if let Some(run) = run {
         static_value(&json!(run))?;
         if shell_text.split_whitespace().take(2).eq(["stoop", "sh"]) {
-            let age = shell(shell_text)?.or(env_age);
+            let (age, ignore) = shell(shell_text)?;
+            let age = age.or(env_age);
             let key = crate::stepkey::sh_key(
                 run.as_bytes(),
                 identity.0,
@@ -955,6 +960,7 @@ fn step_key(
                     index,
                     key,
                     max_age: age,
+                    ignore,
                 },
             )));
         }
@@ -1264,6 +1270,17 @@ mod tests {
                 ..
             })
         ));
+    }
+    #[test]
+    fn shell_collects_static_ignore_flags() {
+        let text = fixture(
+            "",
+            "      - shell: stoop sh --ignore fixtures --allow-network --ignore target {0}\n        run: test\n",
+        );
+        match spec(&text).steps.pop().unwrap() {
+            StepSpec::Traced { ignore, .. } => assert_eq!(ignore, ["fixtures", "target"]),
+            _ => panic!("expected traced step"),
+        }
     }
 
     #[test]

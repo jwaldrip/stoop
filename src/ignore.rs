@@ -23,6 +23,7 @@ struct Rule {
     pat: Vec<u8>,
     anchored: bool,
 }
+pub(crate) const FILE_LIMIT: u64 = 1024 * 1024;
 
 const DEFAULTS: &[&str] = &[
     "/proc",
@@ -40,6 +41,16 @@ const DEFAULTS: &[&str] = &[
 ];
 
 impl Ignore {
+    pub(crate) fn from_text(text: Option<&str>, extra: &[String], transient: &[String]) -> Ignore {
+        let mut patterns: Vec<String> = text
+            .into_iter()
+            .flat_map(str::lines)
+            .map(str::to_owned)
+            .collect();
+        patterns.extend_from_slice(extra);
+        Self::new(&patterns, None, transient)
+    }
+
     pub fn new(extra: &[String], file: Option<&Path>, transient: &[String]) -> Ignore {
         let mut rules = Vec::new();
         let mut patterns = Vec::new();

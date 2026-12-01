@@ -380,7 +380,6 @@ pub(crate) fn catalog_ignore(
 ) -> Result<Ignore, String> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
-    const LIMIT: u64 = 1024 * 1024;
     let root = root
         .canonicalize()
         .map_err(|error| format!("cannot read root: {error}"))?;
@@ -395,7 +394,7 @@ pub(crate) fn catalog_ignore(
     if fd < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(Ignore::new(extra, None, transient));
+            return Ok(Ignore::from_text(None, extra, transient));
         }
         return Err(format!("cannot safely open .stoopignore: {error}"));
     }
@@ -403,20 +402,18 @@ pub(crate) fn catalog_ignore(
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect .stoopignore: {error}"))?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
+    if !metadata.is_file() || metadata.len() > crate::ignore::FILE_LIMIT {
         return Err(".stoopignore is not a regular file within the size limit".into());
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
+    file.take(crate::ignore::FILE_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read .stoopignore: {error}"))?;
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > crate::ignore::FILE_LIMIT {
         return Err(".stoopignore exceeds the size limit".into());
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| ".stoopignore is not UTF-8")?;
-    let mut patterns: Vec<String> = text.lines().map(str::to_owned).collect();
-    patterns.extend_from_slice(extra);
-    Ok(Ignore::new(&patterns, None, transient))
+    Ok(Ignore::from_text(Some(text), extra, transient))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -703,18 +703,22 @@ fn evaluate(
                 index,
                 key,
                 max_age,
-            } => Some((*index, key, *max_age)),
+                ignore,
+            } => Some((*index, key, *max_age, ignore)),
             _ => None,
         })
         .collect();
-    if !steps_match(steps.iter().map(|(_, key, _)| key.as_str()), &record.steps) {
+    if !steps_match(
+        steps.iter().map(|(_, key, _, _)| key.as_str()),
+        &record.steps,
+    ) {
         return decision(
             Code::Incomplete,
             "record does not match traced steps".into(),
         );
     }
     let mut proofs: Vec<Proof> = Vec::new();
-    for ((index, key, age), saved) in steps.iter().zip(&record.steps) {
+    for ((index, key, age, _), saved) in steps.iter().zip(&record.steps) {
         let loaded = ctx.proofs.load(key);
         let has_legacy = loaded.iter().any(|p| p.provenance.is_none());
         let Some(proof) = loaded.into_iter().find(|p| p.digest() == saved.proof) else {
@@ -764,7 +768,57 @@ fn evaluate(
         overlay: BTreeMap::new(),
         erased: BTreeSet::new(),
     };
-    for ((index, _, _), proof) in steps.iter().zip(&proofs) {
+    let ignore_text = match tree.tree.entry(".stoopignore").cloned() {
+        None => None,
+        Some(Entry::Blob { oid, .. }) => {
+            match tree.tree.conversion(".stoopignore") {
+                Ok(Some(reason)) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("checkout converts .stoopignore ({reason})"),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => return decision(Code::Error, format!("git: {}", error.0)),
+            }
+            let bytes = match tree.tree.blob_bounded(&oid, crate::ignore::FILE_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("cannot read .stoopignore: {}", error.0),
+                    );
+                }
+            };
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => return decision(Code::Unplannable, ".stoopignore is not UTF-8".into()),
+            }
+        }
+        Some(_) => {
+            return decision(
+                Code::Unplannable,
+                ".stoopignore is not a regular file".into(),
+            )
+        }
+    };
+    for ((index, _, _, flags), proof) in steps.iter().zip(&proofs) {
+        if tree.overlay_affects(".stoopignore") || tree.erased_at(".stoopignore") {
+            return decision(
+                Code::Unplannable,
+                format!("step {index}: an earlier step changes .stoopignore"),
+            );
+        }
+        let patterns =
+            crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]).patterns();
+        if proof.ignore.as_ref().is_none_or(|saved| {
+            saved.iter().collect::<BTreeSet<_>>() != patterns.iter().collect::<BTreeSet<_>>()
+        }) {
+            return decision(
+                Code::RulesChanged,
+                format!("step {index}: ignore rules changed"),
+            );
+        }
         let output_paths: BTreeSet<&str> =
             proof.outputs.iter().map(|out| out.path.as_str()).collect();
         let mut pair_priors: BTreeMap<&str, Option<&Input>> = BTreeMap::new();
@@ -1316,6 +1370,7 @@ mod tests {
                     index: index + 1,
                     key: key.clone(),
                     max_age: None,
+                    ignore: vec![],
                 });
                 records.push(StepRecord {
                     key: key.clone(),
@@ -1397,7 +1452,7 @@ mod tests {
             inputs,
             outputs: vec![],
             removed: vec![],
-            ignore: Some(vec![]),
+            ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
             allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
@@ -1406,6 +1461,107 @@ mod tests {
             restore: None,
             env_learned: Some(vec![]),
         }
+    }
+
+    fn commit_paths(f: &mut Fixture, paths: &[&str]) {
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(paths);
+        git(&f.root, &add);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "target",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+    }
+
+    #[test]
+    fn changed_ignore_rules_prevent_skipping_changed_formerly_ignored_input() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("fixtures")).unwrap();
+        fs::write(f.root.join("fixtures/data"), "old").unwrap();
+        fs::write(f.root.join(".stoopignore"), "fixtures\n").unwrap();
+        commit_paths(&mut f, &["fixtures", ".stoopignore"]);
+        let mut saved = proof(vec![input("dir/a", &file_id(b"tracked"))]);
+        saved.ignore =
+            Some(crate::ignore::Ignore::from_text(Some("fixtures\n"), &[], &[]).patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        fs::write(f.root.join(".stoopignore"), "# no exclusions\n").unwrap();
+        fs::write(f.root.join("fixtures/data"), "changed").unwrap();
+        commit_paths(&mut f, &["fixtures", ".stoopignore"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
+    }
+
+    #[test]
+    fn shell_flags_are_compared_with_the_saved_ignore_set() {
+        let mut f = Fixture::new();
+        let mut saved = proof(vec![]);
+        saved.ignore =
+            Some(crate::ignore::Ignore::from_text(None, &["fixtures".into()], &[]).patterns());
+        f.install(vec![saved]);
+        if let StepSpec::Traced { ignore, .. } = &mut f.spec.steps[0] {
+            *ignore = vec!["fixtures/".into(), "fixtures".into()];
+        }
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        if let StepSpec::Traced { ignore, .. } = &mut f.spec.steps[0] {
+            *ignore = vec!["other".into()];
+        }
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
+    }
+
+    #[test]
+    fn unsafe_target_ignore_files_refuse_to_plan() {
+        use std::os::unix::fs::symlink;
+
+        for kind in ["link", "tree", "large", "invalid", "converted"] {
+            let mut f = Fixture::new();
+            let path = f.root.join(".stoopignore");
+            let mut paths = vec![".stoopignore"];
+            match kind {
+                "link" => symlink("dir/a", &path).unwrap(),
+                "tree" => {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("file"), "x").unwrap();
+                }
+                "large" => {
+                    fs::write(&path, vec![b'x'; crate::ignore::FILE_LIMIT as usize + 1]).unwrap()
+                }
+                "invalid" => fs::write(&path, [0xff]).unwrap(),
+                "converted" => {
+                    fs::write(&path, "fixtures\n").unwrap();
+                    fs::write(f.root.join(".gitattributes"), ".stoopignore ident\n").unwrap();
+                    paths.push(".gitattributes");
+                }
+                _ => unreachable!(),
+            }
+            commit_paths(&mut f, &paths);
+            f.install(vec![proof(vec![])]);
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(result.code, Code::Unplannable, "{kind}: {}", result.detail);
+            assert!(!result.skip, "{kind}");
+        }
+    }
+
+    #[test]
+    fn earlier_step_changing_ignore_file_prevents_later_skip() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first
+            .outputs
+            .push(input(".stoopignore", &file_id(b"fixtures\n")));
+        f.install(vec![first, proof(vec![])]);
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::Unplannable);
+        assert!(result.detail.contains("earlier step changes .stoopignore"));
     }
 
     #[test]
@@ -1878,6 +2034,7 @@ mod tests {
             index: 2,
             key: "sh-1".into(),
             max_age: None,
+            ignore: vec![],
         });
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Incomplete);
         f.spec.steps.pop();
@@ -1885,6 +2042,7 @@ mod tests {
             index: 1,
             key: "other".into(),
             max_age: None,
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Incomplete);
         f.spec.steps.clear();
@@ -1901,6 +2059,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(5),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
         let mut p = proof(vec![input("x", "a")]);
@@ -2097,6 +2256,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(9),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
     }
@@ -2438,6 +2598,7 @@ mod tests {
                 index: 1,
                 key: "sh-0".into(),
                 max_age: age,
+                ignore: vec![],
             };
             assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
         }
@@ -3091,6 +3252,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(0),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
@@ -4586,6 +4748,7 @@ mod tests {
                 index: index + 1,
                 key: key.clone(),
                 max_age: None,
+                ignore: vec![],
             });
             records.push(StepRecord {
                 key: key.clone(),
