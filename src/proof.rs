@@ -383,8 +383,14 @@ impl Store {
         mut mark: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid proof file");
-        let file = ProofFile::decode(bytes).ok_or_else(invalid)?;
+        let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         if format!("{}.json", sanitize(&file.key)) != filename {
+            return Err(invalid());
+        }
+        if file.v < PROOF_VERSION {
+            return Ok(());
+        }
+        if file.v > PROOF_VERSION {
             return Err(invalid());
         }
         for proof in file.proofs {
