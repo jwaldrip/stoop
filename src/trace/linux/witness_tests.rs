@@ -170,7 +170,7 @@ fn connect_rejects_a_short_address_read() {
     address.copy_from_slice(&[
         (libc::AF_UNIX as u16).to_ne_bytes()[0],
         (libc::AF_UNIX as u16).to_ne_bytes()[1],
-        b'/',
+        b'x',
     ]);
     let root = scratch("connect-short-read");
     let ignore = Ignore::new(&[], None, &[]);

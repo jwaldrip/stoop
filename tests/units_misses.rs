@@ -165,6 +165,63 @@ fn missing_socket_in_ignored_and_outside_paths_invalidates_unit_proofs() {
 }
 
 #[test]
+fn a_dangling_socket_link_keeps_unit_proofs_until_its_target_appears() {
+    use std::os::unix::fs::symlink;
+    let s = Suite::new();
+    let outside = Shadow::new();
+    let target = outside.0.join("s");
+    let link = s.root.join("service.sock");
+    symlink(&target, &link).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tpython3 -c 'import errno, os, socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) in (0, errno.ENOENT); s.close()' || exit 1\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let name = link.to_str().unwrap();
+    let environment = [("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)];
+    let first = s.hook(&environment);
+    assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+    let bundle = s.bundle().expect("a unit bundle was recorded");
+    assert!(
+        version_entries(&bundle, "tests/b.t", "inputs")
+            .iter()
+            .any(|entry| entry["path"] == name && entry["id"] == "socket:absent"),
+        "{bundle}"
+    );
+    assert!(text(&s.hook(&environment).stderr).contains("stoop: skip"));
+    let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+    let appeared = s.hook(&environment);
+    let stderr = text(&appeared.stderr);
+    assert!(
+        !stderr.contains("stoop: skip") && stderr.contains(name),
+        "{stderr}"
+    );
+    drop(listener);
+}
+
+#[test]
+fn a_socket_fact_does_not_hide_an_ordinary_dangling_link_lookup() {
+    use std::os::unix::fs::symlink;
+    let s = Suite::new();
+    let outside = Shadow::new();
+    let link = s.root.join("service.sock");
+    symlink(outside.0.join("s"), &link).unwrap();
+    let runner = include_str!("fixtures/hook/t").replace(
+        "\tnote \"ran=$1\"\n",
+        "\tnote \"ran=$1\"\n\tif [ \"$TESTS\" = 1 ] && [ \"$1\" = tests/b.t ]; then\n\t\tpython3 -c 'import os; os.path.exists(os.environ[\"SOCKET_PATH\"])'\n\tfi\n\tpython3 -c 'import errno, os, socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) == errno.ENOENT; s.close()' || exit 1\n",
+    );
+    s.executable("t", &runner);
+    s.write("tests/b.flag", "ok\n");
+    let name = link.to_str().unwrap();
+    let outcome = s.hook(&[("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)]);
+    let stderr = text(&outcome.stderr);
+    assert_eq!(code(&outcome), 0, "{stderr}");
+    assert!(stderr.contains("it followed service.sock to"), "{stderr}");
+    assert!(s.bundle().unwrap()["units"].get("tests/b.t").is_none());
+}
+
+#[test]
 fn a_tool_that_appears_earlier_on_path_takes_the_full_form() {
     let s = Suite::new();
     let shadow = Shadow::new();

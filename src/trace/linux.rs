@@ -15,7 +15,7 @@ use crate::input::{file_id, hash_file, hash_file_with_identity, hash_file_with_o
 use crate::oid_attrs::is_absent;
 use crate::pathutil::{absolutize, to_key, without_dots, Physical};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -69,6 +69,7 @@ enum Access {
     Look,
     Content,
     Modify,
+    Socket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2936,8 +2937,8 @@ impl Tracer<'_> {
             .filter(|part| !part.is_empty() && *part != b".")
             .map(|part| OsString::from_vec(part.to_vec()))
             .collect();
-        let unit_link_walk =
-            access != Access::Modify && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
+        let unit_link_walk = !matches!(access, Access::Modify | Access::Socket)
+            && self.rec.as_ref().is_some_and(|rec| rec.unit_floor);
         let mut raw_left = parts.len();
         let mut following_link = false;
         let mut missing_target = None;
@@ -3166,6 +3167,7 @@ impl Tracer<'_> {
         };
         if !rec.unit_floor
             || access == Access::Modify
+            || access == Access::Socket
             || !path
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -3557,8 +3559,7 @@ impl Tracer<'_> {
                     self.refuse_local_connect(&what);
                     return;
                 }
-                let raw = PathBuf::from(OsString::from_vec(rest[..end].to_vec()));
-                let cwd = if raw.is_relative() {
+                let cwd = if Path::new(OsStr::from_bytes(&rest[..end])).is_relative() {
                     let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) else {
                         self.refuse_local_connect(&what);
                         return;
@@ -3569,7 +3570,7 @@ impl Tracer<'_> {
                     None
                 };
                 let Some(path) =
-                    self.resolve_raw(pid, rest[..end].to_vec(), None, Access::Look, false)
+                    self.resolve_raw(pid, rest[..end].to_vec(), None, Access::Socket, false)
                 else {
                     self.refuse_local_connect(&what);
                     return;
