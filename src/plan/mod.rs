@@ -132,6 +132,7 @@ impl<S: attest::KeySource> RecordCheck for Composite<'_, S> {
                 index,
                 key,
                 max_age,
+                ..
             } = step
             {
                 let proof = self
@@ -791,7 +792,8 @@ mod tests {
             }],
             outputs: vec![],
             removed: vec![],
-            ignore: Some(vec![]),
+            ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
+            allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),

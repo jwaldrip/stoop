@@ -97,6 +97,9 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
         "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
         "inputs": [],
         "outputs": [],
+        "ignore": ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/run",
+                   "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/mtab", ".stoop"],
+        "allow_network": false,
         "probes": {}
     });
     if let Some(cwd) = cwd {
@@ -107,6 +110,39 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
         serde_json::to_vec(&serde_json::json!({"v": 4, "key": key, "proofs": [proof]})).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn legacy_proof_without_option_is_a_miss() {
+    let w = Workspace::new();
+    let root = w.repo("legacy-option");
+    let sub = w.dir("legacy-option/sub");
+    let store = root.join(".stoop");
+    write_proof(&store, "manual", Some("sub"));
+    let file = store.join("proofs/manual.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+    let out = stoop(
+        &sub,
+        &["explain", "--key", "manual", "--", "cat", "./data.txt"],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "legacy option proof did not miss: {}",
+        stderr(&out)
+    );
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        assert!(stderr(&out).contains("options changed"), "{}", stderr(&out));
+    }
 }
 
 #[test]

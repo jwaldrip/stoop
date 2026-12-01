@@ -26,6 +26,7 @@ pub enum StepSpec {
         index: usize,
         key: String,
         max_age: Option<u64>,
+        ignore: Vec<String>,
     },
     Neutral {
         index: usize,

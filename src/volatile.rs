@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1118,11 +1120,18 @@ fn path(store: &Path) -> PathBuf {
 }
 
 fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
-    let file = match File::open(path(store)) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match options.open(path(store)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Catalog::fresh()),
         Err(error) => return Err(Damage::Keep(format!("it cannot be read ({error})"))),
     };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(Damage::Keep("it is not a regular file".into()));
+    }
     let mut bytes = Vec::new();
     if let Err(error) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
         return Err(Damage::Keep(format!("it cannot be read ({error})")));
@@ -1156,13 +1165,22 @@ fn lock(store: &Path) -> io::Result<File> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .private()
-        .open(store.join(LOCK))?;
+        .private();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = options.open(store.join(LOCK))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "volatile lock is not a regular file",
+        ));
+    }
     file.lock()?;
     Ok(file)
 }
@@ -1369,6 +1387,69 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_and_lock_refuse_fifo_and_symlink() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        if std::env::var_os("STOOP_SPECIAL_CATALOG_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "volatile::tests::catalog_and_lock_refuse_fifo_and_symlink",
+                    "--nocapture",
+                ])
+                .env("STOOP_SPECIAL_CATALOG_CHILD", "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let output = child.wait_with_output().unwrap();
+                    assert!(
+                        status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("FIFO catalog or lock blocked");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let store = dir("special-catalog");
+        let catalog = path(&store);
+        let fifo = CString::new(catalog.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            matches!(read_catalog(&store), Err(Damage::Keep(_))),
+            "FIFO catalog was accepted"
+        );
+        fs::remove_file(&catalog).unwrap();
+        fs::write(store.join("target"), br#"{"version":1,"keys":{}}"#).unwrap();
+        symlink("target", &catalog).unwrap();
+        assert!(
+            matches!(read_catalog(&store), Err(Damage::Keep(_))),
+            "linked catalog was accepted"
+        );
+        fs::remove_file(&catalog).unwrap();
+        let lock_path = store.join(LOCK);
+        let fifo = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(lock(&store).is_err(), "FIFO lock was accepted");
+        fs::remove_file(&lock_path).unwrap();
+        symlink("target", &lock_path).unwrap();
+        assert!(lock(&store).is_err(), "linked lock was accepted");
+        fs::remove_dir_all(store).unwrap();
     }
 
     /// Opaque values, each different from the others.

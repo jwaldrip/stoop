@@ -407,12 +407,13 @@ fn cwd_key(s: &str) -> Result<String, String> {
     }
     Ok(parts.join("/").replace('%', "%25"))
 }
-fn shell(s: &str) -> Result<Option<u64>, String> {
+fn shell(s: &str) -> Result<(Option<u64>, Vec<String>), String> {
     let words: Vec<_> = s.split_whitespace().collect();
     if words.len() < 3 || words[0] != "stoop" || words[1] != "sh" || words.last() != Some(&"{0}") {
         return Err("run step is not using stoop sh {0}".into());
     }
     let mut age = None;
+    let mut ignore = Vec::new();
     let mut i = 2;
     while i + 1 < words.len() {
         let opt = words[i];
@@ -429,12 +430,15 @@ fn shell(s: &str) -> Result<Option<u64>, String> {
                 if opt == "--max-age" {
                     age = Some(crate::run::parse_age(words[i + 1])?);
                 }
+                if opt == "--ignore" {
+                    ignore.push(words[i + 1].to_string());
+                }
                 i += 2;
             }
             _ => return Err(format!("unknown shell option {opt}")),
         }
     }
-    Ok(age)
+    Ok((age, ignore))
 }
 fn action_class(name: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
@@ -465,7 +469,6 @@ fn action_class(name: &str) -> Option<&'static str> {
         "denoland/setup-deno",
         "erlef/setup-beam",
         "jdx/mise-action",
-        "jwaldrip/stoop",
     ]
     .contains(&n.as_str())
     {
@@ -473,6 +476,131 @@ fn action_class(name: &str) -> Option<&'static str> {
     }
     None
 }
+
+fn ignore_path_reason(root: &str, target: Option<&str>) -> Option<&'static str> {
+    let paths = std::iter::once(root).chain(target);
+    if paths.clone().any(|path| !path.is_ascii()) {
+        return Some("non-ASCII path");
+    }
+    if paths.clone().any(|path| path.contains('$')) {
+        return Some("expression or variable");
+    }
+    if paths
+        .clone()
+        .any(|path| path.contains(['*', '?', '[', ']', '{', '}']))
+    {
+        return Some("glob");
+    }
+    if paths
+        .clone()
+        .any(|path| path.starts_with('/') || path.contains(['\\', ':', '~']))
+    {
+        return Some("home, absolute or drive path");
+    }
+    let mut components = paths
+        .flat_map(|path| path.split('/'))
+        .filter(|part| !part.is_empty() && *part != ".");
+    let Some(first) = components.next() else {
+        return Some("workspace root");
+    };
+    if first == ".." || components.any(|part| part == "..") {
+        return Some("parent path");
+    }
+    if first
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".stoopignore")
+    {
+        return Some(".stoopignore itself");
+    }
+    None
+}
+
+fn ignore_disjoint(name: &str, with: &Map<String, Value>) -> Result<(), String> {
+    fn refusal(name: &str, input: &str, reason: &str) -> String {
+        format!("{name} {input} may restore .stoopignore ({reason})")
+    }
+
+    fn input<'a>(
+        name: &str,
+        with: &'a Map<String, Value>,
+        field: &str,
+    ) -> Result<Option<&'a str>, String> {
+        match with.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            _ => Err(refusal(name, field, "not a string")),
+        }
+    }
+
+    fn check(name: &str, field: &str, root: &str, target: Option<&str>) -> Result<(), String> {
+        match ignore_path_reason(root, target) {
+            Some(reason) => Err(refusal(name, field, reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn workspaces(name: &str, field: &str, value: &str) -> Result<(), String> {
+        for line in value.split('\n') {
+            let mut parts = line.split("->");
+            let root = parts.next().unwrap().trim();
+            let target = parts.next().map(str::trim).unwrap_or("target");
+            if parts.next().is_some() {
+                return Err(refusal(name, field, "ambiguous workspace mapping"));
+            }
+            let root = if root.is_empty() { "." } else { root };
+            check(name, field, root, Some(target))?;
+        }
+        Ok(())
+    }
+
+    fn directories(name: &str, with: &Map<String, Value>) -> Result<(), String> {
+        if let Some(value) = input(name, with, "cache-directories")? {
+            for path in value.split_whitespace() {
+                check(name, "cache-directories", path, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    if [
+        "actions/cache",
+        "actions/cache/restore",
+        "actions/cache/save",
+    ]
+    .iter()
+    .any(|action| name.eq_ignore_ascii_case(action))
+    {
+        if let Some(value) = input(name, with, "path")? {
+            for path in value.lines().map(str::trim).filter(|path| !path.is_empty()) {
+                if let Some(rest) = path.strip_prefix('!') {
+                    if rest.trim().starts_with('!') {
+                        return Err(refusal(name, "path", "ambiguous negation"));
+                    }
+                    continue;
+                }
+                check(name, "path", path, None)?;
+            }
+        }
+    } else if name.eq_ignore_ascii_case("swatinem/rust-cache") {
+        workspaces(
+            name,
+            "workspaces",
+            input(name, with, "workspaces")?.unwrap_or("."),
+        )?;
+        directories(name, with)?;
+    } else if name.eq_ignore_ascii_case("actions-rust-lang/setup-rust-toolchain") {
+        for field in ["cache-workspaces", "rust-src-dir"] {
+            workspaces(name, field, input(name, with, field)?.unwrap_or("."))?;
+        }
+        directories(name, with)?;
+    } else if name.eq_ignore_ascii_case("actions/setup-java") {
+        if let Some(path) = input(name, with, "settings-path")? {
+            check(name, "settings-path", path, None)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_setup(name: &str, fields: &Map<String, Value>) -> Result<(), String> {
     let n = name.to_ascii_lowercase();
     if n == "jdx/mise-action" || n == "pnpm/action-setup" {
@@ -940,7 +1068,8 @@ fn step_key(
     if let Some(run) = run {
         static_value(&json!(run))?;
         if shell_text.split_whitespace().take(2).eq(["stoop", "sh"]) {
-            let age = shell(shell_text)?.or(env_age);
+            let (age, ignore) = shell(shell_text)?;
+            let age = age.or(env_age);
             let key = crate::stepkey::sh_key(
                 run.as_bytes(),
                 identity.0,
@@ -955,6 +1084,7 @@ fn step_key(
                     index,
                     key,
                     max_age: age,
+                    ignore,
                 },
             )));
         }
@@ -992,6 +1122,16 @@ fn step_key(
         }
         (name, reference)
     };
+    let mut action_parts = name.split('/');
+    if action_parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("jwaldrip"))
+        && action_parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("stoop"))
+    {
+        return Err("jobs that use the stoop action are not plannable".into());
+    }
     let class = action_class(&name);
     let user_allowed = allowed.iter().any(|entry| {
         let (path, r) = entry
@@ -1021,6 +1161,9 @@ fn step_key(
         }
     }
     let with = &normalized;
+    if matches!(class, Some("cache" | "setup")) {
+        ignore_disjoint(&name, with)?;
+    }
     if class == Some("checkout") {
         action_with("checkout", &name, with)?;
     }
@@ -1264,6 +1407,550 @@ mod tests {
                 ..
             })
         ));
+    }
+    #[test]
+    fn shell_collects_static_ignore_flags() {
+        let text = fixture(
+            "",
+            "      - shell: stoop sh --ignore fixtures --allow-network --ignore target {0}\n        run: test\n",
+        );
+        match spec(&text).steps.pop().unwrap() {
+            StepSpec::Traced { ignore, .. } => assert_eq!(ignore, ["fixtures", "target"]),
+            _ => panic!("expected traced step"),
+        }
+        let text = fixture(
+            "",
+            "      - shell: stoop sh --ignore-env PATH {0}\n        run: test\n",
+        );
+        match spec(&text).steps.pop().unwrap() {
+            StepSpec::Traced { ignore, .. } => assert!(ignore.is_empty()),
+            _ => panic!("expected traced step"),
+        }
+        for option in [
+            "--ignore",
+            "--ignore '$HOME'",
+            "--ignore $HOME",
+            "--ignore `pwd`",
+            "--ignore path\\ with\\ spaces",
+        ] {
+            let text = fixture(
+                "",
+                &format!("      - shell: stoop sh {option} {{0}}\n        run: test\n"),
+            );
+            let blocked = spec(&text).blocked.expect("unsafe ignore must be refused");
+            assert!(
+                blocked.detail.contains("invalid --ignore value"),
+                "{option}: {:?}",
+                blocked.detail
+            );
+        }
+    }
+
+    #[test]
+    fn cache_repeated_negation_cannot_hide_ignore_policy() {
+        for action in [
+            "actions/cache",
+            "actions/cache/restore",
+            "actions/cache/save",
+        ] {
+            for path in [
+                "!!.stoopignore",
+                "! !.stoopignore",
+                "!!.",
+                "!!!.stoopignore",
+                "! \t ! .stoopignore",
+                "!!safe",
+            ] {
+                let steps = format!(
+                    "      - uses: {action}@v1\n        with: {}\n{RUN}",
+                    json!({"path": format!("target\n{path}")})
+                );
+                let planned = spec(&fixture("", &steps));
+                let blocked = planned
+                    .blocked
+                    .unwrap_or_else(|| panic!("{action} {path}: repeated negation was admitted"));
+                assert!(
+                    blocked.detail.contains("ambiguous negation"),
+                    "{action} {path}: {}",
+                    blocked.detail
+                );
+            }
+            for path in ["!.stoopignore", "! .stoopignore", "!target"] {
+                let steps = format!(
+                    "      - uses: {action}@v1\n        with: {}\n{RUN}",
+                    json!({"path": format!("target\n{path}")})
+                );
+                let planned = spec(&fixture("", &steps));
+                assert!(
+                    planned.blocked.is_none(),
+                    "{action} {path}: single exclusion was refused: {:?}",
+                    planned.blocked
+                );
+                assert!(planned.key.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn stoop_action_is_never_plannable() {
+        let cases = [
+            (
+                "allowed",
+                "jwaldrip/stoop@v1",
+                "",
+                "    env: {STOOP_ALLOW_USES: jwaldrip/stoop}\n",
+                "",
+            ),
+            ("default", "jwaldrip/stoop@v1", "", "", ""),
+            (
+                "binary",
+                "jwaldrip/stoop@v1",
+                "        with: {binary: ./stoop}\n",
+                "",
+                "",
+            ),
+            (
+                "shadow",
+                "jwaldrip/stoop@v1",
+                "        with: {mode: shadow}\n",
+                "",
+                "",
+            ),
+            ("uppercase", "JWALDRIP/STOOP@v1", "", "", ""),
+            ("subpath", "jwaldrip/stoop/action/setup@abc123", "", "", ""),
+            (
+                "allowed-subpath-neutral",
+                "JWALDRIP/STOOP/action/setup@v3",
+                "",
+                "    env: {STOOP_ALLOW_USES: jwaldrip/stoop}\n",
+                "        env: {STOOP_PLAN: neutral}\n",
+            ),
+            (
+                "neutral",
+                "jwaldrip/stoop@v2",
+                "",
+                "",
+                "        env: {STOOP_PLAN: neutral}\n",
+            ),
+        ];
+        for (label, action, with, env, marker) in cases {
+            let steps = format!("      - uses: {action}\n{with}{marker}{RUN}");
+            let workflow = parse("ci.yml", &fixture(env, &steps)).unwrap();
+            let cx = GhCtx::from_parts(BTreeMap::new(), Value::Null);
+            let planned = job_specs(&workflow, &cx, "plan").remove(0);
+            let blocked = planned
+                .blocked
+                .unwrap_or_else(|| panic!("{label}: stoop action was admitted"));
+            assert!(
+                blocked
+                    .detail
+                    .contains("jobs that use the stoop action are not plannable"),
+                "{label}: {}",
+                blocked.detail
+            );
+        }
+    }
+
+    #[test]
+    fn cache_and_setup_paths_must_be_disjoint_from_stoopignore() {
+        let refused = [
+            (
+                "root",
+                "actions/cache",
+                json!({"path": "."}),
+                "path",
+                "workspace root",
+            ),
+            (
+                "root slash",
+                "actions/cache/restore",
+                json!({"path": "./"}),
+                "path",
+                "workspace root",
+            ),
+            (
+                "ignore file",
+                "actions/cache/save",
+                json!({"path": ".stoopignore"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "relative ignore",
+                "actions/cache",
+                json!({"path": "./.stoopignore"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "case folded ignore",
+                "ACTIONS/CACHE",
+                json!({"PATH": ".STOOPIGNORE"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "trailing dot",
+                "actions/cache",
+                json!({"path": ".stoopignore."}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "trailing spaces",
+                "actions/cache",
+                json!({"path": ".STOOPIGNORE. /child"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "ignore descendant",
+                "actions/cache",
+                json!({"path": ".stoopignore/child"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "parent root",
+                "actions/cache",
+                json!({"path": ".."}),
+                "path",
+                "parent path",
+            ),
+            (
+                "multiple parents",
+                "actions/cache",
+                json!({"path": "a/../../x"}),
+                "path",
+                "parent path",
+            ),
+            (
+                "parent ignore",
+                "actions/cache",
+                json!({"path": "a/../.stoopignore"}),
+                "path",
+                "parent path",
+            ),
+            (
+                "star",
+                "actions/cache",
+                json!({"path": "*"}),
+                "path",
+                "glob",
+            ),
+            (
+                "prefix glob",
+                "actions/cache",
+                json!({"path": ".stoop*"}),
+                "path",
+                "glob",
+            ),
+            (
+                "bracket glob",
+                "actions/cache",
+                json!({"path": "[.]stoopignore"}),
+                "path",
+                "glob",
+            ),
+            (
+                "brace glob",
+                "actions/cache",
+                json!({"path": "{a,b}"}),
+                "path",
+                "glob",
+            ),
+            (
+                "question glob",
+                "actions/cache",
+                json!({"path": "?x"}),
+                "path",
+                "glob",
+            ),
+            (
+                "recursive glob",
+                "actions/cache",
+                json!({"path": "**/x"}),
+                "path",
+                "glob",
+            ),
+            (
+                "expression",
+                "actions/cache",
+                json!({"path": "${{ env.D }}"}),
+                "path",
+                "expression or variable",
+            ),
+            (
+                "variable",
+                "actions/cache",
+                json!({"path": "$HOME/x"}),
+                "path",
+                "expression or variable",
+            ),
+            (
+                "home",
+                "actions/cache",
+                json!({"path": "~"}),
+                "path",
+                "home, absolute or drive path",
+            ),
+            (
+                "home child",
+                "actions/cache",
+                json!({"path": "~/work"}),
+                "path",
+                "home, absolute or drive path",
+            ),
+            (
+                "absolute",
+                "actions/cache",
+                json!({"path": "/abs"}),
+                "path",
+                "home, absolute or drive path",
+            ),
+            (
+                "backslash",
+                "actions/cache",
+                json!({"path": "a\\b"}),
+                "path",
+                "home, absolute or drive path",
+            ),
+            (
+                "drive",
+                "actions/cache",
+                json!({"path": "C:/x"}),
+                "path",
+                "home, absolute or drive path",
+            ),
+            (
+                "non-ascii",
+                "actions/cache",
+                json!({"path": "café"}),
+                "path",
+                "non-ASCII path",
+            ),
+            (
+                "array",
+                "actions/cache",
+                json!({"path": ["target"]}),
+                "path",
+                "not a string",
+            ),
+            (
+                "multiline",
+                "actions/cache",
+                json!({"path": "target\n.stoopignore"}),
+                "path",
+                ".stoopignore itself",
+            ),
+            (
+                "workspace dot target",
+                "swatinem/rust-cache",
+                json!({"workspaces": ". -> ."}),
+                "workspaces",
+                "workspace root",
+            ),
+            (
+                "workspace empty target",
+                "swatinem/rust-cache",
+                json!({"workspaces": ". ->"}),
+                "workspaces",
+                "workspace root",
+            ),
+            (
+                "workspace empty root",
+                "swatinem/rust-cache",
+                json!({"workspaces": " -> ."}),
+                "workspaces",
+                "workspace root",
+            ),
+            (
+                "workspace parent",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a -> ../x"}),
+                "workspaces",
+                "parent path",
+            ),
+            (
+                "workspace absolute target",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a -> /abs"}),
+                "workspaces",
+                "home, absolute or drive path",
+            ),
+            (
+                "workspace ambiguous",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a -> b -> c"}),
+                "workspaces",
+                "ambiguous workspace mapping",
+            ),
+            (
+                "workspace multiline",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a -> target\n. -> ."}),
+                "workspaces",
+                "workspace root",
+            ),
+            (
+                "cache directories",
+                "swatinem/rust-cache",
+                json!({"cache-directories": "target .stoopignore"}),
+                "cache-directories",
+                ".stoopignore itself",
+            ),
+            (
+                "rust source",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable", "rust-src-dir": ".stoopignore"}),
+                "rust-src-dir",
+                ".stoopignore itself",
+            ),
+            (
+                "rust workspaces",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable", "cache-workspaces": ". -> ."}),
+                "cache-workspaces",
+                "workspace root",
+            ),
+            (
+                "both rust inputs",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable", "cache-workspaces": "a -> target", "rust-src-dir": ".stoopignore"}),
+                "rust-src-dir",
+                ".stoopignore itself",
+            ),
+            (
+                "setup cache directories",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable", "cache-directories": "target .stoopignore"}),
+                "cache-directories",
+                ".stoopignore itself",
+            ),
+            (
+                "java settings",
+                "actions/setup-java",
+                json!({"settings-path": "."}),
+                "settings-path",
+                "workspace root",
+            ),
+        ];
+        for (label, action, with, field, reason) in refused {
+            for marker in [false, true] {
+                let marker_line = if marker {
+                    "        env: {STOOP_PLAN: neutral}\n"
+                } else {
+                    ""
+                };
+                let steps =
+                    format!("      - uses: {action}@v1\n        with: {with}\n{marker_line}{RUN}");
+                let blocked = spec(&fixture("", &steps)).blocked.unwrap_or_else(|| {
+                    panic!("{label}: accepted a path that may restore .stoopignore")
+                });
+                let expected = format!("{action} {field} may restore .stoopignore ({reason})");
+                assert!(
+                    blocked.detail.contains(&expected),
+                    "{label}: expected {expected:?}, got {:?}",
+                    blocked.detail
+                );
+            }
+        }
+
+        let allowed = [
+            (
+                "stoop directory",
+                "actions/cache",
+                json!({"path": ".stoop"}),
+            ),
+            (
+                "different prefix",
+                "actions/cache",
+                json!({"path": ".stoopignored"}),
+            ),
+            ("target", "actions/cache", json!({"path": "target"})),
+            (
+                "relative target",
+                "actions/cache",
+                json!({"path": "./target"}),
+            ),
+            ("nested", "actions/cache", json!({"path": "a/b/c"})),
+            (
+                "nested ignore name",
+                "actions/cache",
+                json!({"path": "a/.stoopignore"}),
+            ),
+            (
+                "negated path",
+                "actions/cache",
+                json!({"path": "target\n!target/debug\n!.stoopignore"}),
+            ),
+            ("absent path", "actions/cache", json!({})),
+            ("null path", "actions/cache", json!({"path": null})),
+            ("default workspace", "swatinem/rust-cache", json!({})),
+            (
+                "explicit workspace",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a -> target"}),
+            ),
+            (
+                "empty workspace target",
+                "swatinem/rust-cache",
+                json!({"workspaces": "a ->"}),
+            ),
+            (
+                "empty workspace root",
+                "swatinem/rust-cache",
+                json!({"workspaces": " -> target"}),
+            ),
+            (
+                "disjoint cache directories",
+                "swatinem/rust-cache",
+                json!({"cache-directories": "target build"}),
+            ),
+            (
+                "default toolchain workspace",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable"}),
+            ),
+            (
+                "both disjoint rust inputs",
+                "actions-rust-lang/setup-rust-toolchain",
+                json!({"toolchain": "stable", "cache-workspaces": "a -> target", "rust-src-dir": "b -> target"}),
+            ),
+            (
+                "java settings",
+                "actions/setup-java",
+                json!({"settings-path": "settings"}),
+            ),
+            (
+                "java dependency path",
+                "actions/setup-java",
+                json!({"cache-dependency-path": ".stoopignore"}),
+            ),
+            (
+                "dotnet config read",
+                "actions/setup-dotnet",
+                json!({"dotnet-version": "8.0", "config-file": ".stoopignore"}),
+            ),
+        ];
+        for (label, action, with) in allowed {
+            for marker in [false, true] {
+                let marker_line = if marker {
+                    "        env: {STOOP_PLAN: neutral}\n"
+                } else {
+                    ""
+                };
+                let steps =
+                    format!("      - uses: {action}@v1\n        with: {with}\n{marker_line}{RUN}");
+                let result = spec(&fixture("", &steps));
+                assert!(
+                    result.blocked.is_none(),
+                    "{label}: refused a disjoint path: {:?}",
+                    result.blocked
+                );
+                assert!(result.key.is_some(), "{label}: no planned key");
+            }
+        }
     }
 
     #[test]
@@ -1611,6 +2298,7 @@ mod tests {
             outputs: vec![],
             removed: vec![],
             ignore: Some(vec![]),
+            allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),

@@ -619,6 +619,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     };
+    if proof.ignore.is_none() || proof.allow_network != Some(false) {
+        return verdict(
+            Decision::Full(Some("options changed".to_owned())),
+            None,
+            false,
+        );
+    }
     if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
         return verdict(
             Decision::Full(Some(format!("{} {}", safe(&mismatch.path), mismatch.why))),
@@ -2752,7 +2759,8 @@ mod tests {
             inputs,
             outputs: Vec::new(),
             removed: Vec::new(),
-            ignore: None,
+            ignore: Some(Vec::new()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
@@ -3238,6 +3246,34 @@ mod tests {
     }
 
     #[test]
+    fn old_or_network_enabled_whole_proof_cannot_skip_units() {
+        let root = TreeDir::new("old-options", &[("live.t", "live"), ("other.t", "other")]);
+        for (network, ignore) in [
+            (None, Some(vec![])),
+            (Some(true), Some(vec![])),
+            (Some(false), None),
+        ] {
+            let (mut proof, mut view, roster) = two_units_judged(&root, Vec::new());
+            proof.allow_network = network;
+            proof.ignore = ignore;
+            // The bundle deliberately names the incompatible proof's current digest.
+            view.whole = proof.digest();
+            let guard = whole_guard(&proof, None);
+            let proofs = [proof];
+            let cx = Judged {
+                root: &root.0,
+                proofs: &proofs,
+                guard,
+                ..judged(&roster, 0)
+            };
+            assert!(
+                matches!(judge(&cx, &view).decision, Decision::Full(Some(reason)) if reason == "options changed"),
+                "unit engine used an old or incompatible proof"
+            );
+        }
+    }
+
+    #[test]
     fn r6_a_roster_file_not_read_by_the_whole_command_takes_the_full_form() {
         let root = TreeDir::new("unread-roster", &[("live.t", "live"), ("other.t", "other")]);
         let (mut proof, mut view, roster) = two_units_judged(&root, Vec::new());
@@ -3399,7 +3435,8 @@ mod tests {
             inputs: Vec::new(),
             outputs: Vec::new(),
             removed: Vec::new(),
-            ignore: None,
+            ignore: Some(Vec::new()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),

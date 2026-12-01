@@ -138,13 +138,14 @@ impl Fixture {
                 crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
             store.save(proof_key, proof.clone()).unwrap();
         }
+        // Preserve the recorded trace but give the current-format tests an explicit option.
+        proof.allow_network = Some(false);
         let proof = if with_ids {
-            let patched = with_blob_ids(&root, proof);
-            store.save(proof_key, patched.clone()).unwrap();
-            patched
+            with_blob_ids(&root, proof)
         } else {
             proof
         };
+        store.save(proof_key, proof.clone()).unwrap();
         let created = proof.created;
         let runner = match proof.provenance.as_ref().map(|p| p.arch.as_str()) {
             Some("aarch64") => "ubuntu-24.04-arm",
@@ -187,6 +188,7 @@ impl Fixture {
                 index: 1,
                 key: proof_key.into(),
                 max_age: None,
+                ignore: vec![],
             }],
             blocked: None,
             actions: vec![],
@@ -286,6 +288,29 @@ fn plan_key(d: &super::spec::Decision) -> (bool, Code, String, Vec<(usize, Strin
         d.detail.clone(),
         d.mismatches.clone(),
     )
+}
+
+#[test]
+fn pre_option_recorded_fixture_is_cold() {
+    let f = Fixture::new("sed");
+    let old = f
+        .store
+        .load(f.proof_key)
+        .into_iter()
+        .find(|proof| {
+            proof.allow_network.is_none()
+                && proof.provenance.as_ref().is_some_and(|p| {
+                    p.version == crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION
+                })
+        })
+        .unwrap();
+    let mut job = f.jobs.load("job-test").remove(0);
+    job.steps[0].proof = old.digest();
+    f.jobs.forget("job-test").unwrap();
+    f.jobs.save("job-test", job).unwrap();
+    let decision = f.decision();
+    assert!(!decision.skip, "pre-option recorded proof skipped");
+    assert_eq!(decision.code, Code::OldProof);
 }
 
 #[test]

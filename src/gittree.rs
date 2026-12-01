@@ -263,7 +263,7 @@ impl GitTree {
         Ok(missing)
     }
 
-    pub fn ensure_present(&mut self, oids: &[String]) -> Result<usize, GitError> {
+    fn validate_oids(oids: &[String]) -> Result<(), GitError> {
         if oids.iter().any(|oid| {
             !matches!(oid.len(), 40 | 64)
                 || !oid
@@ -272,6 +272,11 @@ impl GitTree {
         }) {
             return Err(GitError("invalid object id".into()));
         }
+        Ok(())
+    }
+
+    pub fn ensure_present(&mut self, oids: &[String]) -> Result<usize, GitError> {
+        Self::validate_oids(oids)?;
         let unique: Vec<String> = oids
             .iter()
             .cloned()
@@ -465,6 +470,27 @@ impl GitTree {
         }
         Ok(Some(result))
     }
+    pub(crate) fn blob_bounded(&mut self, oid: &str, limit: u64) -> Result<Vec<u8>, GitError> {
+        let mut read = Some(|reader: &mut dyn Read| {
+            let mut bytes = Vec::new();
+            reader
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| GitError(e.to_string()))?;
+            if bytes.len() as u64 > limit {
+                return Err(GitError("blob exceeds size limit".into()));
+            }
+            Ok(bytes)
+        });
+        let result = self.consume_inner(oid, &mut read).and_then(|value| {
+            value.ok_or_else(|| GitError(format!("object {oid} is not available locally")))
+        });
+        if result.is_err() {
+            self.batch.take();
+        }
+        result
+    }
+
     pub fn file_id(&mut self, oid: &str, exec: bool) -> Result<String, GitError> {
         if let Some(hash) = self.hashes.get(oid) {
             return Ok(crate::input::file_id(exec, hash));
@@ -492,7 +518,7 @@ impl GitTree {
         self.links.insert(oid.into(), target.clone());
         Ok(target)
     }
-    fn attribute_data(&mut self) -> Result<(), GitError> {
+    fn attribute_data(&mut self, fetch: bool) -> Result<(), GitError> {
         let attrs: Vec<_> = self
             .entries
             .iter()
@@ -514,7 +540,16 @@ impl GitTree {
             };
             attr_oids.push(oid);
         }
-        self.ensure_present(&attr_oids)?;
+        if fetch {
+            self.ensure_present(&attr_oids)?;
+        } else {
+            Self::validate_oids(&attr_oids)?;
+            if let Some(oid) = self.missing_objects(&attr_oids)?.first() {
+                return Err(GitError(format!(
+                    "attributes object {oid} is not available locally"
+                )));
+            }
+        }
         let mut conversions = BTreeMap::new();
         if hit {
             let dir = std::env::temp_dir().join(format!(
@@ -604,15 +639,27 @@ impl GitTree {
         self.conversions = Some(conversions);
         Ok(())
     }
-    pub fn conversion(&mut self, path: &str) -> Result<Option<String>, GitError> {
+    fn conversion_with_fetch(
+        &mut self,
+        path: &str,
+        fetch: bool,
+    ) -> Result<Option<String>, GitError> {
         if self.conversions.is_none() {
-            self.attribute_data()?;
+            self.attribute_data(fetch)?;
         }
         Ok(self.attr_error.clone().or_else(|| {
             self.conversions
                 .as_ref()
                 .and_then(|c| c.get(path.as_bytes()).cloned())
         }))
+    }
+
+    pub fn conversion(&mut self, path: &str) -> Result<Option<String>, GitError> {
+        self.conversion_with_fetch(path, true)
+    }
+
+    pub(crate) fn conversion_local(&mut self, path: &str) -> Result<Option<String>, GitError> {
+        self.conversion_with_fetch(path, false)
     }
 }
 
@@ -884,6 +931,66 @@ mod partial_tests {
         assert_eq!(tree.file_id(&oid, false).unwrap(), actual);
         assert_eq!(tree.fetched_objects(), 1);
     }
+    #[test]
+    fn local_reads_never_fetch_missing_objects() {
+        let f = Fixture::new();
+        let oid = f.oid("sub/other.txt");
+        assert!(!f.present(&f.blobless, &oid));
+        let mut tree = GitTree::load(&f.blobless, "HEAD").unwrap();
+        let error = tree
+            .blob_bounded(&oid, 1024)
+            .expect_err("blob read fetched a missing object");
+        assert_eq!(error.0, format!("object {oid} is not available locally"));
+        assert_eq!(
+            tree.fetched_objects(),
+            0,
+            "blob read fetched a missing object"
+        );
+        assert!(
+            !f.present(&f.blobless, &oid),
+            "blob read fetched a missing object"
+        );
+        assert!(tree.batch.is_none());
+
+        assert_eq!(
+            tree.file_id(&oid, false).unwrap(),
+            format!("f:{}", blake3::hash(b"other\n").to_hex())
+        );
+        assert_eq!(tree.fetched_objects(), 1);
+        assert_eq!(tree.blob_bounded(&oid, 1024).unwrap(), b"other\n");
+        assert!(tree.blob_bounded(&oid, 1).is_err());
+        assert!(tree.batch.is_none());
+        assert_eq!(tree.blob_bounded(&oid, 1024).unwrap(), b"other\n");
+
+        let attr_oid = f.oid("sub/.gitattributes");
+        assert!(!f.present(&f.sparse, &attr_oid));
+        let mut tree = GitTree::load(&f.sparse, "HEAD").unwrap();
+        let error = tree
+            .conversion_local("sub/run.sh")
+            .expect_err("attribute read fetched a missing object");
+        assert_eq!(
+            error.0,
+            format!("attributes object {attr_oid} is not available locally")
+        );
+        assert_eq!(
+            tree.fetched_objects(),
+            0,
+            "attribute read fetched a missing object"
+        );
+        assert!(
+            !f.present(&f.sparse, &attr_oid),
+            "attribute read fetched a missing object"
+        );
+        assert!(tree.conversions.is_none());
+        assert!(tree.attr_error.is_none());
+        assert_eq!(
+            tree.conversion("sub/run.sh").unwrap().as_deref(),
+            Some("eol=crlf")
+        );
+        assert_eq!(tree.fetched_objects(), 1);
+        assert!(f.present(&f.sparse, &attr_oid));
+    }
+
     #[cfg(unix)]
     #[test]
     fn git_tree_never_requests_sizes_or_implicit_fetches() {

@@ -4135,6 +4135,7 @@ mod pass_tests {
             outputs: Vec::new(),
             removed: Vec::new(),
             ignore: Some(ignore.iter().map(|pattern| (*pattern).to_owned()).collect()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
@@ -4181,6 +4182,7 @@ mod pass_tests {
             outputs: Vec::new(),
             removed: Vec::new(),
             ignore: Some(Vec::new()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
@@ -5001,6 +5003,9 @@ mod settle_tests {
             first_changed_input: None,
             seen: Default::default(),
             restore: None,
+            ignore_patterns: None,
+            ignore_error: None,
+            store_error: None,
             t0: Instant::now(),
         };
         engine::settle(&cx, pending, &lookup, dir, "key", 0)
@@ -5119,6 +5124,7 @@ mod settle_tests {
             outputs: Vec::new(),
             removed: Vec::new(),
             ignore: Some(ignore.patterns()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
@@ -5168,6 +5174,9 @@ mod settle_tests {
             first_changed_input: None,
             seen: Default::default(),
             restore: None,
+            ignore_patterns: None,
+            ignore_error: None,
+            store_error: None,
             t0: Instant::now(),
         };
         let misses: Vec<Input> = table
@@ -5287,6 +5296,9 @@ mod settle_tests {
                 first_changed_input: None,
                 seen: Default::default(),
                 restore: None,
+                ignore_patterns: None,
+                ignore_error: None,
+                store_error: None,
                 t0: Instant::now(),
             };
             let fresh = engine::decide(
@@ -5422,6 +5434,9 @@ mod settle_tests {
                 first_changed_input: None,
                 seen: Default::default(),
                 restore: None,
+                ignore_patterns: None,
+                ignore_error: None,
+                store_error: None,
                 t0: Instant::now(),
             };
             stale
@@ -6187,6 +6202,7 @@ mod keep_tests {
             outputs: Vec::new(),
             removed: Vec::new(),
             ignore: Some(Vec::new()),
+            allow_network: Some(false),
             priors: None,
             unplannable: Vec::new(),
             probes: BTreeMap::new(),
