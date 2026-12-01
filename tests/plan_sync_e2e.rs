@@ -382,7 +382,8 @@ fn synced_pre_option_proof_is_cold() {
         .unwrap()
         .remove("allow_network");
     let version = tracer_version::TRACER_VERSION;
-    let bytes = format!("[[],[],[],{{}},{{}},[],[],null,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
+    let ignore = &proof["proofs"][0]["ignore"];
+    let bytes = format!("[[],[],[],{{}},{{}},[],{ignore},null,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
     job["records"][0]["steps"][0]["proof"] = json!(format!(
         "p-{}",
         &blake3::hash(bytes.as_bytes()).to_hex()[..32]
