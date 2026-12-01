@@ -2264,6 +2264,7 @@ mod tests {
                     serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
                 let mut recorded: Proof =
                     serde_json::from_value(document["proofs"][0].clone()).unwrap();
+                recorded.allow_network = Some(false);
                 recorded.created = 90;
                 recorded.provenance = proof(vec![]).provenance;
                 recorded.env.clear();
@@ -5068,6 +5069,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
             let mut recorded: Proof =
                 serde_json::from_value(document["proofs"][0].clone()).unwrap();
+            recorded.allow_network = Some(false);
             recorded.created = 90;
             recorded.provenance = proof(vec![]).provenance;
             recorded.env.clear();
