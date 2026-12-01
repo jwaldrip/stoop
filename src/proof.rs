@@ -377,6 +377,7 @@ impl Store {
 
     /// Read every proof file before pruning. A damaged file is an error, not evidence that its
     /// manifests are unused. Proof files are installed by rename, so each read sees one version.
+    #[cfg(unix)]
     pub(crate) fn referenced_manifests(&self) -> io::Result<std::collections::BTreeSet<String>> {
         let mut manifests = std::collections::BTreeSet::new();
         let entries = match fs::read_dir(self.dir.join("proofs")) {
