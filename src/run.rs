@@ -3949,13 +3949,11 @@ mod read_identity_tests {
             ));
             let root = base.join("root");
             let moved = base.join("moved");
-            let replacement = base.join("replacement");
             std::fs::create_dir_all(&root).unwrap();
-            std::fs::create_dir_all(&replacement).unwrap();
             let snapshot = crate::trace::SocketRootSnapshot::capture(&root).unwrap();
             std::fs::rename(&root, &moved).unwrap();
             if as_link {
-                symlink(&replacement, &root).unwrap();
+                symlink(&moved, &root).unwrap();
             } else {
                 std::fs::create_dir(&root).unwrap();
             }

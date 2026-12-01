@@ -4204,6 +4204,12 @@ mod pass_tests {
             &dir
         ));
         assert!(!attribution_admissible(&bundle, &[], &dir));
+        bundle.whole = Some("a-different-proof".into());
+        assert!(!attribution_admissible(
+            &bundle,
+            std::slice::from_ref(&clean),
+            &dir
+        ));
         let mut foreign = clean.clone();
         foreign.inputs.push(Input {
             path: "/different-checkout".into(),

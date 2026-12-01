@@ -626,6 +626,22 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     }
+    if !affected.is_empty() {
+        if let Some(input) = proof
+            .inputs
+            .iter()
+            .find(|input| input.id == crate::input::SOCKET_ABSENT)
+        {
+            return verdict(
+                Decision::Full(Some(format!(
+                    "{} belongs to the whole command's socket proof",
+                    safe(&input.path)
+                ))),
+                Some(pairs(&affected)),
+                clean,
+            );
+        }
+    }
     if let Some(reason) = leftover(cx, view) {
         return verdict(Decision::Full(Some(reason)), None, clean);
     }
@@ -869,20 +885,6 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         }
         profile::record("judge.plan", started);
         return verdict(Decision::Skip(skip), shown, clean);
-    }
-    if let Some(input) = proof
-        .inputs
-        .iter()
-        .find(|input| input.id == crate::input::SOCKET_ABSENT)
-    {
-        return verdict(
-            Decision::Full(Some(format!(
-                "{} belongs to the whole command's socket proof",
-                safe(&input.path)
-            ))),
-            shown,
-            clean,
-        );
     }
     if affected.len() < cx.roster.len() {
         if let Some(path) = kept_socket_path(cx, view, &affected) {
