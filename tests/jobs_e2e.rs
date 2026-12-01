@@ -942,6 +942,46 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
 }
 
 #[test]
+fn legacy_job_step_without_network_option_runs_again() {
+    let script = "printf job-ran\\n";
+    let w = Ws::new("legacy-option-step", &[script]);
+    let first = w.run(script, "1");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let key = shell_key(script, None);
+    let path = w.root.join(".stoop/proofs").join(format!("{key}.json"));
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let out = w
+        .command(script, "0")
+        .env_remove("STOOP_SYNC")
+        .env_remove("STOOP_SYNC_WRITE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "legacy proof caused an error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("options changed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("job-ran"),
+        "legacy step was skipped"
+    );
+}
+
+#[test]
 fn concurrent_same_step_publications_keep_both_proofs() {
     concurrent_proof_race(false);
 }

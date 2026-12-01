@@ -272,6 +272,39 @@ fn a_passing_hook_records_the_roster_and_saved_whole_proof_digest() {
 }
 
 #[test]
+fn legacy_bundle_proof_without_network_option_runs_whole() {
+    let f = Fixture::new();
+    success(&f.run(&[], Some("{changed:*.t}"), &[]));
+    let path = only_file(&f.root.join(".stoop/proofs"));
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let out = f
+        .command(&f.root)
+        .env_remove("STOOP_FULL")
+        .args(["run", "--root"])
+        .arg(&f.root)
+        .arg("--")
+        .arg(&f.runner)
+        .arg("{changed:*.t}")
+        .output()
+        .unwrap();
+    success(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("options changed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("suite-run"),
+        "legacy bundle was skipped"
+    );
+}
+
+#[test]
 fn explain_never_creates_a_suite_bundle_or_lock() {
     let f = Fixture::new();
     let out = f
