@@ -112,6 +112,8 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop runs commands untraced, never records, and never skips. macOS has one opt-in diagnostic: set `STOOP_DTRACE_DIAGNOSTIC=1` on a macOS runner with passwordless `sudo` to run the command once under DTrace and print what it did; that report is never recorded. The blind spots section says what it cannot show. There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
 
+On Windows Git Bash, the Action's fallback reports exit 1 when a nonzero native status would otherwise be truncated to 0.
+
 ```sh
 stoop run -- cargo test        # skip or run
 stoop explain -- cargo test    # say what would run and why (exit 1 if it would run)
