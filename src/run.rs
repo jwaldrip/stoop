@@ -456,10 +456,22 @@ pub fn env_name(key: &str) -> std::ffi::OsString {
     }
 }
 
-/// Run each probe and hash what it prints. `None` if any fails: an external fact that
-/// could not be established is never assumed unchanged.
-pub fn run_probes(probes: &[String], cwd: &Path, quiet: bool) -> Option<BTreeMap<String, String>> {
-    run_probes_until(probes, cwd, quiet, None, None)
+fn lookup_seconds() -> u64 {
+    env_str("STOOP_LOOKUP_TIMEOUT")
+        .and_then(|value| parse_age(&value).ok())
+        .unwrap_or(300)
+}
+
+fn probe_deadline() -> Option<Instant> {
+    let seconds = lookup_seconds();
+    (seconds != 0)
+        .then(|| Instant::now().checked_add(Duration::from_secs(seconds)))
+        .flatten()
+}
+#[derive(Debug)]
+enum ProbeFailure {
+    Failed,
+    TimedOut,
 }
 
 fn run_probes_until(
@@ -468,7 +480,7 @@ fn run_probes_until(
     quiet: bool,
     deadline: Option<Instant>,
     control: Option<&LookupControl>,
-) -> Option<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, String>, ProbeFailure> {
     let mut out = BTreeMap::new();
     for p in probes {
         let mut command = Command::new("sh");
@@ -493,17 +505,21 @@ fn run_probes_until(
                 if !quiet {
                     eprintln!("stoop: probe `{p}` failed ({status})");
                 }
-                return None;
+                return Err(ProbeFailure::Failed);
             }
             Err(e) => {
                 if !quiet && e.kind() != std::io::ErrorKind::TimedOut {
                     eprintln!("stoop: cannot run probe `{p}`: {e}");
                 }
-                return None;
+                return Err(if e.kind() == std::io::ErrorKind::TimedOut {
+                    ProbeFailure::TimedOut
+                } else {
+                    ProbeFailure::Failed
+                });
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn timed_probe(
@@ -511,64 +527,90 @@ fn timed_probe(
     deadline: Instant,
     control: Option<&LookupControl>,
 ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    let output = timed_output(command, deadline, control, false)?;
+    Ok((output.status, output.stdout))
+}
+
+fn timed_output(
+    command: &mut Command,
+    deadline: Instant,
+    control: Option<&LookupControl>,
+    capture_stderr: bool,
+) -> std::io::Result<std::process::Output> {
     use std::io::Read;
+
+    let timeout = || std::io::Error::new(std::io::ErrorKind::TimedOut, "lookup child timed out");
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.stdout(Stdio::piped()).spawn()?;
-    if let Some(control) = control {
-        let mut slot = control
+    command.stdout(Stdio::piped());
+    if capture_stderr {
+        command.stderr(Stdio::piped());
+    }
+    let mut slot = control.map(|control| {
+        control
             .probe
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if control.abandoned.load(Ordering::SeqCst) {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL)
-            };
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "probe timed out",
-            ));
-        }
-        *slot = Some(child.id());
+            .unwrap_or_else(|error| error.into_inner())
+    });
+    if Instant::now() >= deadline
+        || control.is_some_and(|control| control.abandoned.load(Ordering::SeqCst))
+    {
+        return Err(timeout());
     }
-    let mut stdout = child.stdout.take().expect("piped probe stdout");
-    let (send, receive) = mpsc::sync_channel(1);
-    if let Err(error) = std::thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = send.send(result);
-    }) {
-        let mut slot = control.map(|control| {
-            control
-                .probe
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        });
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL)
-        };
-        let _ = child.kill();
-        let _ = child.wait();
+    let mut child = command.spawn()?;
+    if let Some(slot) = &mut slot {
+        **slot = Some(child.id());
+    }
+    if control.is_some_and(|control| control.abandoned.load(Ordering::SeqCst)) {
+        kill_group(child.id());
         if let Some(slot) = &mut slot {
             **slot = None;
         }
-        return Err(error);
+        drop(slot);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(timeout());
     }
+    drop(slot);
+
     let result = (|| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let bytes = receive
-            .recv_timeout(remaining)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "probe timed out"))??;
+        let (send, receive) = mpsc::sync_channel(2);
+        let stdout = child.stdout.take().expect("piped stdout");
+        let send_stdout = send.clone();
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let result = std::io::BufReader::new(stdout)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = send_stdout.send((false, result));
+        })?;
+        if capture_stderr {
+            let stderr = child.stderr.take().expect("piped stderr");
+            std::thread::Builder::new().spawn(move || {
+                let mut bytes = Vec::new();
+                let result = std::io::BufReader::new(stderr)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes);
+                let _ = send.send((true, result));
+            })?;
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for _ in 0..if capture_stderr { 2 } else { 1 } {
+            let (is_stderr, bytes) = receive
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| timeout())?;
+            if is_stderr {
+                stderr = bytes?;
+            } else {
+                stdout = bytes?;
+            }
+        }
         loop {
-            if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "probe timed out",
-                ));
+            if Instant::now() >= deadline
+                || control.is_some_and(|control| control.abandoned.load(Ordering::SeqCst))
+            {
+                return Err(timeout());
             }
             let mut slot = control.map(|control| {
                 control
@@ -580,8 +622,13 @@ fn timed_probe(
                 if let Some(slot) = &mut slot {
                     **slot = None;
                 }
-                return Ok((status, bytes));
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
+            drop(slot);
             std::thread::sleep(
                 Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
             );
@@ -594,17 +641,25 @@ fn timed_probe(
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
         });
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_group(child.id());
         if let Some(slot) = &mut slot {
             **slot = None;
         }
+        drop(slot);
+        let _ = child.kill();
+        let _ = child.wait();
     }
     result
+}
+
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// A secret that keys the environment hashes stored in proofs. Proofs published to a
@@ -1042,7 +1097,7 @@ fn recover_hooks(
     store: &Path,
     scope: Option<&str>,
     max_age: u64,
-) -> (Vec<String>, Result<RecoveredHooks, String>) {
+) -> (Vec<String>, Result<RecoveredHooks, String>, bool) {
     let mut warnings = Vec::new();
     let records = match units::hook_store::records(store, now(), max_age) {
         Ok(records) => records,
@@ -1050,7 +1105,7 @@ fn recover_hooks(
             if !o.quiet {
                 warnings.push(warning);
             }
-            return (warnings, Ok(Vec::new()));
+            return (warnings, Ok(Vec::new()), true);
         }
     };
     let mut found: Vec<(units::hook::Hook, String)> = Vec::new();
@@ -1075,7 +1130,7 @@ fn recover_hooks(
             Ok(prepared) => {
                 configured |= prepared.config.key_source().is_some();
                 if prepared.invalid {
-                    return (warnings, Err("the recorded hook has invalid configuration; quote the placeholder or use --literal".into()));
+                    return (warnings, Err("the recorded hook has invalid configuration; quote the placeholder or use --literal".into()), false);
                 }
                 if let Some(candidate) = prepared.hook {
                     if hook_key_with_config(
@@ -1087,14 +1142,14 @@ fn recover_hooks(
                         prepared.invalid,
                     ) != record.key
                     {
-                        return (warnings, Err("the recorded hook's full form changed; quote the placeholder or use --literal".into()));
+                        return (warnings, Err("the recorded hook's full form changed; quote the placeholder or use --literal".into()), false);
                     }
                     if !found.iter().any(|(known, _)| known.argv == candidate.argv) {
                         found.push((candidate, record.key));
                     }
                 }
             }
-            Err(error) => return (warnings, Err(error)),
+            Err(error) => return (warnings, Err(error), false),
         }
     }
     if configured && found.len() > 1 {
@@ -1104,9 +1159,10 @@ fn recover_hooks(
                 "recorded hooks have different full forms; quote the placeholder or use --literal"
                     .into(),
             ),
+            false,
         );
     }
-    (warnings, Ok(found))
+    (warnings, Ok(found), false)
 }
 
 /// The error that stops a placeholder argv before anything runs, if there is one.
@@ -1125,7 +1181,7 @@ pub fn hook_refusal(o: &Opts) -> Option<String> {
         Ok(prepared) if prepared.hook.is_none() && !o.literal => {
             let store = store_for(o, &cwd, &root);
             let scope = shared_scope(&root, &store);
-            let (warnings, recovered) = recover_hooks(
+            let (warnings, recovered, _) = recover_hooks(
                 o,
                 &root,
                 &rel_cwd,
@@ -1629,9 +1685,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let mut expanded = false;
     let mut recovered_key = None;
     let mut matches = 0;
+    let mut unsafe_hook_catalog = false;
     if !literal && hook.is_none() {
-        let (warnings, recovered) =
+        let (warnings, recovered, unsafe_catalog) =
             recover_hooks(&o, &root, &rel_cwd, &store_path, scope.as_deref(), max_age);
+        unsafe_hook_catalog = unsafe_catalog;
         for warning in warnings {
             eprintln!("{warning}");
         }
@@ -1697,16 +1755,42 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    if unsafe_hook_catalog {
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            report: Report::default(),
+            how: if o.no_record {
+                How::Untraced
+            } else {
+                How::Unrecorded("hook records unavailable".into())
+            },
+        };
+    }
     if let Some(error) = restore_usage_error {
-        let matching_record = Store::new(store_path.clone())
-            .load(&key)
-            .iter()
-            .any(|proof| {
+        let matching_record = match Store::new(store_path.clone()).load_checked(&key) {
+            Ok(proofs) => proofs.iter().any(|proof| {
                 proof
                     .restore
                     .as_ref()
                     .is_some_and(|restore| restore.roots == o.restore)
-            });
+            }),
+            Err(error) => {
+                if !o.quiet {
+                    eprintln!("stoop: proof file cannot be read safely ({}); running plainly without a proof", safe(&error.to_string()));
+                }
+                return Outcome {
+                    status: if explain { 1 } else { plain(&o.argv, &[]) },
+                    key,
+                    report: Report::default(),
+                    how: if o.no_record {
+                        How::Untraced
+                    } else {
+                        How::Unrecorded("unsafe proof file".into())
+                    },
+                };
+            }
+        };
         if !matching_record {
             eprintln!("stoop: {}", safe(&error));
             return Outcome {
@@ -1770,6 +1854,12 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                         if !o.quiet {
                             eprintln!("{warning}");
                         }
+                        return Outcome {
+                            status: plain(&o.argv, &[]),
+                            key,
+                            report: Report::default(),
+                            how: How::Unrecorded("hook records unavailable".into()),
+                        };
                     }
                 }
                 None if !o.quiet => {
@@ -1994,9 +2084,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let split = units::engine::switch() == Some(true);
     let started = units::profile::start();
     let lookup_started = Instant::now();
-    let lookup_seconds = env_str("STOOP_LOOKUP_TIMEOUT")
-        .and_then(|value| parse_age(&value).ok())
-        .unwrap_or(300);
+    let lookup_seconds = lookup_seconds();
     let Some(mut lookup) = lookup_until(&cx, &key, split && cx.hook.is_some(), lookup_seconds)
     else {
         RUNTIME.with(|runtime| {
@@ -2388,10 +2476,11 @@ struct LookupControl {
 impl LookupControl {
     fn abandon(&self) {
         self.abandoned.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
-        if let Some(pid) = *self.probe.lock().unwrap_or_else(|e| e.into_inner()) {
-            // The worker keeps the leader unreaped until it clears this slot.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        if let Ok(slot) = self.probe.try_lock() {
+            if let Some(pid) = *slot {
+                // The worker holds the leader unreaped until it clears this slot.
+                kill_group(pid);
+            }
         }
     }
 }
@@ -2536,28 +2625,28 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             }
         }
         if let Some(bytes) = result.remote_import {
-            let imported = cx.store.import(key, &bytes);
             let selected = result
                 .lookup
                 .hit_idx
                 .map(|index| result.lookup.proofs[index].digest());
-            let present = imported.is_ok()
-                && selected.as_ref().is_none_or(|digest| {
-                    cx.store
-                        .load(key)
-                        .iter()
-                        .any(|proof| proof.digest() == *digest)
-                });
-            if !present {
-                if let Err(error) = imported {
-                    eprintln!("stoop: sync: could not fetch proofs ({error}); continuing");
-                }
+            if !import_selected(cx.store, key, &bytes, selected.as_deref()) {
                 result.lookup.hit_idx = None;
                 result.lookup.restore = None;
                 result.lookup.why = "sync import failed".into();
             }
         }
         return Some(result.lookup);
+    }
+}
+
+fn import_selected(store: &Store, key: &str, bytes: &[u8], selected: Option<&str>) -> bool {
+    match store.import(key, bytes) {
+        Ok(_) => selected
+            .is_none_or(|digest| store.load(key).iter().any(|proof| proof.digest() == digest)),
+        Err(error) => {
+            eprintln!("stoop: sync: could not fetch proofs ({error}); continuing");
+            false
+        }
     }
 }
 
@@ -2666,8 +2755,8 @@ fn lookup_worker(
                         run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
                     });
                     match fresh {
-                        None => d.push(("probe".to_string(), "failed")),
-                        Some(values) if *values != p.probes => {
+                        Err(_) => d.push(("probe".to_string(), "failed")),
+                        Ok(values) if *values != p.probes => {
                             let which = values
                                 .keys()
                                 .chain(p.probes.keys())
@@ -2676,7 +2765,7 @@ fn lookup_worker(
                                 .unwrap_or_else(|| "probe".to_string());
                             d.push((format!("probe `{which}`"), "changed"));
                         }
-                        Some(_) => {}
+                        Ok(_) => {}
                     }
                 }
                 if d.is_empty()
@@ -2710,8 +2799,8 @@ fn lookup_worker(
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
                 });
                 match fresh {
-                    None => diffs.push(("probe".to_string(), "failed")),
-                    Some(m) if *m != p.probes => {
+                    Err(_) => diffs.push(("probe".to_string(), "failed")),
+                    Ok(m) if *m != p.probes => {
                         let which = m
                             .keys()
                             .chain(p.probes.keys())
@@ -2720,7 +2809,7 @@ fn lookup_worker(
                             .unwrap_or_else(|| "probe".to_string());
                         diffs.push((format!("probe `{which}`"), "changed"));
                     }
-                    Some(_) => {}
+                    Ok(_) => {}
                 }
             }
             if explain && !o.quiet {
@@ -2766,19 +2855,36 @@ fn lookup_worker(
                 first_changed_input = Some(std::mem::take(&mut diffs[0].0));
             }
         }
-        if hit_idx.is_some() || pulled || remote.is_none() || bypass || explain {
+        if hit_idx.is_some()
+            || pulled
+            || remote.is_none()
+            || bypass
+            || explain
+            || control.abandoned.load(Ordering::SeqCst)
+            || deadline.is_some_and(|end| Instant::now() >= end)
+        {
             break;
         }
         pulled = true;
-        let fetched = remote
-            .as_ref()
-            .and_then(|remote| match remote.pull_job(key) {
+        let fetched = remote.as_ref().and_then(|remote| {
+            let result = match deadline {
+                Some(end) => remote.pull_job_controlled(key, |command| {
+                    timed_output(command, end, Some(control), true)
+                }),
+                None => remote.pull_job(key),
+            };
+            match result {
                 Ok(value) => value,
                 Err(error) => {
-                    eprintln!("stoop: sync: could not fetch proofs ({error}); continuing");
+                    if !control.abandoned.load(Ordering::SeqCst)
+                        && deadline.is_none_or(|end| Instant::now() < end)
+                    {
+                        eprintln!("stoop: sync: could not fetch proofs ({error}); continuing");
+                    }
                     None
                 }
-            });
+            }
+        });
         let Some((_, bytes)) = fetched else { break };
         if control.abandoned.load(Ordering::SeqCst) {
             break;
@@ -2983,31 +3089,53 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     // 2. Run it, watched. Anything that stops the watch from working just runs the command.
-    let probes_before = if o.probes.is_empty() {
-        Some(BTreeMap::new())
-    } else {
-        run_probes(&o.probes, cwd, o.quiet)
+    let probes_before = match run_probes_until(&o.probes, cwd, o.quiet, probe_deadline(), None) {
+        Ok(probes) => Some(probes),
+        Err(ProbeFailure::Failed) => None,
+        Err(ProbeFailure::TimedOut) => {
+            if !o.quiet {
+                eprintln!("stoop: probe timed out; running plainly without a proof");
+            }
+            return Outcome {
+                status: plain(&o.argv, &[]),
+                key,
+                report: Report::default(),
+                how: How::Unrecorded("probe timed out".into()),
+            };
+        }
     };
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
     // Only a witnessed file already known to differ can earn a read exemption.
     // Unknown files still fail closed if the later record check detects staleness.
-    let candidates: HashSet<String> = if o.no_record {
-        HashSet::new()
-    } else {
-        store
-            .stats(&key)
-            .into_iter()
-            .filter_map(|(path, old)| {
-                let from_lookup = is_first_changed_input(first_changed_input.as_deref(), &path);
-                let changed = seen
-                    .get(&path, false)
-                    .flatten()
-                    .and_then(file_hash)
-                    .is_some_and(|hash| hash != old.hash);
-                (old.content && (changed || from_lookup)).then_some(path)
-            })
-            .collect()
+    let stats = match store.stats_checked(&key) {
+        Ok(stats) => stats,
+        Err(error) => {
+            if !o.quiet {
+                eprintln!(
+                    "stoop: stats file cannot be read safely ({}); running plainly without a proof",
+                    safe(&error.to_string())
+                );
+            }
+            return Outcome {
+                status: plain(&o.argv, &[]),
+                key,
+                report: Report::default(),
+                how: How::Unrecorded("unsafe stats file".into()),
+            };
+        }
     };
+    let candidates: HashSet<String> = stats
+        .into_iter()
+        .filter_map(|(path, old)| {
+            let from_lookup = is_first_changed_input(first_changed_input.as_deref(), &path);
+            let changed = seen
+                .get(&path, false)
+                .flatten()
+                .and_then(file_hash)
+                .is_some_and(|hash| hash != old.hash);
+            (old.content && (changed || from_lookup)).then_some(path)
+        })
+        .collect();
     let observe_reads = (!candidates.is_empty()).then_some(&candidates);
     let prepared = if o.restore.is_empty() {
         None
@@ -3087,17 +3215,29 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
         }
         Some(before) => {
-            if !o.probes.is_empty() && run_probes(&o.probes, cwd, o.quiet).as_ref() != Some(&before)
-            {
-                if !o.quiet {
-                    eprintln!("stoop: not recorded: a probe changed while the command ran");
+            if !o.probes.is_empty() {
+                match run_probes_until(&o.probes, cwd, o.quiet, probe_deadline(), None) {
+                    Ok(after) if after == before => {}
+                    result => {
+                        if !o.quiet {
+                            if matches!(result, Err(ProbeFailure::TimedOut)) {
+                                eprintln!(
+                                    "stoop: not recorded: a probe timed out after the command"
+                                );
+                            } else {
+                                eprintln!(
+                                    "stoop: not recorded: a probe changed while the command ran"
+                                );
+                            }
+                        }
+                        return Outcome {
+                            status,
+                            key,
+                            report: Report::default(),
+                            how: How::Unrecorded("probe changed".into()),
+                        };
+                    }
                 }
-                return Outcome {
-                    status,
-                    key,
-                    report: Report::default(),
-                    how: How::Unrecorded("probe changed".into()),
-                };
             }
             before
         }
@@ -5733,6 +5873,100 @@ mod remote_merge_tests {
         )
         .unwrap());
     }
+
+    #[test]
+    fn successful_import_that_truncates_selected_proof_cannot_skip() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-import-truncation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        for created in 2..=(MAX_PROOFS as u64 + 1) {
+            store.save("k", proof(created)).unwrap();
+        }
+        let selected = proof(1);
+        let bytes = snapshot(
+            "k",
+            trace::version::PROOF_VERSION,
+            std::slice::from_ref(&selected),
+        );
+        assert_eq!(
+            store.import("k", &bytes).unwrap(),
+            1,
+            "import itself failed"
+        );
+        assert!(!store
+            .load("k")
+            .iter()
+            .any(|proof| proof.digest() == selected.digest()));
+        assert!(
+            !import_selected(&store, "k", &bytes, Some(&selected.digest())),
+            "truncated selected proof was accepted as a skip"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod maintenance_guard_tests {
+    use super::*;
+
+    #[test]
+    fn nested_maintenance_guards_restore_the_original_environment() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::nested_maintenance_guards_restore_the_original_environment",
+        ) {
+            return;
+        }
+        std::env::remove_var("STOOP_OFF");
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_KEY_1", "original-key");
+        std::env::set_var("GIT_CONFIG_VALUE_1", "original-value");
+        {
+            let _first = MaintenanceGuard::apply();
+            assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "3");
+            assert_eq!(
+                std::env::var("GIT_CONFIG_KEY_1").unwrap(),
+                "maintenance.auto"
+            );
+            {
+                let _second = MaintenanceGuard::apply();
+                assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "5");
+                assert_eq!(
+                    std::env::var("GIT_CONFIG_KEY_3").unwrap(),
+                    "maintenance.auto"
+                );
+            }
+            assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "3");
+            assert!(std::env::var_os("GIT_CONFIG_KEY_3").is_none());
+        }
+        assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "1");
+        assert_eq!(std::env::var("GIT_CONFIG_KEY_1").unwrap(), "original-key");
+        assert_eq!(
+            std::env::var("GIT_CONFIG_VALUE_1").unwrap(),
+            "original-value"
+        );
+    }
+
+    #[test]
+    fn invalid_or_overflowing_git_config_count_is_left_alone() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::invalid_or_overflowing_git_config_count_is_left_alone",
+        ) {
+            return;
+        }
+        std::env::remove_var("STOOP_OFF");
+        for value in ["not-a-number", "4294967295"] {
+            std::env::set_var("GIT_CONFIG_COUNT", value);
+            assert!(
+                maintenance_env().is_empty(),
+                "accepted invalid GIT_CONFIG_COUNT={value}"
+            );
+            let guard = MaintenanceGuard::apply();
+            assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
+            drop(guard);
+            assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -5872,5 +6106,88 @@ mod lookup_deadline_tests {
             started.elapsed() < Duration::from_millis(1500),
             "hung probe was not killed at deadline"
         );
+    }
+
+    #[test]
+    fn abandoned_or_expired_probe_never_spawns() {
+        let control = LookupControl::default();
+        control.abandon();
+        let mut command = Command::new("/nonexistent/stoop-probe");
+        let result = timed_probe(
+            &mut command,
+            Instant::now() + Duration::from_secs(2),
+            Some(&control),
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "abandoned probe attempted to spawn"
+        );
+
+        let mut command = Command::new("/nonexistent/stoop-probe");
+        let result = timed_probe(&mut command, Instant::now(), None);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "expired probe attempted to spawn"
+        );
+    }
+
+    #[test]
+    fn abandon_kills_child_without_waiting_for_worker_deadline() {
+        let control = Arc::new(LookupControl::default());
+        let worker = Arc::clone(&control);
+        let (send, receive) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exec sleep 10"]).stderr(Stdio::null());
+            let result = timed_probe(
+                &mut command,
+                Instant::now() + Duration::from_secs(8),
+                Some(&worker),
+            );
+            let _ = send.send(result);
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(slot) = control.probe.try_lock() {
+                if let Some(pid) = *slot {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < end, "probe was not registered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        control.abandon();
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            kill_group(pid);
+        }
+        assert!(
+            result.is_ok(),
+            "abandon did not kill the registered probe group"
+        );
+        assert!(result.unwrap().is_err(), "abandoned probe succeeded");
+        assert_ne!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) },
+            0,
+            "probe leader was not reaped"
+        );
+    }
+
+    #[test]
+    fn abandon_does_not_wait_for_the_child_slot() {
+        let control = Arc::new(LookupControl::default());
+        let slot = control.probe.lock().unwrap();
+        let worker = Arc::clone(&control);
+        let (send, receive) = mpsc::sync_channel(1);
+        let task = std::thread::spawn(move || {
+            worker.abandon();
+            let _ = send.send(());
+        });
+        let result = receive.recv_timeout(Duration::from_millis(250));
+        drop(slot);
+        task.join().unwrap();
+        assert!(result.is_ok(), "abandon waited for the child slot");
     }
 }

@@ -151,6 +151,39 @@ fn seeded_judgment_matches_an_unseeded_one() {
     judgment_oracle(true);
 }
 
+#[test]
+fn reference_engine_refuses_legacy_and_network_enabled_proofs() {
+    let tree = Tree::new("reference-options");
+    let root = tree.reset();
+    let table = vec![
+        entry(&root, "tests/a.t", false),
+        entry(&root, "tests/b.t", false),
+    ];
+    let roster = vec!["tests/a.t".to_owned(), "tests/b.t".to_owned()];
+    let env = BTreeMap::new();
+    for (ignore, network) in [(None, Some(false)), (Some(Vec::new()), Some(true))] {
+        let mut whole = proof(table.clone());
+        whole.ignore = ignore;
+        whole.allow_network = network;
+        let guard = whole_guard(&whole, None);
+        let mut view = view(
+            table.clone(),
+            vec![
+                ("tests/a.t", vec![version(&guard, vec![0], vec![])]),
+                ("tests/b.t", vec![version(&guard, vec![1], vec![])]),
+            ],
+        );
+        view.whole = whole.digest();
+        let proofs = [whole];
+        let judged = cx(&root, &roster, &proofs, &env, guard);
+        let verdict = reference::judgment(&judged, &view);
+        assert!(
+            matches!(verdict.decision, Decision::Full(Some(ref reason)) if reason == "options changed"),
+            "reference engine accepted incompatible options: {verdict:?}"
+        );
+    }
+}
+
 fn judgment_oracle(seeded: bool) {
     let seeds: usize = std::env::var("STOOP_ORACLE_SEEDS")
         .ok()

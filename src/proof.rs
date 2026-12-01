@@ -242,6 +242,31 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn read_checked(path: &std::path::Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
         Store { dir }
@@ -292,6 +317,16 @@ impl Store {
         }
     }
 
+    pub(crate) fn stats_checked(&self, key: &str) -> io::Result<BTreeMap<String, SeenStat>> {
+        let Some(bytes) = read_checked(&self.stats_file(key))? else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(match serde_json::from_slice::<StatsFile>(&bytes) {
+            Ok(file) if file.v == 1 && file.key == key => file.files,
+            _ => BTreeMap::new(),
+        })
+    }
+
     pub(crate) fn save_stats(
         &self,
         key: &str,
@@ -316,6 +351,16 @@ impl Store {
             Some(f) if f.key == key => f.proofs,
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) fn load_checked(&self, key: &str) -> io::Result<Vec<Proof>> {
+        let Some(bytes) = read_checked(&self.file(key))? else {
+            return Ok(Vec::new());
+        };
+        Ok(match ProofFile::decode(&bytes) {
+            Some(file) if file.key == key => file.proofs,
+            _ => Vec::new(),
+        })
     }
 
     #[cfg(test)]
@@ -555,6 +600,50 @@ mod tests {
             export_subst: "unspecified".into(),
             autocrlf: "unset".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_proof_and_stats_reads_refuse_fifos_and_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = store("checked-reads");
+        for folder in ["proofs", "stats"] {
+            fs::create_dir_all(store.dir.join(folder)).unwrap();
+            let path = store.dir.join(folder).join("k.json");
+            let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let (send, receive) = mpsc::sync_channel(1);
+            let dir = store.dir.clone();
+            std::thread::spawn(move || {
+                let store = Store::new(dir);
+                let refused = if folder == "proofs" {
+                    store.load_checked("k").is_err()
+                } else {
+                    store.stats_checked("k").is_err()
+                };
+                let _ = send.send(refused);
+            });
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(1)),
+                Ok(true),
+                "{folder} FIFO blocked or was accepted"
+            );
+            fs::remove_file(&path).unwrap();
+            fs::write(store.dir.join("target.json"), "{}").unwrap();
+            symlink(store.dir.join("target.json"), &path).unwrap();
+            let refused = if folder == "proofs" {
+                store.load_checked("k").is_err()
+            } else {
+                store.stats_checked("k").is_err()
+            };
+            assert!(refused, "{folder} symlink was accepted");
+        }
+        fs::remove_dir_all(store.dir).unwrap();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,23 @@ fn err(out: &Output) -> String {
 fn fifo(path: &Path) {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+fn bounded_output(mut command: Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stoop blocked on an unsafe store file");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 fn recorded(out: &Output) {
     assert!(out.status.success(), "{}", err(out));
@@ -225,6 +242,198 @@ fn hung_probe_is_killed_at_lookup_deadline() {
     );
 }
 
+#[test]
+fn record_probe_before_command_times_out_and_runs_plainly() {
+    let work = Work::new("record-probe-before");
+    let probe = "echo $$ > probe.pid; exec sleep 60";
+    let started = Instant::now();
+    let out = work.invoke(&["--probe", probe], "printf ran", Some("1s"));
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(
+        err(&out).contains("running plainly without a proof"),
+        "{}",
+        err(&out)
+    );
+    assert!(
+        !work.store.join("proofs/deadline.json").exists(),
+        "timed-out pre-run probe recorded a proof"
+    );
+}
+
+#[test]
+fn record_probe_after_command_times_out_without_changing_status() {
+    let work = Work::new("record-probe-after");
+    let probe = "if test -e ran; then echo $$ > probe.pid; exec sleep 60; else printf ok; fi";
+    let started = Instant::now();
+    let out = work.invoke(&["--probe", probe], "touch ran; printf ran", Some("1s"));
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(
+        err(&out).contains("not recorded: a probe timed out after the command"),
+        "{}",
+        err(&out)
+    );
+    assert!(
+        !work.store.join("proofs/deadline.json").exists(),
+        "timed-out post-run probe recorded a proof"
+    );
+}
+
+#[test]
+fn zero_timeout_leaves_record_probes_unlimited() {
+    let work = Work::new("record-probe-unlimited");
+    let out = work.invoke(
+        &["--probe", "sleep 1.2; printf ok"],
+        "printf ran",
+        Some("0"),
+    );
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(
+        work.store.join("proofs/deadline.json").exists(),
+        "zero timeout stopped recording: {}",
+        err(&out)
+    );
+}
+
+#[test]
+fn timed_out_lookup_probe_never_starts_sync_fetch() {
+    let work = Work::new("no-fetch-after-probe");
+    git(&work.root, &["init", "-q"]);
+    git(
+        &work.root,
+        &["remote", "add", "origin", "ssh://example.invalid/repo"],
+    );
+    let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
+    let options = ["--ignore", "fail", "--probe", probe];
+    recorded(&work.invoke(&options, SCRIPT, None));
+    fs::write(work.root.join("probe-hang"), "yes").unwrap();
+    fs::write(work.root.join("fail"), "yes").unwrap();
+    let ssh = work.base.join("ssh");
+    fs::write(&ssh, "#!/bin/sh\necho invoked > \"$SSH_CALLED\"\nexit 1\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let started = Instant::now();
+    let out = work
+        .command()
+        .env("STOOP_LOOKUP_TIMEOUT", "1s")
+        .env("GIT_SSH_COMMAND", &ssh)
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env("SSH_CALLED", work.base.join("ssh.called"))
+        .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(options)
+        .args(["--", "sh", "-c", SCRIPT])
+        .output()
+        .unwrap();
+    timed_out(&out, started.elapsed());
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !work.base.join("ssh.called").exists(),
+        "sync fetch started after expiry"
+    );
+    assert!(
+        !work.root.join(".git/FETCH_HEAD").exists(),
+        "fetch wrote FETCH_HEAD after expiry"
+    );
+}
+
+#[test]
+fn fifo_hook_catalog_runs_plainly_without_a_proof() {
+    let work = Work::new("hook-catalog-fifo");
+    fs::create_dir_all(&work.store).unwrap();
+    let catalog = work.store.join("hooks-v1.json");
+    fifo(&catalog);
+    let mut command = work.command();
+    command.args([
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "deadline",
+        "--",
+        "sh",
+        "-c",
+        "printf ran",
+    ]);
+    let out = bounded_output(command);
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(
+        !work.store.join("proofs/deadline.json").exists(),
+        "unsafe hook catalog recorded a proof"
+    );
+    assert!(fs::symlink_metadata(catalog).unwrap().file_type().is_fifo());
+}
+
+#[test]
+fn fifo_proof_on_restore_usage_error_runs_plainly() {
+    use std::os::unix::fs::symlink;
+    let work = Work::new("restore-usage-fifo");
+    fs::create_dir_all(work.store.join("proofs")).unwrap();
+    let proof = work.store.join("proofs/deadline.json");
+    fifo(&proof);
+    symlink("missing", work.root.join("out")).unwrap();
+    let mut command = work.command();
+    command.args([
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "deadline",
+        "--restore",
+        "out",
+        "--",
+        "sh",
+        "-c",
+        "printf ran",
+    ]);
+    let out = bounded_output(command);
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(
+        err(&out).contains("proof file cannot be read safely"),
+        "{}",
+        err(&out)
+    );
+    assert!(fs::symlink_metadata(proof).unwrap().file_type().is_fifo());
+}
+
+#[test]
+fn fifo_stats_on_a_miss_runs_plainly_without_recording() {
+    let work = Work::new("stats-fifo");
+    recorded(&work.invoke(&[], SCRIPT, None));
+    let proof = work.store.join("proofs/deadline.json");
+    let before = fs::read(&proof).unwrap();
+    let stats = work.store.join("stats/deadline.json");
+    if stats.exists() {
+        fs::remove_file(&stats).unwrap();
+    } else {
+        fs::create_dir_all(stats.parent().unwrap()).unwrap();
+    }
+    fifo(&stats);
+    fs::write(work.root.join("input"), "changed\n").unwrap();
+    let mut command = work.command();
+    command.args([
+        "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", SCRIPT,
+    ]);
+    let out = bounded_output(command);
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran");
+    assert!(
+        err(&out).contains("stats file cannot be read safely"),
+        "{}",
+        err(&out)
+    );
+    assert_eq!(
+        fs::read(proof).unwrap(),
+        before,
+        "unsafe stats file rewrote the proof"
+    );
+    assert!(fs::symlink_metadata(stats).unwrap().file_type().is_fifo());
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -250,7 +459,11 @@ fn stalled_remote_times_out_without_importing_a_proof() {
             &["remote", "add", "origin", "ssh://example.invalid/repo"],
         );
         let ssh = work.base.join("ssh");
-        fs::write(&ssh, "#!/bin/sh\necho $$ > \"$SSH_PID\"\nexec sleep 60\n").unwrap();
+        fs::write(
+            &ssh,
+            "#!/bin/sh\necho $$ > \"$SSH_PID\"\necho $PPID > \"$GIT_PID\"\nexec sleep 60\n",
+        )
+        .unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(work.root.join("fail"), b"yes").unwrap();
         let script = if restore { RESTORE_SCRIPT } else { SCRIPT };
@@ -260,6 +473,7 @@ fn stalled_remote_times_out_without_importing_a_proof() {
             .env("GIT_SSH_COMMAND", &ssh)
             .env("GIT_SSH_VARIANT", "ssh")
             .env("SSH_PID", work.base.join("ssh.pid"))
+            .env("GIT_PID", work.base.join("git.pid"))
             .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"]);
         if restore {
             cmd.args(["--restore", "out"]);
@@ -271,10 +485,20 @@ fn stalled_remote_times_out_without_importing_a_proof() {
             !work.store.join("proofs/deadline.json").exists(),
             "timed-out pull imported a proof"
         );
-        if let Ok(text) = fs::read_to_string(work.base.join("ssh.pid")) {
-            let pid: i32 = text.trim().parse().unwrap();
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        let pid: i32 = fs::read_to_string(work.base.join("git.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "stalled git survived the deadline: {pid}"
+        );
     }
 }
 

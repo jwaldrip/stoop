@@ -4,6 +4,8 @@ use crate::sys::Private;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,7 +43,11 @@ pub(crate) enum Damage {
 }
 
 fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
-    let file = match File::open(path(store)) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match options.open(path(store)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Catalog {
@@ -51,6 +57,9 @@ fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
         }
         Err(error) => return Err(Damage::Keep(format!("cannot read it ({error})"))),
     };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(Damage::Keep("it is not a regular file".into()));
+    }
     let mut bytes = Vec::new();
     if let Err(error) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
         return Err(Damage::Keep(format!("cannot read it ({error})")));
@@ -278,6 +287,40 @@ mod tests {
             label: None,
             created,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_refuses_fifos_and_symlinks_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = store("unsafe-catalog");
+        let catalog = root.join("hooks-v1.json");
+        let fifo = CString::new(catalog.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::sync_channel(1);
+        let child_root = root.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(matches!(read_catalog(&child_root), Err(Damage::Keep(_))));
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "FIFO catalog blocked or was accepted"
+        );
+
+        fs::remove_file(&catalog).unwrap();
+        fs::write(root.join("valid.json"), r#"{"version":1,"records":[]}"#).unwrap();
+        symlink(root.join("valid.json"), &catalog).unwrap();
+        assert!(
+            matches!(read_catalog(&root), Err(Damage::Keep(_))),
+            "symlink catalog was accepted"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

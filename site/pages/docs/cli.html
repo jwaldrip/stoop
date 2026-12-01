@@ -153,11 +153,13 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
     <tr><td><code>STOOP_OUTPUTS_STORE=DIR</code></td><td>Default for <code>--outputs-store</code>.</td></tr>
     <tr><td><code>STOOP_SYNC=git[:REMOTE]</code></td><td>Default for <code>--sync</code>.</td></tr>
     <tr><td><code>STOOP_SYNC_WRITE=1</code></td><td>Same as <code>--sync-write</code>.</td></tr>
+    <tr><td><code>STOOP_LOOKUP_TIMEOUT</code></td><td>Limit the proof lookup and each recording probe phase. Defaults to 300 seconds; <code>0</code> disables the limit. A timed-out lookup or pre-run probe runs the command plainly without a proof. A timed-out post-run probe keeps the command's status and records nothing. Stoop signals the child's process group; descendants that leave that group can survive.</td></tr>
     <tr><td><code>STOOP_PASS_ENV</code></td><td>Comma- or whitespace-separated names selected from <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>ACTIONS_ID_TOKEN_REQUEST_TOKEN</code>. Each listed name requires <code>--allow-id-token</code>. See <a href="ci.html#github-actions">CI recipes</a>.</td></tr>
     <tr><td><code>STOOP_ENV_SALT</code></td><td>A secret that keys the environment hashes stored in proofs. Set it from a repository secret wherever proofs are published. See <a href="ci.html#sync">How git sync works</a>.</td></tr>
     <tr><td><code>STOOP_LEARN_VOLATILE=0</code></td><td>Same as <code>--no-learn-volatile</code>. Empty, <code>0</code>, <code>false</code>, <code>no</code> and <code>off</code> turn learning off.</td></tr>
   </tbody>
 </table>
+<p>The timeout does not bound the hook catalog lock, volatile-state lock, sync import lock, restore-plan preparation, ordinary file reads, or the post-run <code>--sync-write</code> fetch. Unit attribution and decision paths also reread <code>.stoopignore</code> outside the lookup deadline.</p>
 <p class="note">These are switches. A variable that is empty, or set to <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, is off; anything else is on. That makes the common CI idiom <code>STOOP_SYNC_WRITE: ${{ github.ref == 'refs/heads/main' &amp;&amp; '1' || '' }}</code> safe: the empty string on a pull request does not turn publishing on. An empty <code>STOOP_SYNC</code> or <code>STOOP_STORE</code> counts as unset.</p>
 
 <h2 id="split">Unit skips (experimental)</h2>

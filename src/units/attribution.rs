@@ -1268,6 +1268,24 @@ mod tests {
             matches!(decision, Err(super::Refusal::Options)),
             "legacy proof admitted a subset behind another miss"
         );
+        lookup.proofs.clear();
+        lookup.proofs.push(
+            serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": [], "env": {}, "inputs": [], "allow_network": false
+            }))
+            .unwrap(),
+        );
+        let decision = super::screen(
+            &cx,
+            hook.as_ref().unwrap(),
+            &super::Config::default(),
+            &lookup,
+            Err(super::Refusal::NoProof),
+        );
+        assert!(
+            matches!(decision, Err(super::Refusal::Options)),
+            "proof without ignore rules admitted a subset"
+        );
     }
 
     #[test]
