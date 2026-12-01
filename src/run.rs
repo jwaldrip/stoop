@@ -29,6 +29,10 @@ pub struct Opts {
     /// Repository-relative output roots to capture on a successful traced run.
     pub restore: Vec<String>,
     pub outputs_store: Option<PathBuf>,
+    /// Select the local outputs store for prune, rather than the remote proof store.
+    pub prune_outputs: bool,
+    /// Seconds to protect newly written outputs from pruning.
+    pub grace: Option<u64>,
     pub(crate) resolved_outputs: Option<ResolvedOutputs>,
     pub env: Vec<String>,
     pub ignore: Vec<String>,
@@ -194,6 +198,34 @@ fn outputs_store_for(
         proof_store
     };
     (base.join("outputs"), false)
+}
+/// Resolve the same proof and outputs store identities used by capture and restore.
+pub(crate) fn upkeep_paths(o: &Opts) -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let root = root_for(o, &cwd);
+    let lexical = lexical_store_for(o, &cwd, &root);
+    if o.prune_outputs && o.store.is_none() && env_str("STOOP_STORE").is_none() {
+        match std::fs::symlink_metadata(&lexical) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("the implicit proof store is reached through a link".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not read the proof store: {error}")),
+        }
+    }
+    let proof = crate::outputs::resolve_route(&lexical).map_err(|error| error.to_string())?;
+    let selected = o
+        .outputs_store
+        .clone()
+        .or_else(|| env_str("STOOP_OUTPUTS_STORE").map(PathBuf::from));
+    let (outputs, explicit) = outputs_store_for(selected, &cwd, &root, &lexical, &proof);
+    let outputs = if !explicit && outputs.starts_with(&root) {
+        outputs
+    } else {
+        crate::outputs::resolve_route(&outputs).map_err(|error| error.to_string())?
+    };
+    Ok((root, proof, outputs, explicit))
 }
 
 /// The path with symlinks resolved. A path that does not exist yet resolves through its parent,

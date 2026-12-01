@@ -77,12 +77,16 @@
 
 <h3 id="github-cache">Or with the Actions cache</h3>
 <p>If you'd rather not give the job push access, cache <code>.stoop/</code>. A run can restore caches saved on its own branch and on the default branch (<a href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">GitHub's cache access rules</a>), so save only on main:</p>
+<p>Restored outputs and local outputs pruning are not in a release yet. Build from source to use them. Before saving a cache that includes captured outputs, run <code>stoop prune --outputs</code> to remove unreferenced data; the default one-hour grace protects recent files. The prune step needs no remote.</p>
 <pre><code>      - <span class="k">uses</span>: actions/cache/restore@v4
         <span class="k">with</span>:
           <span class="k">path</span>: .stoop
           <span class="k">key</span>: stoop-${{ github.job }}-${{ github.run_id }}
           <span class="k">restore-keys</span>: stoop-${{ github.job }}-
       <span class="c"># ... your run: steps ...</span>
+      - <span class="k">if</span>: github.ref == 'refs/heads/main'
+        <span class="k">shell</span>: bash
+        <span class="k">run</span>: stoop prune --outputs    <span class="c"># source build with restored outputs</span>
       - <span class="k">if</span>: github.ref == 'refs/heads/main'
         <span class="k">uses</span>: actions/cache/save@v4
         <span class="k">with</span>:

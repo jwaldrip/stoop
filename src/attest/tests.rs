@@ -463,6 +463,26 @@ fn rejects_a_kid_that_github_does_not_publish() {
 }
 
 #[test]
+fn unknown_key_record_reason_keeps_the_unattested_suffix() {
+    let record = record();
+    let token = signed(&record, |_| {}, "test-key-9", KEY_1);
+    assert_eq!(
+        verdict(&verifier(), &attested(&record, token)).unwrap_err(),
+        "signing key test-key-9 is no longer published by GitHub; the record is unattested"
+    );
+}
+
+#[test]
+fn record_rejects_unsafe_key_id_without_echoing_it() {
+    let record = record();
+    let token = signed(&record, |_| {}, "x\n::error::injected", KEY_1);
+    assert_eq!(
+        verdict(&verifier(), &attested(&record, token)).unwrap_err(),
+        "token has invalid key id"
+    );
+}
+
+#[test]
 fn rejects_a_key_rotated_out_of_the_jwks() {
     let record = record();
     let token = signed(&record, |_| {}, "test-key-1", KEY_1);

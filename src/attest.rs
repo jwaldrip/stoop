@@ -20,8 +20,11 @@ use crate::run;
 use ring::signature;
 use serde_json::Value;
 use std::cell::OnceCell;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ISSUER: &str = "https://token.actions.githubusercontent.com";
 pub const JWKS_URL: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
@@ -222,8 +225,11 @@ pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
     // A job without `id-token: write` has no request URL. That is the normal case for a
     // job that does not attest, so it says nothing on every publication.
     run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL")?;
-    match mint_token(job_key, record) {
-        Ok(token) => Some(token),
+    match audience(job_key, record).and_then(|audience| mint_token(&audience)) {
+        Ok((token, claims)) => {
+            warn_unusable_record(&claims);
+            Some(token)
+        }
         Err(reason) => {
             warn_unattested(&reason);
             None
@@ -235,14 +241,13 @@ fn warn_unattested(reason: &str) {
     emit_warning(&format!("stoop: sync: job record is unattested: {reason}"));
 }
 
-fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
+fn mint_token(audience: &str) -> Result<(String, Value), String> {
     let url = run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL")
         .ok_or("this job has no OIDC token request URL (grant `id-token: write`)")?;
     let bearer = run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .ok_or("this job has no OIDC request token (grant `id-token: write`)")?;
-    let audience = audience(job_key, record)?;
     let separator = if url.contains('?') { '&' } else { '?' };
-    let url = format!("{url}{separator}audience={}", percent_encode(&audience));
+    let url = format!("{url}{separator}audience={}", percent_encode(audience));
     let body = curl(&url, Some(&bearer))?;
     let response: Value =
         serde_json::from_slice(&body).map_err(|e| format!("OIDC response: {e}"))?;
@@ -251,11 +256,10 @@ fn mint_token(job_key: &str, record: &JobRecord) -> Result<String, String> {
         .and_then(Value::as_str)
         .ok_or("OIDC response has no token")?;
     let issued = Token::parse(token)?;
-    if issued.claims.get("aud").and_then(Value::as_str) != Some(audience.as_str()) {
+    if issued.claims.get("aud").and_then(Value::as_str) != Some(audience) {
         return Err("GitHub issued a token for another audience".into());
     }
-    warn_unusable_record(&issued.claims);
-    Ok(token.to_string())
+    Ok((token.to_string(), issued.claims))
 }
 
 /// The keys a planner can check a token against, selected by `kid`.
@@ -418,13 +422,8 @@ impl<S: KeySource> Verifier<S> {
         }
     }
 
-    fn check_record(
-        &self,
-        job_key: &str,
-        path: &str,
-        record: &JobRecord,
-    ) -> Result<VerifiedAttestation, String> {
-        let token = Token::parse(record.attest.as_deref().ok_or(NO_ATTESTATION)?)?;
+    fn verified_token<'a>(&self, text: &'a str, for_record: bool) -> Result<Token<'a>, String> {
+        let token = Token::parse(text)?;
         if token.header.get("alg").and_then(Value::as_str) != Some("RS256") {
             return Err("token algorithm is not RS256".into());
         }
@@ -447,19 +446,42 @@ impl<S: KeySource> Verifier<S> {
             .and_then(Value::as_str)
             .filter(|kid| !kid.is_empty())
             .ok_or("token has no key id")?;
+        if kid.len() > 128
+            || !kid
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err("token has invalid key id".into());
+        }
         let key = self
             .keys()?
             .iter()
             .find(|key| key.kid == kid)
             .ok_or_else(|| {
-                format!(
-                    "signing key {kid} is no longer published by GitHub; the record is unattested"
-                )
+                let suffix = if for_record {
+                    "; the record is unattested"
+                } else {
+                    ""
+                };
+                format!("signing key {kid} is no longer published by GitHub{suffix}")
             })?;
         if !key.verifies(token.signed, &token.signature) {
             return Err("token signature does not verify".into());
         }
         // The claims are read only after the signature has verified.
+        if token.claims.get("iss").and_then(Value::as_str) != Some(ISSUER) {
+            return Err("token issuer is not GitHub Actions".into());
+        }
+        Ok(token)
+    }
+
+    fn check_record(
+        &self,
+        job_key: &str,
+        path: &str,
+        record: &JobRecord,
+    ) -> Result<VerifiedAttestation, String> {
+        let token = self.verified_token(record.attest.as_deref().ok_or(NO_ATTESTATION)?, true)?;
         self.check_claims(job_key, path, record, &token.claims)
     }
 
@@ -471,9 +493,6 @@ impl<S: KeySource> Verifier<S> {
         claims: &Value,
     ) -> Result<VerifiedAttestation, String> {
         let text = |name: &str| claims.get(name).and_then(Value::as_str);
-        if text("iss") != Some(ISSUER) {
-            return Err("token issuer is not GitHub Actions".into());
-        }
         let audience = audience(job_key, record)?;
         if text("aud") != Some(audience.as_str()) {
             return Err("audience does not match this record: it was changed, or its token belongs to another record".into());
@@ -600,6 +619,307 @@ impl<S: KeySource> RecordCheck for Verifier<S> {
     fn check(&self, spec: &JobSpec, record: &JobRecord) -> Result<(), (Code, String)> {
         self.verify(spec, record).map(|_| ())
     }
+}
+
+const STORE_ATTESTATION: &str = "attest-v1.json";
+// An older default-branch store remains usable for this window, including proofs the
+// default branch has since dropped. Tokens are not bound to the newest store.
+const STORE_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const MAX_STORE_ATTESTATION: u64 = 64 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoreAttestation {
+    v: u8,
+    digest: String,
+    token: String,
+}
+
+/// The information needed to report the verified token's provenance.
+#[allow(dead_code)]
+pub(crate) struct VerifiedStore {
+    pub(crate) event: String,
+    pub(crate) git_ref: String,
+    pub(crate) issued_at: String,
+}
+
+/// Open only regular files, without following a symlink on Unix.
+fn open_store_file(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("cannot open {:?}: {error}", path))?;
+    if !file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {:?}: {error}", path))?
+        .is_file()
+    {
+        return Err(format!("{:?} is not a regular file", path));
+    }
+    Ok(file)
+}
+
+fn collect_store_files(
+    store: &Path,
+    directory: &Path,
+    excluded: bool,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("cannot read directory {:?}: {error}", directory))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read store entry: {error}"))?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(store)
+            .map_err(|_| "store entry is outside the store")?;
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {:?}: {error}", path))?;
+        if kind.is_symlink() {
+            return Err(format!("{:?} is a symlink", path));
+        }
+        let in_locks = excluded || relative == Path::new("locks");
+        if kind.is_dir() {
+            collect_store_files(store, &path, in_locks, files)?;
+        } else if kind.is_file() {
+            if !excluded && relative != Path::new(STORE_ATTESTATION) {
+                let mut parts = Vec::new();
+                for component in relative.components() {
+                    let part = component
+                        .as_os_str()
+                        .to_str()
+                        .ok_or("store path is not UTF-8")?;
+                    parts.push(part);
+                }
+                files.push((parts.join("/"), path));
+            }
+        } else {
+            return Err(format!("{:?} is not a regular file or directory", path));
+        }
+    }
+    Ok(())
+}
+
+fn validate_store_scope(scope: &str) -> Result<(), String> {
+    if scope.is_empty()
+        || scope.len() > 128
+        || !scope
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(
+            "store scope must be 1 to 128 ASCII letters, digits, underscores or hyphens".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Hash `scope\0<scope>\n` first, followed by sorted lines
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n`.
+/// The root attestation and files under the root locks/ are excluded.
+pub(crate) fn store_digest(store: &Path, scope: &str) -> Result<String, String> {
+    validate_store_scope(scope)?;
+    let metadata = fs::symlink_metadata(store)
+        .map_err(|error| format!("cannot inspect store {:?}: {error}", store))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("store is not a directory".into());
+    }
+    let mut files = Vec::new();
+    collect_store_files(store, store, false, &mut files)?;
+    let mut lines = Vec::with_capacity(files.len());
+    for (relative, path) in files {
+        let mut file = open_store_file(&path)?;
+        let size = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect {:?}: {error}", path))?
+            .len();
+        let mut hasher = blake3::Hasher::new();
+        let read = std::io::copy(&mut file, &mut hasher)
+            .map_err(|error| format!("cannot hash {:?}: {error}", path))?;
+        if read != size {
+            return Err(format!("{:?} changed while hashing", path));
+        }
+        lines.push(format!(
+            "{relative}\0{size}\0{}\n",
+            hasher.finalize().to_hex()
+        ));
+    }
+    lines.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scope\0");
+    hasher.update(scope.as_bytes());
+    hasher.update(b"\n");
+    for line in lines {
+        hasher.update(line.as_bytes());
+    }
+    Ok(format!("s-{}", &hasher.finalize().to_hex()[..32]))
+}
+
+fn attest_store_with(
+    store: &Path,
+    scope: &str,
+    mint: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let digest = store_digest(store, scope)?;
+    let token = mint(&format!("stoop:{digest}"))?;
+    let attestation = StoreAttestation {
+        v: 1,
+        digest: digest.clone(),
+        token,
+    };
+    let path = store.join(STORE_ATTESTATION);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot replace store attestation: {error}")),
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("cannot create store attestation: {error}"))?;
+    if let Err(error) = serde_json::to_writer(file, &attestation) {
+        let _ = fs::remove_file(path);
+        return Err(format!("cannot write store attestation: {error}"));
+    }
+    Ok(digest)
+}
+
+/// Mint and write an attestation over `scope\0<scope>\n` followed by sorted
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n` lines.
+/// Scope must contain 1 to 128 ASCII letters, digits, underscores or hyphens.
+#[allow(dead_code)]
+pub(crate) fn attest_store(store: &Path, scope: &str) -> Result<String, String> {
+    attest_store_with(store, scope, |audience| {
+        mint_token(audience).map(|(token, _)| token)
+    })
+}
+
+fn store_policy() -> Result<Policy, String> {
+    let required = |name: &str| run::env_str(name).ok_or_else(|| format!("{name} is not set"));
+    let repository = required("GITHUB_REPOSITORY")?;
+    let repository_id = required("GITHUB_REPOSITORY_ID")?;
+    let owner_id = required("GITHUB_REPOSITORY_OWNER_ID")?;
+    let event_path = required("GITHUB_EVENT_PATH")?;
+    let event_file =
+        File::open(event_path).map_err(|error| format!("cannot read event: {error}"))?;
+    let event: Value = serde_json::from_reader(event_file)
+        .map_err(|error| format!("cannot parse event: {error}"))?;
+    let branch = event
+        .pointer("/repository/default_branch")
+        .and_then(Value::as_str)
+        .filter(|branch| !branch.is_empty())
+        .ok_or("event has no repository default branch")?;
+    Ok(Policy::default_branch(
+        &repository,
+        &repository_id,
+        &owner_id,
+        branch,
+    ))
+}
+
+/// Verify a store against GitHub's keys, this run's repository identity and the
+/// scope. The digest hashes `scope\0<scope>\n` first, followed by sorted
+/// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n` lines.
+/// Scope must contain 1 to 128 ASCII letters, digits, underscores or hyphens.
+/// Any default-branch job with `id-token: write` on a trusted event can attest
+/// a store; this verifier does not restrict the workflow or job.
+#[allow(dead_code)]
+pub(crate) fn verify_store(store: &Path, scope: &str) -> Result<VerifiedStore, String> {
+    validate_store_scope(scope)?;
+    let policy = store_policy()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system time is before the Unix epoch")?
+        .as_secs();
+    verify_store_with(&github(policy, now, STORE_MAX_AGE), store, scope)
+}
+
+fn verify_store_with<S: KeySource>(
+    verifier: &Verifier<S>,
+    store: &Path,
+    scope: &str,
+) -> Result<VerifiedStore, String> {
+    let digest = store_digest(store, scope)?;
+    let mut file = open_store_file(&store.join(STORE_ATTESTATION))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_STORE_ATTESTATION + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read store attestation: {error}"))?;
+    if bytes.len() as u64 > MAX_STORE_ATTESTATION {
+        return Err("store attestation is too large".into());
+    }
+    let attestation: StoreAttestation = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid store attestation: {error}"))?;
+    if attestation.v != 1 {
+        return Err("unsupported store attestation version".into());
+    }
+    if attestation.digest != digest {
+        return Err("store digest does not match attestation".into());
+    }
+    let token = verifier.verified_token(&attestation.token, false)?;
+    let claims = &token.claims;
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    if text("aud") != Some(format!("stoop:{digest}").as_str()) {
+        return Err("token audience does not match the store".into());
+    }
+    for (name, expected) in [
+        ("repository", &verifier.policy.repository),
+        ("repository_id", &verifier.policy.repository_id),
+        ("repository_owner_id", &verifier.policy.repository_owner_id),
+    ] {
+        if expected.is_empty() || text(name) != Some(expected.as_str()) {
+            return Err(format!("{name} does not match the trusted repository"));
+        }
+    }
+    let git_ref = check_ref(claims, |value| {
+        verifier.policy.refs.iter().any(|allowed| allowed == value)
+    })?;
+    check_event(claims, |event| TRUSTED_EVENTS.contains(&event))?;
+    let event = text("event_name").ok_or(MISSING_EVENT_REASON)?;
+    let iat = claims
+        .get("iat")
+        .and_then(Value::as_u64)
+        .ok_or("token has no integer iat")?;
+    if iat > verifier.now.saturating_add(300) || verifier.now.saturating_sub(iat) > STORE_MAX_AGE {
+        return Err("token issue time is outside the store window".into());
+    }
+    Ok(VerifiedStore {
+        event: event.to_owned(),
+        git_ref: git_ref.to_owned(),
+        issued_at: iso_time(iat)?,
+    })
+}
+
+fn iso_time(seconds: u64) -> Result<String, String> {
+    let days = i64::try_from(seconds / 86_400).map_err(|_| "token issue time is too large")?;
+    let z = days
+        .checked_add(719_468)
+        .ok_or("token issue time is too large")?;
+    let era = z / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let day_seconds = seconds % 86_400;
+    let hour = day_seconds / 3_600;
+    let minute = (day_seconds % 3_600) / 60;
+    let second = day_seconds % 60;
+    Ok(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
 }
 
 /// A compact JWS whose parts have been decoded but whose signature has not been checked.
@@ -769,3 +1089,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod e2e;
+
+#[cfg(test)]
+mod store_tests;
