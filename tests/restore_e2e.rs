@@ -1738,6 +1738,18 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
     );
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"value");
     assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+    let after = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&after);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let restored_after_prune = work.run(&["--restore", "out"], script);
+    passed(&restored_after_prune);
+    assert!(
+        stderr(&restored_after_prune).contains("restored 2 outputs"),
+        "prune removed the newly referenced capture: {}",
+        stderr(&restored_after_prune)
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"value");
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
 }
 
 #[test]
