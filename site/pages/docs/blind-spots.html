@@ -49,6 +49,7 @@ stoop: skip sh-c98f8f9c8fef6d65: 71 inputs unchanged since 0s ago (100ms)</code>
 <p>If the recorded command never looked at an existing parent of a declared root (plain <code>mkdir build/out</code> does not; <code>mkdir -p build/out</code> does), the proof does not record that the parent existed. On a checkout without that parent, a skip creates it and restores the root, even where running the command would have failed.</p>
 <p>A writer who can change both proofs and the outputs store can make a trusted run restore their bytes within the roots that run declares. Keep both stores writable only by trusted jobs. Git sync shares proofs, not output bytes.</p>
 <p>Someone who can write the outputs store but not the proofs can force a refusal or rollback, or hold the store lock. A committed real <code>.stoop</code> directory is used as the store.</p>
+<p>After a crash or power loss during a prune, a later restore may find data missing; it verifies the data, refuses the restore and runs the command.</p>
 
 <h2 id="mid-run-edits">Edits while a command runs</h2>
 <p>From the preflight checks until capture has finished, stoop assumes no other process changes the repository tree or the route to the store. A process outside the command that creates or fills a declared output root can have its files stored as the run's outputs.</p>

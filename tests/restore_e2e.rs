@@ -1414,3 +1414,426 @@ fn rehashed_manifest_with_escaping_link_chain_is_refused() {
         assert!(!work.0.join("out").exists());
     }
 }
+
+fn upkeep(work: &Workspace, args: &[&str]) -> Output {
+    support::stoop()
+        .current_dir(&work.0)
+        .args(args)
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .env_remove("STOOP_SYNC")
+        .output()
+        .unwrap()
+}
+
+fn wait_for_upkeep_child(mut child: std::process::Child) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("stoop did not finish: {}", stderr(&output));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn prune_evicts_only_unreferenced_outputs_and_restore_still_skips() {
+    let work = Workspace::new();
+    fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+    let script = "IFS= read -r value < input; mkdir -p counter; printf x >> counter/runs; mkdir out; printf '%s' \"$value\" > out/unique; printf shared > out/shared";
+    let mut values = Vec::new();
+    for i in 1..=10 {
+        let value = "x".repeat(i);
+        fs::write(work.0.join("input"), format!("{value}\n")).unwrap();
+        let result = work.invoke("run", &["--restore", "out"], script, &[("STOOP_FULL", "1")]);
+        passed(&result);
+        assert!(
+            stderr(&result).contains("stored 3 outputs"),
+            "{}",
+            stderr(&result)
+        );
+        fs::remove_dir_all(work.0.join("out")).unwrap();
+        values.push(value);
+    }
+    let proof_file: Value =
+        serde_json::from_slice(&fs::read(work.0.join(".stoop/proofs/capture.json")).unwrap())
+            .unwrap();
+    assert_eq!(proof_file["proofs"].as_array().unwrap().len(), 8);
+    let listed = upkeep(&work, &["ls"]);
+    passed(&listed);
+    let listing = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listing.contains("\trestore 3 outputs 16 bytes"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("10 manifests, 11 objects, 61 bytes"),
+        "{listing}"
+    );
+
+    let pruned = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&pruned);
+    assert!(
+        stderr(&pruned).contains("removed 2 manifests and 2 objects"),
+        "{}",
+        stderr(&pruned)
+    );
+    for (index, value) in values.iter().enumerate() {
+        assert_eq!(
+            object_path(&work, value.as_bytes()).exists(),
+            index >= 2,
+            "{value}"
+        );
+    }
+    assert!(object_path(&work, b"shared").exists());
+    let after = upkeep(&work, &["ls"]);
+    passed(&after);
+    assert!(
+        String::from_utf8_lossy(&after.stdout).contains("8 manifests, 9 objects, 58 bytes"),
+        "{}",
+        String::from_utf8_lossy(&after.stdout)
+    );
+    let restored = work.run(&["--restore", "out"], script);
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("restored 3 outputs (16 bytes)"),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(
+        fs::read(work.0.join("out/unique")).unwrap(),
+        values[9].as_bytes()
+    );
+    assert_eq!(fs::read(work.0.join("out/shared")).unwrap(), b"shared");
+    assert_eq!(
+        fs::read(work.0.join("counter/runs")).unwrap(),
+        b"xxxxxxxxxx"
+    );
+}
+
+// Fails if pruning marks the manifests of only one proof key.
+#[test]
+fn mutant_marking_only_one_key_deletes_the_other_keys_outputs() {
+    let work = Workspace::new();
+    for (key, value) in [("first", "first"), ("second", "second")] {
+        fs::write(work.0.join("input"), format!("{value}\n")).unwrap();
+        let result = support::stoop()
+            .current_dir(&work.0)
+            .args([
+                "run",
+                "--key",
+                key,
+                "--restore",
+                "out",
+                "--",
+                "sh",
+                "-c",
+                "IFS= read -r value < input; mkdir out; printf '%s' \"$value\" > out/file",
+            ])
+            .env_remove("STOOP_RESTORE")
+            .env_remove("STOOP_OUTPUTS_STORE")
+            .env_remove("STOOP_STORE")
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SYNC")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .output()
+            .unwrap();
+        passed(&result);
+        assert!(
+            stderr(&result).contains("stored 2 outputs"),
+            "{}",
+            stderr(&result)
+        );
+        fs::remove_dir_all(work.0.join("out")).unwrap();
+    }
+    let result = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&result);
+    assert!(
+        stderr(&result).contains("removed 0 manifests and 0 objects"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(object_path(&work, b"first").exists());
+    assert!(object_path(&work, b"second").exists());
+}
+
+// Fails if an unmarked manifest or its blob is deleted before the grace period ends.
+#[test]
+fn mutant_ignoring_grace_deletes_fresh_outputs() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_file(work.0.join(".stoop/proofs/capture.json")).unwrap();
+    let result = upkeep(&work, &["prune", "--outputs"]);
+    passed(&result);
+    assert!(
+        stderr(&result).contains("removed 0 manifests and 0 objects"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(object_path(&work, b"hi").exists());
+    assert!(object_path(&work, b"x").exists());
+    let result = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&result);
+    assert!(
+        stderr(&result).contains("removed 1 manifests and 2 objects"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+fn prune_rejects_an_outputs_store_owned_by_another_proof_store() {
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::write(
+        work.0.join(".stoop/outputs/v1/owner"),
+        b"/another/proof/store",
+    )
+    .unwrap();
+    let result = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("the outputs store belongs to another proof store"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(object_path(&work, b"hi").exists());
+}
+
+#[test]
+fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let work = restore_fixture(RESTORE_SCRIPT, &["out"]);
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(work.0.join(".stoop/outputs/v1/lock"))
+        .unwrap();
+    // SAFETY: lock is a valid descriptor owned by this test.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done";
+    let mut capture = support::stoop()
+        .current_dir(&work.0)
+        .args([
+            "run",
+            "--key",
+            "capture",
+            "--restore",
+            "out",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .env("STOOP_FULL", "1")
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .env_remove("STOOP_RESTORE")
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .env_remove("STOOP_OFF")
+        .env_remove("STOOP_SYNC")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !work.0.join("counter/capture-done").exists() {
+        assert!(
+            capture.try_wait().unwrap().is_none(),
+            "capture exited before its marker"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "capture never reached its marker"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut pruning = support::stoop()
+        .current_dir(&work.0)
+        .args(["prune", "--outputs", "--grace", "0"])
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(capture.try_wait().unwrap().is_none());
+    assert!(pruning.try_wait().unwrap().is_none());
+    drop(lock);
+    let captured = wait_for_upkeep_child(capture);
+    let pruned = wait_for_upkeep_child(pruning);
+    passed(&captured);
+    passed(&pruned);
+    assert!(
+        stderr(&captured).contains("stored 2 outputs"),
+        "{}",
+        stderr(&captured)
+    );
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let restored = work.run(&["--restore", "out"], script);
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("restored 2 outputs"),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"value");
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+}
+
+#[test]
+fn mutant_extension_filter_skips_empty_key() {
+    let work = Workspace::new();
+    fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+    let script = "mkdir -p counter; printf x >> counter/runs; mkdir out; printf hi > out/a";
+    let invoke = || {
+        support::stoop()
+            .current_dir(&work.0)
+            .args([
+                "run",
+                "--key",
+                "",
+                "--restore",
+                "out",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .env_remove("STOOP_RESTORE")
+            .env_remove("STOOP_OUTPUTS_STORE")
+            .env_remove("STOOP_STORE")
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_SYNC")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .output()
+            .unwrap()
+    };
+    let recorded = invoke();
+    passed(&recorded);
+    assert!(
+        stderr(&recorded).contains("stored 2 outputs"),
+        "{}",
+        stderr(&recorded)
+    );
+    assert!(work.0.join(".stoop/proofs/.json").exists());
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let pruned = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&pruned);
+    assert!(
+        stderr(&pruned).contains("removed 0 manifests and 0 objects"),
+        "{}",
+        stderr(&pruned)
+    );
+    let restored = invoke();
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("restored 2 outputs"),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
+}
+
+// mutant_treating_a_failed_restore_plan_as_a_hit: ignoring the missing manifest would skip.
+#[test]
+fn a_proof_imported_after_its_outputs_were_pruned_runs_the_command() {
+    let work = Workspace::new();
+    let remote = work.0.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    common::git(&remote, &["init", "--bare", "-q"]);
+    common::git(&work.0, &["init", "-q"]);
+    common::git(
+        &work.0,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    // An ignored restore root has no ordinary proof outputs to mask a failed restore plan.
+    fs::write(work.0.join(".stoopignore"), "counter\nout\n").unwrap();
+    let script = "mkdir -p counter out; printf 'run\\n' >> counter/runs; printf hi > out/a";
+    let invoke = || {
+        let mut command = support::stoop();
+        common::clear_env(&mut command);
+        command
+            .current_dir(&work.0)
+            .args([
+                "run",
+                "--key",
+                "capture",
+                "--restore",
+                "out",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .env_remove("STOOP_RESTORE")
+            .env_remove("STOOP_OUTPUTS_STORE")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .output()
+            .unwrap()
+    };
+    let recorded = invoke();
+    passed(&recorded);
+    assert!(
+        stderr(&recorded).contains("stored 2 outputs"),
+        "{}",
+        stderr(&recorded)
+    );
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"run\n");
+    assert!(work.proof()["outputs"].as_array().unwrap().is_empty());
+    let saved = work.0.join("recorded-proof.json");
+    fs::copy(work.0.join(".stoop/proofs/capture.json"), &saved).unwrap();
+    let oid = common::git_output(&remote, &["hash-object", "-w", saved.to_str().unwrap()]);
+    common::git(&remote, &["update-ref", "refs/stoop/capture", oid.trim()]);
+
+    let forgotten = upkeep(&work, &["forget", "capture"]);
+    passed(&forgotten);
+    let pruned = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&pruned);
+    assert!(
+        stderr(&pruned).contains("removed 1 manifests and 1 objects"),
+        "{}",
+        stderr(&pruned)
+    );
+    assert!(!object_path(&work, b"hi").exists());
+
+    let mut pull = support::stoop();
+    common::clear_env(&mut pull);
+    let imported = pull
+        .current_dir(&work.0)
+        .args(["pull", "--sync", "git"])
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    passed(&imported);
+    assert!(
+        stderr(&imported).contains("pulled 1 new proofs"),
+        "{}",
+        stderr(&imported)
+    );
+    assert!(work.0.join(".stoop/proofs/capture.json").exists());
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let rerun = invoke();
+    passed(&rerun);
+    assert!(
+        !stderr(&rerun).contains("stoop: skip"),
+        "{}",
+        stderr(&rerun)
+    );
+    assert_eq!(
+        fs::read(work.0.join("counter/runs")).unwrap(),
+        b"run\nrun\n"
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+}
