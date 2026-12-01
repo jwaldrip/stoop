@@ -1398,6 +1398,7 @@ mod tests {
             outputs: vec![],
             removed: vec![],
             ignore: Some(vec![]),
+            allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),
@@ -1405,6 +1406,49 @@ mod tests {
             restore: None,
             env_learned: Some(vec![]),
         }
+    }
+
+    #[test]
+    fn old_job_record_cannot_plan_with_a_pre_option_proof() {
+        let mut fixture = Fixture::new();
+        let mut old = proof(vec![]);
+        old.allow_network = None;
+        old.env_learned = None;
+        let old_bytes = serde_json::to_vec(&(
+            &old.inputs,
+            &old.outputs,
+            &old.removed,
+            &old.env,
+            &old.probes,
+            &old.env_excluded,
+            &old.ignore,
+            &old.priors,
+            &old.unplannable,
+            &old.cwd,
+            &old.scope,
+            &old.provenance,
+        ))
+        .unwrap();
+        let old_digest = format!("p-{}", &blake3::hash(&old_bytes).to_hex()[..32]);
+        fixture.install(vec![old]);
+        let path = fixture.root.join("store/proofs/sh-0.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["proofs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_network");
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let mut record = fixture.jobs.load("job-test").remove(0);
+        record.steps[0].proof = old_digest;
+        fixture.jobs.forget("job-test").unwrap();
+        fixture.jobs.save("job-test", record).unwrap();
+        let decision = fixture.decide(BTreeMap::new());
+        assert!(
+            !decision.skip,
+            "old job record skipped with pre-option proof"
+        );
+        assert_eq!(decision.code, Code::ProofMissing, "{}", decision.detail);
     }
 
     #[test]

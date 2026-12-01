@@ -792,6 +792,7 @@ mod tests {
             outputs: vec![],
             removed: vec![],
             ignore: Some(vec![]),
+            allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),

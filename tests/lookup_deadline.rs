@@ -1,0 +1,332 @@
+//! Lookup deadlines through the real recorder and Git transport.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod support;
+
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const SCRIPT: &str =
+    "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; printf ran";
+const RESTORE_SCRIPT: &str = "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; mkdir -p out; printf data > out/result";
+
+struct Work {
+    base: PathBuf,
+    root: PathBuf,
+    store: PathBuf,
+}
+impl Work {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-deadline-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = base.join("root");
+        let store = base.join("store");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("input"), "one\n").unwrap();
+        Self { base, root, store }
+    }
+    fn command(&self) -> Command {
+        let mut cmd = support::stoop();
+        cmd.current_dir(&self.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("STOOP_STORE", &self.store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_DROP_ON_FAILURE", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd
+    }
+    fn invoke(&self, options: &[&str], script: &str, timeout: Option<&str>) -> Output {
+        let mut cmd = self.command();
+        cmd.args(["run", "--root", ".", "--key", "deadline"])
+            .args(options)
+            .args(["--", "sh", "-c", script]);
+        if let Some(timeout) = timeout {
+            cmd.env("STOOP_LOOKUP_TIMEOUT", timeout);
+        }
+        cmd.output().unwrap()
+    }
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+fn err(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+fn fifo(path: &Path) {
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+fn recorded(out: &Output) {
+    assert!(out.status.success(), "{}", err(out));
+    assert!(
+        err(out).contains("recorded"),
+        "proof not recorded: {}",
+        err(out)
+    );
+}
+fn timed_out(out: &Output, elapsed: Duration) {
+    assert_eq!(
+        out.status.code(),
+        Some(37),
+        "command status lost: {}",
+        err(out)
+    );
+    assert_eq!(out.stdout, b"ran");
+    assert!(
+        err(out).contains("passed STOOP_LOOKUP_TIMEOUT (1s); running it plainly"),
+        "deadline did not cause plain run: {}",
+        err(out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "lookup did not return after deadline: {elapsed:?}"
+    );
+    assert!(
+        !err(out).contains("recorded"),
+        "timeout recorded a proof: {}",
+        err(out)
+    );
+}
+
+#[test]
+fn fifo_proof_times_out_even_with_restore_and_keeps_proof_untouched() {
+    for restore in [false, true] {
+        let work = Work::new(if restore { "restore" } else { "plain" });
+        let options: &[&str] = if restore { &["--restore", "out"] } else { &[] };
+        let script = if restore { RESTORE_SCRIPT } else { SCRIPT };
+        recorded(&work.invoke(options, script, None));
+        let control = work.invoke(options, script, None);
+        assert!(
+            err(&control).contains("stoop: skip"),
+            "default deadline did not skip: {}",
+            err(&control)
+        );
+        let proof = work.store.join("proofs/deadline.json");
+        fs::remove_file(&proof).unwrap();
+        fifo(&proof);
+        fs::write(work.root.join("fail"), b"yes").unwrap();
+        let start = Instant::now();
+        let out = work.invoke(options, script, Some("1s"));
+        timed_out(&out, start.elapsed());
+        assert!(
+            fs::symlink_metadata(&proof).unwrap().file_type().is_fifo(),
+            "timeout wrote over proof FIFO"
+        );
+        assert_eq!(
+            fs::read_dir(work.store.join("proofs")).unwrap().count(),
+            1,
+            "timeout added a proof"
+        );
+    }
+}
+
+#[test]
+fn fifo_input_is_an_immediate_miss_instead_of_a_hang() {
+    let work = Work::new("input-fifo");
+    let script = "if test -p input; then printf ran; exit 37; else cat input >/dev/null; fi";
+    recorded(&work.invoke(&[], script, None));
+    fs::remove_file(work.root.join("input")).unwrap();
+    fifo(&work.root.join("input"));
+    let started = Instant::now();
+    let out = work.invoke(&["--no-record"], script, None);
+    assert_eq!(out.status.code(), Some(37), "{}", err(&out));
+    assert!(
+        !err(&out).contains("stoop: skip"),
+        "FIFO input was treated as a hit"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "FIFO input blocked lookup"
+    );
+}
+
+#[test]
+fn zero_deadline_allows_a_delayed_lookup_to_skip() {
+    let work = Work::new("unlimited");
+    recorded(&work.invoke(&[], SCRIPT, None));
+    let path = work.store.join("proofs/deadline.json");
+    let saved = work.base.join("saved.json");
+    fs::write(&saved, fs::read(&path).unwrap()).unwrap();
+    fs::remove_file(&path).unwrap();
+    fifo(&path);
+    let mut writer = Command::new("sh")
+        .args(["-c", "sleep 0.3; cat \"$SAVED\" > \"$FIFO\""])
+        .env("SAVED", &saved)
+        .env("FIFO", &path)
+        .spawn()
+        .unwrap();
+    let out = work.invoke(&[], SCRIPT, Some("0"));
+    assert!(writer.wait().unwrap().success());
+    assert!(
+        err(&out).contains("stoop: skip"),
+        "zero deadline did not wait for proof: {}",
+        err(&out)
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn hung_probe_is_killed_at_lookup_deadline() {
+    let work = Work::new("probe");
+    let probe =
+        "if test -e probe-hang; then echo $$ > probe.pid; exec sleep 60; else printf ok; fi";
+    let options = ["--ignore", "fail", "--probe", probe];
+    recorded(&work.invoke(&options, SCRIPT, None));
+    let control = work.invoke(&options, SCRIPT, None);
+    assert!(
+        err(&control).contains("stoop: skip"),
+        "normal probe did not skip: {}",
+        err(&control)
+    );
+    fs::write(work.root.join("probe-hang"), b"yes").unwrap();
+    fs::write(work.root.join("fail"), b"yes").unwrap();
+    let before = fs::read(work.store.join("proofs/deadline.json")).unwrap();
+    let start = Instant::now();
+    let out = work.invoke(&options, SCRIPT, Some("1s"));
+    timed_out(&out, start.elapsed());
+    let pid: i32 = fs::read_to_string(work.root.join("probe.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        unsafe { libc::kill(pid, 0) } != 0,
+        "hung probe child survived the deadline: {pid}"
+    );
+    assert!(
+        work.store.join("proofs/deadline.json").exists(),
+        "timeout dropped previous proof"
+    );
+    assert_eq!(
+        before,
+        fs::read(work.store.join("proofs/deadline.json")).unwrap(),
+        "timeout rewrote proof"
+    );
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn stalled_remote_times_out_without_importing_a_proof() {
+    for restore in [false, true] {
+        let work = Work::new("slow-remote");
+        git(&work.root, &["init", "-q"]);
+        git(
+            &work.root,
+            &["remote", "add", "origin", "ssh://example.invalid/repo"],
+        );
+        let ssh = work.base.join("ssh");
+        fs::write(&ssh, "#!/bin/sh\necho $$ > \"$SSH_PID\"\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(work.root.join("fail"), b"yes").unwrap();
+        let script = if restore { RESTORE_SCRIPT } else { SCRIPT };
+        let mut cmd = work.command();
+        cmd.env("STOOP_LOOKUP_TIMEOUT", "1s")
+            .env("STOOP_DROP_ON_FAILURE", "1")
+            .env("GIT_SSH_COMMAND", &ssh)
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("SSH_PID", work.base.join("ssh.pid"))
+            .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"]);
+        if restore {
+            cmd.args(["--restore", "out"]);
+        }
+        let started = Instant::now();
+        let out = cmd.args(["--", "sh", "-c", script]).output().unwrap();
+        timed_out(&out, started.elapsed());
+        assert!(
+            !work.store.join("proofs/deadline.json").exists(),
+            "timed-out pull imported a proof"
+        );
+        if let Ok(text) = fs::read_to_string(work.base.join("ssh.pid")) {
+            let pid: i32 = text.trim().parse().unwrap();
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn completed_remote_lookup_imports_and_skips() {
+    let work = Work::new("remote");
+    let remote = work.base.join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "--bare", "-q"]);
+    git(&work.root, &["init", "-q"]);
+    git(
+        &work.root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let first = work.invoke(&["--sync", "git", "--sync-write"], SCRIPT, None);
+    recorded(&first);
+    assert!(err(&first).contains("published"), "{}", err(&first));
+    let second_store = work.base.join("store-2");
+    let out = work
+        .command()
+        .env("STOOP_STORE", &second_store)
+        .args([
+            "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        err(&out).contains("stoop: skip"),
+        "remote proof did not skip: {}",
+        err(&out)
+    );
+    assert!(
+        second_store.join("proofs/deadline.json").exists(),
+        "completed pull failed to cache the proof"
+    );
+
+    let blocked_store = work.base.join("blocked-store");
+    fs::create_dir_all(&blocked_store).unwrap();
+    fs::write(blocked_store.join("locks"), "not a directory").unwrap();
+    let out = work
+        .command()
+        .env("STOOP_STORE", &blocked_store)
+        .args([
+            "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", err(&out));
+    assert!(
+        !err(&out).contains("stoop: skip"),
+        "failed import incorrectly skipped: {}",
+        err(&out)
+    );
+    assert_eq!(out.stdout, b"ran", "failed import did not run the command");
+}

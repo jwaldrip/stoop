@@ -40,6 +40,9 @@ pub struct Proof {
     /// Effective ignore patterns, or None for proofs recorded before planning.
     #[serde(default)]
     pub ignore: Option<Vec<String>>,
+    /// Whether the run accepted network access. Missing on proofs made before option identity.
+    #[serde(default)]
+    pub allow_network: Option<bool>,
     /// State of each written path before the run, or None for older proofs.
     #[serde(default)]
     pub priors: Option<Vec<Input>>,
@@ -83,6 +86,7 @@ impl Proof {
             &self.probes,
             &self.env_excluded,
             &self.ignore,
+            &self.allow_network,
             &self.priors,
             &self.unplannable,
             &self.cwd,
@@ -119,6 +123,35 @@ impl ProofFile {
         let file: Self = serde_json::from_slice(bytes).ok()?;
         (file.v == PROOF_VERSION).then_some(file)
     }
+}
+
+/// Validate a remote snapshot before either lookup or import uses it.
+fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a proof file for this key");
+    let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
+    if file.key != key || file.v > PROOF_VERSION {
+        return Err(bad());
+    }
+    Ok((file.v == PROOF_VERSION).then_some(file))
+}
+
+fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> usize {
+    let mut added = 0;
+    for proof in file.proofs {
+        if !proofs.iter().any(|old| same_proof(old, &proof)) {
+            proofs.push(proof);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        proofs.sort_by_key(|proof| std::cmp::Reverse(proof.created));
+        proofs.truncate(MAX_PROOFS);
+    }
+    added
+}
+
+pub(crate) fn merge_import(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> io::Result<usize> {
+    Ok(import_file(key, bytes)?.map_or(0, |file| merge_imported(proofs, file)))
 }
 
 /// A local witness for an earlier whole-command input. It is not part of a proof.
@@ -185,6 +218,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.env_excluded == b.env_excluded
         && a.env_learned == b.env_learned
         && a.ignore == b.ignore
+        && a.allow_network == b.allow_network
         && a.priors == b.priors
         && a.unplannable == b.unplannable
         && a.restore == b.restore
@@ -325,25 +359,13 @@ impl Store {
     /// Merge a published file into the local proofs, newest first. Returns how many
     /// proofs were new. Older proof files add nothing; other invalid files are refused.
     pub fn import(&self, key: &str, bytes: &[u8]) -> io::Result<usize> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a proof file for this key");
-        let theirs: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
-        if theirs.key != key || theirs.v > PROOF_VERSION {
-            return Err(bad());
-        }
-        if theirs.v < PROOF_VERSION {
+        let Some(theirs) = import_file(key, bytes)? else {
             return Ok(0);
-        }
+        };
         let _guard = self.lock_key(key)?;
         let mut proofs = self.load(key);
-        let mut added = 0;
-        for p in theirs.proofs {
-            if !proofs.iter().any(|q| same_proof(q, &p)) {
-                proofs.push(p);
-                added += 1;
-            }
-        }
+        let added = merge_imported(&mut proofs, theirs);
         if added > 0 {
-            proofs.sort_by_key(|p| std::cmp::Reverse(p.created));
             self.write_proofs(key, proofs)?;
         }
         Ok(added)
@@ -508,6 +530,7 @@ mod tests {
             env_learned: None,
             removed: vec![],
             ignore: None,
+            allow_network: None,
             priors: None,
             unplannable: vec![],
             restore: None,
@@ -551,10 +574,46 @@ mod tests {
             serde_json::json!({"path": "prior", "id": "f:2", "oid": null})
         );
         let expected =
-            br#"[[{"path":"a","id":"f:1","oid":null}],[],[],{},{},[],null,[{"path":"prior","id":"f:2","oid":null}],[],null,null,null]"#;
+            br#"[[{"path":"a","id":"f:1","oid":null}],[],[],{},{},[],null,null,[{"path":"prior","id":"f:2","oid":null}],[],null,null,null]"#;
         let digest = blake3::hash(expected).to_hex();
         assert_eq!(legacy.digest(), format!("p-{}", &digest[..32]));
         assert_ne!(legacy.digest(), "p-0d2ac5193d1ccb16d01c21b0e61f858e");
+    }
+
+    #[test]
+    fn network_option_is_bound_to_proof_digest_and_deduplication() {
+        let legacy = legacy_proof();
+        assert_eq!(legacy.allow_network, None);
+        let mut denied = legacy.clone();
+        denied.allow_network = Some(false);
+        let mut allowed = denied.clone();
+        allowed.allow_network = Some(true);
+        assert_ne!(
+            legacy.digest(),
+            denied.digest(),
+            "legacy and explicit options share a digest"
+        );
+        assert_ne!(
+            denied.digest(),
+            allowed.digest(),
+            "network options share a digest"
+        );
+        assert!(
+            !same_proof(&legacy, &denied),
+            "legacy and explicit options deduplicated"
+        );
+        assert!(
+            !same_proof(&denied, &allowed),
+            "network options deduplicated"
+        );
+        let store = store("option-dedup");
+        store.save("k", denied).unwrap();
+        store.save("k", allowed).unwrap();
+        assert_eq!(
+            store.load("k").len(),
+            2,
+            "network options were not kept separately"
+        );
     }
 
     #[test]
@@ -582,7 +641,7 @@ mod tests {
         let learned: Proof = serde_json::from_str(
             r#"{"created":1,"argv":["x"],"cwd":"src","env":{"CI":"hash"},"inputs":[],"env_excluded":["BUILD_ID","RUN_ID"],"env_learned":["BUILD_ID","RUN_ID"]}"#,
         ).unwrap();
-        assert_eq!(learned.digest(), "p-04e97ead3aa29e6a10ff82339ecb72b3");
+        assert_ne!(learned.digest(), "p-04e97ead3aa29e6a10ff82339ecb72b3");
 
         let mut neither = learned.clone();
         neither.env_learned = None;
@@ -626,7 +685,7 @@ mod tests {
         );
 
         let ordered = concat!(
-            r#"[[],[],[],{"CI":"hash"},{},["BUILD_ID","RUN_ID"],null,null,[],"src",null,null,"#,
+            r#"[[],[],[],{"CI":"hash"},{},["BUILD_ID","RUN_ID"],null,null,null,[],"src",null,null,"#,
             r#"{"env_learned":["BUILD_ID","RUN_ID"]},"#,
             r#"{"v":1,"roots":["out"],"manifest":"m-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","entries":1,"bytes":2}]"#
         );
