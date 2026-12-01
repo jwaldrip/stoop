@@ -1744,3 +1744,96 @@ fn mutant_extension_filter_skips_empty_key() {
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
     assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"x");
 }
+
+// mutant_treating_a_failed_restore_plan_as_a_hit: ignoring the missing manifest would skip.
+#[test]
+fn a_proof_imported_after_its_outputs_were_pruned_runs_the_command() {
+    let work = Workspace::new();
+    let remote = work.0.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    common::git(&remote, &["init", "--bare", "-q"]);
+    common::git(&work.0, &["init", "-q"]);
+    common::git(
+        &work.0,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    // An ignored restore root has no ordinary proof outputs to mask a failed restore plan.
+    fs::write(work.0.join(".stoopignore"), "counter\nout\n").unwrap();
+    let script = "mkdir -p counter out; printf 'run\\n' >> counter/runs; printf hi > out/a";
+    let invoke = || {
+        let mut command = support::stoop();
+        common::clear_env(&mut command);
+        command
+            .current_dir(&work.0)
+            .args([
+                "run",
+                "--key",
+                "capture",
+                "--restore",
+                "out",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .env_remove("STOOP_RESTORE")
+            .env_remove("STOOP_OUTPUTS_STORE")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .output()
+            .unwrap()
+    };
+    let recorded = invoke();
+    passed(&recorded);
+    assert!(
+        stderr(&recorded).contains("stored 2 outputs"),
+        "{}",
+        stderr(&recorded)
+    );
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"run\n");
+    assert!(work.proof()["outputs"].as_array().unwrap().is_empty());
+    let saved = work.0.join("recorded-proof.json");
+    fs::copy(work.0.join(".stoop/proofs/capture.json"), &saved).unwrap();
+    let oid = common::git_output(&remote, &["hash-object", "-w", saved.to_str().unwrap()]);
+    common::git(&remote, &["update-ref", "refs/stoop/capture", oid.trim()]);
+
+    let forgotten = upkeep(&work, &["forget", "capture"]);
+    passed(&forgotten);
+    let pruned = upkeep(&work, &["prune", "--outputs", "--grace", "0"]);
+    passed(&pruned);
+    assert!(
+        stderr(&pruned).contains("removed 1 manifests and 1 objects"),
+        "{}",
+        stderr(&pruned)
+    );
+    assert!(!object_path(&work, b"hi").exists());
+
+    let mut pull = support::stoop();
+    common::clear_env(&mut pull);
+    let imported = pull
+        .current_dir(&work.0)
+        .args(["pull", "--sync", "git"])
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    passed(&imported);
+    assert!(
+        stderr(&imported).contains("pulled 1 new proofs"),
+        "{}",
+        stderr(&imported)
+    );
+    assert!(work.0.join(".stoop/proofs/capture.json").exists());
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let rerun = invoke();
+    passed(&rerun);
+    assert!(
+        !stderr(&rerun).contains("stoop: skip"),
+        "{}",
+        stderr(&rerun)
+    );
+    assert_eq!(
+        fs::read(work.0.join("counter/runs")).unwrap(),
+        b"run\nrun\n"
+    );
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+}

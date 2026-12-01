@@ -2615,6 +2615,7 @@ mod unix {
             limit: mark_limit,
         };
         let mut marked = BTreeSet::new();
+        // A later import can name removed outputs; restore then refuses and the command runs.
         proof_marks(proof_store, proof_limit, &mut marked, &mut budget)?;
         let mut objects = BTreeSet::new();
         let mut dead = Vec::new();
@@ -3335,6 +3336,69 @@ mod unix {
                 .join(".stoop/outputs/v1/manifests")
                 .join(&hash[..2])
                 .join(format!("{}.json", &hash[2..]))
+        }
+
+        #[test]
+        fn import_between_mark_and_sweep_leaves_a_proof_that_cannot_restore() {
+            fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+                fn walk(root: &Path, dir: &Path, paths: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+                    for entry in fs::read_dir(dir).unwrap() {
+                        let entry = entry.unwrap();
+                        let path = entry.path();
+                        let key = path.strip_prefix(root).unwrap().to_path_buf();
+                        if entry.file_type().unwrap().is_dir() {
+                            paths.insert(key, None);
+                            walk(root, &path, paths);
+                        } else {
+                            paths.insert(key, Some(fs::read(path).unwrap()));
+                        }
+                    }
+                }
+                let mut paths = BTreeMap::new();
+                walk(root, root, &mut paths);
+                paths
+            }
+
+            let fixture = Fixture::new();
+            let restore = capture_for_prune(&fixture, "imported", b"imported data", true);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let store = crate::proof::Store::new(proof_store.clone());
+            let proof_file = store.export("imported").unwrap();
+            assert!(store.forget("imported").unwrap());
+            let imported = std::cell::Cell::new(0);
+            let pruned = prune_with_limits(
+                &fixture.0,
+                &proof_store,
+                &outputs,
+                false,
+                0,
+                (MAX_MANIFEST, MAX_MANIFEST),
+                || {
+                    let before = snapshot(&outputs);
+                    imported.set(store.import("imported", &proof_file).unwrap());
+                    assert_eq!(snapshot(&outputs), before);
+                },
+            )
+            .unwrap();
+            assert_eq!(imported.get(), 1);
+            assert_eq!((pruned.manifests, pruned.objects), (1, 1));
+            assert!(!manifest_path(&fixture, &restore).exists());
+            assert!(!object(&fixture, b"imported data").exists());
+            let proof = store.load("imported").pop().unwrap();
+            let error = match restore_plan(RestoreRequest {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &outputs,
+                explicit: false,
+                key: "imported",
+                proof: &proof,
+            }) {
+                Ok(_) => panic!("a missing manifest was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.contains(&restore.manifest), "{error}");
+            assert!(error.contains("is not in the outputs store"), "{error}");
         }
 
         #[test]

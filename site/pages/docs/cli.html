@@ -14,6 +14,7 @@
     <tr><td><code>stoop prune [--sync git[:remote]] [--max-age DUR]</code></td><td>Delete published proofs older than <code>--max-age</code> (default 7d). Needs write access.</td></tr>
     <tr><td><code>stoop prune --outputs [--grace DUR] [--store DIR] [--outputs-store DIR]</code></td><td>Delete local manifests no proof names, then objects no remaining manifest names. Files modified within the grace period are kept. The default is <code>1h</code>; <code>0</code> removes the grace period. No remote is needed. Restored outputs and this command are not in a release yet; build from source to use them.</td></tr>
     <tr><td>Outputs pruning refusals</td><td>Pruning refuses to remove files if the proof store is missing or unsafe, a proof is unreadable or invalid, or the proof and manifest references exceed the pruning limits.</td></tr>
+    <tr><td>Imported proofs and pruning</td><td>A proof pulled or imported during or after a prune can name outputs that the prune removed; the next run cannot restore them and runs the command.</td></tr>
     <tr><td><code>stoop --help</code>, <code>stoop --version</code></td><td>Help text and version.</td></tr>
   </tbody>
 </table>
