@@ -2016,14 +2016,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     units::profile::record("run.total", profile_started);
     units::profile::print();
-    let outcome = legacy_finish(&cx, key, &mut lookup);
-    if RUNTIME.with(|runtime| runtime.borrow().launched)
-        || matches!(outcome.how, How::Skipped { .. } | How::UnitsSkipped)
-    {
-        set_launch_state(LaunchState::Finished {
-            status: outcome.status,
-        });
-    }
+    let outcome = finish_legacy(&cx, key, &mut lookup);
     for line in suite_lines.into_iter().flatten() {
         eprintln!("{line}");
     }
@@ -2382,6 +2375,18 @@ fn merge_remote_proofs(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> Resu
         proofs.truncate(MAX_PROOFS);
     }
     Ok(added)
+}
+
+fn finish_legacy(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
+    let outcome = legacy_finish(cx, key, lookup);
+    if RUNTIME.with(|runtime| runtime.borrow().launched)
+        || matches!(outcome.how, How::Skipped { .. } | How::UnitsSkipped)
+    {
+        set_launch_state(LaunchState::Finished {
+            status: outcome.status,
+        });
+    }
+    outcome
 }
 
 fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
@@ -4711,6 +4716,11 @@ mod restored_lookup_tests {
 
     #[test]
     fn no_record_hit_restores_and_a_forced_run_drops_the_plan() {
+        if super::launch_state_tests::isolated(
+            "run::restored_lookup_tests::no_record_hit_restores_and_a_forced_run_drops_the_plan",
+        ) {
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("stoop-restored-lookup-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -4852,7 +4862,12 @@ mod restored_lookup_tests {
         );
         cx.full_reason = &full_reason;
         cx.explain = false;
-        let outcome = legacy_finish(&cx, "k".into(), &mut hit);
+        set_launch_state(LaunchState::Idle);
+        let outcome = finish_legacy(&cx, "k".into(), &mut hit);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 0 }
+        ));
         match outcome.how {
             How::Skipped {
                 restored: Some(restored),
