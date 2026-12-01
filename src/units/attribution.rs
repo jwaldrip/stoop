@@ -1237,6 +1237,7 @@ mod tests {
             restore: None,
             ignore_patterns: None,
             ignore_error: None,
+            store_error: None,
             t0: std::time::Instant::now(),
         };
         let decision = super::screen(

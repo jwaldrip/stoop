@@ -58,7 +58,7 @@ impl Work {
         if let Some(timeout) = timeout {
             cmd.env("STOOP_LOOKUP_TIMEOUT", timeout);
         }
-        cmd.output().unwrap()
+        bounded_output(cmd)
     }
 }
 impl Drop for Work {
@@ -123,7 +123,7 @@ fn timed_out(out: &Output, elapsed: Duration) {
 }
 
 #[test]
-fn fifo_proof_times_out_even_with_restore_and_keeps_proof_untouched() {
+fn fifo_proof_failure_runs_plainly_and_keeps_fifo() {
     for restore in [false, true] {
         let work = Work::new(if restore { "restore" } else { "plain" });
         let options: &[&str] = if restore { &["--restore", "out"] } else { &[] };
@@ -139,17 +139,33 @@ fn fifo_proof_times_out_even_with_restore_and_keeps_proof_untouched() {
         fs::remove_file(&proof).unwrap();
         fifo(&proof);
         fs::write(work.root.join("fail"), b"yes").unwrap();
-        let start = Instant::now();
-        let out = work.invoke(options, script, Some("1s"));
-        timed_out(&out, start.elapsed());
+        let out = work.invoke(options, script, Some("0"));
+        assert_eq!(
+            out.status.code(),
+            Some(37),
+            "command status lost: {}",
+            err(&out)
+        );
+        assert_eq!(out.stdout, b"ran");
+        assert!(
+            err(&out).contains("proof file cannot be read safely"),
+            "unsafe proof was not reported: {}",
+            err(&out)
+        );
+        assert!(
+            !err(&out).contains("stoop: dropped"),
+            "failure dropped the FIFO proof: {}",
+            err(&out)
+        );
+        assert!(!err(&out).contains("recorded"), "{}", err(&out));
         assert!(
             fs::symlink_metadata(&proof).unwrap().file_type().is_fifo(),
-            "timeout wrote over proof FIFO"
+            "failure replaced the proof FIFO"
         );
         assert_eq!(
             fs::read_dir(work.store.join("proofs")).unwrap().count(),
             1,
-            "timeout added a proof"
+            "failure added a proof"
         );
     }
 }
@@ -177,26 +193,21 @@ fn fifo_input_is_an_immediate_miss_instead_of_a_hang() {
 #[test]
 fn zero_deadline_allows_a_delayed_lookup_to_skip() {
     let work = Work::new("unlimited");
-    recorded(&work.invoke(&[], SCRIPT, None));
-    let path = work.store.join("proofs/deadline.json");
-    let saved = work.base.join("saved.json");
-    fs::write(&saved, fs::read(&path).unwrap()).unwrap();
-    fs::remove_file(&path).unwrap();
-    fifo(&path);
-    let mut writer = Command::new("sh")
-        .args(["-c", "sleep 0.3; cat \"$SAVED\" > \"$FIFO\""])
-        .env("SAVED", &saved)
-        .env("FIFO", &path)
-        .spawn()
-        .unwrap();
-    let out = work.invoke(&[], SCRIPT, Some("0"));
-    assert!(writer.wait().unwrap().success());
+    let options = ["--probe", "sleep 1.5; printf ok"];
+    recorded(&work.invoke(&options, SCRIPT, None));
+    let limited = work.invoke(&options, SCRIPT, Some("1s"));
     assert!(
-        err(&out).contains("stoop: skip"),
-        "zero deadline did not wait for proof: {}",
+        err(&limited).contains("passed STOOP_LOOKUP_TIMEOUT (1s); running it plainly"),
+        "one-second deadline did not expire: {}",
+        err(&limited)
+    );
+    assert!(limited.status.success(), "{}", err(&limited));
+    let out = work.invoke(&options, SCRIPT, Some("0"));
+    assert!(
+        err(&out).contains("stoop: skip") && out.stdout.is_empty(),
+        "zero deadline did not wait for the lookup: {}",
         err(&out)
     );
-    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -312,31 +323,29 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
     let ssh = work.base.join("ssh");
     fs::write(&ssh, "#!/bin/sh\necho invoked > \"$SSH_CALLED\"\nexit 1\n").unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
-    let original = work
-        .command()
+    let mut original = work.command();
+    original
         .env("GIT_SSH_COMMAND", &ssh)
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline"])
         .args(options)
-        .args(["--", "sh", "-c", SCRIPT])
-        .output()
-        .unwrap();
+        .args(["--", "sh", "-c", SCRIPT]);
+    let original = bounded_output(original);
     recorded(&original);
     fs::write(work.root.join("probe-hang"), "yes").unwrap();
     fs::write(work.root.join("fail"), "yes").unwrap();
     let started = Instant::now();
-    let out = work
-        .command()
+    let mut command = work.command();
+    command
         .env("STOOP_LOOKUP_TIMEOUT", "1s")
         .env("GIT_SSH_COMMAND", &ssh)
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
         .args(options)
-        .args(["--", "sh", "-c", SCRIPT])
-        .output()
-        .unwrap();
+        .args(["--", "sh", "-c", SCRIPT]);
+    let out = bounded_output(command);
     timed_out(&out, started.elapsed());
     std::thread::sleep(Duration::from_millis(250));
     assert!(
@@ -378,7 +387,7 @@ fn fifo_hook_catalog_runs_plainly_without_a_proof() {
 }
 
 #[test]
-fn fifo_proof_on_restore_usage_error_runs_plainly() {
+fn fifo_proof_on_restore_usage_error_refuses_without_launch() {
     use std::os::unix::fs::symlink;
     let work = Work::new("restore-usage-fifo");
     fs::create_dir_all(work.store.join("proofs")).unwrap();
@@ -400,14 +409,105 @@ fn fifo_proof_on_restore_usage_error_runs_plainly() {
         "printf ran",
     ]);
     let out = bounded_output(command);
-    assert!(out.status.success(), "{}", err(&out));
-    assert_eq!(out.stdout, b"ran");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unreadable proof waived the restore usage error: {}",
+        err(&out)
+    );
     assert!(
-        err(&out).contains("proof file cannot be read safely"),
+        out.stdout.is_empty(),
+        "refused restore launched the command"
+    );
+    assert!(
+        err(&out).contains("--restore out: out is a link"),
         "{}",
         err(&out)
     );
     assert!(fs::symlink_metadata(proof).unwrap().file_type().is_fifo());
+}
+
+#[test]
+fn fifo_hook_catalog_with_restore_usage_error_refuses_without_launch() {
+    use std::os::unix::fs::symlink;
+    let work = Work::new("restore-unsafe-hook-catalog");
+    fs::create_dir_all(&work.store).unwrap();
+    let catalog = work.store.join("hooks-v1.json");
+    fifo(&catalog);
+    symlink("missing", work.root.join("out")).unwrap();
+    let mut command = work.command();
+    command.args([
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "deadline",
+        "--restore",
+        "out",
+        "--",
+        "sh",
+        "-c",
+        "printf ran",
+    ]);
+    let out = bounded_output(command);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unsafe hook catalog bypassed the restore usage error: {}",
+        err(&out)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "refused restore launched the command"
+    );
+    assert!(
+        err(&out).contains("--restore out: out is a link"),
+        "{}",
+        err(&out)
+    );
+    assert!(fs::symlink_metadata(catalog).unwrap().file_type().is_fifo());
+    assert!(!work.store.join("proofs/deadline.json").exists());
+}
+
+#[test]
+fn fifo_swapped_into_store_during_run_is_not_recorded() {
+    for folder in ["proofs", "stats"] {
+        let work = Work::new(folder);
+        let store = work.root.join(".stoop");
+        let mut initial = work.command();
+        initial.env("STOOP_STORE", &store).args([
+            "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", SCRIPT,
+        ]);
+        recorded(&bounded_output(initial));
+        let proof = store.join("proofs/deadline.json");
+        let proof_before = fs::read(&proof).unwrap();
+        fs::write(work.root.join("input"), "changed\n").unwrap();
+        let script = format!(
+            "cat input; rm -f .stoop/{folder}/deadline.json; mkdir -p .stoop/{folder}; mkfifo .stoop/{folder}/deadline.json; printf ran"
+        );
+        let mut command = work.command();
+        command.env("STOOP_STORE", &store).args([
+            "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", &script,
+        ]);
+        let out = bounded_output(command);
+        assert!(out.status.success(), "command status lost: {}", err(&out));
+        assert!(out.stdout.ends_with(b"ran"), "{}", err(&out));
+        assert!(
+            err(&out).contains("not recorded: proof store cannot be read safely"),
+            "{folder}: recorded over an unsafe proof store: {}",
+            err(&out)
+        );
+        assert!(
+            fs::symlink_metadata(store.join(folder).join("deadline.json"))
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "{folder}: replaced the FIFO"
+        );
+        if folder == "stats" {
+            assert_eq!(fs::read(&proof).unwrap(), proof_before);
+        }
+    }
 }
 
 #[test]
@@ -442,6 +542,66 @@ fn fifo_stats_on_a_miss_runs_plainly_without_recording() {
         "unsafe stats file rewrote the proof"
     );
     assert!(fs::symlink_metadata(stats).unwrap().file_type().is_fifo());
+}
+
+#[test]
+fn fifo_stats_on_failure_keeps_the_proof_and_fifo() {
+    for when in ["before", "during"] {
+        let work = Work::new(when);
+        let store = work.root.join(".stoop");
+        let mut initial = work.command();
+        initial.env("STOOP_STORE", &store).args([
+            "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", SCRIPT,
+        ]);
+        recorded(&bounded_output(initial));
+        let proof = store.join("proofs/deadline.json");
+        let before = fs::read(&proof).unwrap();
+        let stats = store.join("stats/deadline.json");
+        fs::write(work.root.join("input"), "changed\n").unwrap();
+        let script = if when == "before" {
+            if stats.exists() {
+                fs::remove_file(&stats).unwrap();
+            } else {
+                fs::create_dir_all(stats.parent().unwrap()).unwrap();
+            }
+            fifo(&stats);
+            fs::write(work.root.join("fail"), b"yes").unwrap();
+            SCRIPT
+        } else {
+            "cat input >/dev/null; rm -f .stoop/stats/deadline.json; mkdir -p .stoop/stats; mkfifo .stoop/stats/deadline.json; printf ran; exit 37"
+        };
+        let mut command = work.command();
+        command
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LOOKUP_TIMEOUT", "0")
+            .args([
+                "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", script,
+            ]);
+        let out = bounded_output(command);
+        assert_eq!(
+            out.status.code(),
+            Some(37),
+            "command status lost: {}",
+            err(&out)
+        );
+        assert_eq!(out.stdout, b"ran");
+        assert!(
+            err(&out)
+                .contains("could not drop proofs for deadline: stats file cannot be read safely"),
+            "{when}: unsafe stats did not refuse cleanup: {}",
+            err(&out)
+        );
+        assert!(
+            !err(&out).contains("stoop: dropped"),
+            "{when}: failure dropped the proof: {}",
+            err(&out)
+        );
+        assert_eq!(fs::read(&proof).unwrap(), before, "{when}: proof changed");
+        assert!(
+            fs::symlink_metadata(&stats).unwrap().file_type().is_fifo(),
+            "{when}: stats FIFO was removed"
+        );
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -489,7 +649,8 @@ fn stalled_remote_times_out_without_importing_a_proof() {
             cmd.args(["--restore", "out"]);
         }
         let started = Instant::now();
-        let out = cmd.args(["--", "sh", "-c", script]).output().unwrap();
+        cmd.args(["--", "sh", "-c", script]);
+        let out = bounded_output(cmd);
         timed_out(&out, started.elapsed());
         assert!(
             !work.store.join("proofs/deadline.json").exists(),
@@ -527,14 +688,11 @@ fn completed_remote_lookup_imports_and_skips() {
     recorded(&first);
     assert!(err(&first).contains("published"), "{}", err(&first));
     let second_store = work.base.join("store-2");
-    let out = work
-        .command()
-        .env("STOOP_STORE", &second_store)
-        .args([
-            "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-        ])
-        .output()
-        .unwrap();
+    let mut command = work.command();
+    command.env("STOOP_STORE", &second_store).args([
+        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
+    ]);
+    let out = bounded_output(command);
     assert!(
         err(&out).contains("stoop: skip"),
         "remote proof did not skip: {}",
@@ -548,14 +706,11 @@ fn completed_remote_lookup_imports_and_skips() {
     let blocked_store = work.base.join("blocked-store");
     fs::create_dir_all(&blocked_store).unwrap();
     fs::write(blocked_store.join("locks"), "not a directory").unwrap();
-    let out = work
-        .command()
-        .env("STOOP_STORE", &blocked_store)
-        .args([
-            "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-        ])
-        .output()
-        .unwrap();
+    let mut command = work.command();
+    command.env("STOOP_STORE", &blocked_store).args([
+        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
+    ]);
+    let out = bounded_output(command);
     assert!(out.status.success(), "{}", err(&out));
     assert!(
         !err(&out).contains("stoop: skip"),

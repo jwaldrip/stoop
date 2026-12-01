@@ -1404,6 +1404,7 @@ pub(crate) struct Lookup {
     pub(crate) seen: Seen,
     ignore_patterns: Option<Vec<String>>,
     ignore_error: Option<String>,
+    store_error: Option<String>,
     restore: Option<crate::outputs::RestorePlan>,
     t0: Instant,
 }
@@ -1423,6 +1424,35 @@ fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
         };
     });
     set_launch_state(LaunchState::Idle);
+}
+
+// The caller holds the key lock. A same-user process that ignores it can still replace
+// files between the checked reads and removal.
+fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> {
+    let proofs = store.load_checked(key).map_err(|error| {
+        format!(
+            "proof file cannot be read safely ({})",
+            safe(&error.to_string())
+        )
+    })?;
+    store.stats_checked(key).map_err(|error| {
+        format!(
+            "stats file cannot be read safely ({})",
+            safe(&error.to_string())
+        )
+    })?;
+    let count = proofs.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    if store
+        .forget_locked(key)
+        .map_err(|error| error.to_string())?
+    {
+        Ok(count)
+    } else {
+        Ok(0)
+    }
 }
 
 fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
@@ -1459,31 +1489,42 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
-            let count = store.load(&outcome.key).len();
-            if count > 0 {
-                match store.forget(&outcome.key) {
-                    Ok(true) => {
-                        runtime.report.dropped = count;
-                        let reason = if matched_failure {
-                            "the command failed although its inputs matched a proof"
-                        } else {
-                            "the command failed"
-                        };
+            let dropped = match store
+                .load_checked(&outcome.key)
+                .map(|proofs| !proofs.is_empty())
+            {
+                Ok(true) => match store.lock_key(&outcome.key) {
+                    Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
+                    Err(error) => Err(error.to_string()),
+                },
+                Ok(false) => Ok(0),
+                Err(error) => Err(format!(
+                    "proof file cannot be read safely ({})",
+                    safe(&error.to_string())
+                )),
+            };
+            match dropped {
+                Ok(count) if count > 0 => {
+                    runtime.report.dropped = count;
+                    let reason = if matched_failure {
+                        "the command failed although its inputs matched a proof"
+                    } else {
+                        "the command failed"
+                    };
+                    eprintln!(
+                        "stoop: dropped {count} proofs for {} because {reason}",
+                        outcome.key
+                    );
+                    if sync_configured {
                         eprintln!(
-                            "stoop: dropped {count} proofs for {} because {reason}",
+                            "stoop: dropped {count} proofs for {} here; copies on the sync remote remain and will be used again",
                             outcome.key
                         );
-                        if sync_configured {
-                            eprintln!(
-                                "stoop: dropped {count} proofs for {} here; copies on the sync remote remain and will be used again",
-                                outcome.key
-                            );
-                        }
                     }
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key)
-                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key)
                 }
             }
         }
@@ -1755,6 +1796,28 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    if let Some(error) = restore_usage_error {
+        let matching_record =
+            Store::new(store_path.clone())
+                .load_checked(&key)
+                .is_ok_and(|proofs| {
+                    proofs.iter().any(|proof| {
+                        proof
+                            .restore
+                            .as_ref()
+                            .is_some_and(|restore| restore.roots == o.restore)
+                    })
+                });
+        if !matching_record {
+            eprintln!("stoop: {}", safe(&error));
+            return Outcome {
+                status: 2,
+                key,
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+    }
     if unsafe_hook_catalog {
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
@@ -1766,40 +1829,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 How::Unrecorded("hook records unavailable".into())
             },
         };
-    }
-    if let Some(error) = restore_usage_error {
-        let matching_record = match Store::new(store_path.clone()).load_checked(&key) {
-            Ok(proofs) => proofs.iter().any(|proof| {
-                proof
-                    .restore
-                    .as_ref()
-                    .is_some_and(|restore| restore.roots == o.restore)
-            }),
-            Err(error) => {
-                if !o.quiet {
-                    eprintln!("stoop: proof file cannot be read safely ({}); running plainly without a proof", safe(&error.to_string()));
-                }
-                return Outcome {
-                    status: if explain { 1 } else { plain(&o.argv, &[]) },
-                    key,
-                    report: Report::default(),
-                    how: if o.no_record {
-                        How::Untraced
-                    } else {
-                        How::Unrecorded("unsafe proof file".into())
-                    },
-                };
-            }
-        };
-        if !matching_record {
-            eprintln!("stoop: {}", safe(&error));
-            return Outcome {
-                status: 2,
-                key,
-                report: Report::default(),
-                how: How::Untraced,
-            };
-        }
     }
     // One decision line for an expanded shape, an ambiguous shape or an empty value. Explain
     // prints it in place of the run and runs nothing; a run prints it as its hint.
@@ -2131,6 +2160,34 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             },
         };
     }
+    if let Some(reason) = lookup.store_error.take() {
+        let reason = safe(&reason);
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.report.lookup_ms = milliseconds(lookup.t0);
+            runtime.report.reason = "unsafe proof file".into();
+        });
+        if !o.quiet {
+            eprintln!(
+                "stoop: proof file cannot be read safely ({reason}); {}",
+                if explain {
+                    "would run plainly without a proof"
+                } else {
+                    "running plainly without a proof"
+                }
+            );
+        }
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            report: Report::default(),
+            how: if o.no_record {
+                How::Untraced
+            } else {
+                How::Unrecorded("unsafe proof file".into())
+            },
+        };
+    }
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.report.lookup_ms = milliseconds(lookup.t0);
@@ -2389,11 +2446,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if let (Some(pending), How::Recorded { proof: digest }) = (pending, &outcome.how) {
-        if let Some(proof) = store
-            .load(&outcome.key)
-            .into_iter()
-            .find(|proof| proof.digest() == *digest)
-        {
+        if let Some(proof) = stored_proof(&store, &outcome.key, digest) {
             units::bundle::record(
                 &volatile_store,
                 &pending,
@@ -2639,10 +2692,17 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
     }
 }
 
+fn stored_proof(store: &Store, key: &str, digest: &str) -> Option<Proof> {
+    store
+        .load_checked(key)
+        .ok()?
+        .into_iter()
+        .find(|proof| proof.digest() == digest)
+}
+
 fn import_selected(store: &Store, key: &str, bytes: &[u8], selected: Option<&str>) -> bool {
     match store.import(key, bytes) {
-        Ok(_) => selected
-            .is_none_or(|digest| store.load(key).iter().any(|proof| proof.digest() == digest)),
+        Ok(_) => selected.is_none_or(|digest| stored_proof(store, key, digest).is_some()),
         Err(error) => {
             eprintln!("stoop: sync: could not fetch proofs ({error}); continuing");
             false
@@ -2686,6 +2746,7 @@ fn lookup_worker(
                     restore: None,
                     ignore_patterns: None,
                     ignore_error: Some(error),
+                    store_error: None,
                     t0,
                 },
                 pending_restore: None,
@@ -2694,7 +2755,31 @@ fn lookup_worker(
         }
     };
     let patterns_set: BTreeSet<_> = patterns.iter().collect();
-    let mut proofs = if bypass { Vec::new() } else { store.load(key) };
+    let mut proofs = if bypass {
+        Vec::new()
+    } else {
+        match store.load_checked(key) {
+            Ok(proofs) => proofs,
+            Err(error) => {
+                return LookupResult {
+                    lookup: Lookup {
+                        proofs: Vec::new(),
+                        hit_idx: None,
+                        why: "unsafe proof file".into(),
+                        first_changed_input: None,
+                        seen: Seen::default(),
+                        restore: None,
+                        ignore_patterns: None,
+                        ignore_error: None,
+                        store_error: Some(error.to_string()),
+                        t0,
+                    },
+                    pending_restore: None,
+                    remote_import: None,
+                };
+            }
+        }
+    };
     let mut pulled = false;
     let mut probe_now: Option<Result<BTreeMap<String, String>, ProbeFailure>> = None;
     let mut why;
@@ -2912,6 +2997,7 @@ fn lookup_worker(
             restore: None,
             ignore_patterns: Some(patterns),
             ignore_error: None,
+            store_error: None,
             t0,
         },
         pending_restore,
@@ -2947,6 +3033,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         restore,
         ignore_patterns,
         ignore_error: _,
+        store_error: _,
         t0,
     } = lookup;
     let o = cx.o;
@@ -3354,8 +3441,40 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     };
                 }
             };
-            let kept = store.load(&key);
-            let mut previous = store.stats(&key);
+            let kept = match store.load_checked(&key) {
+                Ok(proofs) => proofs,
+                Err(error) => {
+                    if !o.quiet {
+                        eprintln!(
+                            "stoop: not recorded: proof store cannot be read safely ({})",
+                            safe(&error.to_string())
+                        );
+                    }
+                    return Outcome {
+                        status,
+                        key,
+                        report: Report::default(),
+                        how: How::Unrecorded("unsafe proof store".into()),
+                    };
+                }
+            };
+            let mut previous = match store.stats_checked(&key) {
+                Ok(stats) => stats,
+                Err(error) => {
+                    if !o.quiet {
+                        eprintln!(
+                            "stoop: not recorded: proof store cannot be read safely ({})",
+                            safe(&error.to_string())
+                        );
+                    }
+                    return Outcome {
+                        status,
+                        key,
+                        report: Report::default(),
+                        how: How::Unrecorded("unsafe proof store".into()),
+                    };
+                }
+            };
             // Index each input once, marking whether it exists now and after this save.
             // An orphan witness must not vouch for content no retained proof contains.
             let mut known: HashMap<(&str, &str), u8> = HashMap::new();
@@ -5440,6 +5559,7 @@ mod restored_lookup_tests {
             restore: Some(plan),
             ignore_patterns: None,
             ignore_error: None,
+            store_error: None,
             t0: Instant::now(),
         };
         cx.explain = true;
@@ -5974,9 +6094,96 @@ mod lookup_deadline_tests {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    fn release_fifo(path: &Path) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
+    }
 
     #[test]
-    fn blocked_proof_load_returns_at_deadline() {
+    fn failure_drop_rechecks_the_store_under_the_key_lock() {
+        for changed in ["proofs", "stats", "count"] {
+            let root = std::env::temp_dir().join(format!(
+                "stoop-drop-locked-{}-{changed}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let store = Store::new(root.clone());
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": [], "env": {"ID": "old"}, "inputs": []
+            }))
+            .unwrap();
+            store.save("k", proof.clone()).unwrap();
+            store.save_stats("k", &BTreeMap::new()).unwrap();
+            let proof_path = root.join("proofs/k.json");
+            let stats_path = root.join("stats/k.json");
+            let proof_before = std::fs::read(&proof_path).unwrap();
+            let stats_before = std::fs::read(&stats_path).unwrap();
+            assert_eq!(store.load_checked("k").unwrap().len(), 1);
+
+            let guard = store.lock_key("k").unwrap();
+            let fifo_path = match changed {
+                "proofs" => Some(&proof_path),
+                "stats" => Some(&stats_path),
+                "count" => {
+                    let mut next = proof;
+                    next.env.insert("ID".into(), "new".into());
+                    store.save_locked("k", next).unwrap();
+                    None
+                }
+                _ => unreachable!(),
+            };
+            if let Some(path) = fifo_path {
+                std::fs::remove_file(path).unwrap();
+                let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            }
+
+            let (send, receive) = mpsc::sync_channel(1);
+            let thread_root = root.clone();
+            std::thread::spawn(move || {
+                let result = drop_failed_proofs_locked(&Store::new(thread_root), "k");
+                let _ = send.send(result);
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            if let Some(path) = fifo_path {
+                release_fifo(path);
+            }
+            drop(guard);
+
+            if changed == "count" {
+                assert_eq!(result, Ok(Ok(2)), "locked cleanup missed the newer proof");
+                assert!(!proof_path.exists());
+                assert!(!stats_path.exists());
+            } else {
+                let expected = if changed == "proofs" {
+                    "proof file cannot be read safely"
+                } else {
+                    "stats file cannot be read safely"
+                };
+                assert!(
+                    matches!(&result, Ok(Err(error)) if error.contains(expected)),
+                    "{changed}: locked cleanup accepted or blocked on the FIFO: {result:?}"
+                );
+                assert!(std::fs::symlink_metadata(fifo_path.unwrap())
+                    .unwrap()
+                    .file_type()
+                    .is_fifo());
+                if changed == "proofs" {
+                    assert_eq!(std::fs::read(&stats_path).unwrap(), stats_before);
+                } else {
+                    assert_eq!(std::fs::read(&proof_path).unwrap(), proof_before);
+                }
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn fifo_proof_lookup_refuses_before_the_deadline() {
         let root = std::env::temp_dir().join(format!("stoop-deadline-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = Store::new(root.join("store"));
@@ -5984,11 +6191,6 @@ mod lookup_deadline_tests {
         let path = store.path().join("proofs/k.json");
         let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let writer_path = path.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            std::fs::write(writer_path, b"{}").unwrap();
-        });
         let o = Opts {
             sync: Some("unsupported".into()),
             ..Opts::default()
@@ -6017,9 +6219,60 @@ mod lookup_deadline_tests {
             salt: &salt,
             remote: None,
         };
-        let result = lookup_until(&cx, "k", false, 1);
-        writer.join().unwrap();
-        assert!(result.is_none(), "blocked lookup did not time out");
+        let started = Instant::now();
+        let result = lookup_until(&cx, "k", false, 2);
+        let elapsed = started.elapsed();
+        release_fifo(&path);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "FIFO proof waited for the lookup deadline: {elapsed:?}"
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_some_and(|lookup| lookup.store_error.is_some()),
+            "FIFO proof did not return an unsafe store error"
+        );
+        assert!(std::fs::symlink_metadata(path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_proof_refuses_an_unsafe_proof_file() {
+        let root = std::env::temp_dir().join(format!("stoop-stored-proof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": []
+        }))
+        .unwrap();
+        let digest = proof.digest();
+        store.save("k", proof).unwrap();
+        assert_eq!(stored_proof(&store, "k", &digest).unwrap().digest(), digest);
+        let path = root.join("proofs/k.json");
+        std::fs::remove_file(&path).unwrap();
+        let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::sync_channel(1);
+        let thread_root = root.clone();
+        std::thread::spawn(move || {
+            let refused = stored_proof(&Store::new(thread_root), "k", &digest).is_none();
+            let _ = send.send(refused);
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        release_fifo(&path);
+        assert_eq!(
+            result,
+            Ok(true),
+            "stored proof read blocked or accepted a FIFO"
+        );
+        assert!(std::fs::symlink_metadata(path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6075,6 +6328,7 @@ mod lookup_deadline_tests {
             restore: None,
             ignore_patterns: Some(expected),
             ignore_error: None,
+            store_error: None,
             t0: Instant::now(),
         };
         let outcome = legacy_finish(&cx, "k".into(), &mut lookup);

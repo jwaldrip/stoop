@@ -307,16 +307,6 @@ impl Store {
     }
 
     /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
-    pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
-        let Ok(bytes) = fs::read(self.stats_file(key)) else {
-            return BTreeMap::new();
-        };
-        match serde_json::from_slice::<StatsFile>(&bytes) {
-            Ok(file) if file.v == 1 && file.key == key => file.files,
-            _ => BTreeMap::new(),
-        }
-    }
-
     pub(crate) fn stats_checked(&self, key: &str) -> io::Result<BTreeMap<String, SeenStat>> {
         let Some(bytes) = read_checked(&self.stats_file(key))? else {
             return Ok(BTreeMap::new());
@@ -341,8 +331,8 @@ impl Store {
         fs::rename(tmp, path)
     }
 
-    /// Missing, unreadable or foreign-version files read as "no proof":
-    /// the command then runs.
+    /// Missing, unreadable or foreign-version files read as "no proof".
+    /// Follows links and can block on FIFOs; the run path uses `load_checked`.
     pub fn load(&self, key: &str) -> Vec<Proof> {
         let Ok(bytes) = fs::read(self.file(key)) else {
             return Vec::new();
@@ -371,7 +361,7 @@ impl Store {
 
     /// The caller must hold this key's lock across the full witness transaction.
     pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
-        let mut proofs = self.load(key);
+        let mut proofs = self.load_checked(key)?;
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
         self.write_proofs(key, proofs)
@@ -398,7 +388,7 @@ impl Store {
 
     /// The stored file, as published to a remote.
     pub fn export(&self, key: &str) -> Option<Vec<u8>> {
-        fs::read(self.file(key)).ok()
+        read_checked(&self.file(key)).ok().flatten()
     }
 
     /// Merge a published file into the local proofs, newest first. Returns how many
@@ -408,7 +398,7 @@ impl Store {
             return Ok(0);
         };
         let _guard = self.lock_key(key)?;
-        let mut proofs = self.load(key);
+        let mut proofs = self.load_checked(key)?;
         let added = merge_imported(&mut proofs, theirs);
         if added > 0 {
             self.write_proofs(key, proofs)?;
@@ -429,6 +419,11 @@ impl Store {
 
     pub fn forget(&self, key: &str) -> io::Result<bool> {
         let _guard = self.lock_key(key)?;
+        self.forget_locked(key)
+    }
+
+    /// The caller must hold this key's lock across validation and removal.
+    pub(crate) fn forget_locked(&self, key: &str) -> io::Result<bool> {
         let removed = match fs::remove_file(self.file(key)) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -644,6 +639,46 @@ mod tests {
             assert!(refused, "{folder} symlink was accepted");
         }
         fs::remove_dir_all(store.dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_writers_refuse_unsafe_proof_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for op in ["save", "import", "export"] {
+            let store = store(&format!("unsafe-writers-{op}"));
+            store.save("k", proof("f:old")).unwrap();
+            let bytes = store.export("k").unwrap();
+            let path = store.file("k");
+            fs::remove_file(&path).unwrap();
+            let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let (send, receive) = mpsc::sync_channel(1);
+            let dir = store.dir.clone();
+            std::thread::spawn(move || {
+                let store = Store::new(dir);
+                let refused = match op {
+                    "save" => store.save("k", proof("f:new")).is_err(),
+                    "import" => store.import("k", &bytes).is_err(),
+                    "export" => store.export("k").is_none(),
+                    _ => unreachable!(),
+                };
+                let _ = send.send(refused);
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            assert_eq!(result, Ok(true), "{op} read a FIFO proof");
+            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+            fs::remove_dir_all(store.dir).unwrap();
+        }
     }
 
     #[test]
@@ -1150,17 +1185,17 @@ mod tests {
             },
         )]);
         s.save_stats("k", &files).unwrap();
-        assert_eq!(s.stats("k"), files);
+        assert_eq!(s.stats_checked("k").unwrap(), files);
         assert!(s.export("k").is_none());
         let path = s.stats_file("k");
         fs::write(&path, b"{not json").unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::write(&path, br#"{"v":2,"key":"k","files":{}}"#).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::write(&path, br#"{"v":1,"key":"other","files":{}}"#).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::remove_file(&path).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
     }
 
     #[test]
