@@ -695,6 +695,7 @@ struct Runtime {
     launched: bool,
     unit_run: bool,
     diagnostic: bool,
+    matched_proof: bool,
     matched: Option<u64>,
 }
 
@@ -1125,6 +1126,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let record = !o.no_record;
     let shadow = env_switch("STOOP_SHADOW", true);
     let full = env_switch("STOOP_FULL", true);
+    let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
     RUNTIME.with(|runtime| {
         *runtime.borrow_mut() = Runtime {
@@ -1148,7 +1150,25 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     });
     let mut outcome = run_core(o, explain, observe_runners);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
-    if may_record && runtime.launched && !runtime.diagnostic && outcome.status != 0 {
+    if let Some(created) = runtime.matched.filter(|_| outcome.status != 0) {
+        let message = format!(
+            "{}: the command exited {} although its inputs matched a proof from {}",
+            outcome.key,
+            outcome.status,
+            ago(created)
+        );
+        eprintln!("stoop: would-skip-failed {message}");
+        if env_switch("GITHUB_ACTIONS", true) {
+            eprintln!("::warning title=stoop would-skip-failed::{message}");
+        }
+    }
+    let matched_failure = runtime.matched_proof && (full || shadow);
+    if may_record
+        && runtime.launched
+        && !runtime.diagnostic
+        && outcome.status != 0
+        && (drop_on_failure || matched_failure)
+    {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
             let count = store.load(&outcome.key).len();
@@ -1156,8 +1176,13 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 match store.forget(&outcome.key) {
                     Ok(true) => {
                         runtime.report.dropped = count;
+                        let reason = if drop_on_failure {
+                            "the command failed"
+                        } else {
+                            "the command failed although its inputs matched a proof"
+                        };
                         eprintln!(
-                            "stoop: dropped {count} proofs for {} because the command failed",
+                            "stoop: dropped {count} proofs for {} because {reason}",
                             outcome.key
                         );
                     }
@@ -1170,18 +1195,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if !explain {
-        runtime.report.decision = if let Some(created) = runtime.matched {
+        runtime.report.decision = if runtime.matched.is_some() {
             if outcome.status != 0 {
-                let message = format!(
-                    "{}: the command exited {} although its inputs matched a proof from {}",
-                    outcome.key,
-                    outcome.status,
-                    ago(created)
-                );
-                eprintln!("stoop: would-skip-failed {message}");
-                if env_switch("GITHUB_ACTIONS", true) {
-                    eprintln!("::warning title=stoop would-skip-failed::{message}");
-                }
                 Some(Decision::WouldSkipFailed)
             } else {
                 Some(Decision::WouldSkip)
@@ -1496,7 +1511,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if let Some(h) = &hook {
-        if !expanded && !explain && !o.no_record && !env_switch("STOOP_OFF", true) {
+        if !expanded && !explain && !o.no_record {
             // A record holds text. A hook template with an argument that is not UTF-8 is not
             // recorded, so a shell-erased form of this hook is not recognised. The whole-command
             // proof is keyed by the exact bytes and is still recorded.
@@ -2366,6 +2381,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
     if let Some(p) = hit {
+        if full_reason.is_some() && !explain {
+            RUNTIME.with(|runtime| runtime.borrow_mut().matched_proof = true);
+        }
         if env_switch("STOOP_SHADOW", true) && !explain {
             if !o.quiet {
                 eprintln!(
@@ -4875,12 +4893,13 @@ mod role_fallback_tests {
     }
 
     #[test]
-    fn failed_untraced_record_run_drops_prior_proofs() {
+    fn failed_untraced_record_keeps_prior_proofs_by_default() {
         let f = Fixture::new();
+        let before = f.bytes();
         let outcome = f.run(false, "exit 7");
         assert_eq!(outcome.status, 7);
-        assert!(!f.0.join("store/proofs/k.json").exists());
-        assert_eq!(outcome.report.dropped, 1);
+        assert_eq!(f.bytes(), before);
+        assert_eq!(outcome.report.dropped, 0);
         assert_eq!(outcome.report.decision, Some(Decision::Failed));
         assert!(matches!(
             launch_state(),

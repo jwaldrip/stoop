@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub const MODERN: &str = "2026-07-28";
 
 /// Variables that would change what stoop does. Tests start from none of them.
-const CLEARED: [&str; 16] = [
+const CLEARED: [&str; 17] = [
     "CI",
     "STOOP_STORE",
     "STOOP_SYNC",
@@ -26,6 +26,7 @@ const CLEARED: [&str; 16] = [
     "STOOP_FULL",
     "STOOP_NO_RECORD",
     "STOOP_SHADOW",
+    "STOOP_DROP_ON_FAILURE",
     "STOOP_LOOKUP_TIMEOUT",
     "STOOP_STORE_STATE",
     "STOOP_OFF",

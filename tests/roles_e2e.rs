@@ -267,19 +267,111 @@ fn shadow_miss_has_no_would_skip_line() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn failed_record_run_drops_proofs() {
+fn opted_in_failure_with_changed_inputs_drops_proofs() {
     let work = Workspace::new();
     work.record();
-    let output = work.run(&[], SCRIPT, &[("STOOP_FULL", "1"), ("CONTROL", "fail")]);
+    fs::write(work.root.join("input"), b"changed input").unwrap();
+    let output = work.run(
+        &[],
+        SCRIPT,
+        &[("STOOP_DROP_ON_FAILURE", "1"), ("CONTROL", "fail")],
+    );
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(17), "{err}");
     assert!(
         !work.proof_path().exists(),
-        "failed run retained its proof: {err}"
+        "opted-in failure retained its proof: {err}"
     );
     assert!(
         err.contains("stoop: dropped 1 proofs for role because the command failed"),
         "{err}"
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn failed_forced_matching_runs_drop_refuted_proofs() {
+    for switch in ["STOOP_FULL", "STOOP_SHADOW"] {
+        let work = Workspace::new();
+        work.record();
+        let output = work.run(&[], SCRIPT, &[(switch, "1"), ("CONTROL", "fail")]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(17), "{switch}: {err}");
+        assert!(
+            !work.proof_path().exists(),
+            "{switch} retained a refuted proof: {err}"
+        );
+        let dropped = err
+            .find("stoop: dropped 1 proofs for role because the command failed although its inputs matched a proof")
+            .expect("refuted proof drop line missing");
+        if switch == "STOOP_SHADOW" {
+            let failed = err
+                .find("stoop: would-skip-failed role:")
+                .expect("shadow failure line missing");
+            assert!(
+                failed < dropped,
+                "shadow failure must precede proof removal: {err}"
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn default_failed_miss_keeps_proofs_and_reverting_skips() {
+    let work = Workspace::new();
+    work.record();
+    let before = fs::read(work.proof_path()).unwrap();
+    fs::write(work.root.join("input"), b"changed input").unwrap();
+    let failed = work.run(
+        &[],
+        SCRIPT,
+        &[("STOOP_DROP_ON_FAILURE", "0"), ("CONTROL", "fail")],
+    );
+    assert_eq!(failed.status.code(), Some(17), "{}", stderr(&failed));
+    assert_eq!(
+        fs::read(work.proof_path()).expect("default failed run removed its prior proof"),
+        before
+    );
+    assert!(
+        !stderr(&failed).contains("stoop: dropped "),
+        "{}",
+        stderr(&failed)
+    );
+    fs::write(work.root.join("input"), b"first").unwrap();
+    let reverted = work.run(&[], SCRIPT, &[("STOOP_DROP_ON_FAILURE", "0")]);
+    assert!(reverted.status.success(), "{}", stderr(&reverted));
+    assert!(
+        stderr(&reverted).contains("stoop: skip role:"),
+        "reverted input did not skip: {}",
+        stderr(&reverted)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn off_run_does_not_drop_proofs_even_when_opted_in() {
+    let work = Workspace::new();
+    work.record();
+    let before = fs::read(work.proof_path()).unwrap();
+    let output = work.run(
+        &[],
+        SCRIPT,
+        &[
+            ("STOOP_OFF", "1"),
+            ("STOOP_DROP_ON_FAILURE", "1"),
+            ("CONTROL", "fail"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
+    assert_eq!(
+        fs::read(work.proof_path()).expect("STOOP_OFF run removed its prior proof"),
+        before
+    );
+    assert!(
+        !stderr(&output).contains("stoop: dropped "),
+        "{}",
+        stderr(&output)
     );
 }
 
@@ -292,7 +384,11 @@ fn failed_no_record_run_keeps_proof_bytes() {
     let output = work.run(
         &["--no-record"],
         SCRIPT,
-        &[("STOOP_FULL", "1"), ("CONTROL", "fail")],
+        &[
+            ("STOOP_FULL", "1"),
+            ("STOOP_DROP_ON_FAILURE", "1"),
+            ("CONTROL", "fail"),
+        ],
     );
     assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
     assert_eq!(
@@ -313,7 +409,7 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
     let work = Workspace::new();
     for length in 1..=7 {
         fs::write(work.root.join("input"), "x".repeat(length)).unwrap();
-        let output = work.run(&[], SCRIPT, &[]);
+        let output = work.run(&[], SCRIPT, &[("STOOP_DROP_ON_FAILURE", "1")]);
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(
             stderr(&output).contains("stoop: recorded "),
@@ -328,7 +424,7 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
     let before = work.proofs();
     assert_eq!(before.len(), 7);
     fs::write(work.root.join("input"), "x".repeat(8)).unwrap();
-    let output = work.run(&[], SCRIPT, &[]);
+    let output = work.run(&[], SCRIPT, &[("STOOP_DROP_ON_FAILURE", "1")]);
     assert!(output.status.success(), "{}", stderr(&output));
     let after = work.proofs();
     assert_eq!(after.len(), 8);
@@ -426,7 +522,11 @@ fn failed_record_without_proofs_leaves_store_untouched() {
             fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
         }
         let before = snapshot(&work.store);
-        let output = work.run(&[], SCRIPT, &[("CONTROL", "fail")]);
+        let output = work.run(
+            &[],
+            SCRIPT,
+            &[("STOOP_DROP_ON_FAILURE", "1"), ("CONTROL", "fail")],
+        );
         assert_eq!(output.status.code(), Some(17), "{}", stderr(&output));
         assert_eq!(
             snapshot(&work.store),
