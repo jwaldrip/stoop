@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
     paths: [Cargo.toml]
+concurrency:
+  # A pull request run cancels the run before it for the same pull request.
+  # A push run has a group of its own, so no later push cancels or replaces it.
+  group: ${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.ref) || format('release-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
