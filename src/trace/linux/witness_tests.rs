@@ -211,6 +211,10 @@ fn connect_process_relative_aliases_are_refused() {
         &b"/proc/self/missing.sock\0"[..],
         &b"/proc/thread-self/missing.sock\0"[..],
     ] {
+        let raw = PathBuf::from(OsString::from_vec(name[..name.len() - 1].to_vec()));
+        assert!(tracer
+            .map_magic_path(test_tid(), raw, Access::Look, false)
+            .is_some());
         let address = local_address(name);
         tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
         assert!(tracer.pending_connect.is_empty());

@@ -2930,7 +2930,8 @@ impl Tracer<'_> {
             return Some(raw);
         }
         let parent = raw.parent()?.to_path_buf();
-        if self.magic_cache.get(&parent) == Some(&(self.magic_epoch, false))
+        if access != Access::Socket
+            && self.magic_cache.get(&parent) == Some(&(self.magic_epoch, false))
             && !fs::symlink_metadata(&raw).is_ok_and(|m| m.file_type().is_symlink())
         {
             return Some(raw);
