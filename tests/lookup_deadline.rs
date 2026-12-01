@@ -309,12 +309,22 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
     );
     let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
     let options = ["--ignore", "fail", "--probe", probe];
-    recorded(&work.invoke(&options, SCRIPT, None));
-    fs::write(work.root.join("probe-hang"), "yes").unwrap();
-    fs::write(work.root.join("fail"), "yes").unwrap();
     let ssh = work.base.join("ssh");
     fs::write(&ssh, "#!/bin/sh\necho invoked > \"$SSH_CALLED\"\nexit 1\n").unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let original = work
+        .command()
+        .env("GIT_SSH_COMMAND", &ssh)
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env("SSH_CALLED", work.base.join("ssh.called"))
+        .args(["run", "--root", ".", "--key", "deadline"])
+        .args(options)
+        .args(["--", "sh", "-c", SCRIPT])
+        .output()
+        .unwrap();
+    recorded(&original);
+    fs::write(work.root.join("probe-hang"), "yes").unwrap();
+    fs::write(work.root.join("fail"), "yes").unwrap();
     let started = Instant::now();
     let out = work
         .command()
