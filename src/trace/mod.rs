@@ -99,6 +99,8 @@ pub struct AtomicLanding {
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
     pub touched: HashMap<PathBuf, Touch>,
+    /// Unix socket names observed absent at connect exit, independent of ignore rules.
+    pub socket_absences: BTreeSet<PathBuf>,
     /// File versions whose descriptor offsets provide whole-file read evidence.
     pub consumed: HashSet<identity::FileStat>,
     /// First observations are present only for Linux runs with a recording scope.

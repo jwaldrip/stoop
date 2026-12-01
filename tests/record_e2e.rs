@@ -199,6 +199,32 @@ impl Ws {
         )
     }
 
+    fn explain(&self, script: &str) -> (i32, String) {
+        let mut command = support::stoop();
+        clear_git_env(&mut command);
+        let output = command
+            .args(["explain", "--root"])
+            .arg(&self.root)
+            .args(["--key", "t", "--", "sh", "-c", script])
+            .current_dir(&self.root)
+            .env("STOOP_STORE", self.store())
+            .env("HOME", self.store().join("home"))
+            .env("XDG_CONFIG_HOME", self.store().join("xdg"))
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_OFF")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("RUNNER_TEMP")
+            .env_remove("STOOP_SYNC")
+            .env_remove("STOOP_SYNC_WRITE")
+            .env_remove("STOOP_ENV_SALT")
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
     /// The newest proof stored under key `t`. Panics when the run recorded nothing.
     fn proof(&self) -> Value {
         let file = self.store().join("proofs").join("t.json");
@@ -3090,7 +3116,7 @@ fn read_identity_timing_fixture() {
     fs::remove_dir_all(&w.root).unwrap();
 }
 
-const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (errno.ENOENT, errno.ECONNREFUSED); s.close()'"#;
+const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (0, errno.ENOENT, errno.ECONNREFUSED); s.close()'"#;
 const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway";
 
 #[test]
@@ -3103,28 +3129,108 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
     );
     let (_, skipped) = w.sh(MISSING_SOCKET_CONNECT);
     assert!(skipped.contains("stoop: skip"), "{skipped}");
-    fs::write(w.root.join("service.sock"), b"now present").unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
     let (_, missed) = w.sh(MISSING_SOCKET_CONNECT);
     assert!(
-        !missed.contains("stoop: skip") && missed.contains("service.sock appeared"),
+        !missed.contains("stoop: skip") && missed.contains("service.sock"),
         "appearing socket path must name the miss: {missed}"
     );
+    drop(listener);
+    w.clean();
+}
+
+fn socket_script(path: &std::path::Path) -> String {
+    let name = path.to_str().unwrap();
+    format!(
+        r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex({name:?}) in (0, errno.ENOENT); s.close()'"#
+    )
+}
+
+fn assert_socket_absence_is_checked(w: &Ws, path: &std::path::Path) {
+    let script = socket_script(path);
+    let proof = recorded(w, &script);
+    assert!(
+        pairs(&proof, "inputs").contains(&(
+            path.to_str().unwrap().to_owned(),
+            "socket:absent".to_owned()
+        )),
+        "the socket absence must be bound to the proof: {proof}"
+    );
+    let (_, skipped) = w.sh(&script);
+    assert!(skipped.contains("stoop: skip"), "{skipped}");
+    let (code, explanation) = w.explain(&script);
+    assert_eq!(code, 0, "{explanation}");
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let (code, explanation) = w.explain(&script);
+    assert_eq!(code, 1, "{explanation}");
+    assert!(
+        explanation.contains(path.to_str().unwrap()),
+        "{explanation}"
+    );
+    let (_, missed) = w.sh(&script);
+    assert!(
+        !missed.contains("stoop: skip") && missed.contains(path.to_str().unwrap()),
+        "the listener must invalidate the proof and name its path: {missed}"
+    );
+    drop(listener);
+}
+
+#[test]
+fn connect_missing_default_ignored_path_is_checked() {
+    let w = Ws::new("connect-ignored");
+    fs::create_dir(w.root.join(".stoop")).unwrap();
+    assert_socket_absence_is_checked(&w, &w.root.join(".stoop/service.sock"));
     w.clean();
 }
 
 #[test]
-fn connect_missing_default_ignored_path_is_not_an_input() {
-    let w = Ws::new("connect-ignored");
-    let path = format!("/tmp/stoop-connect-ignored-{}.sock", std::process::id());
-    assert!(!std::path::Path::new(&path).exists());
-    let script = format!(
-        r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex({path:?}) == errno.ENOENT; s.close()'"#
-    );
+fn connect_missing_user_ignored_path_is_checked() {
+    let w = Ws::new("connect-user-ignored");
+    w.write(".stoopignore", "ignored\n");
+    fs::create_dir(w.root.join("ignored")).unwrap();
+    assert_socket_absence_is_checked(&w, &w.root.join("ignored/service.sock"));
+    w.clean();
+}
+
+#[test]
+fn connect_missing_outside_path_is_checked() {
+    let w = Ws::new("connect-outside");
+    let outside = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("socket-{}-outside", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    assert_socket_absence_is_checked(&w, &outside.join("s"));
+    fs::remove_dir_all(outside).unwrap();
+    w.clean();
+}
+
+#[test]
+fn connect_dangling_link_to_outside_socket_is_checked() {
+    use std::os::unix::fs::symlink;
+    let w = Ws::new("connect-link");
+    let outside = w.root.with_extension("socket-target");
+    fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("service.sock");
+    let link = w.root.join("service.sock");
+    symlink(&target, &link).unwrap();
+    let script = socket_script(&link);
     let proof = recorded(&w, &script);
     assert!(
-        !pairs(&proof, "inputs").iter().any(|(p, _)| p == &path),
-        "default-ignored socket path must not be an input"
+        pairs(&proof, "inputs").contains(&(
+            link.to_str().unwrap().to_owned(),
+            "socket:absent".to_owned()
+        )),
+        "{proof}"
     );
+    assert!(w.sh(&script).1.contains("stoop: skip"));
+    let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+    let (_, missed) = w.sh(&script);
+    assert!(
+        !missed.contains("stoop: skip") && missed.contains("service.sock"),
+        "{missed}"
+    );
+    drop(listener);
+    fs::remove_dir_all(outside).unwrap();
     w.clean();
 }
 

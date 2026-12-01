@@ -505,6 +505,51 @@ mod tests {
     }
 
     #[test]
+    fn socket_absence_is_bound_to_proof_digest() {
+        let original = proof("a");
+        let mut with_socket = original.clone();
+        with_socket.inputs.push(Input {
+            path: "/tmp/service.sock".into(),
+            id: crate::input::SOCKET_ABSENT.into(),
+            oid: None,
+            oid_basis: None,
+        });
+        assert_ne!(original.digest(), with_socket.digest());
+        assert!(!same_proof(&original, &with_socket));
+        let saved = serde_json::to_vec(&with_socket).unwrap();
+        let decoded: Proof = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(decoded.digest(), with_socket.digest());
+        assert!(same_proof(&decoded, &with_socket));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imported_socket_absence_remains_a_checked_input() {
+        let remote = store("socket-remote");
+        let local = store("socket-local");
+        let path = remote.path().join("s");
+        let mut recorded = proof("a");
+        recorded.inputs = vec![Input {
+            path: path.to_str().unwrap().to_owned(),
+            id: crate::input::SOCKET_ABSENT.into(),
+            oid: None,
+            oid_basis: None,
+        }];
+        remote.save("k", recorded.clone()).unwrap();
+        assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 1);
+        let imported = local.load("k").remove(0);
+        assert_eq!(imported.digest(), recorded.digest());
+        assert!(crate::input::verify(local.path(), &imported.inputs, true).is_empty());
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mismatch = crate::input::verify(local.path(), &imported.inputs, true);
+        assert_eq!(mismatch.len(), 1);
+        assert_eq!(mismatch[0].path, path.to_str().unwrap());
+        drop(listener);
+        fs::remove_dir_all(remote.path()).unwrap();
+        fs::remove_dir_all(local.path()).unwrap();
+    }
+
+    #[test]
     fn learned_exclusion_evidence_is_bound_to_digest_and_equality() {
         let legacy = legacy_proof();
         let mut marked = legacy.clone();

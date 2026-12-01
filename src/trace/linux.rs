@@ -700,6 +700,17 @@ enum PendingWitness {
 struct PendingConnect {
     path: PathBuf,
     what: String,
+    address: u64,
+    bytes: Vec<u8>,
+    cwd: Option<PathBuf>,
+}
+
+fn connect_address_unchanged(
+    pending: &PendingConnect,
+    address: Option<&[u8]>,
+    cwd: Option<&Path>,
+) -> bool {
+    address == Some(pending.bytes.as_slice()) && pending.cwd.as_deref() == cwd
 }
 
 /// What priors need beyond the trace: where paths live, what is excluded, and how much
@@ -1062,9 +1073,7 @@ pub fn run<'a>(
             _ => cont(p, 0),
         }
     }
-    for (_, pending) in std::mem::take(&mut tr.pending_connect) {
-        tr.refuse_local_connect(&pending.what);
-    }
+    tr.drain_pending_connect();
     tr.t.execs = tr.execs.and_then(ExecObserver::finish);
     Ok(tr.t)
 }
@@ -3486,16 +3495,36 @@ impl Tracer<'_> {
         ));
     }
 
+    fn drain_pending_connect(&mut self) {
+        for (_, pending) in std::mem::take(&mut self.pending_connect) {
+            self.refuse_local_connect(&pending.what);
+        }
+    }
+
     fn finish_connect(&mut self, tid: i32, result: Option<i64>) {
         let Some(pending) = self.pending_connect.remove(&tid) else {
             return;
         };
+        if result != Some(-(libc::ENOENT as i64)) {
+            self.refuse_local_connect(&pending.what);
+            return;
+        }
+        let cwd = pending
+            .cwd
+            .as_ref()
+            .and_then(|_| fs::read_link(format!("/proc/{tid}/cwd")).ok());
+        let address = read_mem(tid, pending.address, pending.bytes.len());
         let missing = |path: &Path| {
-            fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
+            path.is_absolute()
+                && path.to_str().is_some()
+                && fs::metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
         };
-        if result == Some(-(libc::ENOENT as i64)) && missing(&pending.path) {
+        if connect_address_unchanged(&pending, address.as_deref(), cwd.as_deref())
+            && missing(&pending.path)
+        {
             self.touch(pending.path.clone(), true, false);
             if missing(&pending.path) {
+                self.t.socket_absences.insert(pending.path);
                 return;
             }
         }
@@ -3528,16 +3557,33 @@ impl Tracer<'_> {
                     self.refuse_local_connect(&what);
                     return;
                 }
+                let raw = PathBuf::from(OsString::from_vec(rest[..end].to_vec()));
+                let cwd = if raw.is_relative() {
+                    let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) else {
+                        self.refuse_local_connect(&what);
+                        return;
+                    };
+                    self.cwds.insert(pid, cwd.clone());
+                    Some(cwd)
+                } else {
+                    None
+                };
                 let Some(path) =
                     self.resolve_raw(pid, rest[..end].to_vec(), None, Access::Look, false)
                 else {
                     self.refuse_local_connect(&what);
                     return;
                 };
-                if let Some(previous) = self
-                    .pending_connect
-                    .insert(pid, PendingConnect { path, what })
-                {
+                if let Some(previous) = self.pending_connect.insert(
+                    pid,
+                    PendingConnect {
+                        path,
+                        what,
+                        address: args[1],
+                        bytes: sa,
+                        cwd,
+                    },
+                ) {
                     self.refuse_local_connect(&previous.what);
                 }
             }
@@ -5190,19 +5236,18 @@ for path in sys.argv[1:]:
 
     #[test]
     fn connect_unreadable_exit_is_refused() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+        address.extend_from_slice(b"/stoop-test-missing.sock\0");
         let mut tracer = empty_tracer();
-        tracer.pending_connect.insert(
-            42,
-            PendingConnect {
-                path: PathBuf::from("/missing.sock"),
-                what: "missing.sock".into(),
-            },
+        tracer.check_connect(
+            tid,
+            &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
         );
-        tracer.finish_connect(42, syscall_exit_result_if_stopped(42, 0));
+        tracer.finish_connect(tid, None);
         assert_eq!(
             tracer.t.unsound,
-            ["it connected to a local service (missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
-            "unreadable connect result must be refused"
+            ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
         );
     }
 
@@ -5217,18 +5262,18 @@ for path in sys.argv[1:]:
             -(libc::EINTR as i64),
             -(libc::EAGAIN as i64),
         ] {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+            address.extend_from_slice(b"/stoop-test-missing.sock\0");
             let mut tracer = empty_tracer();
-            tracer.pending_connect.insert(
-                42,
-                PendingConnect {
-                    path: PathBuf::from("/stoop-test-missing.sock"),
-                    what: "missing.sock".into(),
-                },
+            tracer.check_connect(
+                tid,
+                &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
             );
-            tracer.finish_connect(42, Some(result));
+            tracer.finish_connect(tid, Some(result));
             assert_eq!(
                 tracer.t.unsound,
-                ["it connected to a local service (missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
+                ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
                 "connect result {result} must be refused"
             );
         }

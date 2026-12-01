@@ -1564,6 +1564,9 @@ impl<'a> Current<'a> {
 
     fn extend(&mut self, root: &Path, entries: &[&Input]) {
         if let [input] = entries {
+            if input.id == crate::input::SOCKET_ABSENT {
+                return;
+            }
             let path = input.path.as_str();
             let listed = input.id.starts_with("dl:");
             if self.needs_read(path, listed) {
@@ -1574,6 +1577,7 @@ impl<'a> Current<'a> {
         }
         let mut keys: Vec<(&str, bool)> = entries
             .iter()
+            .filter(|input| input.id != crate::input::SOCKET_ABSENT)
             .map(|input| (input.path.as_str(), input.id.starts_with("dl:")))
             .collect();
         self.extend_keys(root, &mut keys);
@@ -1608,6 +1612,9 @@ impl<'a> Current<'a> {
     }
 
     fn holds(&self, input: &Input) -> bool {
+        if input.id == crate::input::SOCKET_ABSENT {
+            return crate::input::socket_mismatch(input).is_none();
+        }
         self.id(input) == Some(input.id.as_str())
     }
 
@@ -1663,7 +1670,7 @@ impl<'v, 'seed> Known<'v, 'seed> {
         let mut keys = Vec::new();
         let mut misses = Vec::new();
         for (entry, &references) in view.table.iter().zip(&referenced) {
-            if references & 1 != 0 {
+            if references & 1 != 0 && entry.id != crate::input::SOCKET_ABSENT {
                 keys.push((entry.path.as_str(), entry.id.starts_with("dl:")));
             }
             if references & 2 != 0 {
@@ -2761,6 +2768,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_absence_is_checked_for_each_unit_version() {
+        let root = TreeDir::new("socket-unit", &[]);
+        let socket = root.0.join("s");
+        let path = socket.to_str().unwrap();
+        let (view, _) = view_of(
+            vec![("a.t", vec![version(1_000, vec![0])])],
+            vec![input(path, crate::input::SOCKET_ABSENT)],
+        );
+        let roster = vec!["a.t".to_owned()];
+        let cx = Judged {
+            root: &root.0,
+            ..judged(&roster, 0)
+        };
+        assert!(Known::new(&cx, &view).valid[0][0]);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let known = Known::new(&cx, &view);
+        assert!(!known.valid[0][0]);
+        let reasons = version_reasons(&cx, &view, &known.current, &view.units["a.t"][0]).0;
+        assert!(
+            reasons.iter().any(|reason| reason.contains(path)),
+            "{reasons:?}"
+        );
+        drop(listener);
     }
 
     fn listing_test(

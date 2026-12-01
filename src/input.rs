@@ -7,6 +7,7 @@
 //! - `d`         directory that was looked at, not listed
 //! - `dl:<hash>` directory whose entries were listed
 //! - `l:<text>`  symbolic link (its target is recorded as a separate input)
+//! - `socket:absent` an absolute Unix socket lookup that returned ENOENT
 
 use crate::pathutil::from_key;
 use crate::trace::identity::{self, Post};
@@ -29,6 +30,25 @@ pub struct Input {
     pub oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oid_basis: Option<crate::oid_attrs::OidBasis>,
+}
+/// Unlike ordinary absent inputs, this fact follows links and applies outside the root.
+pub(crate) const SOCKET_ABSENT: &str = "socket:absent";
+
+pub(crate) fn socket_mismatch(input: &Input) -> Option<Mismatch> {
+    let path = Path::new(&input.path);
+    let why = if !path.is_absolute() {
+        "unreadable"
+    } else {
+        match fs::metadata(path) {
+            Ok(_) => "appeared",
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return None,
+            Err(_) => "unreadable",
+        }
+    };
+    Some(Mismatch {
+        path: input.path.clone(),
+        why,
+    })
 }
 
 /// Identity of a regular file: a hash of its bytes, and whether any execute bit is set.
@@ -384,6 +404,13 @@ pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
         if !all && stop.load(Ordering::Relaxed) {
             return None;
         }
+        if inp.id == SOCKET_ABSENT {
+            let diff = socket_mismatch(inp);
+            if diff.is_some() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            return diff;
+        }
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
         let now = identify(&from_key(root, &inp.path), inside, listed);
@@ -445,6 +472,13 @@ pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) ->
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
             return None;
+        }
+        if inp.id == SOCKET_ABSENT {
+            let diff = socket_mismatch(inp);
+            if diff.is_some() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            return Some((diff, None));
         }
         let listed = inp.id.starts_with("dl:");
         let mut read = None;
@@ -563,6 +597,37 @@ mod tests {
 
     fn seen_diffs(diffs: Vec<Mismatch>) -> Vec<(String, &'static str)> {
         diffs.into_iter().map(|m| (m.path, m.why)).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_absence_follows_links_and_requires_enoent() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("socket-absence");
+        let target = d.join("target");
+        let link = d.join("link");
+        symlink(&target, &link).unwrap();
+        let fact = seen_input(link.to_str().unwrap(), SOCKET_ABSENT);
+        let mut seen = Seen::default();
+        assert!(verify(&d, std::slice::from_ref(&fact), true).is_empty());
+        assert!(verify_seen(&d, std::slice::from_ref(&fact), true, &mut seen).is_empty());
+        let listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+        assert_eq!(
+            seen_diffs(verify_seen(&d, std::slice::from_ref(&fact), true, &mut seen)),
+            vec![(link.to_str().unwrap().to_owned(), "appeared")]
+        );
+        drop(listener);
+        fs::remove_file(&target).unwrap();
+        fs::write(&target, b"not a directory").unwrap();
+        let nested = seen_input(target.join("socket").to_str().unwrap(), SOCKET_ABSENT);
+        assert_eq!(socket_mismatch(&nested).unwrap().why, "unreadable");
+        assert_eq!(
+            socket_mismatch(&seen_input("relative.sock", SOCKET_ABSENT))
+                .unwrap()
+                .why,
+            "unreadable"
+        );
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

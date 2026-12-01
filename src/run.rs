@@ -2692,6 +2692,26 @@ pub(crate) fn assemble_with(
         reasons: read_reasons,
         stats,
     } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
+    // A connect's absence is external state even when its name is ignored or
+    // the planner evaluates a Git tree rather than this working tree.
+    for path in &trace.socket_absences {
+        let Some(name) = path.to_str() else {
+            return Err("it connected to a local service with an unrepresentable path".into());
+        };
+        let input = Input {
+            path: name.to_owned(),
+            id: crate::input::SOCKET_ABSENT.to_owned(),
+            oid: None,
+            oid_basis: None,
+        };
+        if crate::input::socket_mismatch(&input).is_some() {
+            return Err(format!("it could not verify that {name} was absent").into());
+        }
+        inputs.push(input);
+    }
+    if !trace.socket_absences.is_empty() {
+        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
     let priors = build_priors(trace);
     if !verified.is_empty() {

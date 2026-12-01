@@ -142,6 +142,9 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
         .iter()
         .filter(|input| Path::new(&input.path).is_absolute())
         .find(|input| {
+            if input.id == crate::input::SOCKET_ABSENT {
+                return !current.holds(input);
+            }
             let held = if let Some(id) = current.id(input) {
                 id == input.id
             } else {

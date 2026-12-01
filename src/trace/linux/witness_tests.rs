@@ -75,6 +75,290 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
     }
 }
 
+fn connect_args(address: &[u8], len: usize) -> [u64; 6] {
+    [0, address.as_ptr() as u64, len as u64, 0, 0, 0]
+}
+
+fn local_address(path: &[u8]) -> Vec<u8> {
+    let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+    address.extend_from_slice(path);
+    address
+}
+
+fn test_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
+#[test]
+fn name_service_connects_keep_the_existing_exemption() {
+    let root = scratch("connect-name-service");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    for path in [
+        &b"/var/run/nscd/socket\0"[..],
+        &b"/run/nscd/socket\0"[..],
+        &b"/run/systemd/resolve/io.systemd.Resolve\0"[..],
+        &b"/run/systemd/userdb/io.systemd.DynamicUser\0"[..],
+        &b"/run/systemd/userdb/io.systemd.Multiplexer\0"[..],
+        &b"/run/systemd/userdb/io.systemd.NameServiceSwitch\0"[..],
+    ] {
+        let address = local_address(path);
+        tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+        assert!(tracer.pending_connect.is_empty(), "{path:?}");
+        assert!(
+            tracer.t.unsound.is_empty(),
+            "{path:?}: {:?}",
+            tracer.t.unsound
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_rejects_an_abstract_address_before_exit() {
+    let root = scratch("connect-abstract-guard");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let address = local_address(b"\0test");
+    tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+    assert!(tracer.pending_connect.is_empty());
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("an abstract socket")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_rejects_address_lengths_above_the_inspection_limit() {
+    let root = scratch("connect-length-guard");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let mut address = local_address(b"/missing\0");
+    address.resize(129, 0);
+    tracer.check_connect(test_tid(), &connect_args(&address, 129));
+    assert!(tracer.pending_connect.is_empty());
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_rejects_a_short_address_read() {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+    let memory = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            page * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(memory, libc::MAP_FAILED);
+    let boundary = unsafe { (memory as *mut u8).add(page) };
+    assert_eq!(
+        unsafe { libc::mprotect(boundary.cast(), page, libc::PROT_NONE) },
+        0
+    );
+    let address = unsafe { std::slice::from_raw_parts_mut(boundary.sub(3), 3) };
+    address.copy_from_slice(&[
+        (libc::AF_UNIX as u16).to_ne_bytes()[0],
+        (libc::AF_UNIX as u16).to_ne_bytes()[1],
+        b'/',
+    ]);
+    let root = scratch("connect-short-read");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    tracer.check_connect(test_tid(), &connect_args(address, 10));
+    assert!(tracer.pending_connect.is_empty());
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    assert_eq!(unsafe { libc::munmap(memory, page * 2) }, 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_unresolvable_name_gets_the_local_refusal() {
+    let root = scratch("connect-unresolvable");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let address = local_address(b"/proc/self/fd/999999/socket\0");
+    tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+    assert!(tracer.pending_connect.is_empty());
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("it connected to a local service")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn replaced_and_drained_pending_connects_are_refused() {
+    let root = scratch("connect-pending");
+    let ignore = Ignore::new(&[], None, &[]);
+    let address = local_address(b"/stoop-missing-pending.sock\0");
+    let mut replaced = tracer_for(rec_for(&root, &ignore));
+    replaced.check_connect(test_tid(), &connect_args(&address, address.len()));
+    replaced.check_connect(test_tid(), &connect_args(&address, address.len()));
+    assert!(replaced
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    let mut drained = tracer_for(rec_for(&root, &ignore));
+    drained.check_connect(test_tid(), &connect_args(&address, address.len()));
+    drained.drain_pending_connect();
+    assert!(drained.pending_connect.is_empty());
+    assert!(drained
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn connect_address_and_working_directory_must_stay_identical() {
+    let pending = PendingConnect {
+        path: "/tmp/a".into(),
+        what: "a".into(),
+        address: 0,
+        bytes: vec![1, 2, 3],
+        cwd: Some("/tmp".into()),
+    };
+    assert!(connect_address_unchanged(
+        &pending,
+        Some(&[1, 2, 3]),
+        Some(Path::new("/tmp"))
+    ));
+    assert!(!connect_address_unchanged(
+        &pending,
+        Some(&[1, 2, 4]),
+        Some(Path::new("/tmp"))
+    ));
+    assert!(!connect_address_unchanged(
+        &pending,
+        Some(&[1, 2, 3]),
+        Some(Path::new("/other"))
+    ));
+    assert!(!connect_address_unchanged(&pending, Some(&[1, 2, 3]), None));
+    assert!(!connect_address_unchanged(
+        &pending,
+        None,
+        Some(Path::new("/tmp"))
+    ));
+}
+
+#[test]
+fn changed_connect_address_is_refused_at_exit() {
+    let root = scratch("connect-address-changed");
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    let mut address = local_address(b"/stoop-absent-a.sock\0");
+    tracer.check_connect(test_tid(), &connect_args(&address, address.len()));
+    address[3] = b'x';
+    tracer.finish_connect(test_tid(), Some(-(libc::ENOENT as i64)));
+    assert!(tracer
+        .t
+        .unsound
+        .iter()
+        .any(|reason| reason.contains("local service")));
+    assert!(tracer.t.socket_absences.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Hold a real tracee at a syscall-exit stop, and ask the decoder about both
+/// its actual status and a fabricated non-stopped status.
+fn traced_connect_exit(compat: bool) -> (u32, i64, Option<i64>, Option<i64>) {
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        unsafe {
+            if libc::ptrace(libc::PTRACE_TRACEME as _, 0, 0, 0) < 0 {
+                libc::_exit(126);
+            }
+            libc::kill(libc::getpid(), libc::SIGSTOP);
+            #[cfg(target_arch = "x86_64")]
+            if compat {
+                std::arch::asm!("int 0x80", inlateout("rax") 20_i64 => _, options(nostack));
+            } else {
+                libc::syscall(libc::SYS_getpid);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = compat;
+                libc::syscall(libc::SYS_getpid);
+            }
+            libc::_exit(0);
+        }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFSTOPPED(status));
+    assert_eq!(
+        unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETOPTIONS as _,
+                child,
+                0,
+                libc::PTRACE_O_TRACESYSGOOD as libc::c_long,
+            )
+        },
+        0
+    );
+    let expected = if compat { 0x4000_0003 } else { AUDIT_ARCH };
+    let mut found = None;
+    for _ in 0..32 {
+        assert_eq!(
+            unsafe { libc::ptrace(libc::PTRACE_SYSCALL as _, child, 0, 0) },
+            0
+        );
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        if !libc::WIFSTOPPED(status) {
+            break;
+        }
+        if let Some((arch, result)) = syscall_exit_info(child) {
+            if arch == expected {
+                found = Some((
+                    arch,
+                    result,
+                    syscall_exit_result_if_stopped(child, status),
+                    syscall_exit_result_if_stopped(child, 0),
+                ));
+                break;
+            }
+        }
+    }
+    let _ = kill_and_reap(child);
+    found.expect("the real tracee reached the requested syscall-exit architecture")
+}
+
+#[test]
+fn connect_exit_requires_the_real_syscall_stop_status() {
+    let (arch, result, stopped, not_stopped) = traced_connect_exit(false);
+    assert_eq!(arch, AUDIT_ARCH);
+    assert_eq!(stopped, Some(result));
+    assert_eq!(not_stopped, None);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn connect_exit_rejects_a_compat_int80_architecture() {
+    let (arch, _, stopped, _) = traced_connect_exit(true);
+    assert_eq!(arch, 0x4000_0003);
+    assert_eq!(stopped, None);
+}
+
 #[test]
 fn unit_floor_dotdot_overflow_cannot_be_hidden_by_later_filtering() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

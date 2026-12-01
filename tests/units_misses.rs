@@ -108,6 +108,63 @@ fn version_entries(bundle: &Value, unit: &str, field: &str) -> Vec<Value> {
 }
 
 #[test]
+fn missing_socket_in_ignored_and_outside_paths_invalidates_unit_proofs() {
+    for ignored in [true, false] {
+        let s = Suite::new();
+        let outside = Shadow::new();
+        fs::create_dir_all(s.root.join(".stoop")).unwrap();
+        let socket = if ignored {
+            s.root.join(".stoop/s")
+        } else {
+            outside.0.join("s")
+        };
+        let runner = include_str!("fixtures/hook/t").replace(
+            "\tnote \"ran=$1\"\n",
+            "\tnote \"ran=$1\"\n\tpython3 -c 'import errno, os, socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(os.environ[\"SOCKET_PATH\"]) in (0, errno.ENOENT); s.close()' || exit 1\n",
+        );
+        s.executable("t", &runner);
+        s.write("tests/b.flag", "ok\n");
+        let name = socket.to_str().unwrap();
+        let environment = [("STOOP_SPLIT", "1"), ("SOCKET_PATH", name)];
+        let first = s.hook(&environment);
+        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+        let bundle = s.bundle().expect("a unit bundle was recorded");
+        for unit in ["tests/a.t", "tests/b.t", "tests/c.t"] {
+            assert!(
+                version_entries(&bundle, unit, "inputs")
+                    .iter()
+                    .any(|entry| entry["path"] == name && entry["id"] == "socket:absent"),
+                "{unit}: {bundle}"
+            );
+        }
+        s.clear_log();
+        let unchanged = s.hook(&environment);
+        assert!(
+            text(&unchanged.stderr).contains("stoop: skip"),
+            "{}",
+            text(&unchanged.stderr)
+        );
+        edit_a(&s);
+        let subset = s.hook(&environment);
+        assert_eq!(code(&subset), 0, "{}", text(&subset.stderr));
+        assert!(s
+            .launches()
+            .iter()
+            .any(|launch| launch.args == ["tests/a.t"]));
+        s.clear_log();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let appeared = s.hook(&environment);
+        let stderr = text(&appeared.stderr);
+        assert!(
+            !stderr.contains("stoop: skip") && stderr.contains(name),
+            "{stderr}"
+        );
+        assert!(!s.launches().is_empty(), "{stderr}");
+        drop(listener);
+    }
+}
+
+#[test]
 fn a_tool_that_appears_earlier_on_path_takes_the_full_form() {
     let s = Suite::new();
     let shadow = Shadow::new();

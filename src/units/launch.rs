@@ -216,6 +216,10 @@ fn misses_with(
         )?;
     }
     for (target, link) in &trace.link_misses {
+        // The socket fact checks this exact followed name, including a dangling target.
+        if trace.socket_absences.contains(link) {
+            continue;
+        }
         if trace.is_output(target) {
             continue;
         }

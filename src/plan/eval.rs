@@ -788,6 +788,20 @@ fn evaluate(
             };
         }
         for input in &proof.inputs {
+            if input.id == crate::input::SOCKET_ABSENT {
+                evidence.inputs += 1;
+                if let Some(mismatch) = crate::input::socket_mismatch(input) {
+                    let mut result = decision(
+                        Code::InputChanged,
+                        format!("step {index}: {} {}", mismatch.path, mismatch.why),
+                    );
+                    result
+                        .mismatches
+                        .push((*index, mismatch.path, mismatch.why.into()));
+                    stop!(result);
+                }
+                continue;
+            }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
                 || !(input.id == "a"
@@ -1405,6 +1419,22 @@ mod tests {
             restore: None,
             env_learned: Some(vec![]),
         }
+    }
+
+    #[test]
+    fn socket_absence_is_checked_against_the_live_path() {
+        let mut f = Fixture::new();
+        let socket = f.root.join("s");
+        let name = socket.to_str().unwrap().to_owned();
+        f.install(vec![proof(vec![input(&name, crate::input::SOCKET_ABSENT)])]);
+        let missing = f.decide(BTreeMap::new());
+        assert!(missing.skip, "{}", missing.detail);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let appeared = f.decide(BTreeMap::new());
+        assert!(!appeared.skip);
+        assert_eq!(appeared.code, Code::InputChanged);
+        assert!(appeared.detail.contains(&name), "{}", appeared.detail);
+        drop(listener);
     }
 
     #[test]

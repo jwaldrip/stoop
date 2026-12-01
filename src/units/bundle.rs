@@ -1267,7 +1267,8 @@ pub(super) fn versions_hold_current_unit_env<'a>(
 /// Whether an input id names content that a proof verifies: a file, a link, a listing, an absence or an unreadable mark.
 /// A stat-only read carries another id and checks metadata, not content (spec 3.8).
 pub(crate) fn content_id(id: &str) -> bool {
-    id == "a"
+    id == crate::input::SOCKET_ABSENT
+        || id == "a"
         || id == "u"
         || ["f:", "x:", "dl:", "l:"]
             .iter()
