@@ -318,6 +318,55 @@ pub fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> 
         Err("restoring outputs is unavailable on this platform".into())
     }
 }
+/// Counts refer to regular content-addressed files, not directories or temporary files.
+#[derive(Default)]
+pub struct StoreCounts {
+    pub manifests: u64,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+#[derive(Default)]
+pub struct Pruned {
+    pub manifests: u64,
+    pub objects: u64,
+}
+
+pub fn store_counts(
+    root: &Path,
+    proof_store: &Path,
+    outputs: &Path,
+    explicit: bool,
+) -> Result<StoreCounts, String> {
+    #[cfg(unix)]
+    return unix::store_counts(root, proof_store, outputs, explicit);
+    #[cfg(not(unix))]
+    {
+        let _ = (root, proof_store, explicit);
+        match std::fs::symlink_metadata(outputs) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(StoreCounts::default())
+            }
+            _ => Err("outputs store upkeep is unavailable on this platform".into()),
+        }
+    }
+}
+
+pub fn prune(
+    root: &Path,
+    proof_store: &Path,
+    outputs: &Path,
+    explicit: bool,
+    grace: u64,
+) -> Result<Pruned, String> {
+    #[cfg(unix)]
+    return unix::prune(root, proof_store, outputs, explicit, grace);
+    #[cfg(not(unix))]
+    {
+        let _ = (root, proof_store, outputs, explicit, grace);
+        Err("outputs store upkeep is unavailable on this platform".into())
+    }
+}
 
 #[cfg(unix)]
 mod unix {
@@ -2268,6 +2317,217 @@ mod unix {
         })?;
         Ok(manifest)
     }
+    struct Member {
+        hash: String,
+        size: u64,
+        modified: std::time::SystemTime,
+    }
+
+    /// Opens every shard and file without following links, applying capture's owner and mode checks.
+    fn members(parent: &File, manifest: bool) -> Result<Vec<Member>, String> {
+        let mut result = Vec::new();
+        let mut budget = WalkBudget::new(MAX_MANIFEST);
+        for shard_name in names(parent, usize::MAX, &mut budget).map_err(store_error)? {
+            let Some(shard_text) = shard_name.to_str() else {
+                continue;
+            };
+            if shard_text.len() != 2
+                || !shard_text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                continue;
+            }
+            let shard = dir_at(
+                parent,
+                &shard_name,
+                false,
+                true,
+                format_args!("store shard"),
+            )
+            .map_err(store_error)?;
+            if !store_metadata_safe(&shard.metadata().map_err(store_error)?) {
+                return Err(store_error("unsafe outputs store shard"));
+            }
+            for name in names(&shard, usize::MAX, &mut budget).map_err(store_error)? {
+                let Some(text) = name.to_str() else {
+                    continue;
+                };
+                let suffix = if manifest {
+                    text.strip_suffix(".json")
+                } else {
+                    Some(text)
+                };
+                let Some(suffix) = suffix else { continue };
+                if suffix.len() != 62 {
+                    continue;
+                }
+                let hash = format!("{shard_text}{suffix}");
+                if !hash_text(&hash) {
+                    continue;
+                }
+                let file = store_file(&shard, &name, libc::O_RDONLY).map_err(store_error)?;
+                let metadata = file.metadata().map_err(store_error)?;
+                result.push(Member {
+                    hash,
+                    size: metadata.len(),
+                    modified: metadata.modified().map_err(store_error)?,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    fn existing_store(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+    ) -> Result<Option<Store>, String> {
+        match Store::open_existing(root, proof_store, outputs, explicit) {
+            Ok(store) => Ok(Some(store)),
+            Err(error) if error == MISSING_STORE => match fs::symlink_metadata(outputs) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(store_error("outputs store is incomplete")),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn store_counts(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+    ) -> Result<StoreCounts, String> {
+        let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
+            return Ok(StoreCounts::default());
+        };
+        let manifests = members(&store.manifests, true)?;
+        let objects = members(&store.objects, false)?;
+        let bytes = objects.iter().try_fold(0u64, |total, member| {
+            total
+                .checked_add(member.size)
+                .ok_or_else(|| store_error("object byte count overflow"))
+        })?;
+        Ok(StoreCounts {
+            manifests: manifests.len() as u64,
+            objects: objects.len() as u64,
+            bytes,
+        })
+    }
+
+    fn protected_by_grace(modified: std::time::SystemTime, grace: u64) -> bool {
+        grace != 0
+            && modified
+                .elapsed()
+                .map_or(true, |age| age < std::time::Duration::from_secs(grace))
+    }
+
+    /// Parse every manifest that will remain, including unmarked manifests protected by grace.
+    fn referenced_objects(store: &Store, hash: &str) -> Result<Vec<String>, String> {
+        use serde::de::DeserializeSeed;
+        let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
+        if file.metadata().map_err(store_error)?.len() > MAX_MANIFEST as u64 {
+            return Err(store_error("manifest exceeds the size limit"));
+        }
+        let budget = ParseBudget::default();
+        budget.charge(16 * 1024).map_err(store_error)?;
+        let mut reader = ManifestReader {
+            source: io::BufReader::new(file),
+            hash: blake3::Hasher::new(),
+            budget: &budget,
+        };
+        let manifest = {
+            let mut decoder = serde_json::Deserializer::from_reader(&mut reader);
+            let manifest = ManifestSeed(&budget)
+                .deserialize(&mut decoder)
+                .map_err(store_error)?;
+            decoder.end().map_err(store_error)?;
+            manifest
+        };
+        if reader.hash.finalize().to_hex().as_str() != hash || manifest.format != "stoop.outputs/1"
+        {
+            return Err(store_error("damaged outputs manifest"));
+        }
+        let mut objects = Vec::new();
+        for entry in manifest.roots.into_iter().flat_map(|root| root.entries) {
+            if let Some(hash) = entry
+                .id
+                .strip_prefix("f:")
+                .or_else(|| entry.id.strip_prefix("x:"))
+            {
+                if !hash_text(hash) {
+                    return Err(store_error("invalid object reference"));
+                }
+                objects.push(hash.to_owned());
+            } else if entry.id != "d" && !entry.id.starts_with("l:") {
+                return Err(store_error("invalid output entry"));
+            }
+        }
+        Ok(objects)
+    }
+
+    fn remove_member(parent: &File, hash: &str, manifest: bool) -> Result<(), String> {
+        let shard = dir_at(
+            parent,
+            OsStr::new(&hash[..2]),
+            false,
+            true,
+            format_args!("store shard"),
+        )
+        .map_err(store_error)?;
+        if !store_metadata_safe(&shard.metadata().map_err(store_error)?) {
+            return Err(store_error("unsafe outputs store shard"));
+        }
+        let name = if manifest {
+            format!("{}.json", &hash[2..])
+        } else {
+            hash[2..].to_owned()
+        };
+        let _file = store_file(&shard, OsStr::new(&name), libc::O_RDONLY).map_err(store_error)?;
+        remove_at(&shard, OsStr::new(&name)).map_err(store_error)
+    }
+
+    pub(super) fn prune(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+        grace: u64,
+    ) -> Result<Pruned, String> {
+        let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
+            return Ok(Pruned::default());
+        };
+        lock(&store.lock, true).map_err(store_error)?;
+        let marked = crate::proof::Store::new(proof_store.to_path_buf())
+            .referenced_manifests()
+            .map_err(|error| format!("could not read proofs: {error}"))?;
+        let manifests = members(&store.manifests, true)?;
+        let mut objects = BTreeSet::new();
+        let mut dead = Vec::new();
+        for manifest in manifests {
+            if marked.contains(&manifest.hash) || protected_by_grace(manifest.modified, grace) {
+                objects.extend(referenced_objects(&store, &manifest.hash)?);
+            } else {
+                dead.push(manifest.hash);
+            }
+        }
+        // Do not delete anything until all remaining manifests have been read successfully.
+        let candidates = members(&store.objects, false)?;
+        let mut result = Pruned::default();
+        for hash in dead {
+            remove_member(&store.manifests, &hash, true)?;
+            result.manifests += 1;
+        }
+        for object in candidates {
+            if !objects.contains(&object.hash) && !protected_by_grace(object.modified, grace) {
+                remove_member(&store.objects, &object.hash, false)?;
+                result.objects += 1;
+            }
+        }
+        Ok(result)
+    }
 
     enum RootState {
         Absent,
@@ -2925,6 +3185,188 @@ mod unix {
                 .join(".stoop/outputs/v1/objects")
                 .join(&hash[..2])
                 .join(&hash[2..])
+        }
+        fn capture_for_prune(fixture: &Fixture, key: &str, bytes: &[u8], save: bool) -> Restore {
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), bytes).unwrap();
+            let proof_store = fixture.0.join(".stoop");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &proof_store.join("outputs"),
+                explicit: false,
+                implicit_proof: true,
+                key,
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            })
+            .unwrap();
+            let restore = captured.restore.clone();
+            proof.restore = Some(restore.clone());
+            if save {
+                crate::proof::Store::new(proof_store)
+                    .save(key, proof)
+                    .unwrap();
+            }
+            drop(captured);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            restore
+        }
+
+        // Fails if pruning marks the proofs for just one key.
+        #[test]
+        fn mutant_marking_only_one_key_prunes_another_keys_outputs() {
+            let fixture = Fixture::new();
+            capture_for_prune(&fixture, "first", b"first", true);
+            capture_for_prune(&fixture, "second", b"second", true);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (0, 0));
+            assert!(object(&fixture, b"first").exists());
+            assert!(object(&fixture, b"second").exists());
+            let counts = store_counts(&fixture.0, &proof_store, &outputs, false).unwrap();
+            assert_eq!((counts.manifests, counts.objects, counts.bytes), (2, 2, 11));
+        }
+
+        // Fails if pruning ignores the age of an unreferenced manifest.
+        #[test]
+        fn mutant_ignoring_grace_deletes_recent_unreferenced_outputs() {
+            let fixture = Fixture::new();
+            capture_for_prune(&fixture, "orphan", b"orphan", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let spared = prune(&fixture.0, &proof_store, &outputs, false, 3600).unwrap();
+            assert_eq!((spared.manifests, spared.objects), (0, 0));
+            assert!(object(&fixture, b"orphan").exists());
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (1, 1));
+            assert!(!object(&fixture, b"orphan").exists());
+        }
+        #[test]
+        fn grace_protects_a_fresh_blob_and_a_fresh_manifest_protects_its_old_blob() {
+            fn age(path: &Path) {
+                File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+                    .unwrap();
+            }
+            let fixture = Fixture::new();
+            let restore = capture_for_prune(&fixture, "orphan", b"fresh", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let hash = restore.manifest.strip_prefix("m-").unwrap();
+            let manifest = outputs
+                .join("v1/manifests")
+                .join(&hash[..2])
+                .join(format!("{}.json", &hash[2..]));
+            age(&manifest);
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 3600).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (1, 0));
+            assert!(object(&fixture, b"fresh").exists());
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 0).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (0, 1));
+
+            let fixture = Fixture::new();
+            capture_for_prune(&fixture, "orphan", b"old", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            age(&object(&fixture, b"old"));
+            let removed = prune(&fixture.0, &proof_store, &outputs, false, 3600).unwrap();
+            assert_eq!((removed.manifests, removed.objects), (0, 0));
+            assert!(object(&fixture, b"old").exists());
+        }
+
+        #[test]
+        fn prune_refuses_a_group_writable_object_before_deleting_manifests() {
+            let fixture = Fixture::new();
+            let restore = capture_for_prune(&fixture, "orphan", b"unsafe", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let blob = object(&fixture, b"unsafe");
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o666)).unwrap();
+            let error = prune(&fixture.0, &proof_store, &outputs, false, 0)
+                .err()
+                .unwrap();
+            assert!(error.contains("writable by other users"), "{error}");
+            let hash = restore.manifest.strip_prefix("m-").unwrap();
+            assert!(outputs
+                .join("v1/manifests")
+                .join(&hash[..2])
+                .join(format!("{}.json", &hash[2..]))
+                .exists());
+            assert!(blob.exists());
+        }
+
+        #[test]
+        fn prune_waits_for_capture_to_publish_its_proof() {
+            let fixture = Fixture::new();
+            let prepared = fixture.prepared();
+            fs::create_dir(fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"in flight").unwrap();
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let mut proof = Fixture::proof();
+            let captured = capture_impl(Capture {
+                root: &fixture.0,
+                proof_store: &proof_store,
+                outputs: &outputs,
+                explicit: false,
+                implicit_proof: true,
+                key: "inflight",
+                proof: &proof,
+                prepared: &prepared,
+                trace: &fixture.trace(),
+            })
+            .unwrap();
+            proof.restore = Some(captured.restore.clone());
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let root = fixture.0.clone();
+            let thread_proof_store = proof_store.clone();
+            let thread_outputs = outputs.clone();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                done_tx
+                    .send(prune(&root, &thread_proof_store, &thread_outputs, false, 0))
+                    .unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err());
+            crate::proof::Store::new(proof_store.clone())
+                .save("inflight", proof)
+                .unwrap();
+            drop(captured);
+            let result = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            worker.join().unwrap();
+            assert_eq!((result.manifests, result.objects), (0, 0));
+            assert!(object(&fixture, b"in flight").exists());
+        }
+
+        #[test]
+        fn prune_refuses_foreign_owner_and_invalid_proof_before_deleting() {
+            let fixture = Fixture::new();
+            capture_for_prune(&fixture, "orphan", b"orphan", false);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let error = prune(&fixture.0, &fixture.0.join("other"), &outputs, false, 0)
+                .err()
+                .unwrap();
+            assert_eq!(error, "the outputs store belongs to another proof store");
+            fs::create_dir_all(proof_store.join("proofs")).unwrap();
+            fs::write(proof_store.join("proofs/bad.json"), b"{").unwrap();
+            assert!(prune(&fixture.0, &proof_store, &outputs, false, 0).is_err());
+            assert!(object(&fixture, b"orphan").exists());
         }
 
         #[test]

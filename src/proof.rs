@@ -153,6 +153,8 @@ pub struct ProofSummary {
     pub platforms: Vec<String>,
     /// Names the newest proof leaves out of its environment (see `Proof::env_excluded`).
     pub ignored: Vec<String>,
+    /// Captured output counts in the newest proof.
+    pub restore: Option<(u64, u64)>,
 }
 
 pub struct Store {
@@ -373,6 +375,51 @@ impl Store {
         Ok(removed)
     }
 
+    /// Read every proof file before pruning. A damaged file is an error, not evidence that its
+    /// manifests are unused. Proof files are installed by rename, so each read sees one version.
+    pub(crate) fn referenced_manifests(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut manifests = std::collections::BTreeSet::new();
+        let entries = match fs::read_dir(self.dir.join("proofs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(manifests),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(entry.path())?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let proofs = value["proofs"].as_array().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "proof file has no proofs array")
+            })?;
+            for proof in proofs {
+                if !proof.is_object() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid proof"));
+                }
+                let Some(restore) = proof.get("restore").filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                let hash = restore["manifest"]
+                    .as_str()
+                    .and_then(|value| value.strip_prefix("m-"))
+                    .filter(|hash| {
+                        hash.len() == 64
+                            && hash
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid manifest reference")
+                    })?;
+                manifests.insert(hash.to_owned());
+            }
+        }
+        Ok(manifests)
+    }
+
     pub fn list(&self) -> Vec<ProofSummary> {
         let mut out = Vec::new();
         let Ok(rd) = fs::read_dir(self.dir.join("proofs")) else {
@@ -415,6 +462,10 @@ impl Store {
                         dirs,
                         platforms,
                         ignored: p.env_excluded.clone(),
+                        restore: p
+                            .restore
+                            .as_ref()
+                            .map(|restore| (restore.entries, restore.bytes)),
                     });
                 }
             }
