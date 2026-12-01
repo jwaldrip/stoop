@@ -68,7 +68,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         inputs,
         outputs: Vec::new(),
         removed: Vec::new(),
-        ignore: None,
+        ignore: Some(Vec::new()),
         allow_network: Some(false),
         priors: None,
         unplannable: Vec::new(),

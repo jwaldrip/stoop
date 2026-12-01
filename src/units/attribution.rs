@@ -885,6 +885,10 @@ pub(crate) fn screen<'p>(
     if lookup.hit_idx.is_some() {
         return Err(Refusal::Unchanged);
     }
+    // A proof made under other recording options cannot authorize partial work.
+    if lookup.why == "options changed" {
+        return Err(Refusal::Options);
+    }
     let pending = pending?;
     // 3: with no legacy proof at all, the first run is the full command.
     if lookup.proofs.is_empty() {
@@ -1179,6 +1183,68 @@ mod tests {
     use std::io;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    #[test]
+    fn options_changed_miss_starts_no_subset() {
+        use crate::proof::Store;
+        use crate::run::{Lookup, Opts, RunCx};
+        use std::collections::BTreeMap;
+        let root = PathBuf::from(".");
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let salt = None;
+        let store = Store::new(root.join(".stoop"));
+        let options = Opts::default();
+        let hook = Some(super::Hook {
+            original: vec![],
+            argv: vec![],
+            removed: vec![],
+            spans: vec![],
+            placeholders: vec![],
+            shell_env_code: false,
+            placeholder: String::new(),
+        });
+        let cx = RunCx {
+            o: &options,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let lookup = Lookup {
+            proofs: vec![],
+            hit_idx: None,
+            why: "options changed".into(),
+            first_changed_input: None,
+            seen: Default::default(),
+            restore: None,
+            t0: std::time::Instant::now(),
+        };
+        let decision = super::screen(
+            &cx,
+            hook.as_ref().unwrap(),
+            &super::Config::default(),
+            &lookup,
+            Err(super::Refusal::NoProof),
+        );
+        assert!(
+            matches!(decision, Err(super::Refusal::Options)),
+            "options-changed miss admitted a subset"
+        );
+    }
 
     #[test]
     fn a_unit_env_is_restored_exactly_after_a_launch() {

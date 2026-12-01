@@ -48,6 +48,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     };
+    if proof.ignore.is_none() || proof.allow_network != Some(false) {
+        return verdict(
+            Decision::Full(Some("options changed".to_owned())),
+            None,
+            false,
+        );
+    }
     if let Some(reason) = leftover(cx, view) {
         return verdict(Decision::Full(Some(reason)), None, clean);
     }

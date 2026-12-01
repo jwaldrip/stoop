@@ -171,7 +171,7 @@ impl Fixture {
         let version = tracer_version::TRACER_VERSION;
         let provenance =
             json!({"os":"linux", "arch":"x86_64", "tracer":"ptrace-seccomp", "version":version});
-        let digest_bytes = format!("[[],[],[],{{}},{{}},[],[],[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
+        let digest_bytes = format!("[[],[],[],{{}},{{}},[],[],false,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
         let digest = format!(
             "p-{}",
             &blake3::hash(digest_bytes.as_bytes()).to_hex()[..32]
@@ -184,7 +184,7 @@ impl Fixture {
             let mut steps = Vec::new();
             for n in 1..=2 {
                 let key = sh_key(&format!("echo {id}{n}"), id);
-                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"inputs":[],"outputs":[],"removed":[],"ignore":[],"priors":[],"unplannable":[],"probes":{}});
+                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"inputs":[],"outputs":[],"removed":[],"ignore":[],"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
                 put_ref(
                     &self.remote,
                     &key,
@@ -343,6 +343,65 @@ fn plan_fetches_only_referenced_job_and_step_refs() {
     assert_eq!(
         serde_json::from_slice::<Value>(&result.stdout).unwrap(),
         serde_json::from_slice::<Value>(&expected.stdout).unwrap()
+    );
+}
+
+#[test]
+fn synced_pre_option_proof_is_cold() {
+    let f = Fixture::new();
+    let refs = f.populate();
+    let job_ref = refs
+        .iter()
+        .find(|r| r.starts_with("refs/stoop/job-"))
+        .unwrap();
+    let mut job: Value =
+        serde_json::from_str(&git(&f.remote, &["cat-file", "blob", job_ref])).unwrap();
+    let step_key = job["records"][0]["steps"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proof_ref = format!("refs/stoop/{step_key}");
+    let mut proof: Value =
+        serde_json::from_str(&git(&f.remote, &["cat-file", "blob", &proof_ref])).unwrap();
+    proof["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    let version = tracer_version::TRACER_VERSION;
+    let bytes = format!("[[],[],[],{{}},{{}},[],[],null,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
+    job["records"][0]["steps"][0]["proof"] = json!(format!(
+        "p-{}",
+        &blake3::hash(bytes.as_bytes()).to_hex()[..32]
+    ));
+    put_ref(&f.remote, &step_key, &proof);
+    put_ref(&f.remote, job["key"].as_str().unwrap(), &job);
+    let checkout = f.clone_at("legacy-option");
+    let result = f.command(
+        &checkout,
+        &[
+            "plan",
+            "--workflow",
+            ".github/workflows/ci.yml",
+            "--sync",
+            "git",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "legacy proof caused an error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(plan["skip"], json!([]));
+    assert!(
+        plan["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["code"] == "old-proof"),
+        "{plan}"
     );
 }
 

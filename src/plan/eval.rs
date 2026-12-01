@@ -729,7 +729,7 @@ fn evaluate(
         if let Err(reason) = proof_platform(&proof, spec, record) {
             return decision(Code::ProofPlatform, format!("step {index}: {reason}"));
         }
-        if proof.ignore.is_none() {
+        if proof.ignore.is_none() || proof.allow_network.is_none() {
             return decision(Code::OldProof, format!("step {index}: old proof"));
         }
         if ctx.max_age == 0 {
@@ -1449,6 +1449,20 @@ mod tests {
             "old job record skipped with pre-option proof"
         );
         assert_eq!(decision.code, Code::ProofMissing, "{}", decision.detail);
+    }
+
+    #[test]
+    fn job_record_naming_a_legacy_proof_is_cold() {
+        let mut fixture = Fixture::new();
+        let mut old = proof(vec![]);
+        old.allow_network = None;
+        fixture.install(vec![old]);
+        let decision = fixture.decide(BTreeMap::new());
+        assert!(
+            !decision.skip,
+            "legacy proof skipped under a current digest"
+        );
+        assert_eq!(decision.code, Code::OldProof, "{}", decision.detail);
     }
 
     #[test]

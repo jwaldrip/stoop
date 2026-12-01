@@ -37,6 +37,9 @@ impl Workspace {
             "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
             "inputs": [],
             "outputs": [],
+            "ignore": ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/run",
+                       "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/mtab", ".stoop"],
+            "allow_network": false,
             "probes": {}
         });
         let version = if provenance.is_some() { 4 } else { 1 };
@@ -212,6 +215,31 @@ fn matching_platform_still_uses_a_proof() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stderr(&out).contains("stoop: skip"), "{}", stderr(&out));
     assert!(!w.0.join("marker").exists());
+}
+
+#[test]
+fn legacy_proof_without_network_option_is_cold() {
+    let w = Workspace::new();
+    let path = w.proof("spike", Some(current()));
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let out = explanation(&w);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "legacy option proof did not miss: {}",
+        stderr(&out)
+    );
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        assert!(stderr(&out).contains("options changed"), "{}", stderr(&out));
+    }
 }
 
 #[test]

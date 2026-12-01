@@ -51,6 +51,39 @@ fn split(s: &Suite, env: &[(&str, &str)]) -> Output {
     s.hook(&with(&[SPLIT], env))
 }
 
+#[test]
+fn options_changed_miss_runs_whole_without_attribution() {
+    let s = Suite::new();
+    success(&s.hook(&[]));
+    let directory = s.root.join(".stoop/proofs");
+    let paths: Vec<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    let mut stored: Value = serde_json::from_slice(&fs::read(&paths[0]).unwrap()).unwrap();
+    stored["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_network");
+    fs::write(&paths[0], serde_json::to_vec(&stored).unwrap()).unwrap();
+    s.clear_log();
+    let out = s.hook(&[]);
+    success(&out);
+    assert!(stderr(&out).contains("options changed"), "{}", stderr(&out));
+    let launches = s.launches();
+    assert_eq!(
+        launches.len(),
+        1,
+        "options-changed miss started partial units: {}",
+        stderr(&out)
+    );
+    assert!(
+        launches[0].args.is_empty(),
+        "options-changed miss did not run the whole command"
+    );
+}
+
 fn explain_with(s: &Suite, options: &[&str], env: &[(&str, &str)], on: bool) -> Output {
     let mut command = s.stoop(&s.root);
     command
