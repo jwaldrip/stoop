@@ -782,6 +782,11 @@ fn failing_check_role_command_does_not_publish_a_job_record() {
     );
     assert!(w.records().is_empty());
     assert!(!w.temp.join("stoop/journal.json").exists());
+    let lines = fs::read_to_string(w.temp.join("stoop/ledger-v1.jsonl")).unwrap();
+    let row: Value = serde_json::from_str(lines.trim()).unwrap();
+    assert_eq!(row["decision"], "ran");
+    assert_eq!(row["status"], 1);
+    assert_eq!(row["record"], false);
 }
 
 #[test]
