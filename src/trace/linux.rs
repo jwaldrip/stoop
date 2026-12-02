@@ -3701,11 +3701,9 @@ impl Tracer<'_> {
         }
         let (what, client) = self.owned_connects.remove(&client_inode).unwrap();
         let server = self.owned_accepts.remove(&client_inode).unwrap();
-        if socket_peer::pair_is_owned(&client, &server, &self.live_tasks) {
-            self.internal_socket();
-        } else {
-            self.refuse_local_connect(&what);
-            self.flag("it accepted a connection whose peer ownership could not be established");
+        match socket_peer::pair_is_owned(&client, &server, &self.live_tasks) {
+            Ok(()) => self.internal_socket(),
+            Err(reason) => self.flag(&format!("it connected to a local service ({what}) whose peer ownership could not be established: {reason}")),
         }
     }
 
@@ -3714,18 +3712,23 @@ impl Tracer<'_> {
             Some(fd) if fd < 0 => {}
             Some(fd) if self.owned_accepts.len() < MAX_EXEC_TASKS => {
                 let peer = i32::try_from(fd)
-                    .ok()
+                    .map_err(|_| "accepted descriptor is invalid")
                     .and_then(|fd| socket_peer::inspect(tid, fd, None, self.shared_fds));
-                if let Some((client_inode, peer)) =
-                    peer.and_then(|peer| socket_peer::peer_inode(&peer).map(|inode| (inode, peer)))
-                {
-                    if self.owned_accepts.insert(client_inode, peer).is_some() {
-                        self.flag("it accepted ambiguous Unix socket peers");
-                    } else {
-                        self.reconcile_owned_socket(client_inode);
+                match peer {
+                    Ok(peer) => {
+                        if let Some(client_inode) = socket_peer::peer_inode(&peer) {
+                            if self.owned_accepts.insert(client_inode, peer).is_some() {
+                                self.flag("it accepted ambiguous Unix socket peers");
+                            } else {
+                                self.reconcile_owned_socket(client_inode);
+                            }
+                        } else {
+                            self.flag("it accepted a connection whose peer could not be inspected: socket diagnostics unavailable");
+                        }
                     }
-                } else {
-                    self.flag("it accepted a connection whose peer is outside the traced process tree or cannot be inspected");
+                    Err(reason) => self.flag(&format!(
+                        "it accepted a connection whose peer could not be inspected: {reason}"
+                    )),
                 }
             }
             _ => self.flag("it accepted a connection whose peer could not be inspected"),
@@ -3736,23 +3739,29 @@ impl Tracer<'_> {
         let Some(pending) = self.pending_connect.remove(&tid) else {
             return;
         };
-        if result == Some(0) && self.owned_connects.len() < MAX_EXEC_TASKS {
-            let peer = pending.socket_id.and_then(|identity| {
-                socket_peer::inspect(tid, pending.fd, Some(identity), self.shared_fds)
-            });
-            if let Some(peer) = peer {
-                let inode = peer.socket;
-                if self
-                    .owned_connects
-                    .insert(inode, (pending.what, peer))
-                    .is_some()
-                {
-                    self.flag("it connected through an ambiguous Unix socket");
-                } else {
-                    self.reconcile_owned_socket(inode);
-                }
+        if result == Some(0) {
+            if self.owned_connects.len() >= MAX_EXEC_TASKS {
+                self.refuse_local_connect(&pending.what);
                 return;
             }
+            let peer = pending
+                .socket_id
+                .ok_or("socket descriptor was unavailable at syscall entry")
+                .and_then(|identity| {
+                    socket_peer::inspect(tid, pending.fd, Some(identity), self.shared_fds)
+                });
+            match peer {
+                Ok(peer) => {
+                    let inode = peer.socket;
+                    if self.owned_connects.insert(inode, (pending.what, peer)).is_some() {
+                        self.flag("it connected through an ambiguous Unix socket");
+                    } else {
+                        self.reconcile_owned_socket(inode);
+                    }
+                }
+                Err(reason) => self.flag(&format!("it connected to a local service ({}) whose peer could not be inspected: {reason}", pending.what)),
+            }
+            return;
         }
         if result != Some(-(libc::ENOENT as i64)) {
             self.refuse_local_connect(&pending.what);

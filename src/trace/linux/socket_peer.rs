@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -71,23 +70,31 @@ fn socket_option(fd: i32, option: i32) -> Option<i32> {
 
 /// Duplicate exactly the descriptor that entered connect, or the freshly returned accept fd.
 /// A shared table can replace either number while the tracee is stopped, so it is refused.
-pub(super) fn inspect(tid: i32, fd: i32, expected: Option<SocketId>, shared: bool) -> Option<Peer> {
-    if shared || !unique_fd_table(tid) {
-        return None;
+pub(super) fn inspect(
+    tid: i32,
+    fd: i32,
+    expected: Option<SocketId>,
+    shared: bool,
+) -> Result<Peer, &'static str> {
+    if shared {
+        return Err("descriptor table was shared");
     }
-    let before = socket_id(tid, fd)?;
+    if !unique_fd_table(tid) {
+        return Err("descriptor table is not exclusive or cannot be inspected");
+    }
+    let before = socket_id(tid, fd).ok_or("socket descriptor is unavailable")?;
     if expected.is_some_and(|identity| identity != before) {
-        return None;
+        return Err("socket descriptor changed after syscall entry");
     }
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, 0) } as i32;
     if pidfd < 0 {
-        return None;
+        return Err("pidfd_open was refused");
     }
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     let duplicate =
         unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0) } as i32;
     if duplicate < 0 {
-        return None;
+        return Err("pidfd_getfd was refused");
     }
     let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -101,17 +108,21 @@ pub(super) fn inspect(tid: i32, fd: i32, expected: Option<SocketId>, shared: boo
             },
             socket_id(tid, fd),
         )
-        || socket_option(duplicate.as_raw_fd(), libc::SO_DOMAIN) != Some(libc::AF_UNIX)
+    {
+        return Err("socket descriptor identity changed");
+    }
+    if socket_option(duplicate.as_raw_fd(), libc::SO_DOMAIN) != Some(libc::AF_UNIX)
         || !safe_socket_type(socket_option(duplicate.as_raw_fd(), libc::SO_TYPE))
     {
-        return None;
+        return Err("socket is not an inspectable Unix stream or seqpacket");
     }
-    let peer_pidfd = socket_option(duplicate.as_raw_fd(), libc::SO_PEERPIDFD)?;
+    let peer_pidfd = socket_option(duplicate.as_raw_fd(), libc::SO_PEERPIDFD)
+        .ok_or("SO_PEERPIDFD is unavailable or was refused")?;
     if peer_pidfd < 0 {
-        return None;
+        return Err("SO_PEERPIDFD returned an invalid descriptor");
     }
     let peer_pidfd = unsafe { OwnedFd::from_raw_fd(peer_pidfd) };
-    Some(Peer {
+    Ok(Peer {
         socket: before.ino,
         peer_pidfd,
     })
@@ -229,8 +240,47 @@ fn parse_diag(bytes: &[u8], inode: u32) -> Option<u64> {
     None
 }
 
-fn vanished(error: &io::Error, path: &Path) -> bool {
-    error.kind() == io::ErrorKind::NotFound && !path.exists()
+fn visible_proc_mount(mountinfo: &str) -> bool {
+    let mut found = false;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = before.split_whitespace();
+        let (Some(root), Some(mount), Some(_options)) =
+            (fields.nth(3), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if mount != "/proc" {
+            continue;
+        }
+        if root != "/" || after.split_whitespace().next() != Some("proc") {
+            return false;
+        }
+        for option in line.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
+            if option.starts_with("hidepid=") && option != "hidepid=0" && option != "hidepid=off" {
+                return false;
+            }
+        }
+        found = true;
+    }
+    found
+}
+
+fn complete_proc_namespace() -> bool {
+    // The initial PID namespace has a fixed kernel inode (PROC_PID_INIT_INO).
+    const INITIAL_PID_NAMESPACE: u64 = 0xefff_fffc;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c"/proc".as_ptr(), &mut stat) } != 0 || stat.f_type != 0x9fa0 {
+        return false;
+    }
+    for path in ["/proc/self/ns/pid", "/proc/1/ns/pid"] {
+        if !fs::metadata(path).is_ok_and(|metadata| metadata.ino() == INITIAL_PID_NAMESPACE) {
+            return false;
+        }
+    }
+    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| visible_proc_mount(&text))
 }
 
 /// No inaccessible process or descriptor may be assumed not to hold the socket.
@@ -250,22 +300,16 @@ fn all_holders_traced_in(proc_root: &Path, inodes: [u64; 2], traced: &HashSet<i3
         {
             continue;
         }
-        let process_path = process.path();
-        let tasks = match fs::read_dir(process_path.join("task")) {
-            Ok(tasks) => tasks,
-            Err(error) if vanished(&error, &process_path) => continue,
-            Err(_) => return false,
+        let Ok(tasks) = fs::read_dir(process.path().join("task")) else {
+            return false;
         };
         for task in tasks {
             let Ok(task) = task else { return false };
             let Ok(tid) = task.file_name().to_string_lossy().parse::<i32>() else {
                 return false;
             };
-            let task_path = task.path();
-            let descriptors = match fs::read_dir(task_path.join("fd")) {
-                Ok(descriptors) => descriptors,
-                Err(error) if vanished(&error, &task_path) => continue,
-                Err(_) => return false,
+            let Ok(descriptors) = fs::read_dir(task.path().join("fd")) else {
+                return false;
             };
             for descriptor in descriptors {
                 let Ok(descriptor) = descriptor else {
@@ -282,7 +326,6 @@ fn all_holders_traced_in(proc_root: &Path, inodes: [u64; 2], traced: &HashSet<i3
                             }
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => return false,
                 }
             }
@@ -295,18 +338,49 @@ pub(super) fn peer_inode(peer: &Peer) -> Option<u64> {
     diag_peer(peer.socket)
 }
 
-pub(super) fn pair_is_owned(client: &Peer, server: &Peer, traced: &HashSet<i32>) -> bool {
-    client.socket != server.socket
-        && peer_pid(client).is_some_and(|pid| traced.contains(&pid))
-        && peer_pid(server).is_some_and(|pid| traced.contains(&pid))
-        && diag_peer(client.socket) == Some(server.socket)
-        && diag_peer(server.socket) == Some(client.socket)
-        && all_holders_traced_in(Path::new("/proc"), [client.socket, server.socket], traced)
+pub(super) fn pair_is_owned(
+    client: &Peer,
+    server: &Peer,
+    traced: &HashSet<i32>,
+) -> Result<(), &'static str> {
+    if !complete_proc_namespace() {
+        return Err("process namespace or proc mount is incomplete");
+    }
+    if client.socket == server.socket {
+        return Err("socket endpoints have the same inode");
+    }
+    if !peer_pid(client).is_some_and(|pid| traced.contains(&pid))
+        || !peer_pid(server).is_some_and(|pid| traced.contains(&pid))
+    {
+        return Err("peer pidfd is stale, unavailable, or outside the trace");
+    }
+    if diag_peer(client.socket) != Some(server.socket)
+        || diag_peer(server.socket) != Some(client.socket)
+    {
+        return Err("socket diagnostics could not match both endpoints");
+    }
+    if !all_holders_traced_in(Path::new("/proc"), [client.socket, server.socket], traced) {
+        return Err("socket holder census is incomplete or includes an outside holder");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_or_partial_proc_mounts_cannot_authorize_a_census() {
+        let visible = "1 0 0:9 / /proc rw,nosuid - proc proc rw\n";
+        assert!(visible_proc_mount(visible));
+        assert!(!visible_proc_mount(
+            "1 0 0:9 / /proc rw - proc proc rw,hidepid=2\n"
+        ));
+        assert!(!visible_proc_mount("1 0 0:9 /1 /proc rw - proc proc rw\n"));
+        assert!(!visible_proc_mount("1 0 0:9 / /proc rw - tmpfs tmpfs rw\n"));
+        assert!(!visible_proc_mount("1 0 0:9 / /other rw - proc proc rw\n"));
+        assert!(!visible_proc_mount("malformed\n"));
+    }
 
     #[test]
     fn pidfd_info_rejects_exited_and_uninspectable_peers() {
