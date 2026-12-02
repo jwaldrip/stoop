@@ -80,6 +80,8 @@ enum Op {
         path: usize,
         flags: Option<usize>,
     },
+    /// openat2 with a readable, ordinary open_how structure.
+    OpenAt2,
     /// stat, access, readlink, link source: a look at the name.
     Look {
         dirfd: Option<usize>,
@@ -192,10 +194,7 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
                 flags: Some(2),
             }],
         ),
-        (
-            s(libc::SYS_openat2),
-            vec![Unsound("it used openat2, which the tracer cannot follow")],
-        ),
+        (s(libc::SYS_openat2), vec![OpenAt2]),
         (
             s(libc::SYS_open_by_handle_at),
             vec![Unsound(
@@ -3723,6 +3722,33 @@ impl Tracer<'_> {
         }
     }
 
+    fn openat2(&mut self, pid: i32, args: &[u64; 6]) {
+        // Another thread could change open_how after the entry stop. Do not record a
+        // partial observation when the trace has ever shared its address space.
+        if self.shared_context {
+            self.flag("it used openat2 with shared process memory");
+            return;
+        }
+        if args[3] != 24 {
+            self.flag("it used openat2 with an unsupported open_how size");
+            return;
+        }
+        let mut how = [0u8; 24];
+        if read_mem_into(pid, args[2], &mut how) != Some(how.len()) {
+            self.flag("it used openat2 with an unreadable open_how");
+            return;
+        }
+        let flags = u64::from_ne_bytes(how[0..8].try_into().unwrap());
+        let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
+        if flags > u32::MAX as u64 || resolve != 0 {
+            self.flag("it used openat2 with unsupported flags or path resolution");
+            return;
+        }
+        let mut open_args = *args;
+        open_args[2] = flags;
+        self.open(pid, &open_args, Some(0), 1, Some(2));
+    }
+
     fn open(
         &mut self,
         pid: i32,
@@ -4204,6 +4230,7 @@ impl Tracer<'_> {
         for op in ops {
             match op {
                 Op::Open { dirfd, path, flags } => self.open(pid, &args, dirfd, path, flags),
+                Op::OpenAt2 => self.openat2(pid, &args),
                 Op::CloseFd => self.close_consumed(pid, args[0] as i32),
                 Op::SeekFd => self.invalidate_consumption_inode(pid, args[0] as i32),
                 Op::ReplaceFd => {
@@ -4506,6 +4533,17 @@ mod tests {
             ];
             let legacy_nrs: Vec<_> = legacy.iter().map(|(nr, _)| *nr).collect();
             let floor_nrs: Vec<_> = floor.iter().map(|(nr, _)| *nr).collect();
+            // Keep the historical snapshot for the rest of the table. openat2 is
+            // now handled instead of refused, without changing the BPF program.
+            let mut baseline = legacy.clone();
+            let openat2 = baseline
+                .iter_mut()
+                .find(|(nr, _)| *nr == libc::SYS_openat2)
+                .unwrap();
+            assert_eq!(openat2.1, vec![Op::OpenAt2]);
+            openat2.1 = vec![Op::Unsound(
+                "it used openat2, which the tracer cannot follow",
+            )];
             let mut expected = legacy_nrs.clone();
             expected.extend(additional.into_iter().filter(|nr| !legacy_nrs.contains(nr)));
             assert_eq!(floor_nrs, expected);
@@ -4553,7 +4591,7 @@ mod tests {
                 _ => unreachable!("unsupported tracer architecture"),
             };
             assert_eq!(
-                blake3::hash(format!("{legacy:?}").as_bytes())
+                blake3::hash(format!("{baseline:?}").as_bytes())
                     .to_hex()
                     .as_str(),
                 expected_table
@@ -5260,6 +5298,29 @@ for path in sys.argv[1:]:
             execs: None,
             t: Trace::default(),
         }
+    }
+    #[test]
+    fn openat2_refuses_uninspectable_or_shared_arguments() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut tracer = empty_tracer();
+        tracer.openat2(tid, &[0, 0, 1, 24, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with an unreadable open_how"]
+        );
+        let mut tracer = empty_tracer();
+        tracer.shared_context = true;
+        tracer.openat2(tid, &[0, 0, 0, 24, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with shared process memory"]
+        );
+        let mut tracer = empty_tracer();
+        tracer.openat2(tid, &[0, 0, 0, 8, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with an unsupported open_how size"]
+        );
     }
 
     #[test]

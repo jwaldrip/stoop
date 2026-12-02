@@ -141,6 +141,37 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
 }
 
 #[test]
+fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
+    let w = Ws::new("openat2-input");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,0); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.read(f,100); os.close(f)'";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    w.write("in.txt", "changed");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn openat2_path_resolution_flags_remain_unrecorded() {
+    let w = Ws::new("openat2-resolve");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,4); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("unsupported flags or path resolution"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_file_the_command_never_read_does_not_matter() {
     let w = Ws::new("unrelated");
     w.sh("cat in.txt > /dev/null");
