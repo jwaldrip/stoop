@@ -116,8 +116,9 @@ func checkedBadgeJSON(body []byte, empty bool) error {
 	if err != nil {
 		return errors.New("invalid badge timestamp")
 	}
+	// A process cache hit can be cached again by Hosting.
 	age := time.Since(asof)
-	if age < -2*time.Minute || age > 12*time.Minute {
+	if age < -2*time.Minute || age > 22*time.Minute {
 		return errors.New("stale badge timestamp")
 	}
 	to := asof.UTC().Format("2006-01-02")

@@ -1,0 +1,408 @@
+name: Collector deploy
+
+# Nothing calls this reusable workflow until a separate activation change.
+# Its caller must depend on successful collector and Terraform tests for this
+# same push and grant contents: read and id-token: write. The owner's WIF
+# provider must restrict repository_id 1461965814, repository_owner_id 43164,
+# event_name push, ref refs/heads/main, and job_workflow_ref
+# jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main.
+# The provider must retain its default audience, not the public claim audience.
+on:
+  workflow_call:
+    outputs:
+      deployed:
+        description: Whether this revision was deployed rather than superseded
+        value: ${{ jobs.deploy.outputs.deployed }}
+      image_digest:
+        description: Immutable digest of the deployed image
+        value: ${{ jobs.deploy.outputs.image_digest }}
+      hosting_origin:
+        description: Firebase Hosting origin
+        value: ${{ jobs.deploy.outputs.hosting_origin }}
+      public_origin:
+        description: Public collector origin
+        value: ${{ jobs.deploy.outputs.public_origin }}
+      service_uri:
+        description: Cloud Run service URI
+        value: ${{ jobs.deploy.outputs.service_uri }}
+      required_dns_updates:
+        description: DNS updates reported by Firebase
+        value: ${{ jobs.deploy.outputs.required_dns_updates }}
+      reports_accepted:
+        description: Whether CI reports are accepted
+        value: ${{ jobs.deploy.outputs.reports_accepted }}
+      developer_reports_accepted:
+        description: Whether developer reports are accepted
+        value: ${{ jobs.deploy.outputs.developer_reports_accepted }}
+
+permissions: {}
+
+env:
+  METRICS_GCP_PROJECT: ${{ vars.METRICS_GCP_PROJECT }}
+  METRICS_WIF_PROVIDER: ${{ vars.METRICS_WIF_PROVIDER }}
+  METRICS_DEPLOYER: ${{ vars.METRICS_DEPLOYER }}
+  METRICS_TF_STATE_BUCKET: ${{ vars.METRICS_TF_STATE_BUCKET }}
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+# Serialize the proof with the deploy, so a newer revision cannot replace the
+# image while its predecessor is being checked. The caller must use a different
+# concurrency group. A queued superseded run may be replaced by a newer one.
+concurrency:
+  group: stoop-metrics-deploy
+  cancel-in-progress: false
+
+# stoop: exempt -- deploys infrastructure and runs live read-only proofs
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'jwaldrip/stoop' &&
+      github.repository_id == '1461965814' &&
+      github.repository_owner_id == '43164' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      deployed: ${{ steps.publish.outputs.deployed }}
+      image_digest: ${{ steps.publish.outputs.image_digest }}
+      hosting_origin: ${{ steps.publish.outputs.hosting_origin }}
+      public_origin: ${{ steps.publish.outputs.public_origin }}
+      service_uri: ${{ steps.publish.outputs.service_uri }}
+      required_dns_updates: ${{ steps.publish.outputs.required_dns_updates }}
+      reports_accepted: ${{ steps.publish.outputs.reports_accepted }}
+      developer_reports_accepted: ${{ steps.publish.outputs.developer_reports_accepted }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate identity and configuration
+        shell: bash
+        # stoop: unwrapped -- validates the deployment identity and configuration
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != 'jwaldrip/stoop' || "$GITHUB_REPOSITORY_ID" != '1461965814' || "$GITHUB_REPOSITORY_OWNER_ID" != '43164' || "$GITHUB_EVENT_NAME" != 'push' || "$GITHUB_REF" != 'refs/heads/main' || "$GITHUB_WORKFLOW_REF" != 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main' ]]; then
+            echo 'Unexpected caller identity.' >&2
+            exit 1
+          fi
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ "$(git rev-parse --verify HEAD)" != "$GITHUB_SHA" ]]; then
+            echo 'Checkout does not match the push commit.' >&2
+            exit 1
+          fi
+          if [[ ! "$METRICS_GCP_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+            echo 'Invalid METRICS_GCP_PROJECT.' >&2
+            exit 1
+          fi
+          if [[ ! "$METRICS_WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]]; then
+            echo 'Invalid METRICS_WIF_PROVIDER.' >&2
+            exit 1
+          fi
+          if [[ ! "$METRICS_DEPLOYER" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]]; then
+            echo 'Invalid METRICS_DEPLOYER.' >&2
+            exit 1
+          fi
+          if [[ ! "$METRICS_TF_STATE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ || "$METRICS_TF_STATE_BUCKET" == *..* ]]; then
+            echo 'Invalid METRICS_TF_STATE_BUCKET.' >&2
+            exit 1
+          fi
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ env.METRICS_GCP_PROJECT }}
+          workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
+          service_account: ${{ env.METRICS_DEPLOYER }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - name: Check deployed revision age
+        id: freshness
+        shell: bash
+        # stoop: unwrapped -- reads enabled APIs and the deployed revision
+        run: |
+          set -euo pipefail
+          # Cloud Run is not enabled on the first bootstrap. A failed service
+          # listing is an error, not evidence that the service is absent.
+          services="$(gcloud services list --enabled --project "$METRICS_GCP_PROJECT" --format='value(config.name)')"
+          if [[ $'\n'"$services"$'\n' != *$'\nrun.googleapis.com\n'* ]]; then
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          listed="$(gcloud run services list --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
+          count="$(jq -er 'if type == "array" then [.[] | select(.metadata.name == "stoop-metrics")] | length else error("invalid service list") end' <<< "$listed")"
+          if [[ "$count" == '0' ]]; then
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$count" != '1' ]]; then
+            echo 'Unexpected number of collector services.' >&2
+            exit 1
+          fi
+          live="$(jq -er '.[] | select(.metadata.name == "stoop-metrics") | .metadata.labels["stoop-commit"] | select(type == "string")' <<< "$listed")" || {
+            echo 'Existing collector has no commit label.' >&2
+            exit 1
+          }
+          if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "${live}^{commit}"; then
+            echo 'Existing collector commit is invalid or unavailable.' >&2
+            exit 1
+          fi
+          if [[ "$live" != "$GITHUB_SHA" ]] && git merge-base --is-ancestor "$GITHUB_SHA" "$live"; then
+            printf 'skipped: live revision %s already contains this commit\n' "$live"
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+          elif git merge-base --is-ancestor "$live" "$GITHUB_SHA"; then
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Live and requested commits have diverged; refusing deployment.' >&2
+            exit 1
+          fi
+      - name: Apply bootstrap plan
+        if: steps.freshness.outputs.deploy == 'true'
+        shell: bash
+        # stoop: unwrapped -- applies the checked bootstrap plan to cloud resources
+        run: |
+          set -euo pipefail
+          umask 077
+          plan="$RUNNER_TEMP/stoop-bootstrap.tfplan"
+          trap 'rm -f "$plan"' EXIT
+          root=collector/terraform/bootstrap
+          terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
+            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/bootstrap
+          terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m \
+            -var="project_id=$METRICS_GCP_PROJECT" -var="deployer_email=$METRICS_DEPLOYER" -out="$plan"
+          terraform -chdir="$root" show -json "$plan" | python3 collector/terraform/check-plan.py bootstrap -
+          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan"
+          terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
+            -var="project_id=$METRICS_GCP_PROJECT" -var="deployer_email=$METRICS_DEPLOYER"
+      - name: Build and push image
+        if: steps.freshness.outputs.deploy == 'true'
+        id: image
+        shell: bash
+        # stoop: unwrapped -- pushes the collector image to Artifact Registry
+        run: |
+          set -euo pipefail
+          image="$(terraform -chdir=collector/terraform/bootstrap output -raw image_repository)"
+          expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics"
+          if [[ "$image" != "$expected" ]]; then
+            echo 'Unexpected image repository.' >&2
+            exit 1
+          fi
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          docker build --tag "$image:$tag" collector
+          docker push "$image:$tag"
+          digest="$(gcloud artifacts docker images describe "$image:$tag" --project "$METRICS_GCP_PROJECT" --format='value(image_summary.digest)')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Artifact Registry returned an invalid image digest.' >&2
+            exit 1
+          fi
+          printf 'digest=%s\nimage=%s@%s\n' "$digest" "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Apply runtime plan
+        if: steps.freshness.outputs.deploy == 'true'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        # stoop: unwrapped -- applies the checked runtime plan to cloud resources
+        run: |
+          set -euo pipefail
+          umask 077
+          plan="$RUNNER_TEMP/stoop-runtime.tfplan"
+          trap 'rm -f "$plan"' EXIT
+          root=collector/terraform/runtime
+          terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
+            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime
+          terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m \
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -out="$plan"
+          terraform -chdir="$root" show -json "$plan" | python3 collector/terraform/check-plan.py runtime -
+          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan"
+          terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA"
+      - name: Publish deployment outputs
+        id: publish
+        shell: bash
+        env:
+          SHOULD_DEPLOY: ${{ steps.freshness.outputs.deploy }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        # stoop: unwrapped -- reads non-secret Terraform outputs
+        run: |
+          set -euo pipefail
+          if [[ "$SHOULD_DEPLOY" == 'false' ]]; then
+            echo 'deployed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$SHOULD_DEPLOY" == 'true' && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          root=collector/terraform/runtime
+          hosting="$(terraform -chdir="$root" output -raw hosting_origin)"
+          public="$(terraform -chdir="$root" output -raw public_origin)"
+          service="$(terraform -chdir="$root" output -raw service_uri)"
+          reports="$(terraform -chdir="$root" output -raw reports_accepted)"
+          developer="$(terraform -chdir="$root" output -raw developer_reports_accepted)"
+          dns="$(terraform -chdir="$root" output -json required_dns_updates | jq -ce .)"
+          if [[ ! "$hosting" =~ ^https://[a-z0-9][a-z0-9.-]+$ || "$public" != 'https://metrics.stoop.build' || ! "$service" =~ ^https://[a-z0-9][a-z0-9.-]+$ || ( "$reports" != 'true' && "$reports" != 'false' ) || ( "$developer" != 'true' && "$developer" != 'false' ) ]]; then
+            echo 'Unexpected deployment output.' >&2
+            exit 1
+          fi
+          {
+            echo 'deployed=true'
+            printf 'image_digest=%s\nhosting_origin=%s\npublic_origin=%s\nservice_uri=%s\n' "$IMAGE_DIGEST" "$hosting" "$public" "$service"
+            printf 'required_dns_updates=%s\nreports_accepted=%s\ndeveloper_reports_accepted=%s\n' "$dns" "$reports" "$developer"
+          } >> "$GITHUB_OUTPUT"
+
+  proof:
+    needs: deploy
+    if: >-
+      github.repository == 'jwaldrip/stoop' &&
+      github.repository_id == '1461965814' &&
+      github.repository_owner_id == '43164' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main' &&
+      needs.deploy.outputs.deployed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: collector/go.mod
+          cache-dependency-path: collector/go.sum
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ env.METRICS_GCP_PROJECT }}
+          workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
+          service_account: ${{ env.METRICS_DEPLOYER }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
+      - name: Verify serving revision
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ needs.deploy.outputs.image_digest }}
+        # stoop: unwrapped -- reads Cloud Run revision and traffic state
+        run: |
+          set -euo pipefail
+          service="$(gcloud run services describe stoop-metrics --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
+          revision="$(jq -er '.status.latestReadyRevisionName | select(type == "string" and length > 0)' <<< "$service")"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$revision" =~ ^[a-z][a-z0-9-]*$ ]]
+          jq -e --arg revision "$revision" --arg commit "$GITHUB_SHA" '
+            .metadata.labels["stoop-commit"] == $commit and
+            .status.latestCreatedRevisionName == $revision and
+            any(.status.conditions[]?; .type == "Ready" and .status == "True") and
+            ([.status.traffic[]? | select((.percent // 0) > 0)] |
+              length == 1 and .[0].revisionName == $revision and .[0].percent == 100)
+          ' <<< "$service" > /dev/null
+          described="$(gcloud run revisions describe "$revision" --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
+          expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@$IMAGE_DIGEST"
+          jq -e --arg revision "$revision" --arg image "$expected" '
+            .metadata.name == $revision and (.spec.containers | length == 1 and .[0].image == $image)
+          ' <<< "$described" > /dev/null
+          printf 'Serving revision: %s\n' "$revision"
+      - name: Verify Firestore TTL policies
+        shell: bash
+        # stoop: unwrapped -- polls read-only Firestore TTL state
+        run: |
+          set -euo pipefail
+          for attempt in {1..20}; do
+            fields="$(gcloud firestore fields ttls list --project "$METRICS_GCP_PROJECT" --database='(default)' --format=json)"
+            jq -e 'type == "array"' <<< "$fields" > /dev/null
+            if jq -e '
+              type == "array" and (. as $fields |
+                all(["jobs", "projects"][]; . as $group |
+                  any($fields[]; ((.name // "") | endswith("/collectionGroups/" + $group + "/fields/expire_at")) and .ttlConfig.state == "ACTIVE")))
+            ' <<< "$fields" > /dev/null; then
+              echo 'Both Firestore TTL policies are ACTIVE.'
+              exit 0
+            fi
+            if jq -e 'any(.[]; ((.name // "") | (endswith("/collectionGroups/jobs/fields/expire_at") or endswith("/collectionGroups/projects/fields/expire_at"))) and .ttlConfig.state == "NEEDS_REPAIR")' <<< "$fields" > /dev/null; then
+              echo 'A Firestore TTL policy needs repair.' >&2
+              exit 1
+            fi
+            if (( attempt < 20 )); then sleep 30; fi
+          done
+          echo 'Firestore TTL policies did not become ACTIVE.' >&2
+          exit 1
+      - name: Verify Firestore rules and logging exclusion
+        shell: bash
+        # stoop: unwrapped -- reads the released rules and project exclusion
+        run: |
+          set -euo pipefail
+          umask 077
+          rules="$RUNNER_TEMP/stoop-firestore-rules.json"
+          trap 'rm -f "$rules"' EXIT
+          token="$(gcloud auth print-access-token)"
+          get() {
+            printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - --fail --silent --show-error "$1"
+          }
+          project_number="$(gcloud projects describe "$METRICS_GCP_PROJECT" --format='value(projectNumber)')"
+          [[ "$project_number" =~ ^[0-9]+$ ]]
+          release="$(get "https://firebaserules.googleapis.com/v1/projects/$METRICS_GCP_PROJECT/releases/cloud.firestore")"
+          ruleset="$(jq -er --arg project "$METRICS_GCP_PROJECT" --arg number "$project_number" '
+            .rulesetName | capture("^projects/(?<project>[^/]+)/rulesets/(?<id>[A-Za-z0-9_-]+)$") |
+            select(.project == $project or .project == $number) | .id
+          ' <<< "$release")"
+          get "https://firebaserules.googleapis.com/v1/projects/$METRICS_GCP_PROJECT/rulesets/$ruleset" > "$rules"
+          python3 - "$rules" collector/terraform/runtime/firestore.rules <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          ruleset = json.loads(Path(sys.argv[1]).read_text())
+          files = ruleset["source"]["files"]
+          if len(files) != 1 or files[0]["content"].encode("utf-8") != Path(sys.argv[2]).read_bytes():
+              raise SystemExit("Released Firestore rules do not match the deny-all source")
+          print("Released Firestore rules match the deny-all source.")
+          PY
+          exclusion="$(get "https://logging.googleapis.com/v2/projects/$METRICS_GCP_PROJECT/exclusions/stoop-metrics-requests")"
+          jq -e --arg filter 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-metrics" AND log_id("run.googleapis.com/requests")' '
+            .name == "stoop-metrics-requests" and (.disabled // false) == false and .filter == $filter
+          ' <<< "$exclusion" > /dev/null
+          echo 'Project _Default sink exclusion matches the collector request filter.'
+      - name: Exercise public endpoints
+        id: endpoints
+        shell: bash
+        env:
+          HOSTING_ORIGIN: ${{ needs.deploy.outputs.hosting_origin }}
+          PUBLIC_ORIGIN: ${{ needs.deploy.outputs.public_origin }}
+          REPORTS_ACCEPTED: ${{ needs.deploy.outputs.reports_accepted }}
+        # stoop: unwrapped -- exercises read-only and deliberately rejected requests
+        run: |
+          set -euo pipefail
+          printf 'started=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED"
+          collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"
+      - name: Check project-scoped request logs
+        shell: bash
+        env:
+          PROOF_STARTED: ${{ steps.endpoints.outputs.started }}
+        # stoop: unwrapped -- reads project-scoped Cloud Logging entries
+        run: |
+          set -euo pipefail
+          sleep 60
+          filter="resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"stoop-metrics\" AND logName=\"projects/$METRICS_GCP_PROJECT/logs/run.googleapis.com%2Frequests\" AND timestamp>=\"$PROOF_STARTED\""
+          entries="$(gcloud logging read "$filter" --project "$METRICS_GCP_PROJECT" --freshness=1h --limit=1 --format=json)"
+          if ! jq -e 'type == "array" and length == 0' <<< "$entries" > /dev/null; then
+            echo 'A matching request log was visible in project-scoped Logging.' >&2
+            exit 1
+          fi
+          echo 'No matching request log was visible in the project-scoped sample.'
+          echo 'This does not check folder or organization sinks, or inaccessible destinations.'
+      - name: Record remaining observational gate
+        shell: bash
+        # stoop: unwrapped -- records what this proof does not establish
+        run: |
+          {
+            echo 'Scheduler execution and checkpoint/day fold readback remain post-deploy observations.'
+            echo 'Observe a real Scheduler execution and resulting Firestore records after legitimate reports exist.'
+            echo 'This workflow does not call the totals endpoint or create test reports.'
+          } >> "$GITHUB_STEP_SUMMARY"
