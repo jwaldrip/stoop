@@ -794,6 +794,7 @@ mod tests {
         let now = proof::now();
         let proof = proof::Proof {
             created: now,
+            duration_ms: None,
             argv: vec![],
             cwd: Some(String::new()),
             scope: None,

@@ -7,7 +7,7 @@
     <tr><td><code>stoop run [options] -- &lt;command&gt; [args...]</code></td><td>Skip the command if a proof matches; otherwise run it traced and record a proof if it passes. The default, so <code>stoop -- make test</code> works too.</td></tr>
     <tr><td><code>stoop explain [options] -- &lt;command&gt; [args...]</code></td><td>Say what would happen and why, without launching the command. Checks local proofs only and prints what differed; configured probes can run.</td></tr>
     <tr><td><code>stoop sh &lt;script&gt; [args...]</code></td><td>Shell mode for CI. Runs the script with <code>bash --noprofile --norc -eo pipefail</code>, keyed by the script's contents and arguments, <code>GITHUB_WORKFLOW</code>, <code>GITHUB_JOB</code> and the working directory. Made for <code>shell: stoop sh {0}</code>.</td></tr>
-    <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, recorded platforms, proof count, inputs in the newest proof, and when it was created (Unix seconds). Older proofs without platform information are shown as unknown. Each proof also lists the environment variables it leaves out as <code>ignores</code>, and learned exclusions are listed as <code>volatile</code> lines. A newest proof with captured outputs adds <code>restore N outputs B bytes</code>. One outputs store line shows its directory, manifest count, object count, and the total bytes in objects. Readable suite lines show the suite ID, working directory, status, platform, unit count and proven count.</td></tr>
+    <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, recorded platforms, proof count, inputs in the newest proof, when it was created (Unix seconds), and its recorded run time as <code>took D</code>. Older proofs without a duration show <code>took ?</code>; those without platform information are shown as unknown. Each proof also lists the environment variables it leaves out as <code>ignores</code>, and learned exclusions are listed as <code>volatile</code> lines. A newest proof with captured outputs adds <code>restore N outputs B bytes</code>. One outputs store line shows its directory, manifest count, object count, and the total bytes in objects. Readable suite lines show the suite ID, working directory, status, platform, unit count and proven count.</td></tr>
     <tr><td><code>stoop forget [--store DIR] &lt;key&gt;</code></td><td>Drop the key's local proofs and clear its refusal state.</td></tr>
     <tr><td><code>stoop forget --volatile [--store DIR] &lt;key&gt;</code></td><td>Forget what was learned about environment variables for a key. They count again until they are learned once more. See <a href="blind-spots.html#volatile">variables that change on every run</a>.</td></tr>
     <tr><td><code>stoop forget --units [--store DIR] &lt;suite-id&gt;</code></td><td>Remove a suite bundle and its lock without deleting the whole-command proof.</td></tr>
@@ -221,9 +221,9 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
 <h2 id="messages">What the messages mean</h2>
 <dl>
   <dt>stoop: skip KEY: N inputs unchanged since T ago (Xms)</dt>
-  <dd>A proof matched. The command did not run.</dd>
+  <dd>A proof matched. The command did not run. If the proof has a recorded duration, the line ends with <code>; the recorded run took D</code>. The duration includes tracing overhead. Older proofs have no duration suffix.</dd>
   <dt>stoop: skip KEY: ...; restored N outputs (B bytes)</dt>
-  <dd>The proof matched and the absent declared roots were restored. <code>stoop explain</code> says <code>would restore</code> without writing them.</dd>
+  <dd>The proof matched and the absent declared roots were restored. <code>stoop explain</code> says <code>would restore</code> without writing them. A recorded duration follows the restore details.</dd>
   <dt>stoop: skip KEY: no tracked input changed (N units, M inputs)</dt>
   <dd>With <code>STOOP_SPLIT=1</code>, no unit is affected, so the command did not run. See <a href="#split">unit skips</a>.</dd>
   <dt>stoop: run KEY: REASON</dt>

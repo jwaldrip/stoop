@@ -17,6 +17,7 @@ mod journal;
 mod ledger;
 #[cfg(unix)]
 mod mcp;
+mod metrics;
 mod oid_attrs;
 mod outputs;
 mod pathutil;
@@ -323,8 +324,12 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 let restore = proof.restore.map_or_else(String::new, |(entries, bytes)| {
                     format!("\trestore {entries} outputs {bytes} bytes")
                 });
+                let duration = proof
+                    .duration_ms
+                    .map(crate::metrics::format::fmt_duration)
+                    .unwrap_or_else(|| "?".to_owned());
                 println!(
-                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}{restore}",
+                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}{restore}\ttook {duration}",
                     proof.key, proof.count, proof.inputs, proof.created
                 );
             }

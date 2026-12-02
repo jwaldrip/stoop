@@ -2369,6 +2369,7 @@ mod tests {
         let store = crate::proof::Store::new(dir.clone());
         let proof = crate::proof::Proof {
             created: crate::proof::now(),
+            duration_ms: None,
             argv: vec![],
             cwd: Some(String::new()),
             scope: None,

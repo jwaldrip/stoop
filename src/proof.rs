@@ -21,6 +21,9 @@ use crate::trace::version::PROOF_VERSION;
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Proof {
     pub created: u64,
+    /// Milliseconds the command ran for when this proof was recorded, under the tracer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub argv: Vec<String>,
     /// Working directory relative to the selected root. Missing on old proofs.
     #[serde(default)]
@@ -143,10 +146,16 @@ fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
     Ok((file.v == PROOF_VERSION).then_some(file))
 }
 
-fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> usize {
+fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
     let mut added = 0;
+    let mut enriched = false;
     for proof in file.proofs {
-        if !proofs.iter().any(|old| same_proof(old, &proof)) {
+        if let Some(old) = proofs.iter_mut().find(|old| same_proof(old, &proof)) {
+            if old.duration_ms.is_none() && proof.duration_ms.is_some() {
+                old.duration_ms = proof.duration_ms;
+                enriched = true;
+            }
+        } else {
             proofs.push(proof);
             added += 1;
         }
@@ -155,11 +164,14 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> usize {
         proofs.sort_by_key(|proof| std::cmp::Reverse(proof.created));
         proofs.truncate(MAX_PROOFS);
     }
-    added
+    (added, enriched)
 }
 
-pub(crate) fn merge_import(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> io::Result<usize> {
-    Ok(import_file(key, bytes)?.map_or(0, |file| merge_imported(proofs, file)))
+pub(crate) fn merge_import(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> io::Result<bool> {
+    Ok(import_file(key, bytes)?.is_some_and(|file| {
+        let (added, enriched) = merge_imported(proofs, file);
+        added > 0 || enriched
+    }))
 }
 
 /// A local witness for an earlier whole-command input. It is not part of a proof.
@@ -201,6 +213,7 @@ pub struct ProofSummary {
     pub count: usize,
     pub created: u64,
     pub inputs: usize,
+    pub duration_ms: Option<u64>,
     pub dirs: Vec<String>,
     pub platforms: Vec<String>,
     /// Names the newest proof leaves out of its environment (see `Proof::env_excluded`).
@@ -584,8 +597,8 @@ impl Store {
         };
         let _guard = self.lock_key(key)?;
         let mut proofs = self.load_checked(key)?;
-        let added = merge_imported(&mut proofs, theirs);
-        if added > 0 {
+        let (added, enriched) = merge_imported(&mut proofs, theirs);
+        if added > 0 || enriched {
             self.write_proofs(key, proofs)?;
         }
         Ok(added)
@@ -738,6 +751,7 @@ impl Store {
                         count: f.proofs.len(),
                         created: p.created,
                         inputs: p.inputs.len(),
+                        duration_ms: p.duration_ms,
                         dirs,
                         platforms,
                         ignored: p.env_excluded.clone(),
@@ -768,6 +782,7 @@ mod tests {
     fn proof(id: &str) -> Proof {
         Proof {
             created: 1,
+            duration_ms: None,
             argv: vec!["x".into()],
             cwd: Some(String::new()),
             scope: None,
@@ -1513,6 +1528,9 @@ mod tests {
         v.argv.push("changed".into());
         variants.push(v);
         let mut v = base.clone();
+        v.duration_ms = Some(1234);
+        variants.push(v);
+        let mut v = base.clone();
         v.inputs[0].id = "changed".into();
         variants.push(v);
         let mut v = base.clone();
@@ -1576,7 +1594,10 @@ mod tests {
         }
         assert_eq!(variants[0].digest(), variants[1].digest());
         assert_eq!(variants[0].digest(), variants[2].digest());
-        for changed in &variants[3..] {
+        assert_eq!(variants[0].digest(), variants[3].digest());
+        assert_eq!(variants[0].core(), variants[3].core());
+        assert!(same_proof(&variants[0], &variants[3]));
+        for changed in &variants[4..] {
             assert_ne!(variants[0].digest(), changed.digest());
         }
     }
@@ -1624,6 +1645,55 @@ mod tests {
         assert!(platforms.iter().any(|p| p == "unknown"));
         assert_eq!(Store::key_of(&bytes).as_deref(), Some("k"));
         assert_eq!(Store::newest_created(&bytes), Some(1));
+    }
+
+    #[test]
+    fn legacy_proof_resaves_byte_for_byte_without_duration() {
+        let store = store("legacy-duration-bytes");
+        let before = br#"{"v":4,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
+        let old = ProofFile::decode(before).unwrap();
+        assert_eq!(old.proofs[0].duration_ms, None);
+        store.save("k", old.proofs[0].clone()).unwrap();
+        assert_eq!(store.export("k").unwrap(), before);
+    }
+
+    #[test]
+    fn import_enriches_matching_proofs_without_replacing_known_durations() {
+        let local = store("duration-import-local");
+        let remote = store("duration-import-remote");
+        let original = proof("f:1");
+        local.save("k", original.clone()).unwrap();
+        let mut recorded = original.clone();
+        recorded.created = 2;
+        recorded.duration_ms = Some(1234);
+        remote.save("k", recorded.clone()).unwrap();
+        let bytes = remote.export("k").unwrap();
+
+        let mut pending = vec![original.clone()];
+        assert!(merge_import("k", &bytes, &mut pending).unwrap());
+        assert_eq!(pending[0].duration_ms, Some(1234));
+        assert!(!merge_import("k", &bytes, &mut pending).unwrap());
+        assert_eq!(local.import("k", &bytes).unwrap(), 0);
+        let loaded = local.load("k");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].created, original.created);
+        assert_eq!(loaded[0].duration_ms, Some(1234));
+        assert_eq!(loaded[0].digest(), original.digest());
+
+        recorded.duration_ms = Some(0);
+        remote.save("k", recorded).unwrap();
+        assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 0);
+        assert_eq!(local.load("k")[0].duration_ms, Some(1234));
+        remote.save("k", original).unwrap();
+        assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 0);
+        assert_eq!(local.load("k")[0].duration_ms, Some(1234));
+
+        local.save("k", proof("f:1")).unwrap();
+        let mut zero = proof("f:1");
+        zero.duration_ms = Some(0);
+        remote.save("k", zero).unwrap();
+        assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 0);
+        assert_eq!(local.load("k")[0].duration_ms, Some(0));
     }
 
     #[test]

@@ -188,6 +188,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
         if let StepSpec::Traced { key: step, .. } = s {
             let p = proof::Proof {
                 created: x.created,
+                duration_ms: None,
                 argv: vec![],
                 cwd: Some(String::new()),
                 scope: None,
@@ -1738,6 +1739,7 @@ fn control_break_it_fixtures_all_run() {
         .clone();
     let weak = proof::Proof {
         created: now,
+        duration_ms: None,
         argv: vec![],
         cwd: Some(String::new()),
         scope: None,

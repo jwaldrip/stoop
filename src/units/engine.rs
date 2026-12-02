@@ -2751,6 +2751,7 @@ mod tests {
     fn test_proof(inputs: Vec<Input>) -> Proof {
         Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: None,
             scope: None,
@@ -3427,6 +3428,7 @@ mod tests {
         let (mut view, _) = view_of(Vec::new(), Vec::new());
         let proof = Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: None,
             scope: None,

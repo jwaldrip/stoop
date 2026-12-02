@@ -4126,6 +4126,7 @@ mod pass_tests {
         drop(started);
         let proof = || Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: None,
             scope: None,
@@ -4173,6 +4174,7 @@ mod pass_tests {
     fn whole_proof(inputs: &[&str]) -> Proof {
         Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: Some(String::new()),
             scope: None,
@@ -5116,6 +5118,7 @@ mod settle_tests {
             .collect();
         let proof = Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: Some(String::new()),
             scope: None,
@@ -6197,6 +6200,7 @@ mod keep_tests {
     fn proof_of(inputs: &[&str]) -> Proof {
         Proof {
             created: 1,
+            duration_ms: None,
             argv: Vec::new(),
             cwd: Some(String::new()),
             scope: None,

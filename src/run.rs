@@ -3223,9 +3223,7 @@ fn lookup_worker(
 }
 
 fn merge_remote_proofs(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> Result<bool, String> {
-    crate::proof::merge_import(key, bytes, proofs)
-        .map(|added| added > 0)
-        .map_err(|error| error.to_string())
+    crate::proof::merge_import(key, bytes, proofs).map_err(|error| error.to_string())
 }
 
 fn finish_legacy(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
@@ -3303,7 +3301,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             if !failed {
                 if !o.quiet {
-                    let suffix = if let Some(totals) = restored {
+                    let mut suffix = if let Some(totals) = restored {
                         format!(
                             "; restored {} outputs ({} bytes)",
                             totals.entries, totals.bytes
@@ -3316,6 +3314,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     } else {
                         String::new()
                     };
+                    if let Some(duration_ms) = p.duration_ms {
+                        suffix.push_str("; the recorded run took ");
+                        suffix.push_str(&crate::metrics::format::fmt_duration(duration_ms));
+                    }
                     eprintln!(
                         "stoop: skip {key}: {} inputs unchanged since {} ({}ms){suffix}",
                         p.inputs.len(),
@@ -3479,6 +3481,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
         }
     };
+    let command_started = Instant::now();
     let trace = match launch_traced(
         cx,
         &o.argv,
@@ -3501,6 +3504,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
         }
     };
+    let duration_ms = u64::try_from(command_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(line) = trace.execs.as_deref().and_then(units::diagnostic) {
         eprintln!("{line}");
     }
@@ -3587,6 +3591,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             let n = inputs.len();
             let mut proof = Proof {
                 created: now(),
+                duration_ms: Some(duration_ms),
                 argv: o
                     .argv
                     .iter()
@@ -5620,6 +5625,7 @@ mod lookup_seen_tests {
         let (env, env_excluded) = snapshot(&markers, "first-instance-123");
         let proof = Proof {
             created: now(),
+            duration_ms: None,
             argv: vec!["test".into()],
             cwd: Some(String::new()),
             scope: None,
@@ -5710,6 +5716,7 @@ mod lookup_seen_tests {
         };
         let hit = Proof {
             created: now(),
+            duration_ms: None,
             argv: vec!["test".into()],
             cwd: Some(String::new()),
             scope: None,
