@@ -140,6 +140,31 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
     assert!(!skipped(&e) && e.contains("in.txt changed"), "{e}");
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn compat_openat2_syscall_is_not_recorded_as_native() {
+    let w = Ws::new("openat2-compat");
+    let script = "python3 -c 'import ctypes,mmap; m=mmap.mmap(-1,4096,prot=7); m.write(bytes.fromhex(\"53b8b501000031db31c931d231f6cd805bc3\")); p=ctypes.addressof(ctypes.c_char.from_buffer(m)); ctypes.CFUNCTYPE(ctypes.c_long)(p)()'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("foreign syscall ABI"),
+        "{output}"
+    );
+}
+
+#[test]
+fn clone_untraced_is_never_recorded() {
+    let w = Ws::new("clone-untraced");
+    let script = "python3 -c 'import ctypes,os,platform; n=220 if platform.machine()==\"aarch64\" else 56; p=ctypes.CDLL(None,use_errno=True).syscall(n,0x800000|17,0,0,0,0); assert p>=0,ctypes.get_errno(); os._exit(0) if p==0 else os.waitpid(p,0)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("untraced child"),
+        "{output}"
+    );
+}
+
 #[test]
 fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
     let w = Ws::new("openat2-input");
@@ -167,6 +192,18 @@ fn openat2_path_resolution_flags_remain_unrecorded() {
     assert_eq!(code, 0, "{output}");
     assert!(
         output.contains("not recorded") && output.contains("unsupported flags or path resolution"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_with_shared_argument_mapping_is_not_recorded() {
+    let w = Ws::new("openat2-shared-mapping");
+    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); h=(ctypes.c_ulonglong*3).from_buffer(m); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared argument memory"),
         "{output}"
     );
 }

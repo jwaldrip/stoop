@@ -320,6 +320,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             s(libc::SYS_pidfd_getfd),
             vec![UncertainOidState, DescriptorExchange],
         ),
+        (
+            s(libc::SYS_process_vm_writev),
+            vec![Unsound("it wrote another process's memory")],
+        ),
+        (
+            s(libc::SYS_ptrace),
+            vec![Unsound("it traced another process")],
+        ),
         (s(libc::SYS_fchown), vec![OwnerFd { fd: 0 }]),
         (
             s(libc::SYS_fchownat),
@@ -663,21 +671,6 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_TRACE));
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
     f
-}
-
-#[cfg(target_arch = "x86_64")]
-fn decode(r: &libc::user_regs_struct) -> (i64, [u64; 6]) {
-    (r.orig_rax as i64, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9])
-}
-
-#[cfg(target_arch = "aarch64")]
-fn decode(r: &libc::user_regs_struct) -> (i64, [u64; 6]) {
-    (
-        r.regs[8] as i64,
-        [
-            r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5],
-        ],
-    )
 }
 
 struct PriorBinding {
@@ -1226,6 +1219,96 @@ fn get_regs(pid: i32) -> Option<libc::user_regs_struct> {
         )
     };
     (r >= 0).then_some(regs)
+}
+
+/// Read the seccomp event's ABI, syscall number, and arguments from the kernel.
+fn syscall_entry_info(pid: i32) -> Option<(u32, i64, [u64; 6])> {
+    #[repr(C)]
+    struct SyscallInfo {
+        op: u8,
+        reserved: [u8; 3],
+        arch: u32,
+        ip: u64,
+        sp: u64,
+        payload: [u64; 8],
+    }
+    let mut info: SyscallInfo = unsafe { std::mem::zeroed() };
+    let count = unsafe {
+        libc::ptrace(
+            0x420e as _,
+            pid,
+            std::mem::size_of::<SyscallInfo>(),
+            &mut info as *mut _,
+        )
+    };
+    if count < 80 || info.op != 3 {
+        return None;
+    }
+    Some((
+        info.arch,
+        info.payload[0] as i64,
+        [
+            info.payload[1],
+            info.payload[2],
+            info.payload[3],
+            info.payload[4],
+            info.payload[5],
+            info.payload[6],
+        ],
+    ))
+}
+
+fn private_open_how(status: &str, maps: &str, address: u64, length: u64) -> bool {
+    if status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        != Some(1)
+    {
+        return false;
+    }
+    let Some(end) = address.checked_add(length).filter(|_| length != 0) else {
+        return false;
+    };
+    maps.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some((start, stop)) = fields.next().and_then(|range| range.split_once('-')) else {
+            return false;
+        };
+        let (Ok(start), Ok(stop)) = (
+            u64::from_str_radix(start, 16),
+            u64::from_str_radix(stop, 16),
+        ) else {
+            return false;
+        };
+        let Some(perms) = fields.next() else {
+            return false;
+        };
+        let (_offset, _device, inode) = (fields.next(), fields.next(), fields.next());
+        let name = fields.next();
+        address >= start
+            && end <= stop
+            && perms.as_bytes().first() == Some(&b'r')
+            && perms.as_bytes().get(3) == Some(&b'p')
+            && inode == Some("0")
+            && name.is_none_or(|name| {
+                name == "[heap]" || name == "[stack]" || name.starts_with("[anon:")
+            })
+    })
+}
+
+fn open_how_is_private(pid: i32, address: u64, length: u64) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    private_open_how(&status, &maps, address, length)
+}
+
+fn is_proc_memory_path(path: &Path) -> bool {
+    path.starts_with("/proc") && path.file_name() == Some(OsStr::new("mem"))
 }
 
 /// Read a paired exit result and reject truncated or mismatched ptrace payloads.
@@ -3877,6 +3960,10 @@ impl Tracer<'_> {
             self.flag("it used openat2 with an unreadable open_how");
             return;
         }
+        if !open_how_is_private(pid, args[2], args[3]) {
+            self.flag("it used openat2 with unverified or shared argument memory");
+            return;
+        }
         let flags = u64::from_ne_bytes(how[0..8].try_into().unwrap());
         let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
         if flags > u32::MAX as u64 || resolve != 0 {
@@ -3913,6 +4000,12 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if writes
+            && (is_proc_memory_path(&p)
+                || fs::canonicalize(&p).is_ok_and(|path| is_proc_memory_path(&path)))
+        {
+            self.flag("it opened a process memory file for writing");
+        }
         if nofollow
             && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
             && fs::symlink_metadata(&p).is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -4346,14 +4439,20 @@ impl Tracer<'_> {
     }
 
     fn on_syscall(&mut self, pid: i32) {
-        let Some(regs) = get_regs(pid) else {
-            self.flag("could not read registers");
+        let Some((arch, nr, args)) = syscall_entry_info(pid) else {
+            self.flag("could not inspect the syscall ABI and arguments");
             if let Some(execs) = &mut self.execs {
                 execs.invalidate();
             }
             return;
         };
-        let (nr, args) = decode(&regs);
+        if arch != AUDIT_ARCH {
+            self.flag("it ran code under a foreign syscall ABI");
+            if let Some(execs) = &mut self.execs {
+                execs.invalidate();
+            }
+            return;
+        }
         if matches!(nr, libc::SYS_execve | libc::SYS_execveat) {
             if let Some(execs) = &mut self.execs {
                 execs.enter(pid, nr, &args);
@@ -4575,6 +4674,9 @@ impl Tracer<'_> {
                     } else {
                         Some(args[0])
                     };
+                    if flags.is_some_and(|f| f & libc::CLONE_UNTRACED as u64 != 0) {
+                        self.flag("it attempted to create an untraced child");
+                    }
                     if self.shared_vm_tasks.contains(&pid)
                         || flags.is_none_or(|f| f & libc::CLONE_VM as u64 != 0)
                     {
@@ -4705,7 +4807,15 @@ mod tests {
                     vec![Op::Accept]
                 );
             }
-            baseline.retain(|(nr, _)| ![libc::SYS_accept, libc::SYS_accept4].contains(nr));
+            baseline.retain(|(nr, _)| {
+                ![
+                    libc::SYS_accept,
+                    libc::SYS_accept4,
+                    libc::SYS_process_vm_writev,
+                    libc::SYS_ptrace,
+                ]
+                .contains(nr)
+            });
             for (nr, ops) in &mut baseline {
                 if [libc::SYS_recvmsg, libc::SYS_recvmmsg, libc::SYS_pidfd_getfd].contains(nr) {
                     assert!(ops.contains(&Op::DescriptorExchange));
@@ -5508,6 +5618,27 @@ for path in sys.argv[1:]:
         assert!(tracer.shared_vm_tasks.contains(&11));
         tracer.shared_vm_tasks.remove(&11);
         assert!(!tracer.shared_vm_tasks.contains(&11));
+    }
+
+    #[test]
+    fn open_how_requires_one_thread_and_private_anonymous_mapping() {
+        let private = "1000-2000 rw-p 00000000 00:00 0 [heap]\n";
+        assert!(private_open_how("Threads:\t1\n", private, 0x1000, 24));
+        assert!(!private_open_how("Threads:\t2\n", private, 0x1000, 24));
+        assert!(!private_open_how(
+            "Threads:\t1\n",
+            "1000-2000 rw-s 00000000 00:00 0\n",
+            0x1000,
+            24
+        ));
+        assert!(!private_open_how(
+            "Threads:\t1\n",
+            "1000-2000 rw-p 00000000 00:01 42 /tmp/data\n",
+            0x1000,
+            24
+        ));
+        assert!(!private_open_how("Threads:\t1\n", private, 0x1ff0, 24));
+        assert!(!private_open_how("Threads:\t1\n", private, u64::MAX, 24));
     }
     #[test]
     fn openat2_refuses_uninspectable_or_shared_arguments() {
