@@ -172,23 +172,55 @@ fn openat2_path_resolution_flags_remain_unrecorded() {
 }
 
 #[test]
+fn openat2_with_a_live_shared_address_space_is_not_recorded() {
+    let w = Ws::new("openat2-shared");
+    w.write(
+        "shared.py",
+        r#"import ctypes, os, threading
+ready, done = threading.Event(), threading.Event()
+def worker():
+    ready.set()
+    done.wait(4)
+t = threading.Thread(target=worker)
+t.start()
+assert ready.wait(4)
+h = (ctypes.c_ulonglong * 3)(0, 0, 0)
+fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+done.set()
+t.join()
+"#,
+    );
+    let (code, output) = w.sh("python3 shared.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared process memory"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_unix_socket_inside_the_trace_records_and_a_changed_input_runs() {
     let w = Ws::new("owned-unix-socket");
     w.write(
         "owned.py",
         r#"import os, socket
 server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
 server.bind("owned.sock")
 server.listen()
 child = os.fork()
 if child == 0:
     client = socket.socket(socket.AF_UNIX)
+    client.settimeout(4)
     client.connect("owned.sock")
     client.sendall(b"x")
     assert client.recv(1) == b"y"
     client.close()
     os._exit(0)
 peer, _ = server.accept()
+peer.settimeout(4)
 assert peer.recv(1) == b"x"
 assert open("in.txt", "rb").read()
 peer.sendall(b"y")
@@ -219,13 +251,27 @@ fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
 
     let w = Ws::new("foreign-unix-socket");
     let listener = UnixListener::bind(w.root.join("foreign.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let (_peer, _) = listener.accept().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < until {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+        false
     });
     let (code, output) = w.sh(
         "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"foreign.sock\"); s.close()'",
     );
-    server.join().unwrap();
+    assert!(
+        server.join().unwrap(),
+        "outside listener received no connection"
+    );
     assert_eq!(code, 0, "{output}");
     assert!(
         output.contains("not recorded") && output.contains("local service"),
