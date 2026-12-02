@@ -63,6 +63,19 @@
       - <span class="k">run</span>: cargo --version</code></pre>
 <p><code>stoop sh</code> keys and runs each entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can wrap some commands, leave others plain, and give only the commands that need it <code>--allow-network</code>. Action steps run normally in either form. Jobs that use the stoop action are not plannable; see <a href="#experimental-planning">experimental planning</a>.</p>
 <p>The action's setup and post steps need their usual host access to the release, Actions cache, and GitHub keys. Wrapped commands need no network access for the integration itself. A project sandbox can keep them offline; pass through the <code>STOOP_*</code>, <code>RUNNER_TEMP</code>, and <code>GITHUB_*</code> names and the installed binary's <code>PATH</code>. Commands that use network services still need their own access and an appropriate <code>--probe</code> or <code>--allow-network</code> decision.</p>
+<p>The cache scope uses the job ID. For matrix legs that need separate stores, set <code>STOOP_MATRIX</code> to the leg's matrix value, for example <code>${{ toJSON(matrix) }}</code>, in the job environment. The action includes a hash of that value in the scope.</p>
+<h3 id="shadow-trial">Counting a shadow trial</h3>
+<p>Each available post-step <code>stoop: totals</code> line reports the mode, role, store state and decisions. A useful trial counts check-role pull request jobs only when <code>mode</code> is <code>shadow</code>, <code>record</code> is false and <code>store</code> is <code>verified</code>. Cold and untrusted stores cannot demonstrate a matching proof. For a sample gate, require at least 30 such runs with no <code>would_skip_failed</code>, a default-branch push with <code>recorded</code> above zero and <code>failed</code> zero, and a scheduled full run with both failure counts zero. These ledger totals are advisory, not an authorization boundary.</p>
+<p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>
+<pre><code>repo=OWNER/REPO; job='test'
+gh run list -R "$repo" --workflow ci.yml --event pull_request --status completed --limit 100 \
+  --json databaseId --jq '.[].databaseId' |
+while read -r run; do
+  for id in $(gh run view "$run" -R "$repo" --json jobs --jq ".jobs[] | select(.name == \"$job\") | .databaseId"); do
+    gh api "repos/$repo/actions/jobs/$id/logs" | awk -F'stoop: totals ' 'NF &gt; 1 { print $2; exit }'
+  done
+done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store == "verified")]
+  | {runs: length, would_skip: (map(.would_skip) | add // 0), would_skip_failed: (map(.would_skip_failed) | add // 0)}'</code></pre>
 <p>The required <code>scope</code> input names the proof family, using one to 128 ASCII letters, numbers, underscores or hyphens. Different jobs and workflows may share a scope when they should reuse the same proofs. Give matrix legs separate scopes when their stores must stay separate. The action exports the selected value as <code>STOOP_SCOPE</code>. An invalid scope is untrusted and is never restored or saved.</p>
 <p><code>lookup-timeout</code> sets <code>STOOP_LOOKUP_TIMEOUT</code> in seconds, from 1 through 300; its default is 300. Its limits are those of the CLI lookup timeout, not the action's cache download timeout. On macOS, <code>dtrace: list</code> prints diagnostic paths and the process tree, and <code>dtrace: raw</code> also prints raw trace lines. The default is <code>off</code>. These are unrecorded diagnostics; check-role diagnostics require a CLI release containing <a href="https://github.com/jwaldrip/stoop/pull/175">the check-role DTrace fix</a>. Invalid timeout or DTrace inputs turn the action off with a warning.</p>
 <h3 id="prune-action">Pruning Actions caches</h3>
@@ -81,18 +94,6 @@
           <span class="k">keep-refs</span>: '1'
           <span class="k">dry-run</span>: 'true'</code></pre>
 <p>It deletes recognized caches from older releases and from deleted or merged branches and closed pull requests. For each version, operating system, architecture and scope, it keeps the newest <code>keep</code> default-branch caches and the newest <code>keep-refs</code> caches on each other ref. Non-default refs are pruned first and never displace a default-branch cache. The action reads all caches and the needed branch and open-pull-request inventories before deleting; an unreadable inventory or branch comparison stops pruning. Unknown keys and groups with invalid creation dates are retained. A source checkout without a release version cannot prune.</p>
-<h3 id="shadow-trial">Counting a shadow trial</h3>
-<p>Each available post-step <code>stoop: totals</code> line reports the mode, role, store state and decisions. A useful trial counts check-role pull request jobs only when <code>mode</code> is <code>shadow</code>, <code>record</code> is false and <code>store</code> is <code>verified</code>. Cold and untrusted stores cannot demonstrate a matching proof. For a sample gate, require at least 30 such runs with no <code>would_skip_failed</code>, a default-branch push with <code>recorded</code> above zero and <code>failed</code> zero, and a scheduled full run with both failure counts zero. These ledger totals are advisory, not an authorization boundary.</p>
-<p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>
-<pre><code>repo=OWNER/REPO; job='test'
-gh run list -R "$repo" --workflow ci.yml --event pull_request --status completed --limit 100 \
-  --json databaseId --jq '.[].databaseId' |
-while read -r run; do
-  for id in $(gh run view "$run" -R "$repo" --json jobs --jq ".jobs[] | select(.name == \"$job\") | .databaseId"); do
-    gh api "repos/$repo/actions/jobs/$id/logs" | awk -F'stoop: totals ' 'NF &gt; 1 { print $2; exit }'
-  done
-done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store == "verified")]
-  | {runs: length, would_skip: (map(.would_skip) | add // 0), would_skip_failed: (map(.would_skip_failed) | add // 0)}'</code></pre>
 <h3 id="experimental-planning">Experimental job planning</h3>
 <p>Manual git-sync publishing jobs can attach a GitHub OIDC token to each job record with <code>id-token: write</code>. Planning needs <code>contents: read</code>, access to <code>token.actions.githubusercontent.com</code>, the sync remote, <code>git ls-remote</code> access to <code>GITHUB_SERVER_URL</code>, and the GitHub archive API. Action downloads use the checkout's Git HTTP credentials when available; the runner's proxy and certificate environment is part of the trust base.</p>
 <p>A job record's token identifies the workflow and run, not an individual job. Any process with the request credentials can request a token for another job's record in that workflow; a separate writer can publish it later. The planner accepts records from protected branches on any runner, and the planned workflow must be the same file that recorded the job. GitHub Enterprise Server and GitHub Enterprise Cloud custom OIDC issuers are unsupported and fail closed. Use single-use recording runners with clean state or a persistent pool kept apart from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config, and startup environment. See <a href="blind-spots.html#actions">runner trust limits</a>.</p>
