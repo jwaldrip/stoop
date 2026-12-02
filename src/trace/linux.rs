@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod socket_peer;
+
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
@@ -713,6 +715,7 @@ struct PendingConnect {
     address: u64,
     bytes: Vec<u8>,
     fd: i32,
+    socket_id: Option<socket_peer::SocketId>,
     cwd: Option<PathBuf>,
 }
 
@@ -722,56 +725,6 @@ fn connect_address_unchanged(
     cwd: Option<&Path>,
 ) -> bool {
     address == Some(pending.bytes.as_slice()) && pending.cwd.as_deref() == cwd
-}
-
-/// Read the kernel's peer credentials from the tracee's connected Unix socket.
-/// If the kernel or sandbox will not duplicate the descriptor, callers refuse
-/// the proof rather than infer ownership from the socket path.
-fn unix_peer_pid(tid: i32, fd: i32) -> Option<i32> {
-    let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-    let tgid: i32 = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Tgid:"))?
-        .trim()
-        .parse()
-        .ok()?;
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tgid, 0) } as i32;
-    if pidfd < 0 {
-        return None;
-    }
-    let socket = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, fd, 0) } as i32;
-    unsafe { libc::close(pidfd) };
-    if socket < 0 {
-        return None;
-    }
-    let mut domain: libc::c_int = 0;
-    let mut domain_len = std::mem::size_of_val(&domain) as libc::socklen_t;
-    let domain_ok = unsafe {
-        libc::getsockopt(
-            socket,
-            libc::SOL_SOCKET,
-            libc::SO_DOMAIN,
-            &mut domain as *mut _ as *mut _,
-            &mut domain_len,
-        )
-    } == 0
-        && domain_len as usize == std::mem::size_of_val(&domain)
-        && domain == libc::AF_UNIX;
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut credentials_len = std::mem::size_of_val(&credentials) as libc::socklen_t;
-    let peer_ok = domain_ok
-        && unsafe {
-            libc::getsockopt(
-                socket,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut credentials as *mut _ as *mut _,
-                &mut credentials_len,
-            )
-        } == 0
-        && credentials_len as usize == std::mem::size_of_val(&credentials);
-    unsafe { libc::close(socket) };
-    (peer_ok && credentials.pid > 0).then_some(credentials.pid)
 }
 
 /// What priors need beyond the trace: where paths live, what is excluded, and how much
@@ -802,6 +755,8 @@ struct Tracer<'a> {
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
     pending_accept: HashSet<i32>,
+    owned_connects: HashMap<u64, (String, socket_peer::Peer)>,
+    owned_accepts: HashMap<u64, socket_peer::Peer>,
     internal_socket_seen: bool,
     descriptor_exchange_seen: bool,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
@@ -890,6 +845,8 @@ pub fn run<'a>(
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
         pending_accept: HashSet::new(),
+        owned_connects: HashMap::new(),
+        owned_accepts: HashMap::new(),
         internal_socket_seen: false,
         descriptor_exchange_seen: false,
         consumption_fds: HashMap::new(),
@@ -3704,6 +3661,9 @@ impl Tracer<'_> {
         if !self.pending_accept.is_empty() {
             self.flag("it accepted a connection whose peer could not be inspected");
         }
+        if !self.owned_connects.is_empty() || !self.owned_accepts.is_empty() {
+            self.flag("it used a Unix socket whose peer ownership could not be established");
+        }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t
     }
@@ -3712,10 +3672,6 @@ impl Tracer<'_> {
         for (_, pending) in std::mem::take(&mut self.pending_connect) {
             self.refuse_local_connect(&pending.what);
         }
-    }
-
-    fn traced_unix_peer(&self, tid: i32, fd: i32) -> bool {
-        unix_peer_pid(tid, fd).is_some_and(|peer| self.live_tasks.contains(&peer))
     }
 
     fn internal_socket(&mut self) {
@@ -3732,11 +3688,42 @@ impl Tracer<'_> {
         }
     }
 
+    fn reconcile_owned_socket(&mut self, client_inode: u64) {
+        if !self.owned_connects.contains_key(&client_inode)
+            || !self.owned_accepts.contains_key(&client_inode)
+        {
+            return;
+        }
+        let (what, client) = self.owned_connects.remove(&client_inode).unwrap();
+        let server = self.owned_accepts.remove(&client_inode).unwrap();
+        if socket_peer::pair_is_owned(&client, &server, &self.live_tasks) {
+            self.internal_socket();
+        } else {
+            self.refuse_local_connect(&what);
+            self.flag("it accepted a connection whose peer ownership could not be established");
+        }
+    }
+
     fn finish_accept(&mut self, tid: i32, result: Option<i64>) {
         match result {
-            Some(fd) if fd >= 0 && i32::try_from(fd).ok().is_some_and(|fd| self.traced_unix_peer(tid, fd)) => self.internal_socket(),
             Some(fd) if fd < 0 => {}
-            _ => self.flag("it accepted a connection whose peer is outside the traced process tree or cannot be inspected"),
+            Some(fd) if self.owned_accepts.len() < MAX_EXEC_TASKS => {
+                let peer = i32::try_from(fd)
+                    .ok()
+                    .and_then(|fd| socket_peer::inspect(tid, fd, None, self.shared_fds));
+                if let Some((client_inode, peer)) =
+                    peer.and_then(|peer| socket_peer::peer_inode(&peer).map(|inode| (inode, peer)))
+                {
+                    if self.owned_accepts.insert(client_inode, peer).is_some() {
+                        self.flag("it accepted ambiguous Unix socket peers");
+                    } else {
+                        self.reconcile_owned_socket(client_inode);
+                    }
+                } else {
+                    self.flag("it accepted a connection whose peer is outside the traced process tree or cannot be inspected");
+                }
+            }
+            _ => self.flag("it accepted a connection whose peer could not be inspected"),
         }
     }
 
@@ -3744,9 +3731,23 @@ impl Tracer<'_> {
         let Some(pending) = self.pending_connect.remove(&tid) else {
             return;
         };
-        if result == Some(0) && self.traced_unix_peer(tid, pending.fd) {
-            self.internal_socket();
-            return;
+        if result == Some(0) && self.owned_connects.len() < MAX_EXEC_TASKS {
+            let peer = pending.socket_id.and_then(|identity| {
+                socket_peer::inspect(tid, pending.fd, Some(identity), self.shared_fds)
+            });
+            if let Some(peer) = peer {
+                let inode = peer.socket;
+                if self
+                    .owned_connects
+                    .insert(inode, (pending.what, peer))
+                    .is_some()
+                {
+                    self.flag("it connected through an ambiguous Unix socket");
+                } else {
+                    self.reconcile_owned_socket(inode);
+                }
+                return;
+            }
         }
         if result != Some(-(libc::ENOENT as i64)) {
             self.refuse_local_connect(&pending.what);
@@ -3828,6 +3829,7 @@ impl Tracer<'_> {
                         path,
                         what,
                         fd: args[0] as i32,
+                        socket_id: socket_peer::socket_id(pid, args[0] as i32),
                         address: args[1],
                         bytes: sa,
                         cwd,
@@ -4002,7 +4004,10 @@ impl Tracer<'_> {
         };
         if writes
             && (is_proc_memory_path(&p)
-                || fs::canonicalize(&p).is_ok_and(|path| is_proc_memory_path(&path)))
+                || ((p.file_name() == Some(OsStr::new("mem"))
+                    || fs::symlink_metadata(&p)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink()))
+                    && fs::canonicalize(&p).is_ok_and(|path| is_proc_memory_path(&path))))
         {
             self.flag("it opened a process memory file for writing");
         }
@@ -5573,6 +5578,8 @@ for path in sys.argv[1:]:
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
             pending_accept: HashSet::new(),
+            owned_connects: HashMap::new(),
+            owned_accepts: HashMap::new(),
             internal_socket_seen: false,
             descriptor_exchange_seen: false,
             consumption_fds: HashMap::new(),

@@ -166,6 +166,30 @@ fn clone_untraced_is_never_recorded() {
 }
 
 #[test]
+fn attempts_to_write_process_memory_are_not_recorded() {
+    let w = Ws::new("process-memory-write");
+    let (code, output) =
+        w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).process_vm_writev(-1,None,0,None,0,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("another process's memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn opening_a_proc_memory_file_for_writing_is_not_recorded() {
+    let w = Ws::new("proc-memory-write");
+    let (code, output) =
+        w.sh("python3 -c 'import os; fd=os.open(\"/proc/self/mem\",os.O_WRONLY); os.close(fd)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("process memory file"),
+        "{output}"
+    );
+}
+
+#[test]
 fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
     let w = Ws::new("openat2-input");
     let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,0); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.read(f,100); os.close(f)'";
@@ -308,6 +332,35 @@ fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
     assert!(
         server.join().unwrap(),
         "outside listener received no connection"
+    );
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
+    use std::os::unix::net::UnixDatagram;
+
+    let w = Ws::new("foreign-unix-datagram");
+    let server = UnixDatagram::bind(w.root.join("foreign.sock")).unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+        .unwrap();
+    let receiver = std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        server
+            .recv(&mut byte)
+            .map(|n| n == 1 && byte == *b"x")
+            .unwrap_or(false)
+    });
+    let script = "python3 -c 'import socket; a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM); a.connect(\"foreign.sock\"); a.send(b\"x\"); a.close(); b.close()'";
+    let (code, output) = w.sh(script);
+    assert!(
+        receiver.join().unwrap(),
+        "outside datagram listener received nothing"
     );
     assert_eq!(code, 0, "{output}");
     assert!(
