@@ -69123,7 +69123,7 @@ async function exitAfterDrain(code) {
 
 // src/lib/key.js
 function validScope(scope) {
-  return /^[A-Za-z0-9_-]{1,128}$/.test(scope);
+  return typeof scope === "string" && scope.length >= 1 && scope.length <= 128 && !/[^A-Za-z0-9_-]/.test(scope);
 }
 
 // src/lib/log.js
@@ -69354,6 +69354,7 @@ async function finish(options) {
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
     if (state3.role !== "record") return;
     await attempt(coreApi, "prune", () => run(state3.file, ["prune", "--local", "--max-age", "7d", "--max-size", "256M"], env));
+    await attempt(coreApi, "prune outputs", () => run(state3.file, ["prune", "--outputs"], env));
     await attempt(coreApi, "save", () => saveStore(state3, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error2) {
     warn(coreApi, `stoop post failed: ${describe(error2)}`);

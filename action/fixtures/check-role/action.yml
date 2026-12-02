@@ -1,0 +1,15 @@
+name: E1 check-role action
+description: Exercise the bundled action in check role with the runner cache service
+inputs:
+  scope:
+    required: true
+    description: Scope to restore
+  mode:
+    required: false
+    description: Mode to pass to the action
+  binary:
+    required: true
+    description: Built stoop binary
+runs:
+  using: node24
+  main: index.cjs

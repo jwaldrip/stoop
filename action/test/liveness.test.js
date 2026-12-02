@@ -91,7 +91,7 @@ test('stalled lookup exits after the restore deadline and drains both streams', 
     ${controlledDeadline}
     const backend = cacheBackend();
     await runMain({env: process.env, coreApi: core, cacheApi: backend, actionDir: ${JSON.stringify(actionDir)},
-      inputMode: 'on', binary: ${JSON.stringify(f.launcher)}, payload: {repository: {default_branch:'main'}}, limits:{timeoutMs:500}});
+      inputMode: 'on', inputScope: 'test', binary: ${JSON.stringify(f.launcher)}, payload: {repository: {default_branch:'main'}}, limits:{timeoutMs:500}});
   `;
   try {
     const result = await runChild(code, env, (process, ready) => { child = process; started = ready; });
