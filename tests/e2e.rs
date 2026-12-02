@@ -153,6 +153,51 @@ fn compat_openat2_syscall_is_not_recorded_as_native() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x32_syscalls_are_denied_without_hiding_file_access() {
+    let w = Ws::new("x32-denied");
+    let script = "python3 -c 'import ctypes; c=ctypes.CDLL(None,use_errno=True); r=c.syscall(0x40000000|39); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn userfaultfd_syscall_is_denied() {
+    let w = Ws::new("userfaultfd-denied");
+    let script = "python3 -c 'import ctypes,platform; c=ctypes.CDLL(None,use_errno=True); n=282 if platform.machine()==\"aarch64\" else 323; r=c.syscall(n,0); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn userfaultfd_device_open_is_not_recorded() {
+    let w = Ws::new("userfaultfd-device");
+    let script = "python3 -c 'import os\ntry: fd=os.open(\"/dev/userfaultfd\",os.O_RDWR)\nexcept OSError: pass\nelse: os.close(fd)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("/dev/userfaultfd"),
+        "{output}"
+    );
+}
+
+#[test]
+fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
+    let w = Ws::new("userfaultfd-ioctl");
+    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0xaa00,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("userfaultfd ioctl"),
+        "{output}"
+    );
+    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0x1234,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
 #[test]
 fn clone_untraced_is_never_recorded() {
     let w = Ws::new("clone-untraced");

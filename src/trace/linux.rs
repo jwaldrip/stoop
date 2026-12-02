@@ -98,6 +98,8 @@ enum Op {
     /// Descriptor operations used only by the whole-command cache guard.
     CloseFd,
     SeekFd,
+    /// Refuse userfaultfd ioctls even when the descriptor was inherited or opened through an alias.
+    UserfaultfdIoctl,
     ReplaceFd,
     ForgetDescriptors,
     Chdir {
@@ -446,6 +448,11 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
         #[cfg(target_arch = "x86_64")]
         t.push((s(libc::SYS_dup2), vec![ReplaceFd]));
     }
+    if let Some((_, ops)) = t.iter_mut().find(|(nr, _)| *nr == s(libc::SYS_ioctl)) {
+        ops.push(UserfaultfdIoctl);
+    } else {
+        t.push((s(libc::SYS_ioctl), vec![UserfaultfdIoctl]));
+    }
     #[cfg(target_arch = "x86_64")]
     t.extend([
         (
@@ -636,13 +643,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
     t
 }
 
-/// Syscalls the kernel refuses with ENOSYS for traced processes. io_uring moves file
-/// operations out of reach of a syscall tracer; runtimes that use it (libuv, tokio)
-/// fall back to ordinary syscalls when it is unavailable, so denying it keeps every
-/// file access visible.
+/// Syscalls refused with ENOSYS for traced processes: io_uring can hide file operations, and
+/// userfaultfd can change syscall arguments after they have been inspected.
 #[allow(clippy::unnecessary_cast)] // c_long is i64 on the supported arches, but not everywhere
 fn denied() -> Vec<i64> {
-    vec![libc::SYS_io_uring_setup as i64]
+    vec![
+        libc::SYS_io_uring_setup as i64,
+        libc::SYS_userfaultfd as i64,
+    ]
 }
 
 fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
@@ -650,7 +658,8 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     const JEQ_K: u16 = 0x15;
     const RET_K: u16 = 0x06;
     let (n, d) = (nrs.len(), deny.len());
-    let l_allow = 3 + n + d;
+    let head = 8 + usize::from(cfg!(target_arch = "x86_64"));
+    let l_allow = head + n + d;
     let l_trace = l_allow + 1;
     let l_errno = l_allow + 2;
     let mut f = Vec::with_capacity(l_errno + 1);
@@ -659,13 +668,27 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     f.push(ins(LD_W_ABS, 0, 0, 4)); // arch
     f.push(ins(JEQ_K, 0, (l_trace - 2) as u8, AUDIT_ARCH));
     f.push(ins(LD_W_ABS, 0, 0, 0)); // syscall number
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x32 has the x86-64 audit architecture but a distinct syscall-number bit.
+        debug_assert!(u8::try_from(l_errno - 4).is_ok());
+        f.push(ins(0x45, (l_errno - 4) as u8, 0, 0x4000_0000)); // JSET
+    }
+    // Only userfaultfd ioctls need a stop when descriptor-consumption tracing is off.
+    f.push(ins(JEQ_K, 0, 4, libc::SYS_ioctl as u32));
+    f.push(ins(LD_W_ABS, 0, 0, 24)); // low word of argument 1
+    f.push(ins(0x54, 0, 0, 0xff00)); // AND
+    let ioctl_check = f.len();
+    debug_assert!(u8::try_from(l_trace - ioctl_check - 1).is_ok());
+    f.push(ins(JEQ_K, (l_trace - ioctl_check - 1) as u8, 0, 0xaa00));
+    f.push(ins(LD_W_ABS, 0, 0, 0)); // restore syscall number
     for (i, nr) in nrs.iter().enumerate() {
-        let idx = 3 + i;
+        let idx = head + i;
         debug_assert!(u8::try_from(l_trace - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_trace - idx - 1) as u8, 0, *nr as u32));
     }
     for (i, nr) in deny.iter().enumerate() {
-        let idx = 3 + n + i;
+        let idx = head + n + i;
         debug_assert!(u8::try_from(l_errno - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_errno - idx - 1) as u8, 0, *nr as u32));
     }
@@ -791,7 +814,11 @@ pub fn run<'a>(
     }
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
     let tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
-    let nrs: Vec<i64> = tbl.iter().map(|(n, _)| *n).collect();
+    let nrs: Vec<i64> = tbl
+        .iter()
+        .filter(|(_, ops)| ops.as_slice() != [Op::UserfaultfdIoctl])
+        .map(|(n, _)| *n)
+        .collect();
     let filter = bpf_filter(&nrs, &denied());
     let prog = libc::sock_fprog {
         len: filter.len() as u16,
@@ -4026,6 +4053,9 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if p == Path::new("/dev/userfaultfd") {
+            self.flag("it opened /dev/userfaultfd, which can alter traced memory");
+        }
         if writes
             && (is_proc_memory_path(&p)
                 || ((p.file_name() == Some(OsStr::new("mem"))
@@ -4500,6 +4530,12 @@ impl Tracer<'_> {
                 Op::OpenAt2 => self.openat2(pid, &args),
                 Op::CloseFd => self.close_consumed(pid, args[0] as i32),
                 Op::SeekFd => self.invalidate_consumption_inode(pid, args[0] as i32),
+                Op::UserfaultfdIoctl => {
+                    // USERFAULTFD_IOC_NEW and UFFDIO_* share ioctl type 0xaa.
+                    if (args[1] >> 8) & 0xff == 0xaa {
+                        self.flag("it used a userfaultfd ioctl, which can alter traced memory");
+                    }
+                }
                 Op::ReplaceFd => {
                     self.consumption_fds.remove(&(pid, args[1] as i32));
                 }
@@ -4776,6 +4812,42 @@ mod witness_tests;
 mod tests {
     use super::*;
 
+    fn execute_filter(program: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
+        execute_filter_with_arg(program, arch, nr, 0)
+    }
+
+    fn execute_filter_with_arg(
+        program: &[libc::sock_filter],
+        arch: u32,
+        nr: u32,
+        arg1: u32,
+    ) -> u32 {
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let op = program[pc];
+            match op.code {
+                0x20 => {
+                    acc = match op.k {
+                        0 => nr,
+                        4 => arch,
+                        24 => arg1,
+                        other => panic!("unexpected load {other}"),
+                    };
+                    pc += 1;
+                }
+                0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
+                0x45 => pc += 1 + usize::from(if acc & op.k != 0 { op.jt } else { op.jf }),
+                0x54 => {
+                    acc &= op.k;
+                    pc += 1;
+                }
+                0x06 => return op.k,
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    }
+
     fn floor_test_child(name: &str, marker: &str) -> bool {
         if std::env::var_os(marker).is_some() {
             return true;
@@ -4851,6 +4923,10 @@ mod tests {
                     ops.retain(|op| *op != Op::DescriptorExchange);
                 }
             }
+            for (_, ops) in &mut baseline {
+                ops.retain(|op| *op != Op::UserfaultfdIoctl);
+            }
+            baseline.retain(|(_, ops)| !ops.is_empty());
             baseline.retain(|(nr, _)| ![libc::SYS_sendmsg, libc::SYS_sendmmsg].contains(nr));
             if observe_reads {
                 let ioctl = baseline
@@ -4881,13 +4957,7 @@ mod tests {
                 .find(|(nr, _)| *nr == libc::SYS_pidfd_getfd)
                 .unwrap();
             assert_eq!(pidfd.1.len(), old_pidfd.1.len() + 1);
-            let filter = |nrs: &[i64]| {
-                bpf_filter(nrs, &denied())
-                    .into_iter()
-                    .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
-                    .collect::<Vec<_>>()
-            };
-            // Snapshots of the complete table and BPF program from base efca1ef.
+            // Compare the original table and filter after removing the intentional new guards.
             let (expected_table, expected_filter) = match (std::env::consts::ARCH, observe_reads) {
                 ("x86_64", false) => (
                     "9936561065993d82573d73a65e3a65ab1c3abaac3b7690267b6a300e38ebde19",
@@ -4913,11 +4983,76 @@ mod tests {
                     .as_str(),
                 expected_table
             );
+            let mut historical = bpf_filter(&baseline_nrs, &[libc::SYS_io_uring_setup as i64]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(historical[3].code, 0x45);
+                historical.remove(3);
+                historical[1].jf -= 1;
+            }
+            assert_eq!(historical[3].k, libc::SYS_ioctl as u32);
+            drop(historical.drain(3..8));
+            historical[1].jf -= 5;
+            let historical: Vec<_> = historical
+                .into_iter()
+                .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
+                .collect();
             assert_eq!(
-                blake3::hash(format!("{:?}", filter(&baseline_nrs)).as_bytes())
+                blake3::hash(format!("{historical:?}").as_bytes())
                     .to_hex()
                     .as_str(),
                 expected_filter
+            );
+            let denied = denied();
+            for nrs in [&baseline_nrs, &legacy_nrs, &floor_nrs] {
+                let filter = bpf_filter(nrs, &denied);
+                for nr in 0..=1024u32 {
+                    let expected = if denied.contains(&(nr as i64)) {
+                        SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+                    } else if nrs.contains(&(nr as i64)) {
+                        SECCOMP_RET_TRACE
+                    } else {
+                        SECCOMP_RET_ALLOW
+                    };
+                    assert_eq!(
+                        execute_filter(&filter, AUDIT_ARCH, nr),
+                        expected,
+                        "syscall {nr}"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(
+                        execute_filter(&filter, AUDIT_ARCH, nr | 0x4000_0000),
+                        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+                        "x32 syscall {nr}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption() {
+        for observe_reads in [false, true] {
+            let table = table(observe_reads, false);
+            let nrs: Vec<_> = table
+                .iter()
+                .filter(|(_, ops)| ops.as_slice() != [Op::UserfaultfdIoctl])
+                .map(|(nr, _)| *nr)
+                .collect();
+            let filter = bpf_filter(&nrs, &denied());
+            for request in [0xaa00, 0xc028_aa05] {
+                assert_eq!(
+                    execute_filter_with_arg(&filter, AUDIT_ARCH, libc::SYS_ioctl as u32, request),
+                    SECCOMP_RET_TRACE
+                );
+            }
+            assert_eq!(
+                execute_filter_with_arg(&filter, AUDIT_ARCH, libc::SYS_ioctl as u32, 0x1234),
+                if observe_reads {
+                    SECCOMP_RET_TRACE
+                } else {
+                    SECCOMP_RET_ALLOW
+                }
             );
         }
     }
@@ -5275,26 +5410,7 @@ for path in sys.argv[1:]:
 
     #[test]
     fn consumption_filter_never_traps_data_reads() {
-        fn execute(program: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
-            let mut pc = 0usize;
-            let mut acc = 0u32;
-            loop {
-                let op = program[pc];
-                match op.code {
-                    0x20 => {
-                        acc = match op.k {
-                            0 => nr,
-                            4 => arch,
-                            other => panic!("unexpected load {other}"),
-                        };
-                        pc += 1;
-                    }
-                    0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
-                    0x06 => return op.k,
-                    other => panic!("unexpected opcode {other}"),
-                }
-            }
-        }
+        let execute = execute_filter;
         let table = table(true, false);
         let nrs: Vec<_> = table.iter().map(|(nr, _)| *nr).collect();
         let filter = bpf_filter(&nrs, &denied());
@@ -5315,6 +5431,10 @@ for path in sys.argv[1:]:
         );
         assert_eq!(
             execute(&filter, AUDIT_ARCH, libc::SYS_io_uring_setup as u32),
+            SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+        );
+        assert_eq!(
+            execute(&filter, AUDIT_ARCH, libc::SYS_userfaultfd as u32),
             SECCOMP_RET_ERRNO | libc::ENOSYS as u32
         );
         assert_eq!(execute(&filter, 0, 0), SECCOMP_RET_TRACE);
