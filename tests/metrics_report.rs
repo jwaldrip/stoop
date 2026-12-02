@@ -125,8 +125,14 @@ impl Capture {
                         if code == 0 {
                             thread::sleep(Duration::from_millis(2200));
                         } else {
-                            let reply = format!("HTTP/1.1 {code} Result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let body = if code == 201 {
+                                vec![b'x'; 9000]
+                            } else {
+                                Vec::new()
+                            };
+                            let reply = format!("HTTP/1.1 {code} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                             let _ = socket.write_all(reply.as_bytes());
+                            let _ = socket.write_all(&body);
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -358,6 +364,10 @@ mod traced {
         assert_eq!(decoded["skipped"], 1);
         assert!(decoded["saved_ms"].as_u64().unwrap() > 0);
         assert_eq!(decoded["source"], "github-actions");
+        assert_eq!(
+            decoded["project"],
+            "b46b8d69f8f376eb66670afcc027bf109c76edd9a273991210476c21f064d10d"
+        );
         for request in requests {
             let wire = String::from_utf8_lossy(&request);
             for marker in [
@@ -371,6 +381,59 @@ mod traced {
                 assert!(!wire.contains(marker), "{marker}");
             }
         }
+    }
+
+    #[test]
+    fn end_and_off_keep_local_counts_but_only_end_sends() {
+        let server = Capture::new(204);
+        let end = Fixture::new();
+        for _ in 0..2 {
+            let output = end
+                .command(&server.url)
+                .env("STOOP_REPORT", "end")
+                .args(["run", "--key", "slow", "--", "sh", "-c", "sleep 0.3"])
+                .output()
+                .unwrap();
+            success(&output);
+        }
+        assert!(server.requests().is_empty());
+        success(&end.cli(&server, &["report"]));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let report: Value = serde_json::from_str(body(&requests[0])).unwrap();
+        assert_eq!(report["checks"], 2);
+        assert_eq!(report["skipped"], 1);
+        success(&end.cli(&server, &["report"]));
+        assert_eq!(server.requests().len(), 1);
+
+        let off = Fixture::new();
+        for _ in 0..2 {
+            let output = off
+                .command(&server.url)
+                .env("STOOP_REPORT", "off")
+                .args(["run", "--key", "slow", "--", "sh", "-c", "sleep 0.3"])
+                .output()
+                .unwrap();
+            success(&output);
+        }
+        let output = off
+            .command(&server.url)
+            .env("STOOP_REPORT", "off")
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        success(&output);
+        let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stats["windows"][0]["checks"], 2);
+        assert_eq!(stats["windows"][0]["skipped"], 1);
+        success(
+            &off.command(&server.url)
+                .env("STOOP_REPORT", "on")
+                .arg("report")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]
@@ -458,4 +521,87 @@ fn opt_out_sticks_even_if_the_state_lock_is_busy() {
             .unwrap(),
     );
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn curl_output_held_open_cannot_hold_the_report_open() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let bin = fixture.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        b"#!/bin/sh\n/bin/cat >/dev/null\n/bin/sleep 30 &\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let started = std::time::Instant::now();
+    let output = fixture
+        .command(&server.url)
+        .env("PATH", &bin)
+        .env("STOOP_REPORT", "end")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&output);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(stderr(&output).contains("timed out after 2s"));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn opt_out_applies_to_other_commands_but_read_only_explain_stays_read_only() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let version = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .arg("--version")
+        .output()
+        .unwrap();
+    success(&version);
+    let later = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "on")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&later);
+    assert!(server.requests().is_empty());
+
+    let read_only = Fixture::new();
+    let _ = read_only
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .args(["explain", "--no-metrics", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!read_only.temp.join("stoop").exists());
+    let _ = read_only
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(!read_only.temp.join("stoop").exists());
+}
+
+#[test]
+fn oversized_collector_response_is_rejected() {
+    let server = Capture::new(201);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let output = fixture.cli(&server, &["report"]);
+    success(&output);
+    assert!(
+        stderr(&output).contains("curl failed (exit 63)"),
+        "{}",
+        stderr(&output)
+    );
+    let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    assert_eq!(state["failures"], 1);
+    assert_eq!(state["acked"], 0);
 }

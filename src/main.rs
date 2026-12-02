@@ -154,6 +154,14 @@ ENVIRONMENT
   STOOP_RESTORE     output paths to capture and restore, one per line
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
+  STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
+                    reporting is off by default; off disables it for the job
+  STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
+  DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
+
+  The reported project ID is an unsalted hash of the repository host, owner,
+  and name. Anyone who can guess that identity can compute the same hash.
+  It gives a job and its matching remote the same project ID.
 
 GITHUB ACTIONS
   Put this at the top of a workflow and every `run:` step is wrapped:
@@ -201,6 +209,7 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
+    metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {
         print!("{HELP}");
         return 0;

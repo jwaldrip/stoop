@@ -41,7 +41,12 @@ impl State {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| "random identifier unavailable")?;
-        let report = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut report = String::with_capacity(32);
+        for byte in random {
+            report.push(HEX[(byte >> 4) as usize] as char);
+            report.push(HEX[(byte & 0x0f) as usize] as char);
+        }
         Ok(Self {
             v: 1,
             report,

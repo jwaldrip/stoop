@@ -54,18 +54,19 @@ fn valid_url(value: &str) -> Option<bool> {
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')? + 1;
+        let after = &authority[end..];
         let port = if after.is_empty() {
             None
         } else {
             Some(after.strip_prefix(':')?)
         };
-        (format!("[{host}]"), port)
+        (&authority[..end], port)
     } else {
         match authority.split_once(':') {
-            Some((host, port)) => (host.to_owned(), Some(port)),
-            None => (authority.to_owned(), None),
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
         }
     };
     if host.is_empty() || port.is_some_and(|p| p.parse::<u16>().ok().filter(|&n| n != 0).is_none())
@@ -111,6 +112,8 @@ pub(crate) fn post(url: &str, loopback_http: bool, body: &str, deadline: Instant
             &format!("{remaining:.3}"),
             "--max-redirs",
             "0",
+            "--max-filesize",
+            "8192",
             "--output",
             "/dev/null",
             "--write-out",

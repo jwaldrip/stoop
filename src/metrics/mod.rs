@@ -24,7 +24,7 @@ enum Mode {
 
 const DEFAULT_MODE: Mode = Mode::Disabled;
 
-fn mode() -> Mode {
+fn mode(warn: bool) -> Mode {
     if crate::run::env_switch("DO_NOT_TRACK", true) {
         return Mode::Off;
     }
@@ -32,17 +32,29 @@ fn mode() -> Mode {
         return DEFAULT_MODE;
     };
     let Some(value) = value.to_str() else {
-        eprintln!("stoop: metrics: unrecognized STOOP_REPORT; reporting is off");
+        if warn {
+            eprintln!("stoop: metrics: unrecognized STOOP_REPORT; reporting is off");
+        }
         return Mode::Off;
     };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => Mode::Off,
-        "1" | "true" | "yes" | "on" => Mode::On,
-        "end" => Mode::End,
-        _ => {
+    let value = value.trim();
+    if ["", "0", "false", "no", "off"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+    {
+        Mode::Off
+    } else if ["1", "true", "yes", "on"]
+        .iter()
+        .any(|on| value.eq_ignore_ascii_case(on))
+    {
+        Mode::On
+    } else if value.eq_ignore_ascii_case("end") {
+        Mode::End
+    } else {
+        if warn {
             eprintln!("stoop: metrics: unrecognized STOOP_REPORT; reporting is off");
-            Mode::Off
         }
+        Mode::Off
     }
 }
 
@@ -61,16 +73,34 @@ fn eligible(mode: Mode) -> bool {
     }
 }
 
+pub(crate) fn observe_opt_out(args: &[OsString]) {
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "explain")
+        && args
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--no-metrics")
+    {
+        return;
+    }
+    if mode(false) == Mode::Off && eligible(Mode::Off) {
+        #[cfg(unix)]
+        set_off();
+    }
+}
+
 pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
     stats::note(store, measure, started);
-    let mode = mode();
+    let mode = mode(true);
     if mode == Mode::Disabled || !eligible(mode) {
         return;
     }
     #[cfg(unix)]
     {
         if mode == Mode::Off {
-            set_off();
             return;
         }
         if !crate::trace::supported() || crate::run::env_switch("STOOP_OFF", true) {
@@ -103,7 +133,7 @@ pub(crate) fn report_command(args: &[OsString]) -> i32 {
             }
         }
     }
-    let mode = mode();
+    let mode = mode(true);
     if mode == Mode::Disabled || !eligible(mode) {
         if !quiet {
             eprintln!("stoop: metrics: nothing to send for this job");
@@ -113,7 +143,6 @@ pub(crate) fn report_command(args: &[OsString]) -> i32 {
     #[cfg(unix)]
     {
         if mode == Mode::Off {
-            set_off();
             if !quiet {
                 eprintln!("stoop: metrics: nothing to send for this job");
             }

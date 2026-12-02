@@ -6,7 +6,7 @@
     {"name":"source","kind":"enum","values":["github-actions","developer"],"meaning":"Where the counts were made"},
     {"name":"report","kind":"hex","min":32,"max":32,"meaning":"Random report identifier"},
     {"name":"seq","kind":"integer","min":1,"max":1000000,"meaning":"Job update sequence"},
-    {"name":"project","kind":"hex","min":64,"max":64,"meaning":"Hash of the canonical project name"},
+    {"name":"project","kind":"hex","min":64,"max":64,"meaning":"Unsalted hash of the canonical project name; reproducible from a guessed name"},
     {"name":"checks","kind":"integer","min":1,"max":1000000,"meaning":"Checks observed"},
     {"name":"skipped","kind":"integer","min":0,"max":1000000,"meaning":"Checks skipped"},
     {"name":"skipped_unknown","kind":"integer","min":0,"max":1000000,"meaning":"Skips without recorded duration"},

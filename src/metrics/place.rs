@@ -35,8 +35,10 @@ fn classify(env: &Environment, home_owned: impl FnOnce(&Path) -> bool) -> Place 
     }
     if let Some(value) = env.get("GITHUB_ACTIONS") {
         let on = value.to_str().is_none_or(|value| {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
+            let value = value.trim();
+            !["", "0", "false", "no", "off"]
+                .iter()
+                .any(|off| value.eq_ignore_ascii_case(off))
         });
         if on
             && env
