@@ -7,13 +7,14 @@ import {getCacheServiceVersion} from '../../node_modules/@actions/cache/lib/inte
 import {execFileSync} from 'node:child_process';
 import {writeFile} from 'node:fs/promises';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {cacheKeys} from '../../src/lib/key.js';
 import {exitAfterDrain} from '../../src/lib/exit.js';
 import {gzipTar} from '../tar-raw.mjs';
 
 const cases = new Set(['forged', 'absolute', 'parent', 'link', 'oversize', 'unknown']);
 
-function archiveFor(kind, store, workspace) {
+export function archiveFor(kind, store, workspace) {
   const prefix = path.relative(workspace, store).split(path.sep).join('/');
   const sentinel = `e1-sentinel-${kind}`;
   const regular = {name: `${prefix}/accepted-before-refusal`, data: 'staging only'};
@@ -76,9 +77,11 @@ async function main() {
   console.log(`E1 fixture ${kind} saved under the check scope`);
 }
 
-let status = 0;
-await main().catch(() => {
-  core.setFailed('E1 fixture could not be saved');
-  status = 1;
-});
-await exitAfterDrain(status);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let status = 0;
+  await main().catch(() => {
+    core.setFailed('E1 fixture could not be saved');
+    status = 1;
+  });
+  await exitAfterDrain(status);
+}
