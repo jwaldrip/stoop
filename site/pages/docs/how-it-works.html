@@ -25,7 +25,6 @@
     <tr><td>Platform</td><td>The operating system, architecture, tracer and tracer version that observed the command.</td></tr>
   </tbody>
 </table>
-<p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
 <p>Inputs and outputs inside the root are stored as relative paths, so a proof stored with the checkout can move with it. Paths outside the root stay absolute. A failing run records nothing. Neither does a run started with <code>--no-record</code>.</p>
 <p>Before the run first writes a path, stoop also notes what that path held: absent, a directory, a link and its target, or a file with its content hash. A skip does not read this record.</p>
 <p>When a plain-path content open is followed by a verified same-directory atomic replacement of a single-link regular file with one traced task alive, the proof also carries the exact prior as an input. stoop binds the prior to the earlier observation, checks the replacement source's metadata at rename entry and its landing at a successful exit, then reads the final output from the landed file with its exit stat unchanged. A proof whose input and output differ cannot match both against one stable file. A later idempotent run can record matching input and output. If the witness cannot be verified, the earlier recorder behavior remains; see <a href="blind-spots.html#mid-run-edits">its limits</a>.</p>

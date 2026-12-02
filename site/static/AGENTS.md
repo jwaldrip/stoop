@@ -41,7 +41,7 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--no-record` checks and runs as usual, but never writes a proof.
 - `--quiet` prints nothing about the decision.
 
-The CI ledger, `summary`, `prune --local`, store attestation and action are not in a release yet. Build from `main` to use them. For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, underscores or hyphens, and the same at attest and verify time. See https://stoop.build/docs/cli.html#ci-ledger for exit codes and trust limits.
+For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, underscores or hyphens, and the same at attest and verify time. See https://stoop.build/docs/cli.html#ci-ledger for exit codes and trust limits.
 
 ## Exit codes
 
@@ -75,7 +75,7 @@ Use `explain` to see the decision without launching the command. It checks local
 
 ## GitHub Actions
 
-After checkout, add `uses: jwaldrip/stoop@<40-hex-release-commit>` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To try unreleased `main`, build stoop and pass the binary path with the action's `binary` input.
+After checkout, add `uses: jwaldrip/stoop@<40-hex-release-commit>` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To test a custom or locally built binary, pass its path with the action's `binary` input.
 
 The first attempt of a default-branch push, schedule or workflow dispatch uses the record role; other runs and re-runs check proofs and run misses without tracing or recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give the recording job `id-token: write` to attest stores that pull requests can verify. Without an attestation, check jobs run cold. Default-branch jobs with that permission can attest stores, and a verified store can be up to seven days old. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
 
