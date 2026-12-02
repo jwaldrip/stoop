@@ -308,7 +308,7 @@ for (const command of ['error', 'add-mask']) {
     console.log = (...args) => lines.push(args.join(' '));
     let state;
     try {
-      state = await setup({env, coreApi, cacheApi, actionDir, inputMode: '', binary: launcher,
+      state = await setup({env, coreApi, cacheApi, actionDir, inputMode: '', inputScope: 'test', binary: launcher,
         payload: {repository: {default_branch: 'main'}}, unpackArchive});
     } finally { console.log = log; }
     assert.equal(state.storeState, 'untrusted');

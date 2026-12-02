@@ -67,7 +67,7 @@ async function main() {
   const match = /^stoop\s+(\S+)\s*$/.exec(output);
   if (!match) throw new Error('invalid stoop version');
   const version = match[1].replace(/[^A-Za-z0-9._-]/g, '_');
-  const keys = cacheKeys(version, {...process.env, GITHUB_JOB: 'e1_check', STOOP_MATRIX: kind});
+  const keys = cacheKeys(version, process.env, `e1-check-${kind}`);
   if (kind === 'forged') {
     const id = await cache.saveCache([store], keys.key);
     if (!(id > 0)) throw new Error('proof cache was not saved');

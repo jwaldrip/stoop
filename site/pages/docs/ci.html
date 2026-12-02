@@ -13,7 +13,7 @@
 <p>On GitHub, stoop requires the payload's push ref or pull request number, head, and base to agree with the runtime context and checks the repository's default branch. A pull request needs a canonical <code>refs/pull/&lt;number&gt;/merge</code> ref; <code>pull_request_target</code> always runs the full hook. A missing, unreadable, oversized, or conflicting CI context also forces a full run. Elsewhere, set <code>STOOP_DEFAULT_BRANCH</code> or configure <code>default_branch</code> if the sync remote's local HEAD is unavailable. The check only causes extra work; it never grants sync write access.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
-<p>Pin the action to its full release commit SHA. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
+<p>Pin the action to the full commit SHA of a release that includes the scoped inputs. Replace <code>&lt;release-commit-sha&gt;</code> in the examples with that SHA. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
 <p>Add the action after checkout and use <code>stoop sh</code> as the job's shell:</p>
 <pre><code><span class="k">name</span>: CI
 <span class="k">on</span>:
@@ -33,12 +33,14 @@
         <span class="k">shell</span>: stoop sh {0}
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
+      - <span class="k">uses</span>: jwaldrip/stoop@&lt;release-commit-sha&gt;
+        <span class="k">with</span>:
+          <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check
       - <span class="k">run</span>: cargo clippy --all-targets -- -D warnings
       - <span class="k">run</span>: cargo test</code></pre>
-<p>The action installs the matching release, restores a job-scoped Actions cache, and exports the store and role settings. Its post step summarizes the job and, in the record role, prunes and saves a changed store when cache writes are available. Installation or restore failures leave commands running without a usable store; installation failure uses a shim that runs commands plainly. The post step is skipped on cancellation.</p>
-<p>The first attempt of a default-branch <code>push</code>, <code>schedule</code>, or <code>workflow_dispatch</code> uses the record role. Scheduled record runs force commands to run again. Other events and re-runs use the check role: a matching proof can skip, while a miss runs without tracing or writing a proof. Set <code>mode: shadow</code> to run commands even when they match; the summary counts matches and failures. <code>mode: off</code> runs plainly. The mode also accepts job overrides, for example <code>on, test=shadow, lint=off</code>; invalid input switches the job off with a warning.</p>
+<p>The action installs the matching release, restores a scope-specific Actions cache, and exports the store and role settings. Its post step summarizes the job and, in the record role, prunes proofs and outputs and saves a changed store when cache writes are available. Installation or restore failures leave commands running without a usable store; installation failure uses a shim that runs commands plainly. The post step is skipped on cancellation.</p>
+<p>The first attempt of a default-branch <code>push</code>, <code>schedule</code>, or <code>workflow_dispatch</code> uses the record role. Scheduled record runs force commands to run again. Other events, including <code>merge_group</code>, and re-runs use the check role: a matching proof can skip, while a miss runs without tracing or writing a proof. Set <code>mode: shadow</code> to run commands even when they match; the summary counts matches and failures. <code>mode: off</code> runs plainly. The mode also accepts scope overrides, for example <code>on, test=shadow, lint=off</code>; invalid input switches the job off with a warning.</p>
 <p>The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. Without it, the record role can still use its default-branch cache, but check-role jobs reject an unattested store and run cold. Verification uses GitHub's public keys and does not need an OIDC token of its own. The workflow-wide permission above gives it to both jobs; it can instead be limited to the recording job.</p>
 <p>The action stages cache archives itself, refusing unsafe members, and verifies a check-role store before installing it. With OIDC request credentials present, it verifies a record-role restore too. Without them, a record-role restore relies on GitHub's default-branch cache scope: no other workflow may save under stoop's cache prefix, including <code>pull_request_target</code>, <code>issue_comment</code>, or <code>workflow_run</code> jobs granted a write-capable cache mode. Captured outputs in the cache are plaintext.</p>
 <p>The action excludes a real top-level <code>metrics/</code> directory from cache uploads and restored stores. It does not exclude a file with that name or a nested <code>proofs/metrics/</code> directory, and it refuses a metrics symlink. A separate copy or user-managed cache of the whole store still includes local statistics.</p>
@@ -52,15 +54,30 @@
       <span class="k">id-token</span>: write
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
+      - <span class="k">uses</span>: jwaldrip/stoop@&lt;release-commit-sha&gt;
         <span class="k">with</span>:
+          <span class="k">scope</span>: checks
           <span class="k">mode</span>: shadow
       - <span class="k">run</span>: stoop run -- cargo fmt --check
       - <span class="k">run</span>: stoop run -- cargo test
       - <span class="k">run</span>: cargo --version</code></pre>
 <p><code>stoop sh</code> keys and runs each entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can wrap some commands, leave others plain, and give only the commands that need it <code>--allow-network</code>. Action steps run normally in either form. Jobs that use the stoop action are not plannable; see <a href="#experimental-planning">experimental planning</a>.</p>
 <p>The action's setup and post steps need their usual host access to the release, Actions cache, and GitHub keys. Wrapped commands need no network access for the integration itself. A project sandbox can keep them offline; pass through the <code>STOOP_*</code>, <code>RUNNER_TEMP</code>, and <code>GITHUB_*</code> names and the installed binary's <code>PATH</code>. Commands that use network services still need their own access and an appropriate <code>--probe</code> or <code>--allow-network</code> decision.</p>
-<p>The cache scope uses the job ID. For matrix legs that need separate stores, set <code>STOOP_MATRIX</code> to the leg's matrix value, for example <code>${{ toJSON(matrix) }}</code>, in the job environment. The action includes a hash of that value in the scope.</p>
+<p>The required <code>scope</code> input names the proof family, using one to 128 ASCII letters, numbers, underscores or hyphens. Different jobs and workflows may share a scope when they should reuse the same proofs. Give matrix legs separate scopes when their stores must stay separate. The action exports the selected value as <code>STOOP_SCOPE</code>. An invalid scope is untrusted and is never restored or saved.</p>
+<p><code>lookup-timeout</code> sets <code>STOOP_LOOKUP_TIMEOUT</code> in seconds, from 1 through 300; its default is 300. Its limits are those of the CLI lookup timeout, not the action's cache download timeout. On macOS, <code>dtrace: list</code> prints diagnostic paths and the process tree, and <code>dtrace: raw</code> also prints raw trace lines. The default is <code>off</code>. These are unrecorded diagnostics; check-role diagnostics require a CLI release containing <a href="https://github.com/jwaldrip/stoop/pull/175">the check-role DTrace fix</a>. Invalid timeout or DTrace inputs turn the action off with a warning.</p>
+<h3 id="prune-action">Pruning Actions caches</h3>
+<p>The <code>jwaldrip/stoop/prune</code> action needs <code>actions: write</code>. Its <code>token</code> defaults to the workflow token, <code>keep</code> defaults to two, and <code>dry-run</code> defaults to false. Review the selected IDs with <code>dry-run: 'true'</code> before enabling deletion.</p>
+<pre><code><span class="k">permissions</span>:
+  <span class="k">actions</span>: write
+<span class="k">jobs</span>:
+  <span class="k">prune</span>:
+    <span class="k">runs-on</span>: ubuntu-latest
+    <span class="k">steps</span>:
+      - <span class="k">uses</span>: jwaldrip/stoop/prune@&lt;release-commit-sha&gt;
+        <span class="k">with</span>:
+          <span class="k">keep</span>: '2'
+          <span class="k">dry-run</span>: 'true'</code></pre>
+<p>It deletes recognized caches from releases older than the action's release, non-default-branch caches unused for two days, and all but the newest <code>keep</code> default-branch caches for each version, operating system, architecture and scope. Unknown keys and groups with invalid creation dates are retained. A source checkout without a release version cannot prune.</p>
 <h3 id="shadow-trial">Counting a shadow trial</h3>
 <p>Each available post-step <code>stoop: totals</code> line reports the mode, role, store state and decisions. A useful trial counts check-role pull request jobs only when <code>mode</code> is <code>shadow</code>, <code>record</code> is false and <code>store</code> is <code>verified</code>. Cold and untrusted stores cannot demonstrate a matching proof. For a sample gate, require at least 30 such runs with no <code>would_skip_failed</code>, a default-branch push with <code>recorded</code> above zero and <code>failed</code> zero, and a scheduled full run with both failure counts zero. These ledger totals are advisory, not an authorization boundary.</p>
 <p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>

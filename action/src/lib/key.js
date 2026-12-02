@@ -1,26 +1,14 @@
-import {createHash} from 'node:crypto';
-
-/** @param {NodeJS.ProcessEnv} env */
-export function cacheScope(env) {
-  let scope = (env.GITHUB_JOB ?? '').replace(/[^A-Za-z0-9_-]/g, '_');
-  if (scope && env.STOOP_MATRIX !== undefined) {
-    scope += `-m${createHash('sha256').update(env.STOOP_MATRIX).digest('hex').slice(0, 8)}`;
-  }
-  return scope;
-}
-
 export function validScope(scope) {
-  return /^[A-Za-z0-9_-]{1,128}$/.test(scope);
+  return typeof scope === 'string' && scope.length >= 1 && scope.length <= 128 && !/[^A-Za-z0-9_-]/.test(scope);
 }
 
-/** @param {string} version @param {NodeJS.ProcessEnv} env */
-export function cacheKeys(version, env) {
-  const scope = cacheScope(env);
+/** @param {string} version @param {NodeJS.ProcessEnv} env @param {string} scope */
+export function cacheKeys(version, env, scope) {
   const prefix = `stoop-${version}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
   return {scope, prefix, key: `${prefix}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`};
 }
 
-/** Only the run and attempt may follow the exact job-scoped prefix. */
+/** Only the run and attempt may follow the exact scope prefix. */
 export function matchesCacheKey(prefix, key) {
-  return typeof key === 'string' && key.startsWith(prefix) && /^\d+-\d+$/.test(key.slice(prefix.length));
+  return typeof key === 'string' && key.startsWith(prefix) && /^\d+-\d+$(?![\s\S])/.test(key.slice(prefix.length));
 }

@@ -69142,28 +69142,19 @@ function echo(output) {
 }
 
 // src/lib/key.js
-var import_node_crypto4 = require("node:crypto");
-function cacheScope(env) {
-  let scope = (env.GITHUB_JOB ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
-  if (scope && env.STOOP_MATRIX !== void 0) {
-    scope += `-m${(0, import_node_crypto4.createHash)("sha256").update(env.STOOP_MATRIX).digest("hex").slice(0, 8)}`;
-  }
-  return scope;
-}
 function validScope(scope) {
-  return /^[A-Za-z0-9_-]{1,128}$/.test(scope);
+  return typeof scope === "string" && scope.length >= 1 && scope.length <= 128 && !/[^A-Za-z0-9_-]/.test(scope);
 }
-function cacheKeys(version3, env) {
-  const scope = cacheScope(env);
+function cacheKeys(version3, env, scope) {
   const prefix2 = `stoop-${version3}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
   return { scope, prefix: prefix2, key: `${prefix2}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}` };
 }
 function matchesCacheKey(prefix2, key) {
-  return typeof key === "string" && key.startsWith(prefix2) && /^\d+-\d+$/.test(key.slice(prefix2.length));
+  return typeof key === "string" && key.startsWith(prefix2) && /^\d+-\d+$(?![\s\S])/.test(key.slice(prefix2.length));
 }
 
 // src/lib/install.js
-var import_node_crypto5 = require("node:crypto");
+var import_node_crypto4 = require("node:crypto");
 var import_node_child_process = require("node:child_process");
 var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
@@ -69392,7 +69383,7 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
   checkUrl(base, test);
   const url2 = `${base}/v${release.version}/stoop-${release.version}-${assetTarget}.tar.gz`;
   const archive = await download(url2, test, test ? testDownloadOptions : void 0);
-  if ((0, import_node_crypto5.createHash)("sha256").update(archive).digest("hex") !== release.digest) {
+  if ((0, import_node_crypto4.createHash)("sha256").update(archive).digest("hex") !== release.digest) {
     throw new Error("release digest mismatch");
   }
   const work = await (0, import_promises2.mkdtemp)(import_node_path.default.join(import_node_path.default.dirname(binDir), "download-"));
@@ -69443,7 +69434,7 @@ async function install(options) {
 }
 
 // src/lib/mode.js
-function resolveMode(input, job) {
+function resolveMode(input, scope) {
   const invalid = (reason) => ({
     mode: "off",
     warning: `invalid mode "${input}": ${reason}; stoop is off for this job`
@@ -69465,14 +69456,14 @@ function resolveMode(input, job) {
     if (parts.length !== 2) return invalid(`malformed entry "${entry}"`);
     const name = parts[0].trim();
     const value = parts[1].trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)) {
-      return invalid(`invalid job "${name}"`);
+    if (!validScope(name)) {
+      return invalid(`invalid scope "${name}"`);
     }
     if (!valid.has(value)) return invalid(`unknown mode "${value}"`);
-    if (overrides.has(name)) return invalid(`duplicate job "${name}"`);
+    if (overrides.has(name)) return invalid(`duplicate scope "${name}"`);
     overrides.set(name, value);
   }
-  return { mode: overrides.get(job) ?? defaultMode ?? "on" };
+  return { mode: overrides.get(scope) ?? defaultMode ?? "on" };
 }
 
 // src/lib/role.js
@@ -69495,7 +69486,7 @@ function saveState2(core, state3) {
 }
 
 // src/lib/store.js
-var import_node_crypto6 = require("node:crypto");
+var import_node_crypto5 = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
 var import_node_path2 = __toESM(require("node:path"), 1);
 
@@ -69552,7 +69543,7 @@ async function fingerprint(store) {
   }
   await visit(store, "");
   files.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  return (0, import_node_crypto6.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
+  return (0, import_node_crypto5.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
 }
 async function clearStore(store) {
   await (0, import_promises3.rm)(store, { recursive: true, force: true });
@@ -69998,6 +69989,9 @@ function exportEnvironment(coreApi, env, state3) {
     coreApi.exportVariable(name, value);
   };
   set("STOOP_STORE", state3.store);
+  set("STOOP_SCOPE", state3.scope);
+  set("STOOP_LOOKUP_TIMEOUT", `${state3.lookupTimeout}s`);
+  set("STOOP_DTRACE_DIAGNOSTIC", state3.dtrace === "off" ? "0" : state3.dtrace);
   set("STOOP_LEARN_VOLATILE", "0");
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
   if (state3.mode === "shadow") set("STOOP_SHADOW", "1");
@@ -70011,10 +70005,31 @@ async function setup(options) {
   const base = import_node_path4.default.join(env.RUNNER_TEMP || import_node_os3.default.tmpdir(), "stoop");
   const binDir = import_node_path4.default.join(base, "bin");
   const store = import_node_path4.default.join(base, "store");
-  const resolved = resolveMode(inputMode, env.GITHUB_JOB ?? "");
+  const scope = options.inputScope ?? "";
+  const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
+  const lookupTimeout = options.inputLookupTimeout || "300";
+  const dtrace = options.inputDtrace || "off";
+  if (!/^\d+$/.test(lookupTimeout) || Number(lookupTimeout) < 1 || Number(lookupTimeout) > 300) {
+    warn(coreApi, "invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job");
+    resolved.mode = "off";
+  }
+  if (!["off", "list", "raw"].includes(dtrace) || dtrace !== "off" && env.RUNNER_OS !== "macOS") {
+    warn(coreApi, "invalid dtrace: use off, or list or raw on macOS; stoop is off for this job");
+    resolved.mode = "off";
+  }
   const role = resolveRole(env, options.payload ?? await eventPayload(env));
-  const common = { mode: resolved.mode, ...role, base, binDir, store, storeState: "none", fingerprint: "" };
+  const common = {
+    mode: resolved.mode,
+    ...role,
+    base,
+    binDir,
+    store,
+    storeState: "none",
+    fingerprint: "",
+    lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300",
+    dtrace: env.RUNNER_OS === "macOS" && ["list", "raw"].includes(dtrace) ? dtrace : "off"
+  };
   await clearStore(store);
   let state3;
   try {
@@ -70031,7 +70046,7 @@ async function setup(options) {
       const label = installed.version ? ` ${installed.version}` : "";
       warn(coreApi, `stoop${label} not installed: ${installed.reason}; commands run without stoop`);
     }
-    const keys = cacheKeys(installed.version ?? "unreleased", env);
+    const keys = cacheKeys(installed.version ?? "unreleased", env, scope);
     state3 = { ...common, ...installed, ...keys };
     if (!validScope(keys.scope) && resolved.mode !== "off") {
       await clearStore(store);
@@ -70066,7 +70081,7 @@ async function setup(options) {
       reason: describe(error2),
       version: version3,
       target,
-      ...cacheKeys(version3 ?? "unreleased", env)
+      ...cacheKeys(version3 ?? "unreleased", env, scope)
     };
   }
   coreApi.addPath(binDir);
@@ -70085,6 +70100,9 @@ if (typeof require !== "undefined" && require.main === module) {
     cacheApi: cacheBackend(),
     actionDir: import_node_path4.default.resolve(__dirname, ".."),
     inputMode: getInput("mode"),
+    inputScope: getInput("scope"),
+    inputLookupTimeout: getInput("lookup-timeout"),
+    inputDtrace: getInput("dtrace"),
     binary: getInput("binary")
   });
 }

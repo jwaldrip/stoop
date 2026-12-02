@@ -170,6 +170,9 @@ function exportEnvironment(coreApi, env, state) {
     coreApi.exportVariable(name, value);
   };
   set('STOOP_STORE', state.store);
+  set('STOOP_SCOPE', state.scope);
+  set('STOOP_LOOKUP_TIMEOUT', `${state.lookupTimeout}s`);
+  set('STOOP_DTRACE_DIAGNOSTIC', state.dtrace === 'off' ? '0' : state.dtrace);
   set('STOOP_LEARN_VOLATILE', '0');
   if (state.role === 'check') set('STOOP_NO_RECORD', '1');
   if (state.mode === 'shadow') set('STOOP_SHADOW', '1');
@@ -183,7 +186,8 @@ function exportEnvironment(coreApi, env, state) {
  * Installs stoop, restores the store, and records what the post step needs. An installation or
  * fingerprint failure falls back to the shim, preserving the installed version's cache scope.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
- *          binary: string, manifest?: object, payload?: object, testBaseUrl?: string, limits?: object,
+ *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
+ *          manifest?: object, payload?: object, testBaseUrl?: string, limits?: object,
  *          unpackArchive?: Function}} options
  */
 export async function setup(options) {
@@ -191,10 +195,23 @@ export async function setup(options) {
   const base = path.join(env.RUNNER_TEMP || os.tmpdir(), 'stoop');
   const binDir = path.join(base, 'bin');
   const store = path.join(base, 'store');
-  const resolved = resolveMode(inputMode, env.GITHUB_JOB ?? '');
+  const scope = options.inputScope ?? '';
+  const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
+  const lookupTimeout = options.inputLookupTimeout || '300';
+  const dtrace = options.inputDtrace || 'off';
+  if (!/^\d+$/.test(lookupTimeout) || Number(lookupTimeout) < 1 || Number(lookupTimeout) > 300) {
+    warn(coreApi, 'invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job');
+    resolved.mode = 'off';
+  }
+  if (!['off', 'list', 'raw'].includes(dtrace) || (dtrace !== 'off' && env.RUNNER_OS !== 'macOS')) {
+    warn(coreApi, 'invalid dtrace: use off, or list or raw on macOS; stoop is off for this job');
+    resolved.mode = 'off';
+  }
   const role = resolveRole(env, options.payload ?? (await eventPayload(env)));
-  const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: ''};
+  const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
+    lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300',
+    dtrace: env.RUNNER_OS === 'macOS' && ['list', 'raw'].includes(dtrace) ? dtrace : 'off'};
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
   await clearStore(store);
   let state;
@@ -205,7 +222,7 @@ export async function setup(options) {
       const label = installed.version ? ` ${installed.version}` : '';
       warn(coreApi, `stoop${label} not installed: ${installed.reason}; commands run without stoop`);
     }
-    const keys = cacheKeys(installed.version ?? 'unreleased', env);
+    const keys = cacheKeys(installed.version ?? 'unreleased', env, scope);
     state = {...common, ...installed, ...keys};
     if (!validScope(keys.scope) && resolved.mode !== 'off') {
       await clearStore(store);
@@ -224,7 +241,7 @@ export async function setup(options) {
     const target = state?.target ?? 'unknown';
     const file = await installShim(actionDir, binDir, env.RUNNER_OS === 'Windows');
     state = {...common, shim: true, file, reason: describe(error), version, target,
-      ...cacheKeys(version ?? 'unreleased', env)};
+      ...cacheKeys(version ?? 'unreleased', env, scope)};
   }
   coreApi.addPath(binDir);
   exportEnvironment(coreApi, env, state);
@@ -241,5 +258,7 @@ export function runMain(options) {
 
 if (typeof require !== 'undefined' && require.main === module) {
   runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'),
-    inputMode: core.getInput('mode'), binary: core.getInput('binary')});
+    inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
+    inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
+    binary: core.getInput('binary')});
 }

@@ -11,6 +11,9 @@ jobs:
   witness:
     name: 'expected failure: a step fails before the post step'
     runs-on: ubuntu-latest
+    continue-on-error: true
+    outputs:
+      failure_outcome: ${{ steps.fail.outcome }}
     steps:
       - name: Set the witness marker
         run: echo "STUB_SUMMARY_MARKER=$RUNNER_TEMP/stoop-summary-ran" >> "$GITHUB_ENV"
@@ -24,6 +27,7 @@ jobs:
       - uses: ./
         with:
           binary: ${{ runner.temp }}/stoop-fixture
+          scope: action-witness
       - name: Failing step
         id: fail
         run: exit 23
@@ -46,9 +50,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          WITNESS_RESULT: ${{ needs.witness.result }}
+          WITNESS_OUTCOME: ${{ needs.witness.outputs.failure_outcome }}
         run: |
-          test "$WITNESS_RESULT" = failure
+          test "$WITNESS_OUTCOME" = failure
           job_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name == "expected failure: a step fails before the post step")] | last | .id')"
           test -n "$job_id" && test "$job_id" != null
           gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/post-witness.log"

@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {resolveMode} from '../src/lib/mode.js';
 import {resolveRole} from '../src/lib/role.js';
-import {cacheKeys, cacheScope} from '../src/lib/key.js';
+import {cacheKeys, validScope} from '../src/lib/key.js';
 import {canReadCache, canWriteCache} from '../src/lib/store.js';
 
 test('mode table, overrides and malformed entries', () => {
@@ -44,16 +43,23 @@ test('role table only records first-attempt default-branch trusted events', () =
   }
 });
 
-test('keys use job, matrix hash, runner, run and attempt', () => {
+test('cache keys follow the explicit scope across jobs', () => {
+  const env = {GITHUB_JOB: 'record', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1'};
+  const expected = 'stoop-0.4.0-Linux-X64-e1-a.123-1';
+  assert.equal(cacheKeys('0.4.0', env, 'e1-a').key, expected);
+  assert.equal(cacheKeys('0.4.0', {...env, GITHUB_JOB: 'check'}, 'e1-a').key, expected);
+  assert.notEqual(cacheKeys('0.4.0', env, 'e1-b').prefix, cacheKeys('0.4.0', env, 'e1-a').prefix);
+});
+
+test('scope is literal and validates exactly 1 to 128 permitted characters', () => {
   const env = {GITHUB_JOB: 'test.job', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2'};
-  assert.equal(cacheScope(env), 'test_job');
-  assert.deepEqual(cacheKeys('0.4.0', env), {
-    scope: 'test_job', prefix: 'stoop-0.4.0-Linux-X64-test_job.', key: 'stoop-0.4.0-Linux-X64-test_job.123-2',
+  assert.deepEqual(cacheKeys('0.4.0', env, '1_test-a'), {
+    scope: '1_test-a', prefix: 'stoop-0.4.0-Linux-X64-1_test-a.', key: 'stoop-0.4.0-Linux-X64-1_test-a.123-2',
   });
-  const matrix = '{"runner":"a"}';
-  const hash = createHash('sha256').update(matrix).digest('hex').slice(0, 8);
-  assert.equal(cacheScope({...env, STOOP_MATRIX: matrix}), `test_job-m${hash}`);
-  assert.equal(cacheScope({...env, STOOP_MATRIX: ''}), `test_job-m${createHash('sha256').update('').digest('hex').slice(0, 8)}`);
+  for (const scope of ['1', 'x'.repeat(128), '_-abc']) assert.equal(validScope(scope), true, scope);
+  for (const scope of ['', undefined, 'x'.repeat(129), 'bad.job', 'bad/one', 'line\nbreak']) {
+    assert.equal(validScope(scope), false, String(scope));
+  }
 });
 
 test('cache mode follows Actions toolkit semantics', () => {
