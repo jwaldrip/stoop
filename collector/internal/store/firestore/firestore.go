@@ -502,6 +502,16 @@ func (s *Store) MarkLaunch(ctx context.Context, source store.Source, day string)
 		return nil
 	}))
 }
+func (s *Store) deleteSnapshots(ctx context.Context, docs []*firestore.DocumentSnapshot) error {
+	batch := s.client.Batch()
+	for _, doc := range docs {
+		// A report ID can be deleted and reused after the query. Never delete a replacement.
+		batch.Delete(doc.Ref, firestore.LastUpdateTime(doc.UpdateTime))
+	}
+	_, err := batch.Commit(ctx)
+	return class(err)
+}
+
 func (s *Store) DeleteProject(ctx context.Context, id string, max int) (int64, bool, error) {
 	if max <= 0 {
 		return 0, false, store.ErrBadDoc
@@ -520,12 +530,8 @@ func (s *Store) DeleteProject(ctx context.Context, id string, max int) (int64, b
 		if end > len(docs) {
 			end = len(docs)
 		}
-		batch := s.client.Batch()
-		for _, doc := range docs[start:end] {
-			batch.Delete(doc.Ref)
-		}
-		if _, err := batch.Commit(ctx); err != nil {
-			return deleted, false, class(err)
+		if err := s.deleteSnapshots(ctx, docs[start:end]); err != nil {
+			return deleted, false, err
 		}
 		deleted += int64(end - start)
 	}
