@@ -322,7 +322,7 @@ fn recorded_proof_reports_when_foreign_refusal_remains() {
     let out = work.invoke(&[], SCRIPT, Some("0"));
     assert!(out.status.success(), "{}", err(&out));
     assert!(
-        err(&out).contains("stoop: proof recorded for deadline, but the key is still refused; run stoop forget deadline to clear it"),
+        err(&out).contains("stoop: proof recorded for deadline, but the key is still refused; run stoop forget deadline with the same store to clear it"),
         "save did not report the remaining refusal: {}",
         err(&out)
     );

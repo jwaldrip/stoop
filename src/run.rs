@@ -1653,7 +1653,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     match store.mark_refused(&outcome.key) {
                         Ok(()) => {
                             eprintln!(
-                                "stoop: future lookups for {} are refused until a proof is recorded or stoop forget {}",
+                                "stoop: future lookups for {} are refused until a proof is recorded or stoop forget {} is run with the same store",
                                 outcome.key, outcome.key
                             );
                             if sync_configured {
@@ -3782,7 +3782,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     }
                     if store.is_refused(&key).unwrap_or(true) {
                         eprintln!(
-                            "stoop: proof recorded for {key}, but the key is still refused; run stoop forget {key} to clear it"
+                            "stoop: proof recorded for {key}, but the key is still refused; run stoop forget {key} with the same store to clear it"
                         );
                     } else if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");

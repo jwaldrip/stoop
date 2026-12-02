@@ -676,6 +676,33 @@ fn successful_refusal_reports_local_and_sync_caveat() {
     }
 }
 
+#[test]
+fn explicit_forget_clears_a_refusal_only_key() {
+    let work = Workspace::new();
+    let refusal = work.store.join("proofs/role.refused");
+    fs::create_dir_all(&refusal).unwrap();
+    fs::write(refusal.join("foreign"), b"keep until forget").unwrap();
+    let out = support::stoop()
+        .current_dir(&work.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &work.root)
+        .args(["forget", "--store"])
+        .arg(&work.store)
+        .arg("role")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "forget failed to clear a refusal-only key: {}",
+        stderr(&out)
+    );
+    assert!(
+        !refusal.exists(),
+        "forget retained the refusal and foreign entry"
+    );
+}
+
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {

@@ -20,7 +20,7 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Does not launch CMD; configured probes can run. |
 | `stoop sh SCRIPT [ARGS]` | Shell mode for CI: run a workflow's `run:` step through stoop. |
 | `stoop ls` | List recorded proofs and stores. |
-| `stoop forget KEY` | Drop the key's proofs, so the next run of that command runs. |
+| `stoop forget KEY` | Drop the key's local proofs and clear its refusal state. |
 | `stoop plan [options]` | Show which jobs of a GitHub Actions workflow would skip, and why. Experimental. |
 | `stoop pull` | Fetch the published proofs from the git remote once. |
 | `stoop prune` | Delete published proofs older than `--max-age`. Needs write access to the remote. |
@@ -49,7 +49,7 @@ The CI ledger, `summary`, `prune --local`, store attestation and action are not 
 | --- | --- |
 | `run`, `sh` | 0 on a skip. Otherwise the command's own code, or 128 plus the signal if it was killed. 125 for an internal panic during a command or a unit run with no verdict. 127 if the full command could not start. |
 | `explain` | 0 if the command would be skipped. 1 if it would run. |
-| `forget` | 0 if proofs were dropped. 1 if none existed for the key. |
+| `forget` | 0 if proofs or a refusal were cleared without error. 1 if neither existed or an error occurred. |
 | `prune` | Remote prune: 0 on success, 1 if the remote refused. Local prune reports errors without failing; on Windows it exits 2. |
 | `summary` | 0 on supported platforms. 2 on Windows or for an argument. |
 | `store attest` | 0 even if attestation failed; read the printed result. |
@@ -67,7 +67,7 @@ Each decision is one line on stderr:
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
 - `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.
 
-A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop attempts to drop the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends that attempt to other failed recording runs. Remote copies can remain.
+A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop drops the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
 On macOS and Windows stoop does not trace, so it never skips and never records. It prints `stoop: not traced` and runs the command. Tracing needs Linux on x86-64 or arm64.
 

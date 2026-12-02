@@ -614,11 +614,6 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        match fs::remove_file(self.stats_file(key)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
         let refusal = self.refusal(key);
         let cleared = match fs::symlink_metadata(&refusal) {
             Ok(metadata) => {
@@ -632,6 +627,11 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
+        match fs::remove_file(self.stats_file(key)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         Ok(removed || cleared)
     }
 
@@ -878,6 +878,28 @@ mod tests {
             "forget failed to report a refusal-only repair"
         );
         assert!(!store.is_refused("k").unwrap());
+    }
+
+    #[test]
+    fn forget_clears_refusal_even_when_stats_removal_fails() {
+        let store = store("forget-unsafe-stats");
+        store.save("k", proof("f:old")).unwrap();
+        store.mark_refused("k").unwrap();
+        let stats = store.stats_file("k");
+        fs::create_dir_all(&stats).unwrap();
+        assert!(
+            store.forget("k").is_err(),
+            "unsafe stats removal unexpectedly succeeded"
+        );
+        assert!(
+            !store.is_refused("k").unwrap(),
+            "stats error left the refusal in place"
+        );
+        assert!(
+            !store.file("k").exists(),
+            "stats error left the old proof in place"
+        );
+        assert!(stats.is_dir(), "forget removed the unsafe stats directory");
     }
 
     #[cfg(unix)]
