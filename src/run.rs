@@ -997,8 +997,15 @@ struct Runtime {
     matched: Option<u64>,
 }
 
-static LAUNCH_STATE: Mutex<LaunchState> = Mutex::new(LaunchState::Idle);
-static LAUNCH_OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+struct LaunchCell {
+    state: LaunchState,
+    owner: Option<std::thread::ThreadId>,
+}
+
+static LAUNCH_STATE: Mutex<LaunchCell> = Mutex::new(LaunchCell {
+    state: LaunchState::Idle,
+    owner: None,
+});
 
 #[cfg(feature = "fault-injection")]
 static LOOKUP_PANIC_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1014,18 +1021,12 @@ fn claim_owner(owner: &mut Option<std::thread::ThreadId>) -> bool {
     }
 }
 
-fn clear_launch_owner() {
-    *LAUNCH_OWNER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-}
-
 fn claim_launch() {
-    let claimed = claim_owner(
-        &mut LAUNCH_OWNER
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-    );
+    let mut cell = LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let claimed = claim_owner(&mut cell.owner);
+    drop(cell);
     if !claimed {
         loop {
             std::thread::park();
@@ -1033,12 +1034,17 @@ fn claim_launch() {
     }
 }
 
-pub(crate) fn claim_panic_launch() -> bool {
-    match LAUNCH_OWNER.try_lock() {
-        Ok(mut owner) => claim_owner(&mut owner),
-        Err(TryLockError::Poisoned(error)) => claim_owner(&mut error.into_inner()),
-        Err(TryLockError::WouldBlock) => false,
-    }
+pub(crate) fn claim_panic_launch() -> Option<Vec<OsString>> {
+    let mut cell = match LAUNCH_STATE.try_lock() {
+        Ok(cell) => cell,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let plain_argv = match &cell.state {
+        LaunchState::Deciding { plain_argv } if !plain_argv.is_empty() => plain_argv.clone(),
+        _ => return None,
+    };
+    claim_owner(&mut cell.owner).then_some(plain_argv)
 }
 
 #[cfg(feature = "fault-injection")]
@@ -1067,28 +1073,28 @@ thread_local! {
 #[allow(dead_code)]
 pub(crate) fn launch_state() -> LaunchState {
     match LAUNCH_STATE.try_lock() {
-        Ok(state) => state.clone(),
-        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Ok(state) => state.state.clone(),
+        Err(TryLockError::Poisoned(error)) => error.into_inner().state.clone(),
         Err(TryLockError::WouldBlock) => LaunchState::Idle,
     }
 }
 
 pub(crate) fn set_launch_state(value: LaunchState) {
-    let finished = matches!(value, LaunchState::Finished { .. });
-    *LAUNCH_STATE
+    let mut cell = LAUNCH_STATE
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = value;
-    if finished {
-        clear_launch_owner();
+        .unwrap_or_else(|error| error.into_inner());
+    if matches!(value, LaunchState::Idle | LaunchState::Finished { .. }) {
+        cell.owner = None;
     }
+    cell.state = value;
 }
 
 fn set_unless_finished(value: LaunchState) {
     let mut state = LAUNCH_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !matches!(*state, LaunchState::Finished { .. }) {
-        *state = value;
+    if !matches!(state.state, LaunchState::Finished { .. }) {
+        state.state = value;
     }
 }
 
@@ -1117,7 +1123,7 @@ pub(crate) fn tracer_armed() {
     let mut state = LAUNCH_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let LaunchState::Running { traced, .. } = &mut *state {
+    if let LaunchState::Running { traced, .. } = &mut state.state {
         *traced = true;
     }
 }
@@ -1539,7 +1545,6 @@ fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
         };
     });
     set_launch_state(LaunchState::Idle);
-    clear_launch_owner();
 }
 
 // The caller holds the key lock. A same-user process that ignores it can still replace
@@ -6327,11 +6332,28 @@ mod launch_state_tests {
         ) {
             return;
         }
-        assert!(claim_panic_launch(), "first caller did not win the claim");
-        assert!(claim_panic_launch(), "owner could not reclaim the launch");
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: vec!["resolved".into()],
+        });
         assert!(
-            !std::thread::spawn(claim_panic_launch).join().unwrap(),
+            claim_panic_launch().is_some(),
+            "first caller did not win the claim"
+        );
+        assert!(
+            claim_panic_launch().is_some(),
+            "owner could not reclaim the launch"
+        );
+        assert!(
+            std::thread::spawn(claim_panic_launch)
+                .join()
+                .unwrap()
+                .is_none(),
             "another thread claimed an owned launch"
+        );
+        set_launch_state(LaunchState::Finished { status: 7 });
+        assert!(
+            claim_panic_launch().is_none(),
+            "a finished launch was claimed from a stale decision"
         );
     }
 
@@ -6356,7 +6378,12 @@ mod launch_state_tests {
         }
         assert_eq!(std::thread::spawn(run_once).join().unwrap(), 0);
         assert!(
-            std::thread::spawn(claim_panic_launch).join().unwrap(),
+            std::thread::spawn(|| {
+                let mut cell = LAUNCH_STATE.lock().unwrap();
+                claim_owner(&mut cell.owner)
+            })
+            .join()
+            .unwrap(),
             "the finished command retained its launch claim"
         );
         let (send, receive) = mpsc::channel();
