@@ -6202,6 +6202,11 @@ mod role_fallback_tests {
 
     #[test]
     fn failed_untraced_record_with_no_proofs_leaves_the_store_absent() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::failed_untraced_record_with_no_proofs_leaves_the_store_absent",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         std::fs::remove_dir_all(f.0.join("store")).unwrap();
         let outcome = f.run(false, "exit 7");
@@ -6212,6 +6217,11 @@ mod role_fallback_tests {
 
     #[test]
     fn failed_untraced_check_keeps_prior_proof_bytes() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::failed_untraced_check_keeps_prior_proof_bytes",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(true, "exit 7");
@@ -6224,6 +6234,11 @@ mod role_fallback_tests {
 
     #[test]
     fn passing_untraced_record_run_keeps_prior_proof_bytes() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::passing_untraced_record_run_keeps_prior_proof_bytes",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(false, "exit 0");
