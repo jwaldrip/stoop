@@ -1,0 +1,17 @@
+[
+  {"name": "ci-no-reports", "kind": "ci", "net_ms": null},
+  {"name": "ci-no-net-zero", "kind": "ci", "net_ms": 0},
+  {"name": "ci-no-net-negative", "kind": "ci", "net_ms": -5000},
+  {"name": "ci-under-1m", "kind": "ci", "net_ms": 45000},
+  {"name": "ci-1m", "kind": "ci", "net_ms": 60000},
+  {"name": "ci-minutes", "kind": "ci", "net_ms": 2279999},
+  {"name": "ci-1h", "kind": "ci", "net_ms": 3600000},
+  {"name": "ci-hours", "kind": "ci", "net_ms": 18000000},
+  {"name": "ci-hours-minutes", "kind": "ci", "net_ms": 15120000},
+  {"name": "ci-large", "kind": "ci", "net_ms": 44949540000},
+  {"name": "local-no-checks", "kind": "local", "net_ms": null},
+  {"name": "local-no-net", "kind": "local", "net_ms": -1},
+  {"name": "local-under-1m", "kind": "local", "net_ms": 59999},
+  {"name": "local-hours-minutes", "kind": "local", "net_ms": 4440000},
+  {"name": "local-large", "kind": "local", "net_ms": 44949540000}
+]

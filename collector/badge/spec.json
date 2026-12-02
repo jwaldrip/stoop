@@ -1,0 +1,55 @@
+{
+  "v": 1,
+  "template": "template.svg",
+  "height": 20,
+  "font_family": "Verdana,Geneva,DejaVu Sans,sans-serif",
+  "font_size": 11,
+  "width_rule": {
+    "kind": "table_tenths",
+    "unit": "integer tenths of a pixel at font-size 11 (u32); 70 means 7.0 px",
+    "source": "Verdana.ttf hmtx advance * 11 / unitsPerEm (2048), times 10, rounded up",
+    "run_tenths": "integer sum of width_table_tenths[c] for every character c of the string",
+    "missing_character": "a character absent from width_table_tenths is an error: the renderer returns an error and writes no SVG; it never substitutes a default width. Every string the renderer can produce uses only the table's characters",
+    "textLength": "run_tenths / 10 written as {run_tenths div 10}.{run_tenths mod 10}, always one decimal place (305 -> 30.5, 1080 -> 108.0)",
+    "layout_px": "ceil(run_tenths / 10), integer division rounding up (305 -> 31, 1080 -> 108)"
+  },
+  "width_table_tenths": {
+    " ": 39, ",": 41,
+    "0": 70, "1": 70, "2": 70, "3": 70, "4": 70, "5": 70, "6": 70, "7": 70, "8": 70, "9": 70,
+    "a": 67, "c": 58, "d": 69, "e": 66, "g": 69, "h": 70, "i": 31, "k": 66, "l": 31, "m": 107,
+    "n": 70, "o": 67, "p": 69, "r": 47, "s": 58, "t": 44, "u": 70, "v": 66, "y": 66
+  },
+  "geometry": {
+    "LT": "run_tenths(LABEL)",
+    "LTL": "textLength(LT)",
+    "LW": "ceil(LT / 10)",
+    "S": "26 + LW",
+    "SM1": "S - 1",
+    "S2": "S + 2",
+    "S7": "S + 7",
+    "S8": "S + 8",
+    "S10": "S + 10",
+    "VX": "S + 16",
+    "VT": "run_tenths(VALUE)",
+    "VTL": "textLength(VT)",
+    "VW": "ceil(VT / 10)",
+    "W": "S + 23 + VW"
+  },
+  "labels": {"ci": "stoop", "local": "stoop local"},
+  "fills": {
+    "label": "#15181c",
+    "keyline": "#5a6878",
+    "seam": "#f0c419",
+    "mark": "#e9eef2",
+    "text": "#ffffff",
+    "value_saving": "#1f7a4d",
+    "value_neutral": "#4b5868"
+  },
+  "states": [
+    {"when": "no data", "ci": "no reports yet", "local": "no checks yet", "fill": "value_neutral"},
+    {"when": "net_ms <= 0", "value": "no net saving, 30d", "fill": "value_neutral"},
+    {"when": "0 < net_ms < 60000", "value": "under 1m saved, 30d", "fill": "value_saving"},
+    {"when": "net_ms >= 60000", "value": "{dur} saved, 30d", "fill": "value_saving"}
+  ],
+  "forbidden_substrings": ["href", "<script", "@font-face", "url("]
+}

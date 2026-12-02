@@ -84,6 +84,7 @@ USAGE
   stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
   stoop stats [--json] [--store DIR]             show local savings and overhead
   stoop report [--dry-run] [--quiet]             report job totals when enabled
+  stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
   stoop plan [options]                          plan experimental job skips
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -225,7 +226,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report"),
+            | "summary" | "store" | "stats" | "report" | "badge"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -238,6 +239,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "report" {
         return metrics::report_command(&args);
+    }
+    if cmd == "badge" {
+        return badge_command(&args);
     }
     if cmd == "store" {
         return store_command(&args);
@@ -738,6 +742,74 @@ fn stats_command(args: &[OsString]) -> i32 {
     }
     metrics::stats::print(&metrics::stats::store_path(&options), json);
     0
+}
+
+fn badge_command(args: &[OsString]) -> i32 {
+    let mut options = Opts::default();
+    let mut output: Option<PathBuf> = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--svg") if output.is_none() => {
+                let Some(path) = args
+                    .next()
+                    .filter(|path| path.to_str().is_none_or(|value| !value.starts_with("--")))
+                else {
+                    eprintln!("stoop: --svg needs a file");
+                    return 2;
+                };
+                output = Some(PathBuf::from(path));
+            }
+            Some("--store") if options.store.is_none() => {
+                let Some(path) = args
+                    .next()
+                    .filter(|path| path.to_str().is_none_or(|value| !value.starts_with("--")))
+                else {
+                    eprintln!("stoop: --store needs a value");
+                    return 2;
+                };
+                options.store = Some(PathBuf::from(path));
+            }
+            _ => {
+                eprintln!(
+                    "stoop: unknown badge option {}",
+                    run::safe(&arg.to_string_lossy())
+                );
+                return 2;
+            }
+        }
+    }
+    let Some(output) = output else {
+        eprintln!("stoop: badge needs --svg FILE");
+        return 2;
+    };
+    let counters = match metrics::stats::last_30_days(&metrics::stats::store_path(&options)) {
+        Ok(counters) => counters,
+        Err(error) => {
+            eprintln!(
+                "stoop: cannot read local stats: {}",
+                run::safe(&error.to_string())
+            );
+            return 1;
+        }
+    };
+    let svg = match metrics::badge::render_local(counters) {
+        Ok(svg) => svg,
+        Err(error) => {
+            eprintln!("stoop: cannot render badge: {error}");
+            return 1;
+        }
+    };
+    match std::fs::write(output, svg) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "stoop: cannot write badge: {}",
+                run::safe(&error.to_string())
+            );
+            1
+        }
+    }
 }
 
 fn store_command(args: &[OsString]) -> i32 {
