@@ -268,19 +268,27 @@ fn visible_proc_mount(mountinfo: &str) -> bool {
     found
 }
 
-fn complete_proc_namespace() -> bool {
+fn complete_proc_namespace() -> Result<(), &'static str> {
     // The initial PID namespace has a fixed kernel inode (PROC_PID_INIT_INO).
     const INITIAL_PID_NAMESPACE: u64 = 0xefff_fffc;
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c"/proc".as_ptr(), &mut stat) } != 0 || stat.f_type != 0x9fa0 {
-        return false;
+        return Err("procfs is unavailable");
     }
-    for path in ["/proc/self/ns/pid", "/proc/1/ns/pid"] {
-        if !fs::metadata(path).is_ok_and(|metadata| metadata.ino() == INITIAL_PID_NAMESPACE) {
-            return false;
-        }
+    let own = fs::metadata("/proc/self/ns/pid").map_err(|_| "own PID namespace is inaccessible")?;
+    if own.ino() != INITIAL_PID_NAMESPACE {
+        return Err("tracer is outside the initial PID namespace");
     }
-    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| visible_proc_mount(&text))
+    let init = fs::metadata("/proc/1/ns/pid").map_err(|_| "PID 1 namespace is inaccessible")?;
+    if init.ino() != INITIAL_PID_NAMESPACE {
+        return Err("procfs does not expose the initial PID namespace");
+    }
+    let mounts = fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|_| "proc mount information is inaccessible")?;
+    if !visible_proc_mount(&mounts) {
+        return Err("proc mount is hidden, partial, or uninspectable");
+    }
+    Ok(())
 }
 
 /// No inaccessible process or descriptor may be assumed not to hold the socket.
@@ -343,9 +351,7 @@ pub(super) fn pair_is_owned(
     server: &Peer,
     traced: &HashSet<i32>,
 ) -> Result<(), &'static str> {
-    if !complete_proc_namespace() {
-        return Err("process namespace or proc mount is incomplete");
-    }
+    complete_proc_namespace()?;
     if client.socket == server.socket {
         return Err("socket endpoints have the same inode");
     }
