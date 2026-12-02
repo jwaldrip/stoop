@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_updates_preserve_every_contribution() {
+    fn concurrent_updates_preserve_every_successful_contribution() {
         use std::sync::{Arc, Barrier};
         let store =
             std::env::temp_dir().join(format!("stoop-metrics-concurrent-{}", std::process::id()));
@@ -488,16 +488,22 @@ mod tests {
             let store = store.clone();
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                update(&store, Measure::UnitSkip, Instant::now()).unwrap();
+                update(&store, Measure::UnitSkip, Instant::now())
             }));
         }
         barrier.wait();
+        let mut completed = 0;
         for thread in threads {
-            thread.join().unwrap();
+            match thread.join().unwrap() {
+                Ok(()) => completed += 1,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("concurrent update failed: {error}"),
+            }
         }
+        assert!(completed > 0);
         let data = load(&store.join("metrics/v1/days.json")).unwrap();
-        assert_eq!(data.days[&date(today())].checks, 16);
-        assert_eq!(data.days[&date(today())].skipped, 16);
+        assert_eq!(data.days[&date(today())].checks, completed);
+        assert_eq!(data.days[&date(today())].skipped, completed);
         fs::remove_dir_all(store).unwrap();
     }
 

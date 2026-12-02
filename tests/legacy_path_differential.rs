@@ -229,6 +229,7 @@ fn without_created(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.remove("created");
+            map.remove("duration_ms");
             for value in map.values_mut() {
                 without_created(value);
             }
@@ -322,6 +323,10 @@ fn store_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Val
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
+            let relative = path.strip_prefix(base).unwrap();
+            if relative == Path::new("metrics") || relative == Path::new(".gitignore") {
+                continue;
+            }
             if entry.file_type().unwrap().is_dir() {
                 visit(base, &path, out);
             } else {

@@ -276,6 +276,10 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         eprintln!("stoop: --caller-skips is for stoop explain only");
         return 2;
     }
+    if o.no_metrics && cmd != "explain" {
+        eprintln!("stoop: --no-metrics is for stoop explain only");
+        return 2;
+    }
     if o.status_fd.is_some() && cmd != "run" {
         eprintln!("stoop: --status-fd is for stoop run only");
         return 2;
@@ -543,8 +547,11 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 Some(fd) if c == "run" => report_run(o, fd, started),
                 _ if c == "explain" => {
                     let store = metrics::stats::store_path(&o);
+                    let no_metrics = o.no_metrics;
                     let outcome = run::run(o, true);
-                    metrics::stats::note(&store, outcome.measure, started);
+                    if !no_metrics {
+                        metrics::stats::note(&store, outcome.measure, started);
+                    }
                     outcome.status
                 }
                 _ => run_and_record(o, true, started),
@@ -1010,6 +1017,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--volatile" => o.volatile_forget = true,
             "--units" => o.units_forget = true,
             "--caller-skips" => o.caller_skips = true,
+            "--no-metrics" => o.no_metrics = true,
             "--max-age" => o.max_age = Some(run::parse_age(&val("--max-age")?)?),
             "--probe" => o.probes.push(val("--probe")?),
             "--sync" => o.sync = Some(val("--sync")?),
@@ -1517,7 +1525,10 @@ mod windows_ci_tests {
             fs::remove_dir_all(dir).unwrap();
             return;
         }
-        assert_eq!(real_main(vec!["summary".into()]), 2);
+        assert_eq!(
+            real_main(vec!["summary".into()], std::time::Instant::now()),
+            2
+        );
     }
 
     #[test]
@@ -1530,12 +1541,15 @@ mod windows_ci_tests {
             return;
         }
         assert_eq!(
-            real_main(vec![
-                "prune".into(),
-                "--local".into(),
-                "--max-size".into(),
-                "0".into()
-            ]),
+            real_main(
+                vec![
+                    "prune".into(),
+                    "--local".into(),
+                    "--max-size".into(),
+                    "0".into()
+                ],
+                std::time::Instant::now()
+            ),
             2
         );
     }

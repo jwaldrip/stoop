@@ -49,6 +49,8 @@ pub struct Opts {
     pub quiet: bool,
     /// Count an explain decision as a check when the caller will skip on success.
     pub caller_skips: bool,
+    /// Suppress local metrics for a read-only MCP explain call.
+    pub(crate) no_metrics: bool,
     pub literal: bool,
     /// Environment variables exempted from the whole-environment input.
     pub ignore_env: Vec<String>,
@@ -2517,7 +2519,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         other => (other, affected),
     };
     // A skip that drops versions of units that left the roster settles them under the suite lock, and may change its
-    // decision there (spec 3.10, E16). Explain writes nothing, so it never settles.
+    // decision there (spec 3.10, E16). Explain never settles the suite.
     let decision = match decision {
         Some(units::engine::Decision::Skip(skip)) if skip.drop && !explain => match &pending {
             Some(pending) => Some(

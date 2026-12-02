@@ -153,8 +153,8 @@ fn predicted(out: &Output) -> Option<usize> {
     count_after(out, LEARN_LINE)
 }
 
-/// Explains (the store must not change and nothing launches), runs the direct full form when `compare` is set, then
-/// runs the subject. Returns (explain, run, launches, direct status or -1).
+/// Explains without changing proof or suite files, then runs the direct full form when `compare` is set.
+/// Returns (explain, run, launches, direct status or -1).
 fn judge(
     name: &str,
     s: &Suite,

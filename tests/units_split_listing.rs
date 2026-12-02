@@ -165,8 +165,8 @@ struct Judged {
     direct: i32,
 }
 
-/// Judges one run. Explain must write nothing and launch nothing. The direct full form gives the verdict the run must
-/// match, and then the run itself is made.
+/// Judges one run. Explain leaves proof and suite files unchanged and launches nothing.
+/// The direct full form gives the verdict the run must match, then the run itself is made.
 fn judge(s: &Suite, env: &[(&str, &str)]) -> Judged {
     let before = s.store_snapshot();
     s.clear_log();

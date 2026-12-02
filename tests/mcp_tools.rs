@@ -501,6 +501,8 @@ mod recorded {
     fn read_only_tools_leave_the_proof_store_alone_and_forget_changes_it() {
         let dir = repo("tools-recorded-store", &[("in.txt", "one\n")]);
         record(&dir);
+        let metrics_file = dir.join(".stoop/metrics/v1/days.json");
+        let metrics_before = fs::read(&metrics_file).expect("recording wrote metrics");
         let store_before = snapshot(&dir.join(".stoop"));
         assert!(!store_before.is_empty());
         let mut m = Mcp::spawn(&[], &dir);
@@ -509,6 +511,11 @@ mod recorded {
             1,
             "explain",
             json!({"argv": ["sh", "-c", "cat in.txt > /dev/null"]}),
+        );
+        assert_eq!(
+            fs::read(&metrics_file).unwrap(),
+            metrics_before,
+            "explain changed local metrics"
         );
         call(&mut m, 2, "list_proofs", json!({}));
         call(&mut m, 3, "guide", json!({}));
