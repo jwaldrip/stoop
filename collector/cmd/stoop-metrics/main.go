@@ -85,7 +85,8 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), Reads: totals.New(db, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
+	handler.Reads = totals.New(db, nil)
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
