@@ -59,6 +59,9 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
+        pending_accept: HashSet::new(),
+        internal_socket_seen: false,
+        descriptor_exchange_seen: false,
         consumption_fds: HashMap::new(),
         observe_consumption: false,
         consumption_candidates: None,
@@ -66,6 +69,8 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
         shared_context: false,
+        shared_vm_tasks: HashSet::new(),
+        pending_shared_clone: HashSet::new(),
         live_tasks: HashSet::new(),
         syscall: 0,
         allow_network: false,
@@ -301,6 +306,7 @@ fn connect_address_and_working_directory_must_stay_identical() {
         what: "a".into(),
         address: 0,
         bytes: vec![1, 2, 3],
+        fd: -1,
         cwd: Some("/tmp".into()),
     };
     assert!(connect_address_unchanged(
