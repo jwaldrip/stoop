@@ -89,7 +89,7 @@ jobs:
           STOOP_STORE: ${{ runner.temp }}/stoop/store
         run: |
           set -euo pipefail
-          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log" "$RUNNER_TEMP/e1-control.log"' ERR
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log" "$RUNNER_TEMP/e1-control.log" "$RUNNER_TEMP/e1-input-control.log"' ERR
           rm -f .e1-marker
           # Ignore the marker so deleting it does not invalidate the proof.
           ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
@@ -99,6 +99,14 @@ jobs:
           test ! -e .e1-marker
           grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-control.log"
           echo 'An unattested recorded proof skips the same command before it is cached'
+          cp -p action/fixtures/e1-command.sh "$RUNNER_TEMP/e1-command.original"
+          printf '\n# changed input control\n' >> action/fixtures/e1-command.sh
+          ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-input-control.log" 2>&1
+          test -f .e1-marker
+          if grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-input-control.log"; then exit 1; fi
+          cp -p "$RUNNER_TEMP/e1-command.original" action/fixtures/e1-command.sh
+          rm .e1-marker
+          echo 'Control: changing the fixture source invalidated the recorded proof'
       - name: Plant check-scope cache entry
         uses: ./action/fixtures/cache-plant
         with:
