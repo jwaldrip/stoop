@@ -292,6 +292,7 @@ jobs:
           grep -Fq 'store digest does not match attestation' "$RUNNER_TEMP/e1-tamper.log"
           echo 'Attested store verified; changing one proof byte was rejected with exit 1'
       - name: Log record post-step duration
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

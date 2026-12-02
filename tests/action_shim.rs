@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-fn quoted_options<'a>(source: &'a str, quote: char) -> BTreeSet<&'a str> {
+fn quoted_options(source: &str, quote: char) -> BTreeSet<&str> {
     source
         .split(quote)
         .filter(|word| {
