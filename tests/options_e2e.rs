@@ -227,7 +227,11 @@ fn git_config(work: &Work, off: bool, no_record: bool) -> Output {
         .env("GIT_CONFIG_KEY_0", "fixture.value")
         .env("GIT_CONFIG_VALUE_0", "preserved")
         .env("GIT_CONFIG_KEY_1", "maintenance.auto")
-        .env("GIT_CONFIG_VALUE_1", "true");
+        .env("GIT_CONFIG_VALUE_1", "true")
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'maintenance.auto=true' 'gc.auto=1' 'fixture.extra=kept'",
+        );
     if off {
         command.env("STOOP_OFF", "1");
     }
@@ -235,24 +239,24 @@ fn git_config(work: &Work, off: bool, no_record: bool) -> Output {
     if no_record {
         command.arg("--no-record");
     }
-    command.args(["--", "sh", "-c", "git config --get maintenance.auto || printf 'missing\\n'; git config --get gc.auto || printf 'missing\\n'; git config --get fixture.value"])
+    command.args(["--", "sh", "-c", "git config --get maintenance.auto || printf 'missing\\n'; git config --get gc.auto || printf 'missing\\n'; git config --get fixture.value; git config --get fixture.extra"])
         .output().unwrap()
 }
 
 #[test]
-fn git_maintenance_overrides_append_and_off_preserves_environment() {
+fn git_maintenance_overrides_append_in_plain_and_off_modes() {
     let work = Work::new("git");
     let plain = git_config(&work, false, true);
     assert!(plain.status.success(), "{}", stderr(&plain));
     assert_eq!(
-        plain.stdout, b"false\n0\npreserved\n",
+        plain.stdout, b"false\n0\npreserved\nkept\n",
         "maintenance settings absent or caller entry lost"
     );
     let off = git_config(&work, true, true);
     assert!(off.status.success(), "{}", stderr(&off));
     assert_eq!(
-        off.stdout, b"true\nmissing\npreserved\n",
-        "STOOP_OFF changed Git environment"
+        off.stdout, b"false\n0\npreserved\nkept\n",
+        "STOOP_OFF did not append Git maintenance settings"
     );
 }
 
@@ -263,7 +267,7 @@ fn traced_git_command_receives_maintenance_settings() {
     let output = git_config(&work, false, false);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
-        output.stdout, b"false\n0\npreserved\n",
+        output.stdout, b"false\n0\npreserved\nkept\n",
         "traced command missed Git settings"
     );
 }

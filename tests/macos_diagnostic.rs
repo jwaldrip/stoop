@@ -246,6 +246,48 @@ fn a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound() {
 }
 
 #[test]
+fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
+    if skip("check_role_runs_the_diagnostic_without_recording_or_changing_the_decision") {
+        return;
+    }
+    let w = Work::new("check-role");
+    for status in [0, 7] {
+        let script = format!("cat in.txt >/dev/null; printf ran; exit {status}");
+        let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .args([
+                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", &script,
+            ])
+            .current_dir(&w.dir)
+            .env("STOOP_STORE", w.dir.join("store"))
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_DTRACE_DIAGNOSTIC", "list")
+            .env("STOOP_NO_RECORD", "1")
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &w.dir)
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_FULL")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{stderr}");
+        assert_eq!(out.stdout, b"ran");
+        assert!(stderr.contains("stoop: DTrace diagnostic:"), "{stderr}");
+        w.no_proof_written();
+        assert!(!dtrace_left(), "a DTrace process is left after the run");
+    }
+    let ledger = fs::read_to_string(w.dir.join("stoop/ledger-v1.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["decision"], "ran");
+    assert_eq!(rows[0]["status"], 0);
+    assert_eq!(rows[1]["decision"], "ran");
+    assert_eq!(rows[1]["status"], 7);
+}
+
+#[test]
 fn an_opt_in_without_passwordless_sudo_says_unknown_and_runs_the_command_once() {
     if tracer_usable() {
         eprintln!("skipped: `sudo -n dtrace` works here, so the no-sudo path cannot run");
