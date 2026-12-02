@@ -218,6 +218,7 @@ fn plan_override(w: &gha::workflow::Workflow, id: &str) -> Result<(), String> {
             "STOOP_FULL",
             "STOOP_OFF",
             "STOOP_SHADOW",
+            "STOOP_NO_RECORD",
             "STOOP_MAX_AGE",
             "STOOP_STRICT_ACTIONS",
         ] {
@@ -361,6 +362,9 @@ fn build<S: attest::KeySource>(
     limits: sync::Limits,
     verifier_factory: impl FnOnce(attest::Policy, u64, u64) -> attest::Verifier<S>,
 ) -> Result<(), String> {
+    if run::env_switch("STOOP_NO_RECORD", true) {
+        return Ok(());
+    }
     let tree_started = (o.explain && run::env_flag("STOOP_DEBUG")).then(std::time::Instant::now);
     let mut tree = crate::gittree::GitTree::load(root, &o.rev).map_err(|e| e.0)?;
     let tree_elapsed = tree_started.map(|started| started.elapsed());
@@ -653,7 +657,14 @@ mod tests {
                 },
             )
             .unwrap();
-            if std::env::var_os("STOOP_TEST_SHADOW").is_some() {
+            if std::env::var_os("STOOP_TEST_CHECK_ROLE").is_some() {
+                assert_eq!(
+                    plan["skip"],
+                    json!([]),
+                    "check role skipped an admissible record"
+                );
+                assert_eq!(plan["jobs"], json!([]), "check role evaluated jobs");
+            } else if std::env::var_os("STOOP_TEST_SHADOW").is_some() {
                 assert_eq!(plan["skip"], json!([]));
                 assert_eq!(plan["jobs"][0]["code"], "full");
                 assert_eq!(plan["jobs"][0]["detail"], "STOOP_SHADOW enabled");
@@ -666,6 +677,7 @@ mod tests {
             }
             if std::env::var_os("STOOP_TEST_NO_RECORD").is_none()
                 && std::env::var_os("STOOP_TEST_SHADOW").is_none()
+                && std::env::var_os("STOOP_TEST_CHECK_ROLE").is_none()
             {
                 let checked = &plan["jobs"][0]["legs"][0]["checked"];
                 let counts = (
@@ -871,6 +883,23 @@ mod tests {
             .env("STOOP_SHADOW", "1")
             .output()
             .unwrap();
+        let check_store = root.join(".stoop");
+        let before =
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap();
+        let check = child_command()
+            .env("STOOP_NO_RECORD", "1")
+            .env("STOOP_TEST_CHECK_ROLE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert_eq!(
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap(),
+            before
+        );
         assert!(
             shadow.status.success(),
             "{}\n{}",

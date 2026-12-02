@@ -139,12 +139,23 @@ fn stoop_settings(layers: &[Option<&Value>]) -> Result<Option<u64>, String> {
     let mut effective = Map::new();
     for layer in layers {
         for (k, v) in object(*layer, "env")? {
-            if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_MAX_AGE"].contains(&k.as_str()) {
+            if [
+                "STOOP_FULL",
+                "STOOP_OFF",
+                "STOOP_SHADOW",
+                "STOOP_NO_RECORD",
+                "STOOP_MAX_AGE",
+            ]
+            .contains(&k.as_str())
+            {
                 effective.insert(k.clone(), v.clone());
             }
         }
     }
-    for name in ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"] {
+    for name in ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_NO_RECORD"] {
+        if name == "STOOP_NO_RECORD" && layers.len() == 1 {
+            continue;
+        }
         if let Some(v) = effective.get(name) {
             let s = match v {
                 Value::String(s) => s.clone(),
@@ -326,7 +337,14 @@ fn static_workflow_settings(w: &Workflow) -> Result<Value, String> {
                 validate_stoop_expression(text, false).map_err(|e| format!("{name}: {e}"))?;
             }
         }
-        if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_MAX_AGE"].contains(&name.as_str())
+        if [
+            "STOOP_FULL",
+            "STOOP_OFF",
+            "STOOP_SHADOW",
+            "STOOP_NO_RECORD",
+            "STOOP_MAX_AGE",
+        ]
+        .contains(&name.as_str())
             && !value.as_str().is_some_and(|s| s.contains("${{"))
         {
             settings.insert(name.clone(), value.clone());
@@ -359,6 +377,7 @@ fn plan_job_override(w: &Workflow, plan_job: &str) -> Result<Option<String>, Str
             "STOOP_FULL",
             "STOOP_OFF",
             "STOOP_SHADOW",
+            "STOOP_NO_RECORD",
             "STOOP_MAX_AGE",
             "STOOP_STRICT_ACTIONS",
         ] {
@@ -418,10 +437,10 @@ fn shell(s: &str) -> Result<(Option<u64>, Vec<String>), String> {
     while i + 1 < words.len() {
         let opt = words[i];
         match opt {
-            "--probe" | "--root" | "--allow-id-token" => {
+            "--probe" | "--root" | "--allow-id-token" | "--no-record" => {
                 return Err(format!("{opt} is not plannable"))
             }
-            "--sync-write" | "--no-record" | "--quiet" | "--allow-network" => i += 1,
+            "--sync-write" | "--quiet" | "--allow-network" => i += 1,
             "--ignore" | "--ignore-env" | "--env" | "--max-age" | "--sync" | "--store"
             | "--key" => {
                 if i + 2 >= words.len() || words[i + 1].contains(['\'', '"', '$', '`', '\\']) {
@@ -1122,15 +1141,8 @@ fn step_key(
         }
         (name, reference)
     };
-    let mut action_parts = name.split('/');
-    if action_parts
-        .next()
-        .is_some_and(|part| part.eq_ignore_ascii_case("jwaldrip"))
-        && action_parts
-            .next()
-            .is_some_and(|part| part.eq_ignore_ascii_case("stoop"))
-    {
-        return Err("jobs that use the stoop action are not plannable".into());
+    if crate::gha::actions::is_stoop_action(&name) {
+        return Err(crate::gha::actions::STOOP_ACTION_REFUSAL.into());
     }
     let class = action_class(&name);
     let user_allowed = allowed.iter().any(|entry| {
@@ -1250,6 +1262,50 @@ mod tests {
             1,
         );
         assert!(spec(&disabled).blocked.is_none());
+    }
+
+    #[test]
+    fn check_role_in_workflow_job_step_or_shell_blocks_planning() {
+        let base = fixture("", RUN);
+        let cases = [
+            base.replacen(
+                "name: fixture\n",
+                "name: fixture\nenv: {STOOP_NO_RECORD: '1'}\n",
+                1,
+            ),
+            fixture("    env: {STOOP_NO_RECORD: '1'}\n", RUN),
+            fixture(
+                "",
+                "      - run: cargo test\n        env: {STOOP_NO_RECORD: '1'}\n",
+            ),
+            fixture(
+                "",
+                "      - shell: stoop sh --no-record {0}\n        run: cargo test\n",
+            ),
+        ];
+        for text in cases {
+            let blocked = spec(&text).blocked.expect("check role must not be planned");
+            assert!(
+                blocked.detail.contains("STOOP_NO_RECORD")
+                    || blocked.detail.contains("--no-record"),
+                "{blocked:?}"
+            );
+        }
+        let disabled = base
+            .replacen(
+                "name: fixture\n",
+                "name: fixture\nenv: {STOOP_NO_RECORD: '1'}\n",
+                1,
+            )
+            .replacen(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ubuntu-latest\n    env: {STOOP_NO_RECORD: '0'}\n",
+                1,
+            );
+        assert!(
+            spec(&disabled).blocked.is_none(),
+            "disabled check role was refused"
+        );
     }
     const RUN: &str = "      - run: cargo test\n";
 

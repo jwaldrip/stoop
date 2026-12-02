@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static REFUSAL_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Proofs kept per key, newest first. Several are kept so that switching
 /// between branches does not evict the proof the other branch still matches.
@@ -282,6 +286,102 @@ impl Store {
             .join(format!("{}.json", sanitize(key)))
     }
 
+    fn refusal(&self, key: &str) -> PathBuf {
+        self.dir
+            .join("proofs")
+            .join(format!("{}.refused", sanitize(key)))
+    }
+
+    pub(crate) fn is_refused(&self, key: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.refusal(key)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A separate marker per failed run prevents a concurrent save from clearing a newer refusal.
+    pub(crate) fn mark_refused(&self, key: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = self.refusal(key);
+        for _ in 0..16 {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            let name = format!(
+                "mark-{}-{}",
+                std::process::id(),
+                REFUSAL_SERIAL.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            match options.open(dir.join(name)) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                    ) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("could not create refusal marker"))
+    }
+
+    fn refusal_marks(&self, key: &str) -> io::Result<Vec<PathBuf>> {
+        let dir = self.refusal(key);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+        fs::read_dir(dir)?
+            .filter_map(|entry| match entry {
+                Ok(entry) if entry.file_name().to_string_lossy().starts_with("mark-") => {
+                    Some(Ok(entry.path()))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    fn clear_refusal_marks(&self, key: &str, marks: Vec<PathBuf>) -> io::Result<()> {
+        for mark in marks {
+            match fs::remove_file(mark) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match fs::remove_dir(self.refusal(key)) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Every same-key writer shares this lock, which remains in place after forget.
     pub(crate) fn lock_key(&self, key: &str) -> io::Result<File> {
         let dir = self.dir.join("locks");
@@ -298,6 +398,41 @@ impl Store {
             .open(dir.join(format!("{}.lock", sanitize(key))))?;
         file.lock()?;
         Ok(file)
+    }
+
+    /// Bound contention after an expired lookup without following a substituted lock file.
+    pub(crate) fn lock_key_until(&self, key: &str, deadline: Instant) -> io::Result<File> {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = self.dir.join("locks");
+        fs::create_dir_all(&dir)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = options.open(dir.join(format!("{}.lock", sanitize(key))))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "key lock is not a regular file",
+            ));
+        }
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(error) => {
+                    let error = io::Error::from(error);
+                    if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(20)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+            }
+        }
     }
 
     fn stats_file(&self, key: &str) -> PathBuf {
@@ -334,6 +469,9 @@ impl Store {
     /// Missing, unreadable or foreign-version files read as "no proof".
     /// Follows links and can block on FIFOs; the run path uses `load_checked`.
     pub fn load(&self, key: &str) -> Vec<Proof> {
+        if self.is_refused(key).unwrap_or(true) {
+            return Vec::new();
+        }
         let Ok(bytes) = fs::read(self.file(key)) else {
             return Vec::new();
         };
@@ -344,6 +482,9 @@ impl Store {
     }
 
     pub(crate) fn load_checked(&self, key: &str) -> io::Result<Vec<Proof>> {
+        if self.is_refused(key)? {
+            return Ok(Vec::new());
+        }
         let Some(bytes) = read_checked(&self.file(key))? else {
             return Ok(Vec::new());
         };
@@ -361,10 +502,12 @@ impl Store {
 
     /// The caller must hold this key's lock across the full witness transaction.
     pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
+        let marks = self.refusal_marks(key)?;
         let mut proofs = self.load_checked(key)?;
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
-        self.write_proofs(key, proofs)
+        self.write_proofs(key, proofs)?;
+        self.clear_refusal_marks(key, marks)
     }
 
     fn write_proofs(&self, key: &str, mut proofs: Vec<Proof>) -> io::Result<()> {
@@ -388,6 +531,9 @@ impl Store {
 
     /// The stored file, as published to a remote.
     pub fn export(&self, key: &str) -> Option<Vec<u8>> {
+        if self.is_refused(key).unwrap_or(true) {
+            return None;
+        }
         read_checked(&self.file(key)).ok().flatten()
     }
 
@@ -433,6 +579,23 @@ impl Store {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        Ok(removed)
+    }
+
+    /// Remove a validated proof even when its optional stats sidecar is unsafe.
+    pub(crate) fn forget_checked_locked(&self, key: &str) -> io::Result<bool> {
+        let removed = match fs::remove_file(self.file(key)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if self.stats_checked(key).is_ok() {
+            match fs::remove_file(self.stats_file(key)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(removed)
     }
@@ -595,6 +758,102 @@ mod tests {
             export_subst: "unspecified".into(),
             autocrlf: "unset".into(),
         }
+    }
+
+    #[test]
+    fn refusal_hides_old_proofs_until_a_fresh_save() {
+        let store = store("refusal");
+        store.save("k", proof("f:old")).unwrap();
+        store.mark_refused("k").unwrap();
+        assert!(
+            store.load("k").is_empty(),
+            "planner could read a refused proof"
+        );
+        assert!(
+            store.load_checked("k").unwrap().is_empty(),
+            "lookup could read a refused proof"
+        );
+        assert!(
+            store.export("k").is_none(),
+            "refused proof could be exported"
+        );
+        store.save("k", proof("f:new")).unwrap();
+        assert!(
+            !store.is_refused("k").unwrap(),
+            "successful save left refusal in place"
+        );
+        let proofs = store.load_checked("k").unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(
+            proofs[0].inputs[0].id, "f:new",
+            "save retained the refuted proof"
+        );
+    }
+
+    #[test]
+    fn later_refusal_survives_a_concurrent_save_snapshot() {
+        let store = store("refusal-generation");
+        store.save("k", proof("f:old")).unwrap();
+        store.mark_refused("k").unwrap();
+        let observed = store.refusal_marks("k").unwrap();
+        store.mark_refused("k").unwrap();
+        store.clear_refusal_marks("k", observed).unwrap();
+        assert!(
+            store.is_refused("k").unwrap(),
+            "a newer refusal was cleared"
+        );
+        assert!(store.load("k").is_empty());
+        store.save("k", proof("f:new")).unwrap();
+        assert!(!store.is_refused("k").unwrap());
+    }
+
+    #[test]
+    fn timed_key_lock_stops_waiting_when_busy() {
+        let store = store("bounded-lock");
+        let guard = store.lock_key("k").unwrap();
+        let start = Instant::now();
+        assert!(
+            store
+                .lock_key_until("k", start + Duration::from_millis(50))
+                .is_err(),
+            "busy key lock was acquired"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "key lock wait exceeded its bound"
+        );
+        drop(guard);
+        assert!(store
+            .lock_key_until("k", Instant::now() + Duration::from_secs(1))
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_proof_cleanup_leaves_unsafe_stats_link_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let store = store("unsafe-stats-drop");
+        store.save("k", proof("f:old")).unwrap();
+        let target = store.dir.join("outside-stats");
+        fs::write(&target, b"keep").unwrap();
+        fs::create_dir_all(store.dir.join("stats")).unwrap();
+        let stats = store.dir.join("stats/k.json");
+        symlink(&target, &stats).unwrap();
+        let _guard = store.lock_key("k").unwrap();
+        assert!(store.forget_checked_locked("k").unwrap());
+        assert!(
+            store.load_checked("k").unwrap().is_empty(),
+            "refuted proof survived unsafe stats"
+        );
+        assert!(
+            fs::symlink_metadata(&stats)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "unsafe stats link was removed"
+        );
+        assert_eq!(fs::read(target).unwrap(), b"keep");
     }
 
     #[cfg(unix)]

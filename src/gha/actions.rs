@@ -26,6 +26,18 @@ const MAX_PATH: usize = 4096;
 const MAX_ACTIONS: usize = 256;
 const MAX_DEPTH: usize = 16;
 pub const WITNESS_KEY: &str = "!stoop-action-trees-v1";
+pub(crate) const STOOP_ACTION_REFUSAL: &str = "jobs that use the stoop action are not plannable";
+
+pub(crate) fn is_stoop_action(raw: &str) -> bool {
+    let name = raw.split('@').next().unwrap_or(raw);
+    let mut parts = name.split('/');
+    parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("jwaldrip"))
+        && parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("stoop"))
+}
 
 #[derive(Clone, Debug)]
 struct File {
@@ -552,6 +564,9 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn visit(&mut self, raw: &str, depth: usize) -> Result<(), (Code, String)> {
         let bad = |message: String| (Code::ActionUnverifiable, format!("action {raw}: {message}"));
+        if is_stoop_action(raw) {
+            return Err((Code::ActionUnverifiable, STOOP_ACTION_REFUSAL.into()));
+        }
         if Instant::now() >= self.deadline {
             return Err(bad("verification exceeded the total timeout".into()));
         }
@@ -1069,6 +1084,35 @@ mod tests {
         .contains("entry limit"));
     }
 
+    #[test]
+    fn composite_graph_refuses_nested_stoop_action() {
+        fn composite(child: &str) -> Tree {
+            let metadata = format!("runs:\n  using: composite\n  steps:\n    - uses: {child}\n");
+            Tree::from_gzip(&archive(&[("action.yml", metadata.as_bytes())])).unwrap()
+        }
+        let source = Source::default();
+        let sha = "1111111111111111111111111111111111111111";
+        source.add("owner/wrapper", sha, composite("owner/nested@v1"));
+        source.add(
+            "owner/nested",
+            sha,
+            composite("JWALDRIP/STOOP/action/setup@v3"),
+        );
+        let nested = b"runs:\n  using: composite\n  steps:\n    - run: echo ready\n";
+        source.add(
+            "JWALDRIP/STOOP",
+            sha,
+            Tree::from_gzip(&archive(&[("action/setup/action.yml", nested)])).unwrap(),
+        );
+        source
+            .refs
+            .borrow_mut()
+            .insert("JWALDRIP/STOOP@v3".into(), sha.into());
+        match capture(&["owner/wrapper@v1".into()], &source, false) {
+            Err(error) => assert!(error.contains(STOOP_ACTION_REFUSAL), "{error}"),
+            Ok(_) => panic!("nested stoop action was admitted"),
+        }
+    }
     #[test]
     fn composite_graph_rejects_cycles_and_excessive_depth() {
         fn composite(child: &str) -> Tree {

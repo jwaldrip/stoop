@@ -1435,18 +1435,12 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
             safe(&error.to_string())
         )
     })?;
-    store.stats_checked(key).map_err(|error| {
-        format!(
-            "stats file cannot be read safely ({})",
-            safe(&error.to_string())
-        )
-    })?;
     let count = proofs.len();
     if count == 0 {
         return Ok(0);
     }
     if store
-        .forget_locked(key)
+        .forget_checked_locked(key)
         .map_err(|error| error.to_string())?
     {
         Ok(count)
@@ -1483,7 +1477,6 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if may_record
         && runtime.launched
         && !runtime.diagnostic
-        && !runtime.lookup_timed_out
         && outcome.status != 0
         && (drop_on_failure || matched_failure)
     {
@@ -1493,10 +1486,21 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 .load_checked(&outcome.key)
                 .map(|proofs| !proofs.is_empty())
             {
-                Ok(true) => match store.lock_key(&outcome.key) {
-                    Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
-                    Err(error) => Err(error.to_string()),
-                },
+                Ok(true) => {
+                    let guard = if runtime.lookup_timed_out {
+                        let seconds = lookup_seconds().clamp(1, 3);
+                        store.lock_key_until(
+                            &outcome.key,
+                            Instant::now() + Duration::from_secs(seconds),
+                        )
+                    } else {
+                        store.lock_key(&outcome.key)
+                    };
+                    match guard {
+                        Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
                 Ok(false) => Ok(0),
                 Err(error) => Err(format!(
                     "proof file cannot be read safely ({})",
@@ -1517,14 +1521,21 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     );
                     if sync_configured {
                         eprintln!(
-                            "stoop: dropped {count} proofs for {} here; copies on the sync remote remain and will be used again",
+                            "stoop: dropped {count} proofs for {} here; copies on the sync remote, if any, are not invalidated and may be used again",
                             outcome.key
                         );
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key)
+                    eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key);
+                    if let Err(marker_error) = store.mark_refused(&outcome.key) {
+                        eprintln!(
+                            "stoop: could not refuse future proofs for {} ({}); an existing proof may still be used",
+                            outcome.key,
+                            safe(&marker_error.to_string())
+                        );
+                    }
                 }
             }
         }
@@ -1671,6 +1682,15 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     });
     if !o.pass_env.is_empty() {
+        if let Some(error) = &restore_usage_error {
+            eprintln!("stoop: {}", safe(error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
         if explain {
             if !o.quiet {
                 eprintln!("stoop: would run without a proof: OIDC request credentials are explicitly passed");
@@ -2688,6 +2708,12 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 result.lookup.why = "sync import failed".into();
             }
         }
+        if cx.store.is_refused(key).unwrap_or(true) {
+            result.lookup.proofs.clear();
+            result.lookup.hit_idx = None;
+            result.lookup.restore = None;
+            result.lookup.why = "proof refused after failed command".into();
+        }
         return Some(result.lookup);
     }
 }
@@ -2725,7 +2751,8 @@ fn lookup_worker(
     let scope = cx.scope;
     let store = cx.store;
     let max_age = cx.max_age;
-    let bypass = cx.bypass;
+    let refused = store.is_refused(key).unwrap_or(true);
+    let bypass = cx.bypass || refused;
     let explain = cx.explain;
     let no_record = o.no_record;
     let env_now = &cx.env_now;
@@ -2789,7 +2816,11 @@ fn lookup_worker(
     let mut remote_import = None;
     let mut seen = Seen::default();
     loop {
-        why = String::from("no proof yet");
+        why = if refused {
+            "proof refused after failed command".into()
+        } else {
+            "no proof yet".into()
+        };
         first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {

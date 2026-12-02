@@ -302,6 +302,57 @@ fn assert_mismatch_matches_full_pull(
     );
 }
 #[test]
+fn check_role_plan_does_not_fetch_or_write_remote_records() {
+    let f = Fixture::new();
+    f.populate();
+    let checkout = f.clone_at("check-role");
+    let store = checkout.join("untouched-store");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("sentinel"), b"unchanged").unwrap();
+    let mut command = support::stoop();
+    hermetic_git(&mut command);
+    let result = command
+        .current_dir(&checkout)
+        .env("STOOP_NO_RECORD", "1")
+        .env("GITHUB_JOB", "stoop-plan")
+        .env_remove("GITHUB_ACTIONS")
+        .args([
+            "plan",
+            "--workflow",
+            ".github/workflows/ci.yml",
+            "--sync",
+            "git",
+            "--format",
+            "json",
+            "--store",
+        ])
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(plan["skip"], json!([]), "check role must run every job");
+    assert_eq!(plan["jobs"], json!([]), "check role must not evaluate jobs");
+    assert_eq!(
+        fs::read_dir(&store).unwrap().count(),
+        1,
+        "check role imported into the store"
+    );
+    assert_eq!(fs::read(store.join("sentinel")).unwrap(), b"unchanged");
+    assert!(
+        git(
+            &checkout,
+            &["for-each-ref", "--format=%(refname)", "refs/stoop/"]
+        )
+        .is_empty(),
+        "check role fetched remote refs"
+    );
+}
+#[test]
 fn plan_fetches_only_referenced_job_and_step_refs() {
     let f = Fixture::new();
     let selected = f.populate();

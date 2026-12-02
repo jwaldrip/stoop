@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -540,7 +540,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn local_drop_warns_that_sync_copies_will_be_used_again() {
+fn local_drop_warns_that_sync_copies_may_be_used_again() {
     for write in [false, true] {
         let work = Workspace::new();
         let remote = work.base.join("remote.git");
@@ -581,7 +581,7 @@ fn local_drop_warns_that_sync_copies_will_be_used_again() {
         let err = stderr(&failed);
         assert_eq!(failed.status.code(), Some(17), "{err}");
         assert!(!work.proof_path().exists(), "{err}");
-        assert!(err.contains("stoop: dropped 1 proofs for role here; copies on the sync remote remain and will be used again"), "missing remote warning: {err}");
+        assert!(err.contains("stoop: dropped 1 proofs for role here; copies on the sync remote, if any, are not invalidated and may be used again"), "missing remote warning: {err}");
         fs::remove_file(work.root.join("marker")).unwrap();
         let lookup = work.run(&["--no-record", "--sync", "git"], SCRIPT, &[]);
         assert!(lookup.status.success(), "{}", stderr(&lookup));
@@ -591,6 +591,51 @@ fn local_drop_warns_that_sync_copies_will_be_used_again() {
             stderr(&lookup)
         );
         assert!(!work.root.join("marker").exists());
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn drop_warning_requires_sync_and_does_not_contact_a_remote() {
+    for sync in [false, true] {
+        let work = Workspace::new();
+        let bin = work.base.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        let contacted = work.base.join("git-contacted");
+        fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\nprintf invoked > '{}'\nexit 1\n",
+                contacted.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let initial = work.run(&[], SCRIPT, &[("PATH", &path)]);
+        assert!(
+            initial.status.success() && work.proof_path().exists(),
+            "{}",
+            stderr(&initial)
+        );
+        fs::remove_file(work.root.join("marker")).unwrap();
+        let opts: &[&str] = if sync { &["--sync", "git"] } else { &[] };
+        let failed = work.run(
+            opts,
+            SCRIPT,
+            &[("PATH", &path), ("STOOP_FULL", "1"), ("CONTROL", "fail")],
+        );
+        let err = stderr(&failed);
+        assert_eq!(failed.status.code(), Some(17), "{err}");
+        assert_eq!(
+            err.contains(
+                "copies on the sync remote, if any, are not invalidated and may be used again"
+            ),
+            sync,
+            "incorrect sync warning: {err}"
+        );
+        assert!(!contacted.exists(), "proof invalidation contacted git");
     }
 }
 

@@ -147,6 +147,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
     <tr><td><code>STOOP_RUN_NUMBER</code></td><td>Positive ordinal used for <code>verify_every</code>. If absent on GitHub, <code>GITHUB_RUN_NUMBER</code> is used.</td></tr>
     <tr><td><code>STOOP_DEFAULT_BRANCH</code></td><td>Default branch override for hooked commands when the provider does not supply it. Otherwise stoop uses the configured branch, then the sync remote's local HEAD.</td></tr>
     <tr><td><code>STOOP_OFF=1</code></td><td>Don't trace or skip; run commands directly.</td></tr>
+    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>Drop local proofs for a failed recording run; a failed forced run with matched inputs drops them even without this switch. If stoop cannot remove a proof it marks the key as refused, but if the store also prevents writing the marker an old proof may still be used; stoop warns when this happens.</td></tr>
     <tr><td><code>STOOP_DTRACE_DIAGNOSTIC=1</code></td><td>macOS only, with passwordless <code>sudo</code>: run the command once under DTrace and print a report. Never recorded. <code>list</code> adds the paths and the process tree; <code>raw</code> adds every line the tracer printed.</td></tr>
     <tr><td><code>STOOP_STORE=DIR</code></td><td>Default for <code>--store</code>.</td></tr>
     <tr><td><code>STOOP_RESTORE</code></td><td>Output roots to capture and restore, one path per line. Combined with <code>--restore</code>.</td></tr>
