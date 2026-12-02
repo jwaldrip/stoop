@@ -190,7 +190,7 @@ jobs:
           for fixture in forged absolute parent link oversize unknown; do
             id=$(jq -r --arg name "E1 check ($fixture)" '[.jobs[] | select(.name == $name)] | last | .id // empty' "$RUNNER_TEMP/e1-jobs.json")
             test -n "$id"
-            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/e1-job.log"
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/e1-job.log"
             grep -Fq 'check role, store untrusted' "$RUNNER_TEMP/e1-job.log"
             case "$fixture" in
               forged) reason='' ;;
