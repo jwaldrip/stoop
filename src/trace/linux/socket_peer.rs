@@ -275,13 +275,11 @@ fn complete_proc_namespace() -> Result<(), &'static str> {
     if unsafe { libc::statfs(c"/proc".as_ptr(), &mut stat) } != 0 || stat.f_type != 0x9fa0 {
         return Err("procfs is unavailable");
     }
+    // fs/proc/self.c resolves self in the proc mount's PID namespace and fails
+    // when the caller is not visible there. The initial namespace has no parent.
     let own = fs::metadata("/proc/self/ns/pid").map_err(|_| "own PID namespace is inaccessible")?;
     if own.ino() != INITIAL_PID_NAMESPACE {
         return Err("tracer is outside the initial PID namespace");
-    }
-    let init = fs::metadata("/proc/1/ns/pid").map_err(|_| "PID 1 namespace is inaccessible")?;
-    if init.ino() != INITIAL_PID_NAMESPACE {
-        return Err("procfs does not expose the initial PID namespace");
     }
     let mounts = fs::read_to_string("/proc/self/mountinfo")
         .map_err(|_| "proc mount information is inaccessible")?;
@@ -292,14 +290,16 @@ fn complete_proc_namespace() -> Result<(), &'static str> {
 }
 
 /// No inaccessible process or descriptor may be assumed not to hold the socket.
-fn all_holders_traced_in(proc_root: &Path, inodes: [u64; 2], traced: &HashSet<i32>) -> bool {
-    let Ok(processes) = fs::read_dir(proc_root) else {
-        return false;
-    };
+fn all_holders_traced_in(
+    proc_root: &Path,
+    inodes: [u64; 2],
+    traced: &HashSet<i32>,
+) -> Result<(), &'static str> {
+    let processes = fs::read_dir(proc_root).map_err(|_| "proc process census is unavailable")?;
     let wanted = inodes.map(|inode| format!("socket:[{inode}]"));
     let mut found = [false; 2];
     for process in processes {
-        let Ok(process) = process else { return false };
+        let process = process.map_err(|_| "proc process census changed")?;
         if process
             .file_name()
             .to_string_lossy()
@@ -308,38 +308,37 @@ fn all_holders_traced_in(proc_root: &Path, inodes: [u64; 2], traced: &HashSet<i3
         {
             continue;
         }
-        let Ok(tasks) = fs::read_dir(process.path().join("task")) else {
-            return false;
-        };
+        let tasks = fs::read_dir(process.path().join("task"))
+            .map_err(|_| "process task directory is unavailable")?;
         for task in tasks {
-            let Ok(task) = task else { return false };
-            let Ok(tid) = task.file_name().to_string_lossy().parse::<i32>() else {
-                return false;
-            };
-            let Ok(descriptors) = fs::read_dir(task.path().join("fd")) else {
-                return false;
-            };
+            let task = task.map_err(|_| "process task census changed")?;
+            let tid = task
+                .file_name()
+                .to_string_lossy()
+                .parse::<i32>()
+                .map_err(|_| "task identifier is invalid")?;
+            let descriptors = fs::read_dir(task.path().join("fd"))
+                .map_err(|_| "task descriptor directory is unavailable")?;
             for descriptor in descriptors {
-                let Ok(descriptor) = descriptor else {
-                    return false;
-                };
-                match fs::read_link(descriptor.path()) {
-                    Ok(target) => {
-                        for (index, name) in wanted.iter().enumerate() {
-                            if target.as_os_str() == name.as_str() {
-                                found[index] = true;
-                                if !traced.contains(&tid) {
-                                    return false;
-                                }
-                            }
+                let descriptor = descriptor.map_err(|_| "task descriptor census changed")?;
+                let target = fs::read_link(descriptor.path())
+                    .map_err(|_| "task descriptor is uninspectable")?;
+                for (index, name) in wanted.iter().enumerate() {
+                    if target.as_os_str() == name.as_str() {
+                        found[index] = true;
+                        if !traced.contains(&tid) {
+                            return Err("a socket holder is outside the trace");
                         }
                     }
-                    Err(_) => return false,
                 }
             }
         }
     }
-    found.into_iter().all(|seen| seen)
+    if found.into_iter().all(|seen| seen) {
+        Ok(())
+    } else {
+        Err("a socket endpoint has no inspectable holder")
+    }
 }
 
 pub(super) fn peer_inode(peer: &Peer) -> Option<u64> {
@@ -365,9 +364,7 @@ pub(super) fn pair_is_owned(
     {
         return Err("socket diagnostics could not match both endpoints");
     }
-    if !all_holders_traced_in(Path::new("/proc"), [client.socket, server.socket], traced) {
-        return Err("socket holder census is incomplete or includes an outside holder");
-    }
+    all_holders_traced_in(Path::new("/proc"), [client.socket, server.socket], traced)?;
     Ok(())
 }
 
@@ -441,18 +438,24 @@ mod tests {
         let first = root.join("101/task/101/fd");
         fs::create_dir_all(&first).unwrap();
         let traced = HashSet::from([101]);
-        assert!(!all_holders_traced_in(&root, [44, 45], &traced));
+        assert!(all_holders_traced_in(&root, [44, 45], &traced).is_err());
         symlink("socket:[44]", first.join("3")).unwrap();
-        assert!(!all_holders_traced_in(&root, [44, 45], &traced));
+        assert!(all_holders_traced_in(&root, [44, 45], &traced).is_err());
         symlink("socket:[45]", first.join("4")).unwrap();
-        assert!(all_holders_traced_in(&root, [44, 45], &traced));
+        assert!(all_holders_traced_in(&root, [44, 45], &traced).is_ok());
         let outsider = root.join("102/task/102/fd");
         fs::create_dir_all(&outsider).unwrap();
         symlink("socket:[44]", outsider.join("3")).unwrap();
-        assert!(!all_holders_traced_in(&root, [44, 45], &traced));
+        assert_eq!(
+            all_holders_traced_in(&root, [44, 45], &traced),
+            Err("a socket holder is outside the trace")
+        );
         fs::remove_file(outsider.join("3")).unwrap();
         fs::write(outsider.join("3"), b"not a descriptor link").unwrap();
-        assert!(!all_holders_traced_in(&root, [44, 45], &traced));
+        assert_eq!(
+            all_holders_traced_in(&root, [44, 45], &traced),
+            Err("task descriptor is uninspectable")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
