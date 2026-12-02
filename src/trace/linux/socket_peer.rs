@@ -477,7 +477,7 @@ mod tests {
             Err("task descriptor is uninspectable")
         );
         fs::remove_file(outsider.join("3")).unwrap();
-        fs::set_permissions(&outsider, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&outsider, fs::Permissions::from_mode(0o000)).unwrap();
         if unsafe { libc::geteuid() } != 0 {
             assert_eq!(
                 all_holders_traced_in(&root, [44, 45], &traced),
