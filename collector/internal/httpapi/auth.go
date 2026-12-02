@@ -38,13 +38,17 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if h.Verifier == nil || h.Store == nil {
+	verifier := h.ClaimVerifier
+	if r.URL.Path == "/v1/delete" {
+		verifier = h.DeleteVerifier
+	}
+	if verifier == nil || h.Store == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	repository, err := h.Verifier.Verify(ctx, parts[1])
+	repository, err := verifier.Verify(ctx, parts[1])
 	if errors.Is(err, oidc.ErrInvalid) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return

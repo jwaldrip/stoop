@@ -41,11 +41,11 @@ func (t localTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	copy.URL = &u
 	return t.base.RoundTrip(copy)
 }
-func signedToken(t *testing.T, key *rsa.PrivateKey) string {
+func signedToken(t *testing.T, key *rsa.PrivateKey, audience string) string {
 	t.Helper()
 	now := time.Now().Unix()
 	head, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "test"})
-	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": "https://metrics.stoop.build", "repository": "Example/Repo", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
+	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": audience, "repository": "Example/Repo", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
 	enc := base64.RawURLEncoding
 	input := enc.EncodeToString(head) + "." + enc.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
@@ -107,19 +107,41 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs := &logx.Counters{}
-	h := &Handler{Verifier: oidc.New("https://metrics.stoop.build"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs}
-	token := signedToken(t, rsaKey)
+	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs}
+	token := signedToken(t, rsaKey, "https://metrics.stoop.build")
+	deleteToken := signedToken(t, rsaKey, "https://metrics.stoop.build/v1/delete")
+	if w := authRequest(h, "/v1/delete", token); w.Code != http.StatusUnauthorized {
+		t.Fatalf("claim token deleted: %d", w.Code)
+	}
+	if err := db.Update(ctx, func(tx store.Tx) error {
+		_, exists, err := tx.Job(fmt.Sprintf("%032x", 0))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return errors.New("claim token removed a job")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := authRequest(h, "/v1/claim", deleteToken); w.Code != http.StatusUnauthorized {
+		t.Fatalf("delete token claimed: %d", w.Code)
+	}
 	for range 2 {
 		w := authRequest(h, "/v1/claim", token)
 		if w.Code != 200 || w.Body.String() != `{"badge":"xcgtpn6acuqzp2t6vefz63r7ar"}` {
 			t.Fatalf("claim=%d %s", w.Code, w.Body.String())
 		}
 	}
-	w := authRequest(h, "/v1/delete", token)
+	w := authRequest(h, "/v1/delete", deleteToken)
 	if w.Code != 200 || w.Body.String() != `{"deleted_jobs":3,"complete":true}` {
 		t.Fatalf("delete=%d %s", w.Code, w.Body.String())
 	}
 	err = db.Update(ctx, func(tx store.Tx) error {
+		if _, exists, err := tx.Job(fmt.Sprintf("%032x", 0)); err != nil || exists {
+			return errors.New("authorized deletion did not remove a job")
+		}
 		_, ok, err := tx.Job("other")
 		if err != nil {
 			return err
@@ -138,7 +160,7 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	}
 	var captured bytes.Buffer
 	logs.Flush(&captured)
-	for _, marker := range []string{token, "Example/Repo", pkey} {
+	for _, marker := range []string{token, deleteToken, "Example/Repo", pkey} {
 		if strings.Contains(captured.String(), marker) {
 			t.Fatal("sensitive value in logs")
 		}
@@ -153,7 +175,7 @@ func TestVerifierFailureClasses(t *testing.T) {
 		err  error
 		want int
 	}{{oidc.ErrInvalid, 401}, {oidc.ErrUnavailable, 503}} {
-		h := &Handler{Verifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
+		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
 		w := authRequest(h, "/v1/claim", "token")
 		if w.Code != tc.want || w.Body.Len() != 0 {
 			t.Fatalf("status=%d", w.Code)

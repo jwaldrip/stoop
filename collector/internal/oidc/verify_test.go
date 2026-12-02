@@ -171,3 +171,38 @@ func TestCachedKeyDoesNotWaitForUnknownKeyRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCanceledCallerDoesNotPoisonSharedRefresh(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{"kty": "RSA", "kid": "good", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+	}))
+	defer server.Close()
+	v := newVerifier("aud", server.URL, server.Client(), time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := v.key(ctx, "good"); first <- err }()
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("cancel=%v", err)
+	}
+	second := make(chan error, 1)
+	go func() { _, err := v.key(context.Background(), "good"); second <- err }()
+	close(release)
+	if err := <-second; err != nil {
+		t.Fatalf("shared refresh=%v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("fetches=%d", calls.Load())
+	}
+}

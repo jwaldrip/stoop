@@ -20,7 +20,8 @@ type Handler struct {
 	Ingest                   *ingest.Service
 	Limits                   *limits.Limiter
 	Logs                     *logx.Counters
-	Verifier                 TokenVerifier
+	ClaimVerifier            TokenVerifier
+	DeleteVerifier           TokenVerifier
 	Store                    store.Store
 	Key                      []byte
 	ReportsAccepted          bool

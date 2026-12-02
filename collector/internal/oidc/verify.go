@@ -215,19 +215,27 @@ func (v *Verifier) key(ctx context.Context, kid string) (*rsa.PublicKey, error) 
 		pending := make(chan struct{})
 		v.fetching, v.nextAttempt = pending, now.Add(time.Minute)
 		v.mu.Unlock()
-		keys, err := v.fetch(ctx)
-		v.mu.Lock()
-		v.lastFailed = err != nil
-		if err == nil {
-			v.keys, v.expires = keys, v.now().Add(time.Hour)
-		}
-		v.fetching = nil
-		close(pending)
-		v.mu.Unlock()
-		if err != nil {
+		go v.refresh(pending)
+		select {
+		case <-pending:
+		case <-ctx.Done():
 			return nil, ErrUnavailable
 		}
 	}
+}
+
+func (v *Verifier) refresh(pending chan struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	keys, err := v.fetch(ctx)
+	v.mu.Lock()
+	v.lastFailed = err != nil
+	if err == nil {
+		v.keys, v.expires = keys, v.now().Add(time.Hour)
+	}
+	v.fetching = nil
+	close(pending)
+	v.mu.Unlock()
 }
 
 func (v *Verifier) fetch(ctx context.Context) (keys map[string]*rsa.PublicKey, err error) {

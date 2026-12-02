@@ -535,10 +535,34 @@ func (s *Store) DeleteProject(ctx context.Context, id string, max int) (int64, b
 		}
 		deleted += int64(end - start)
 	}
-	if complete {
-		if _, err := s.client.Collection("projects").Doc(id).Delete(ctx); err != nil {
-			return deleted, false, class(err)
+	if !complete {
+		return deleted, false, nil
+	}
+	ref := s.client.Collection("projects").Doc(id)
+	err = s.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		complete = false
+		_, err := tx.Get(ref)
+		exists := err == nil
+		if err != nil && status.Code(err) != codes.NotFound {
+			return err
 		}
+		remaining, err := tx.Documents(s.client.Collection("jobs").Where("pkey", "==", id).Limit(1)).GetAll()
+		if err != nil {
+			return err
+		}
+		if len(remaining) != 0 {
+			return nil
+		}
+		if exists {
+			if err := tx.Delete(ref); err != nil {
+				return err
+			}
+		}
+		complete = true
+		return nil
+	})
+	if err != nil {
+		return deleted, false, class(err)
 	}
 	return deleted, complete, nil
 }

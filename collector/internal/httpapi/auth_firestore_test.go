@@ -67,7 +67,7 @@ func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Verifier: staticVerifier{}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}}
+	h := &Handler{DeleteVerifier: staticVerifier{}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}}
 	w := authRequest(h, "/v1/delete", "token")
 	if w.Code != 200 || w.Body.String() != `{"deleted_jobs":3,"complete":true}` {
 		t.Fatalf("delete=%d %s", w.Code, w.Body.String())
@@ -88,7 +88,7 @@ func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 }
 
 func TestClaimOverLoopback(t *testing.T) {
-	h := &Handler{Verifier: staticVerifier{}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
+	h := &Handler{ClaimVerifier: staticVerifier{}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/claim", nil)
