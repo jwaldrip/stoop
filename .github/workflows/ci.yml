@@ -12,6 +12,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  STOOP_REPORT: "off"
+
 jobs:
   linux:
     name: fmt, clippy, tests (Linux)

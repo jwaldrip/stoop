@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "pairs": [
+    {"server":"https://github.com","repository":"Example/Repo","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"server":"https://user:password@GitHub.COM:443/","repository":"EXAMPLE/REPO","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"server":"https://ghe.example.com:8443","repository":"team/app","canonical":"ghe.example.com/team/app","project":"95be61e6d503f89bd18205f93cd6baa7192c895f3865b932a135054c761a84b5"},
+    {"server":"","repository":"example/repo","canonical":null,"project":null},
+    {"server":"https://github.com","repository":"","canonical":null,"project":null},
+    {"server":"https://github.com","repository":"example","canonical":null,"project":null},
+    {"server":"https://github.com:99999","repository":"example/repo","canonical":null,"project":null},
+    {"server":"https://github.com/path","repository":"example/repo","canonical":null,"project":null}
+  ],
+  "remotes": [
+    {"remote":"https://github.com/Example/Repo.git","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"git@github.com:example/repo.git","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"ssh://git@github.com:22/example/repo.git/","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"git://github.com/example/repo.git","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"https://planted-user:planted-tok3n@github.com/example/repo.git","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"HTTPS://GitHub.com/Example/Repo","canonical":"github.com/example/repo","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1"},
+    {"remote":"https://ghe.example.com:8443/team/app.git","canonical":"ghe.example.com/team/app","project":"95be61e6d503f89bd18205f93cd6baa7192c895f3865b932a135054c761a84b5"},
+    {"remote":"git@ssh.github.com:example/repo.git","canonical":"ssh.github.com/example/repo","project":"cf5527c47f290b0a01d72029b78c99db8f3a8a565a9acb69a69ebcc4e7ba9297"},
+    {"remote":"https://gitlab.com/group/sub/repo.git","canonical":null,"project":null},
+    {"remote":"/srv/git/repo.git","canonical":null,"project":null},
+    {"remote":"file:///srv/git/repo.git","canonical":null,"project":null},
+    {"remote":"../repo","canonical":null,"project":null},
+    {"remote":"gh:example/repo","canonical":null,"project":null},
+    {"remote":"https://github.com/example","canonical":null,"project":null},
+    {"remote":"https://github.com/example/repo?x=1","canonical":null,"project":null},
+    {"remote":"https://github.com/example/repo#f","canonical":null,"project":null},
+    {"remote":"https://github.com/example/repo%20","canonical":null,"project":null},
+    {"remote":"ssh://git@[::1]/a/b","canonical":null,"project":null},
+    {"remote":"ftp://github.com/a/b","canonical":null,"project":null}
+  ]
+}

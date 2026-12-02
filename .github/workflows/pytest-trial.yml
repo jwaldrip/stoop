@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  STOOP_REPORT: "off"
+
 concurrency:
   group: pytest-trial-${{ github.ref }}
   cancel-in-progress: true

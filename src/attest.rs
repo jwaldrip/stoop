@@ -1016,10 +1016,7 @@ fn percent_encode(text: &str) -> String {
         .collect()
 }
 
-/// Quotes a value for a curl config file.
-fn quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
+use crate::http::quote;
 
 /// One HTTPS GET with curl. The URL and the bearer token go over stdin, so the token
 /// never appears in the process list.
