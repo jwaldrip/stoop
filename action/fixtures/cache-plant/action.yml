@@ -1,0 +1,9 @@
+name: Plant an archive fixture
+description: Save a crafted cache archive in the current pull request scope
+inputs:
+  case:
+    description: Archive fixture to plant
+    required: true
+runs:
+  using: node24
+  main: index.mjs
