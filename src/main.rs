@@ -1023,6 +1023,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
         && !run::env_switch("STOOP_OFF", true)
+        && !run::env_switch("STOOP_SHADOW", true)
         && remote.as_ref().is_some_and(|remote| remote.write);
     if !publishing {
         set_panic_intent(PanicIntent::Run);

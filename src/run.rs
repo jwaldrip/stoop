@@ -5910,6 +5910,10 @@ mod restored_lookup_tests {
         let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
         assert_eq!(report.reason, hit.why);
         assert_eq!(report.reason_code, "restore");
+        assert!(
+            !RUNTIME.with(|runtime| runtime.borrow().matched_proof),
+            "an unforced restore failure is not a forced proof match"
+        );
         assert!(!root.join("out").exists());
 
         fs::write(&object, b"hi").unwrap();
@@ -6047,6 +6051,11 @@ mod reason_override_tests {
         let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
         assert_eq!(outcome.status, 0);
         assert!(matches!(outcome.how, How::Untraced));
+        assert_eq!(
+            RUNTIME.with(|runtime| runtime.borrow().matched_proof),
+            !hooked_miss,
+            "forced-match invalidation must follow the validated hit, not its reason code"
+        );
         let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
         fs::remove_dir_all(root).unwrap();
         report
