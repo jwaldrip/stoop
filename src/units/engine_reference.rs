@@ -48,6 +48,13 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             clean,
         );
     };
+    if proof.ignore.is_none() || proof.allow_network != Some(false) {
+        return verdict(
+            Decision::Full(Some("options changed".to_owned())),
+            None,
+            false,
+        );
+    }
     if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
         return verdict(
             Decision::Full(Some(format!("{} {}", safe(&mismatch.path), mismatch.why))),

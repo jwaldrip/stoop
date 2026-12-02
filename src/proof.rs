@@ -40,6 +40,9 @@ pub struct Proof {
     /// Effective ignore patterns, or None for proofs recorded before planning.
     #[serde(default)]
     pub ignore: Option<Vec<String>>,
+    /// Whether the run accepted network access. Missing on proofs made before option identity.
+    #[serde(default)]
+    pub allow_network: Option<bool>,
     /// State of each written path before the run, or None for older proofs.
     #[serde(default)]
     pub priors: Option<Vec<Input>>,
@@ -83,6 +86,7 @@ impl Proof {
             &self.probes,
             &self.env_excluded,
             &self.ignore,
+            &self.allow_network,
             &self.priors,
             &self.unplannable,
             &self.cwd,
@@ -123,6 +127,35 @@ impl ProofFile {
 #[cfg(unix)]
 pub(crate) fn readable_proof_key(bytes: &[u8]) -> Option<String> {
     ProofFile::decode(bytes).map(|file| file.key)
+}
+
+/// Validate a remote snapshot before either lookup or import uses it.
+fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a proof file for this key");
+    let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
+    if file.key != key || file.v > PROOF_VERSION {
+        return Err(bad());
+    }
+    Ok((file.v == PROOF_VERSION).then_some(file))
+}
+
+fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> usize {
+    let mut added = 0;
+    for proof in file.proofs {
+        if !proofs.iter().any(|old| same_proof(old, &proof)) {
+            proofs.push(proof);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        proofs.sort_by_key(|proof| std::cmp::Reverse(proof.created));
+        proofs.truncate(MAX_PROOFS);
+    }
+    added
+}
+
+pub(crate) fn merge_import(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> io::Result<usize> {
+    Ok(import_file(key, bytes)?.map_or(0, |file| merge_imported(proofs, file)))
 }
 
 /// A local witness for an earlier whole-command input. It is not part of a proof.
@@ -200,6 +233,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.env_excluded == b.env_excluded
         && a.env_learned == b.env_learned
         && a.ignore == b.ignore
+        && a.allow_network == b.allow_network
         && a.priors == b.priors
         && a.unplannable == b.unplannable
         && a.restore == b.restore
@@ -221,6 +255,31 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn read_checked(path: &std::path::Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 impl Store {
@@ -263,14 +322,14 @@ impl Store {
     }
 
     /// Missing, corrupt, foreign or unsupported local witnesses do not supply evidence.
-    pub(crate) fn stats(&self, key: &str) -> BTreeMap<String, SeenStat> {
-        let Ok(bytes) = fs::read(self.stats_file(key)) else {
-            return BTreeMap::new();
+    pub(crate) fn stats_checked(&self, key: &str) -> io::Result<BTreeMap<String, SeenStat>> {
+        let Some(bytes) = read_checked(&self.stats_file(key))? else {
+            return Ok(BTreeMap::new());
         };
-        match StatsFile::decode(&bytes, key) {
+        Ok(match StatsFile::decode(&bytes, key) {
             Some(file) => file.files,
             None => BTreeMap::new(),
-        }
+        })
     }
 
     pub(crate) fn save_stats(
@@ -287,8 +346,8 @@ impl Store {
         fs::rename(tmp, path)
     }
 
-    /// Missing, unreadable or foreign-version files read as "no proof":
-    /// the command then runs.
+    /// Missing, unreadable or foreign-version files read as "no proof".
+    /// Follows links and can block on FIFOs; the run path uses `load_checked`.
     pub fn load(&self, key: &str) -> Vec<Proof> {
         let Ok(bytes) = fs::read(self.file(key)) else {
             return Vec::new();
@@ -299,6 +358,16 @@ impl Store {
         }
     }
 
+    pub(crate) fn load_checked(&self, key: &str) -> io::Result<Vec<Proof>> {
+        let Some(bytes) = read_checked(&self.file(key))? else {
+            return Ok(Vec::new());
+        };
+        Ok(match ProofFile::decode(&bytes) {
+            Some(file) if file.key == key => file.proofs,
+            _ => Vec::new(),
+        })
+    }
+
     #[cfg(test)]
     pub fn save(&self, key: &str, proof: Proof) -> io::Result<()> {
         let _guard = self.lock_key(key)?;
@@ -307,7 +376,7 @@ impl Store {
 
     /// The caller must hold this key's lock across the full witness transaction.
     pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
-        let mut proofs = self.load(key);
+        let mut proofs = self.load_checked(key)?;
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
         self.write_proofs(key, proofs)
@@ -334,31 +403,19 @@ impl Store {
 
     /// The stored file, as published to a remote.
     pub fn export(&self, key: &str) -> Option<Vec<u8>> {
-        fs::read(self.file(key)).ok()
+        read_checked(&self.file(key)).ok().flatten()
     }
 
     /// Merge a published file into the local proofs, newest first. Returns how many
     /// proofs were new. Older proof files add nothing; other invalid files are refused.
     pub fn import(&self, key: &str, bytes: &[u8]) -> io::Result<usize> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a proof file for this key");
-        let theirs: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
-        if theirs.key != key || theirs.v > PROOF_VERSION {
-            return Err(bad());
-        }
-        if theirs.v < PROOF_VERSION {
+        let Some(theirs) = import_file(key, bytes)? else {
             return Ok(0);
-        }
+        };
         let _guard = self.lock_key(key)?;
-        let mut proofs = self.load(key);
-        let mut added = 0;
-        for p in theirs.proofs {
-            if !proofs.iter().any(|q| same_proof(q, &p)) {
-                proofs.push(p);
-                added += 1;
-            }
-        }
+        let mut proofs = self.load_checked(key)?;
+        let added = merge_imported(&mut proofs, theirs);
         if added > 0 {
-            proofs.sort_by_key(|p| std::cmp::Reverse(p.created));
             self.write_proofs(key, proofs)?;
         }
         Ok(added)
@@ -377,6 +434,11 @@ impl Store {
 
     pub fn forget(&self, key: &str) -> io::Result<bool> {
         let _guard = self.lock_key(key)?;
+        self.forget_locked(key)
+    }
+
+    /// The caller must hold this key's lock across validation and removal.
+    pub(crate) fn forget_locked(&self, key: &str) -> io::Result<bool> {
         let removed = match fs::remove_file(self.file(key)) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -523,6 +585,7 @@ mod tests {
             env_learned: None,
             removed: vec![],
             ignore: None,
+            allow_network: None,
             priors: None,
             unplannable: vec![],
             restore: None,
@@ -549,6 +612,90 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn checked_proof_and_stats_reads_refuse_fifos_and_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = store("checked-reads");
+        for folder in ["proofs", "stats"] {
+            fs::create_dir_all(store.dir.join(folder)).unwrap();
+            let path = store.dir.join(folder).join("k.json");
+            let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let (send, receive) = mpsc::sync_channel(1);
+            let dir = store.dir.clone();
+            std::thread::spawn(move || {
+                let store = Store::new(dir);
+                let refused = if folder == "proofs" {
+                    store.load_checked("k").is_err()
+                } else {
+                    store.stats_checked("k").is_err()
+                };
+                let _ = send.send(refused);
+            });
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(1)),
+                Ok(true),
+                "{folder} FIFO blocked or was accepted"
+            );
+            fs::remove_file(&path).unwrap();
+            fs::write(store.dir.join("target.json"), "{}").unwrap();
+            symlink(store.dir.join("target.json"), &path).unwrap();
+            let refused = if folder == "proofs" {
+                store.load_checked("k").is_err()
+            } else {
+                store.stats_checked("k").is_err()
+            };
+            assert!(refused, "{folder} symlink was accepted");
+        }
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_writers_refuse_unsafe_proof_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for op in ["save", "import", "export"] {
+            let store = store(&format!("unsafe-writers-{op}"));
+            store.save("k", proof("f:old")).unwrap();
+            let bytes = store.export("k").unwrap();
+            let path = store.file("k");
+            fs::remove_file(&path).unwrap();
+            let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let (send, receive) = mpsc::sync_channel(1);
+            let dir = store.dir.clone();
+            std::thread::spawn(move || {
+                let store = Store::new(dir);
+                let refused = match op {
+                    "save" => store.save("k", proof("f:new")).is_err(),
+                    "import" => store.import("k", &bytes).is_err(),
+                    "export" => store.export("k").is_none(),
+                    _ => unreachable!(),
+                };
+                let _ = send.send(refused);
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            assert_eq!(result, Ok(true), "{op} read a FIFO proof");
+            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+            fs::remove_dir_all(store.dir).unwrap();
+        }
+    }
+
     #[test]
     fn legacy_proof_without_oids_serializes_null_and_updates_digest() {
         let legacy = legacy_proof();
@@ -566,10 +713,46 @@ mod tests {
             serde_json::json!({"path": "prior", "id": "f:2", "oid": null})
         );
         let expected =
-            br#"[[{"path":"a","id":"f:1","oid":null}],[],[],{},{},[],null,[{"path":"prior","id":"f:2","oid":null}],[],null,null,null]"#;
+            br#"[[{"path":"a","id":"f:1","oid":null}],[],[],{},{},[],null,null,[{"path":"prior","id":"f:2","oid":null}],[],null,null,null]"#;
         let digest = blake3::hash(expected).to_hex();
         assert_eq!(legacy.digest(), format!("p-{}", &digest[..32]));
         assert_ne!(legacy.digest(), "p-0d2ac5193d1ccb16d01c21b0e61f858e");
+    }
+
+    #[test]
+    fn network_option_is_bound_to_proof_digest_and_deduplication() {
+        let legacy = legacy_proof();
+        assert_eq!(legacy.allow_network, None);
+        let mut denied = legacy.clone();
+        denied.allow_network = Some(false);
+        let mut allowed = denied.clone();
+        allowed.allow_network = Some(true);
+        assert_ne!(
+            legacy.digest(),
+            denied.digest(),
+            "legacy and explicit options share a digest"
+        );
+        assert_ne!(
+            denied.digest(),
+            allowed.digest(),
+            "network options share a digest"
+        );
+        assert!(
+            !same_proof(&legacy, &denied),
+            "legacy and explicit options deduplicated"
+        );
+        assert!(
+            !same_proof(&denied, &allowed),
+            "network options deduplicated"
+        );
+        let store = store("option-dedup");
+        store.save("k", denied).unwrap();
+        store.save("k", allowed).unwrap();
+        assert_eq!(
+            store.load("k").len(),
+            2,
+            "network options were not kept separately"
+        );
     }
 
     #[test]
@@ -670,7 +853,7 @@ mod tests {
         let learned: Proof = serde_json::from_str(
             r#"{"created":1,"argv":["x"],"cwd":"src","env":{"CI":"hash"},"inputs":[],"env_excluded":["BUILD_ID","RUN_ID"],"env_learned":["BUILD_ID","RUN_ID"]}"#,
         ).unwrap();
-        assert_eq!(learned.digest(), "p-04e97ead3aa29e6a10ff82339ecb72b3");
+        assert_ne!(learned.digest(), "p-04e97ead3aa29e6a10ff82339ecb72b3");
 
         let mut neither = learned.clone();
         neither.env_learned = None;
@@ -714,7 +897,7 @@ mod tests {
         );
 
         let ordered = concat!(
-            r#"[[],[],[],{"CI":"hash"},{},["BUILD_ID","RUN_ID"],null,null,[],"src",null,null,"#,
+            r#"[[],[],[],{"CI":"hash"},{},["BUILD_ID","RUN_ID"],null,null,null,[],"src",null,null,"#,
             r#"{"env_learned":["BUILD_ID","RUN_ID"]},"#,
             r#"{"v":1,"roots":["out"],"manifest":"m-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","entries":1,"bytes":2}]"#
         );
@@ -1090,17 +1273,17 @@ mod tests {
             },
         )]);
         s.save_stats("k", &files).unwrap();
-        assert_eq!(s.stats("k"), files);
+        assert_eq!(s.stats_checked("k").unwrap(), files);
         assert!(s.export("k").is_none());
         let path = s.stats_file("k");
         fs::write(&path, b"{not json").unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::write(&path, br#"{"v":2,"key":"k","files":{}}"#).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::write(&path, br#"{"v":1,"key":"other","files":{}}"#).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
         fs::remove_file(&path).unwrap();
-        assert!(s.stats("k").is_empty());
+        assert!(s.stats_checked("k").unwrap().is_empty());
     }
 
     #[test]

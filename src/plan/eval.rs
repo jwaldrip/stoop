@@ -703,18 +703,22 @@ fn evaluate(
                 index,
                 key,
                 max_age,
-            } => Some((*index, key, *max_age)),
+                ignore,
+            } => Some((*index, key, *max_age, ignore)),
             _ => None,
         })
         .collect();
-    if !steps_match(steps.iter().map(|(_, key, _)| key.as_str()), &record.steps) {
+    if !steps_match(
+        steps.iter().map(|(_, key, _, _)| key.as_str()),
+        &record.steps,
+    ) {
         return decision(
             Code::Incomplete,
             "record does not match traced steps".into(),
         );
     }
     let mut proofs: Vec<Proof> = Vec::new();
-    for ((index, key, age), saved) in steps.iter().zip(&record.steps) {
+    for ((index, key, age, _), saved) in steps.iter().zip(&record.steps) {
         let loaded = ctx.proofs.load(key);
         let has_legacy = loaded.iter().any(|p| p.provenance.is_none());
         let Some(proof) = loaded.into_iter().find(|p| p.digest() == saved.proof) else {
@@ -729,7 +733,7 @@ fn evaluate(
         if let Err(reason) = proof_platform(&proof, spec, record) {
             return decision(Code::ProofPlatform, format!("step {index}: {reason}"));
         }
-        if proof.ignore.is_none() {
+        if proof.ignore.is_none() || proof.allow_network.is_none() {
             return decision(Code::OldProof, format!("step {index}: old proof"));
         }
         if ctx.max_age == 0 {
@@ -764,7 +768,62 @@ fn evaluate(
         overlay: BTreeMap::new(),
         erased: BTreeSet::new(),
     };
-    for ((index, _, _), proof) in steps.iter().zip(&proofs) {
+    let ignore_text = match tree.tree.entry(".stoopignore").cloned() {
+        None => None,
+        Some(Entry::Blob { oid, .. }) => {
+            match tree.tree.conversion_local(".stoopignore") {
+                Ok(Some(reason)) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("checkout converts .stoopignore ({reason})"),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("cannot read attributes for .stoopignore: {}", error.0),
+                    );
+                }
+            }
+            let bytes = match tree.tree.blob_bounded(&oid, crate::ignore::FILE_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return decision(
+                        Code::Unplannable,
+                        format!("cannot read .stoopignore: {}", error.0),
+                    );
+                }
+            };
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => return decision(Code::Unplannable, ".stoopignore is not UTF-8".into()),
+            }
+        }
+        Some(_) => {
+            return decision(
+                Code::Unplannable,
+                ".stoopignore is not a regular file".into(),
+            )
+        }
+    };
+    for ((index, _, _, flags), proof) in steps.iter().zip(&proofs) {
+        if tree.overlay_affects(".stoopignore") || tree.erased_at(".stoopignore") {
+            return decision(
+                Code::Unplannable,
+                format!("step {index}: an earlier step changes .stoopignore"),
+            );
+        }
+        let patterns =
+            crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]).patterns();
+        if proof.ignore.as_ref().is_none_or(|saved| {
+            saved.iter().collect::<BTreeSet<_>>() != patterns.iter().collect::<BTreeSet<_>>()
+        }) {
+            return decision(
+                Code::RulesChanged,
+                format!("step {index}: ignore rules changed"),
+            );
+        }
         let output_paths: BTreeSet<&str> =
             proof.outputs.iter().map(|out| out.path.as_str()).collect();
         let mut pair_priors: BTreeMap<&str, Option<&Input>> = BTreeMap::new();
@@ -1335,6 +1394,7 @@ mod tests {
                     index: index + 1,
                     key: key.clone(),
                     max_age: None,
+                    ignore: vec![],
                 });
                 records.push(StepRecord {
                     key: key.clone(),
@@ -1416,7 +1476,8 @@ mod tests {
             inputs,
             outputs: vec![],
             removed: vec![],
-            ignore: Some(vec![]),
+            ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
+            allow_network: Some(false),
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),
@@ -1424,6 +1485,223 @@ mod tests {
             restore: None,
             env_learned: Some(vec![]),
         }
+    }
+
+    fn commit_paths(f: &mut Fixture, paths: &[&str]) {
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(paths);
+        git(&f.root, &add);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "target",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+    }
+
+    #[test]
+    fn changed_ignore_rules_prevent_skipping_changed_formerly_ignored_input() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("fixtures")).unwrap();
+        fs::write(f.root.join("fixtures/data"), "old").unwrap();
+        fs::write(f.root.join(".stoopignore"), "fixtures\n").unwrap();
+        commit_paths(&mut f, &["fixtures", ".stoopignore"]);
+        let mut saved = proof(vec![input("dir/a", &file_id(b"tracked"))]);
+        saved.ignore =
+            Some(crate::ignore::Ignore::from_text(Some("fixtures\n"), &[], &[]).patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        fs::write(f.root.join(".stoopignore"), "# no exclusions\n").unwrap();
+        fs::write(f.root.join("fixtures/data"), "changed").unwrap();
+        commit_paths(&mut f, &["fixtures", ".stoopignore"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
+    }
+
+    #[test]
+    fn shell_flags_are_compared_with_the_saved_ignore_set() {
+        let mut f = Fixture::new();
+        let mut saved = proof(vec![]);
+        saved.ignore =
+            Some(crate::ignore::Ignore::from_text(None, &["fixtures".into()], &[]).patterns());
+        f.install(vec![saved]);
+        if let StepSpec::Traced { ignore, .. } = &mut f.spec.steps[0] {
+            *ignore = vec!["fixtures/".into(), "fixtures".into()];
+        }
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        if let StepSpec::Traced { ignore, .. } = &mut f.spec.steps[0] {
+            *ignore = vec!["other".into()];
+        }
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
+    }
+
+    #[test]
+    fn unsafe_target_ignore_files_refuse_to_plan() {
+        use std::os::unix::fs::symlink;
+
+        for kind in ["link", "tree", "large", "invalid", "converted"] {
+            let mut f = Fixture::new();
+            let path = f.root.join(".stoopignore");
+            let mut paths = vec![".stoopignore"];
+            match kind {
+                "link" => symlink("dir/a", &path).unwrap(),
+                "tree" => {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("file"), "x").unwrap();
+                }
+                "large" => {
+                    fs::write(&path, vec![b'x'; crate::ignore::FILE_LIMIT as usize + 1]).unwrap()
+                }
+                "invalid" => fs::write(&path, [0xff]).unwrap(),
+                "converted" => {
+                    fs::write(&path, "fixtures\n").unwrap();
+                    fs::write(f.root.join(".gitattributes"), ".stoopignore ident\n").unwrap();
+                    paths.push(".gitattributes");
+                }
+                _ => unreachable!(),
+            }
+            commit_paths(&mut f, &paths);
+            f.install(vec![proof(vec![])]);
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(result.code, Code::Unplannable, "{kind}: {}", result.detail);
+            assert!(!result.skip, "{kind}");
+        }
+    }
+    #[test]
+    fn missing_local_ignore_objects_are_unplannable() {
+        for kind in ["blob", "attributes"] {
+            let mut f = Fixture::new();
+            fs::write(f.root.join(".stoopignore"), "# local policy\n").unwrap();
+            fs::write(f.root.join(".gitattributes"), "# local attributes\n").unwrap();
+            commit_paths(&mut f, &[".stoopignore", ".gitattributes"]);
+            f.install(vec![proof(vec![])]);
+            let local = f.decide(BTreeMap::new());
+            assert_eq!(local.code, Code::Proved, "{kind}: {}", local.detail);
+            f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+            let path = if kind == "blob" {
+                ".stoopignore"
+            } else {
+                ".gitattributes"
+            };
+            let oid = tree_oid(&f.root, path);
+            git(&f.root, &["config", "remote.origin.promisor", "true"]);
+            drop_loose_blob(&f.root, &oid);
+
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(
+                result.code,
+                Code::Unplannable,
+                "{kind}: missing object did not refuse planning: {}",
+                result.detail
+            );
+            assert!(
+                !result.skip,
+                "{kind}: missing object did not refuse planning"
+            );
+            assert!(
+                result.detail.contains("not available locally"),
+                "{kind}: missing object did not refuse planning: {}",
+                result.detail
+            );
+            let prefix = if kind == "blob" {
+                "cannot read .stoopignore: object "
+            } else {
+                "cannot read attributes for .stoopignore: attributes object "
+            };
+            assert!(
+                result.detail.starts_with(prefix),
+                "{kind}: {}",
+                result.detail
+            );
+            assert_eq!(
+                f.tree.fetched_objects(),
+                0,
+                "{kind}: fetched a missing object"
+            );
+            let hex = oid.trim_start_matches("sha1:");
+            let (dir, file) = hex.split_at(2);
+            assert!(
+                !f.root.join(".git/objects").join(dir).join(file).exists(),
+                "{kind}: fetched a missing object"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_step_changing_ignore_file_prevents_later_skip() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first
+            .outputs
+            .push(input(".stoopignore", &file_id(b"fixtures\n")));
+        f.install(vec![first, proof(vec![])]);
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::Unplannable);
+        assert!(result.detail.contains("earlier step changes .stoopignore"));
+    }
+
+    #[test]
+    fn old_job_record_cannot_plan_with_a_pre_option_proof() {
+        let mut fixture = Fixture::new();
+        let mut old = proof(vec![]);
+        old.allow_network = None;
+        old.env_learned = None;
+        let old_bytes = serde_json::to_vec(&(
+            &old.inputs,
+            &old.outputs,
+            &old.removed,
+            &old.env,
+            &old.probes,
+            &old.env_excluded,
+            &old.ignore,
+            &old.priors,
+            &old.unplannable,
+            &old.cwd,
+            &old.scope,
+            &old.provenance,
+        ))
+        .unwrap();
+        let old_digest = format!("p-{}", &blake3::hash(&old_bytes).to_hex()[..32]);
+        fixture.install(vec![old]);
+        let path = fixture.root.join("store/proofs/sh-0.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["proofs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_network");
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let mut record = fixture.jobs.load("job-test").remove(0);
+        record.steps[0].proof = old_digest;
+        fixture.jobs.forget("job-test").unwrap();
+        fixture.jobs.save("job-test", record).unwrap();
+        let decision = fixture.decide(BTreeMap::new());
+        assert!(
+            !decision.skip,
+            "old job record skipped with pre-option proof"
+        );
+        assert_eq!(decision.code, Code::ProofMissing, "{}", decision.detail);
+    }
+
+    #[test]
+    fn job_record_naming_a_legacy_proof_is_cold() {
+        let mut fixture = Fixture::new();
+        let mut old = proof(vec![]);
+        old.allow_network = None;
+        fixture.install(vec![old]);
+        let decision = fixture.decide(BTreeMap::new());
+        assert!(
+            !decision.skip,
+            "legacy proof skipped under a current digest"
+        );
+        assert_eq!(decision.code, Code::OldProof, "{}", decision.detail);
     }
 
     fn assert_socket_absence_is_unplannable(mut f: Fixture, socket: std::path::PathBuf) {
@@ -1876,6 +2154,7 @@ mod tests {
             index: 2,
             key: "sh-1".into(),
             max_age: None,
+            ignore: vec![],
         });
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Incomplete);
         f.spec.steps.pop();
@@ -1883,6 +2162,7 @@ mod tests {
             index: 1,
             key: "other".into(),
             max_age: None,
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Incomplete);
         f.spec.steps.clear();
@@ -1899,6 +2179,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(5),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
         let mut p = proof(vec![input("x", "a")]);
@@ -2095,6 +2376,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(9),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
     }
@@ -2262,6 +2544,7 @@ mod tests {
                     serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
                 let mut recorded: Proof =
                     serde_json::from_value(document["proofs"][0].clone()).unwrap();
+                recorded.allow_network = Some(false);
                 recorded.created = 90;
                 recorded.provenance = proof(vec![]).provenance;
                 recorded.env.clear();
@@ -2435,6 +2718,7 @@ mod tests {
                 index: 1,
                 key: "sh-0".into(),
                 max_age: age,
+                ignore: vec![],
             };
             assert_eq!(f.decide(BTreeMap::new()).code, Code::Expired);
         }
@@ -3088,6 +3372,7 @@ mod tests {
             index: 1,
             key: "sh-0".into(),
             max_age: Some(0),
+            ignore: vec![],
         };
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
@@ -4583,6 +4868,7 @@ mod tests {
                 index: index + 1,
                 key: key.clone(),
                 max_age: None,
+                ignore: vec![],
             });
             records.push(StepRecord {
                 key: key.clone(),
@@ -5066,6 +5352,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
             let mut recorded: Proof =
                 serde_json::from_value(document["proofs"][0].clone()).unwrap();
+            recorded.allow_network = Some(false);
             recorded.created = 90;
             recorded.provenance = proof(vec![]).provenance;
             recorded.env.clear();

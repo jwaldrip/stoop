@@ -908,6 +908,8 @@ struct ModelStoredProof {
     #[serde(default)]
     ignore: Option<Vec<String>>,
     #[serde(default)]
+    allow_network: Option<bool>,
+    #[serde(default)]
     priors: Option<Vec<ModelProofInput>>,
     #[serde(default)]
     unplannable: Vec<String>,
@@ -930,6 +932,7 @@ fn model_proof_digest(value: &Value) -> String {
         &proof.probes,
         &proof.env_excluded,
         &proof.ignore,
+        &proof.allow_network,
         &proof.priors,
         &proof.unplannable,
         &proof.cwd,

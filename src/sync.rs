@@ -64,7 +64,7 @@ impl Remote {
         })
     }
 
-    fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
+    fn command(&self, args: &[&str], stdin: bool) -> Command {
         let mut c = Command::new("git");
         c.arg("-C")
             .arg(&self.repo)
@@ -74,14 +74,14 @@ impl Remote {
                 "http.lowSpeedLimit=1000",
                 "-c",
                 "http.lowSpeedTime=20",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(test)]
@@ -89,6 +89,11 @@ impl Remote {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file");
         crate::journal::configure_locked_helper(&mut c);
+        c
+    }
+
+    fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
+        let mut c = self.command(args, stdin.is_some());
         let op = args.first().copied().unwrap_or("operation");
         let mut child = c.spawn().map_err(|_| format!("cannot run git {op}"))?;
         if let (Some(bytes), Some(mut si)) = (stdin, child.stdin.take()) {
@@ -165,12 +170,28 @@ impl Remote {
     }
 
     pub fn pull_job(&self, key: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.pull_job_with(key, |args| self.git(args, None))
+    }
+
+    pub(crate) fn pull_job_controlled(
+        &self,
+        key: &str,
+        mut run: impl FnMut(&mut Command) -> std::io::Result<Output>,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.pull_job_with(key, |args| {
+            let mut command = self.command(args, false);
+            run(&mut command).map_err(|e| format!("cannot run git {}: {e}", args[0]))
+        })
+    }
+
+    fn pull_job_with(
+        &self,
+        key: &str,
+        mut git: impl FnMut(&[&str]) -> Result<Output, String>,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
         let r = ref_name(key);
         let spec = format!("+{r}:{r}");
-        let out = self.git(
-            &["fetch", "--quiet", "--no-tags", &self.remote, &spec],
-            None,
-        )?;
+        let out = git(&["fetch", "--quiet", "--no-tags", &self.remote, &spec])?;
         if !out.status.success() {
             let error = String::from_utf8_lossy(&out.stderr);
             if error.contains("couldn't find remote ref") {
@@ -178,11 +199,19 @@ impl Remote {
             }
             return Err(legacy_exit("fetch", out.status));
         }
-        let oid = String::from_utf8(self.ok(&["rev-parse", "--verify", &r], None)?)
+        let output = git(&["rev-parse", "--verify", &r])?;
+        if !output.status.success() {
+            return Err(legacy_exit("rev-parse", output.status));
+        }
+        let oid = String::from_utf8(output.stdout)
             .map_err(|e| e.to_string())?
             .trim()
             .to_string();
-        let blob = self.ok(&["cat-file", "blob", &oid], None)?;
+        let output = git(&["cat-file", "blob", &oid])?;
+        if !output.status.success() {
+            return Err(legacy_exit("cat-file", output.status));
+        }
+        let blob = output.stdout;
         Ok(Some((oid, blob)))
     }
 
