@@ -11,12 +11,14 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type Handler struct {
 	Ingest                   *ingest.Service
 	Limits                   *limits.Limiter
 	Logs                     *logx.Counters
+	Reads                    *totals.Service
 	ReportsAccepted          bool
 	DeveloperReportsAccepted bool
 }
@@ -30,6 +32,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	}()
+	if r.URL.Path == "/v1/totals" || strings.HasPrefix(r.URL.Path, "/b/") {
+		h.read(w, r)
+		return
+	}
 	if r.URL.Path != "/v1/reports" {
 		w.WriteHeader(http.StatusNotFound)
 		return

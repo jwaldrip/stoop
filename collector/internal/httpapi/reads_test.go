@@ -1,0 +1,150 @@
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/limits"
+	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+	"github.com/jwaldrip/stoop/collector/internal/store"
+	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/store/memory"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
+)
+
+func TestReadMemory(t *testing.T) { runReadContract(t, memory.New()) }
+func TestReadFirestore(t *testing.T) {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must be loopback")
+	}
+	client, err := firestore.NewClient(context.Background(), fmt.Sprintf("stoop-reads-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	runReadContract(t, firestorestore.New(client))
+}
+func runReadContract(t *testing.T, db store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	a := strings.Repeat("a", 26)
+	b := strings.Repeat("b", 26)
+	empty := strings.Repeat("c", 26)
+	unknown := strings.Repeat("d", 26)
+	jobs := []store.Job{
+		{ID: "badge", PKey: a, Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 15_120_000, LargestSavedMS: 15_120_000}},
+		{ID: "fold", PKey: b, Source: store.CI, Day: "2026-11-27", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 120_000, OverheadMS: 30_000, LargestSavedMS: 120_000, LongestUnchangedS: 5, InputsChecked: 3}},
+		{ID: "live", PKey: b, Source: store.CI, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 60_000, OverheadMS: 20_000, LargestSavedMS: 60_000, LongestUnchangedS: 3, InputsChecked: 2}},
+		{ID: "dev", PKey: a, Source: store.Developer, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 3, Skipped: 2, SavedMS: 90_000, OverheadMS: 10_000, LargestSavedMS: 90_000, LongestUnchangedS: 17, InputsChecked: 7}},
+	}
+	err := db.Update(ctx, func(tx store.Tx) error {
+		for _, j := range jobs {
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		for _, p := range []store.Project{{ID: a, LastDay: "2026-12-02", DevLastDay: "2026-12-01", ExpireAt: now.AddDate(0, 0, 35)}, {ID: b, LastDay: "2026-12-01", PrevDay: "2026-11-27", ExpireAt: now.AddDate(0, 0, 35)}, {ID: empty, ExpireAt: now.AddDate(0, 0, 35)}} {
+			if err := tx.PutProject(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.MarkLaunch(ctx, store.CI, "2026-11-27"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.MarkLaunch(ctx, store.Developer, "2026-12-01"); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}}
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+	svg := get("/b/" + a + ".svg")
+	if svg.Code != 200 {
+		t.Fatalf("svg status %d", svg.Code)
+	}
+	gold, err := os.ReadFile(filepath.Join("../../badge/golden/ci-hours-minutes.svg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svg.Body.String() != string(gold) {
+		t.Fatal("badge golden mismatch")
+	}
+	if svg.Header().Get("Content-Type") != "image/svg+xml" || svg.Header().Get("X-Content-Type-Options") != "nosniff" || svg.Header().Get("Content-Security-Policy") != "default-src 'none'; style-src 'unsafe-inline'; sandbox" {
+		t.Fatal("badge headers")
+	}
+	no1, no2 := get("/b/"+empty+".svg"), get("/b/"+unknown+".svg")
+	if no1.Code != 200 || no1.Body.String() != no2.Body.String() {
+		t.Fatal("empty SVG differs")
+	}
+	j1, j2 := get("/b/"+empty+".json"), get("/b/"+unknown+".json")
+	if j1.Code != 200 || j1.Body.String() != j2.Body.String() {
+		t.Fatal("empty JSON differs")
+	}
+	if got := get("/b/invalid.svg"); got.Code != 404 {
+		t.Fatalf("invalid badge=%d", got.Code)
+	}
+	totalsBody := get("/v1/totals")
+	if totalsBody.Code != 200 {
+		t.Fatalf("totals status=%d", totalsBody.Code)
+	}
+	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":1,"jobs":2,"jobs_skipping":2,"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":180000,"overhead_ms":50000,"net_saved_ms":130000,"largest_saved_ms":120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}},"since_launch":{"from":"2026-11-27","to":"2026-12-02","jobs":2,"jobs_skipping":2,"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":180000,"overhead_ms":50000,"net_saved_ms":130000,"largest_saved_ms":120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}}}`
+	if totalsBody.Body.String() != want {
+		t.Fatalf("totals mismatch:\n%s", totalsBody.Body.String())
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := totals.New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dev := jobs[3]
+	dev.ID = "dev2"
+	dev.Counters.Checks = 7
+	err = db.Update(ctx, func(tx store.Tx) error { return tx.PutJob(dev) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(11 * time.Minute)
+	again := get("/b/" + a + ".svg")
+	if again.Body.String() != svg.Body.String() {
+		t.Fatal("developer changed CI badge")
+	}
+}
