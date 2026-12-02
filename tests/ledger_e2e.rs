@@ -533,6 +533,30 @@ fn summary_counts_every_decision_and_sums_timings() {
 
 #[cfg(unix)]
 #[test]
+fn summary_accepts_legacy_rows_and_saturates_saved_time() {
+    let fixture = Fixture::new();
+    let mut first = row("skipped", 0);
+    first["saved_ms"] = json!(u64::MAX);
+    let mut second = row("skipped", 1);
+    second["saved_ms"] = json!(1);
+    write_rows(&fixture, &[first, second, row("ran", 2)]);
+    let output = run(fixture
+        .cmd()
+        .arg("summary")
+        .env_remove("STOOP_SCOPE")
+        .env_remove("GITHUB_EVENT_NAME"));
+    success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let totals: Value =
+        serde_json::from_str(stdout.strip_prefix("stoop: totals ").unwrap()).unwrap();
+    assert_eq!(totals["commands"], 3);
+    assert_eq!(totals["saved_ms"], u64::MAX);
+    assert_eq!(totals["scope"], "");
+    assert_eq!(totals["event"], "");
+}
+
+#[cfg(unix)]
+#[test]
 fn summary_caps_table_and_escapes_markup() {
     let fixture = Fixture::new();
     let mut rows = Vec::new();
