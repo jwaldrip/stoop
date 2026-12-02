@@ -173,7 +173,7 @@ fn token_passthrough_refuses_linked_restore_before_launch() {
     assert_eq!(
         out.status.code(),
         Some(2),
-        "{}",
+        "OIDC pass-through failed to refuse the invalid restore declaration: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
