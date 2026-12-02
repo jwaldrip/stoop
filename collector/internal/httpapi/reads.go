@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
@@ -49,13 +51,15 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
+	defer cancel()
 	var body []byte
 	var err error
 	if r.URL.Path == "/v1/totals" {
-		body, err = h.Reads.Totals(r.Context(), h.Limits.Read)
+		body, err = h.Reads.Totals(ctx, h.Limits.Read)
 	} else {
 		var result totals.Badge
-		result, err = h.Reads.Badge(r.Context(), id, h.Limits.Read)
+		result, err = h.Reads.Badge(ctx, id, h.Limits.Read)
 		if ext == "svg" {
 			body = result.SVG
 		} else {

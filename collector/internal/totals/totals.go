@@ -117,72 +117,152 @@ type entry struct {
 	expires time.Time
 	result  Badge
 }
+
+type flight[T any] struct {
+	done  chan struct{}
+	value T
+	err   error
+}
+
+func await[T any](ctx context.Context, f *flight[T]) (T, error) {
+	select {
+	case <-f.done:
+		return f.value, f.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
 type Service struct {
-	store       store.Store
-	now         func() time.Time
-	mu          sync.Mutex
-	totals      []byte
-	totalsUntil time.Time
-	badges      map[string]*list.Element
-	lru         *list.List
+	store        store.Store
+	now          func() time.Time
+	mu           sync.Mutex
+	totals       []byte
+	totalsUntil  time.Time
+	badges       map[string]*list.Element
+	lru          *list.List
+	totalFlight  *flight[[]byte]
+	badgeFlights map[string]*flight[Badge]
+	gate         chan struct{}
 }
 
 func New(s store.Store, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: s, now: now, badges: map[string]*list.Element{}, lru: list.New()}
+	return &Service{store: s, now: now, badges: map[string]*list.Element{}, lru: list.New(), badgeFlights: map[string]*flight[Badge]{}, gate: make(chan struct{}, 4)}
 }
+func (s *Service) acquire(ctx context.Context) error {
+	select {
+	case s.gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) withGate(ctx context.Context, fn func() error) (err error) {
+	if err = s.acquire(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		<-s.gate
+		if recover() != nil {
+			err = store.ErrUnavailable
+		}
+	}()
+	return fn()
+}
+
 func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now().UTC()
 	if now.Before(s.totalsUntil) && s.totals != nil {
-		return s.totals, nil
+		value := s.totals
+		s.mu.Unlock()
+		return value, nil
+	}
+	if f := s.totalFlight; f != nil {
+		s.mu.Unlock()
+		return await(ctx, f)
 	}
 	if !allow() {
+		s.mu.Unlock()
 		return nil, ErrRate
 	}
-	result, err := s.computeTotals(ctx, now)
-	if err != nil {
-		return nil, err
+	f := &flight[[]byte]{done: make(chan struct{})}
+	s.totalFlight = f
+	s.mu.Unlock()
+
+	err := s.withGate(ctx, func() error {
+		result, err := s.computeTotals(ctx, now)
+		if err != nil {
+			return err
+		}
+		f.value, err = json.Marshal(result)
+		if err != nil {
+			return store.ErrBadDoc
+		}
+		return nil
+	})
+	s.mu.Lock()
+	f.err = err
+	if err == nil {
+		s.totals, s.totalsUntil = f.value, now.Add(cacheLife)
 	}
-	b, err := json.Marshal(result)
-	if err != nil {
-		return nil, store.ErrBadDoc
-	}
-	s.totals = b
-	s.totalsUntil = now.Add(cacheLife)
-	return b, nil
+	s.totalFlight = nil
+	close(f.done)
+	s.mu.Unlock()
+	return f.value, f.err
 }
+
 func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badge, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now().UTC()
 	if e := s.badges[id]; e != nil {
 		item := e.Value.(*entry)
 		if now.Before(item.expires) {
 			s.lru.MoveToFront(e)
-			return item.result, nil
+			value := item.result
+			s.mu.Unlock()
+			return value, nil
 		}
 		s.lru.Remove(e)
 		delete(s.badges, id)
 	}
+	if f := s.badgeFlights[id]; f != nil {
+		s.mu.Unlock()
+		return await(ctx, f)
+	}
 	if !allow() {
+		s.mu.Unlock()
 		return Badge{}, ErrRate
 	}
-	result, err := s.computeBadge(ctx, id, now)
-	if err != nil {
-		return Badge{}, err
+	f := &flight[Badge]{done: make(chan struct{})}
+	s.badgeFlights[id] = f
+	s.mu.Unlock()
+
+	err := s.withGate(ctx, func() error {
+		var err error
+		f.value, err = s.computeBadge(ctx, id, now)
+		return err
+	})
+	s.mu.Lock()
+	f.err = err
+	if err == nil {
+		e := s.lru.PushFront(&entry{id: id, expires: now.Add(cacheLife), result: f.value})
+		s.badges[id] = e
+		if s.lru.Len() > 10_000 {
+			old := s.lru.Back()
+			delete(s.badges, old.Value.(*entry).id)
+			s.lru.Remove(old)
+		}
 	}
-	e := s.lru.PushFront(&entry{id: id, expires: now.Add(cacheLife), result: result})
-	s.badges[id] = e
-	if s.lru.Len() > 10_000 {
-		old := s.lru.Back()
-		delete(s.badges, old.Value.(*entry).id)
-		s.lru.Remove(old)
-	}
-	return result, nil
+	delete(s.badgeFlights, id)
+	close(f.done)
+	s.mu.Unlock()
+	return f.value, f.err
 }
 
 func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {
@@ -190,22 +270,16 @@ func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (B
 	from := date(today.AddDate(0, 0, -29))
 	to := date(today)
 	var ci, dev accumulator
-	found, err := s.store.HasProject(ctx, id)
-	if err != nil {
-		return Badge{}, err
-	}
-	if found {
-		for _, part := range []struct {
-			source store.Source
-			target *accumulator
-		}{{store.CI, &ci}, {store.Developer, &dev}} {
-			agg, err := s.store.Aggregate(ctx, store.Filter{PKey: id, Source: part.source, Days: days(today, 30)})
-			if err != nil {
-				return Badge{}, err
-			}
-			if err = part.target.add(agg); err != nil {
-				return Badge{}, err
-			}
+	for _, part := range []struct {
+		source store.Source
+		target *accumulator
+	}{{store.CI, &ci}, {store.Developer, &dev}} {
+		agg, err := s.store.Aggregate(ctx, store.Filter{PKey: id, Source: part.source, Days: days(today, 30)})
+		if err != nil {
+			return Badge{}, err
+		}
+		if err = part.target.add(agg); err != nil {
+			return Badge{}, err
 		}
 	}
 	window := ci.window(from, to, nil, &dev)
@@ -227,6 +301,12 @@ func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (B
 
 func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, error) {
 	today := midnight(now)
+	// A request admitted just before the 48-hour boundary may still be committing.
+	liveDays := 3
+	if now.Before(today.Add(time.Minute)) {
+		liveDays = 4
+	}
+	foldThrough := today.AddDate(0, 0, -liveDays)
 	to := date(today)
 	from := date(today.AddDate(0, 0, -29))
 	ciLaunch, devLaunch, err := s.store.Launch(ctx)
@@ -254,7 +334,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 		if first.Before(cut) {
 			first = cut
 		}
-		last := today.AddDate(0, 0, -3)
+		last := foldThrough
 		for d := first; !d.After(last); d = d.AddDate(0, 0, 1) {
 			day := date(d)
 			if existing[day] {
@@ -286,7 +366,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 	}
 	var lastCI, lastDev, allCI, allDev accumulator
 	for _, d := range stored {
-		if d.Date > date(today.AddDate(0, 0, -3)) {
+		if d.Date > date(foldThrough) {
 			continue
 		}
 		if err = allCI.add(d.CI); err != nil {
@@ -308,7 +388,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 		source    store.Source
 		last, all *accumulator
 	}{{store.CI, &lastCI, &allCI}, {store.Developer, &lastDev, &allDev}} {
-		a, e := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: days(today, 3)})
+		a, e := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: days(today, liveDays)})
 		if e != nil {
 			return Response{}, e
 		}

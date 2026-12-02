@@ -1,0 +1,171 @@
+package totals
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/store"
+	"github.com/jwaldrip/stoop/collector/internal/store/memory"
+)
+
+type observedStore struct {
+	store.Store
+	mu           sync.Mutex
+	calls        map[string]int
+	started      chan string
+	release      chan struct{}
+	blockAll     bool
+	active, peak int
+}
+
+func (s *observedStore) HasProject(context.Context, string) (bool, error) {
+	panic("badge must not reveal project presence")
+}
+func (s *observedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
+	if f.PKey == "" {
+		return s.Store.Aggregate(ctx, f)
+	}
+	s.mu.Lock()
+	s.calls[f.PKey]++
+	s.active++
+	if s.active > s.peak {
+		s.peak = s.active
+	}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.active--; s.mu.Unlock() }()
+	if s.blockAll || f.PKey == "slow" {
+		s.started <- f.PKey
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return store.Agg{}, ctx.Err()
+		}
+	}
+	return s.Store.Aggregate(ctx, f)
+}
+func TestWarmHitsAndOtherKeysDoNotWaitOnSlowMiss(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 16), release: make(chan struct{})}
+	s := New(backend, nil)
+	ctx := context.Background()
+	allow := func() bool { return true }
+	if _, err := s.Badge(ctx, "warm", allow); err != nil {
+		t.Fatal(err)
+	}
+	slow := make(chan error, 1)
+	go func() { _, err := s.Badge(ctx, "slow", allow); slow <- err }()
+	<-backend.started
+	follower := make(chan error, 1)
+	go func() { _, err := s.Badge(ctx, "slow", allow); follower <- err }()
+	other := make(chan error, 2)
+	go func() { _, err := s.Badge(ctx, "warm", allow); other <- err }()
+	go func() { _, err := s.Badge(ctx, "other", allow); other <- err }()
+	for range 2 {
+		select {
+		case err := <-other:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("unrelated request stalled")
+		}
+	}
+	select {
+	case <-backend.started:
+		t.Fatal("same-key miss was not coalesced")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(backend.release)
+	if err := <-slow; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-follower; err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	calls := backend.calls["slow"]
+	backend.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("aggregate calls=%d", calls)
+	}
+}
+func TestBackendConcurrencyIsBounded(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 32), release: make(chan struct{}), blockAll: true}
+	s := New(backend, nil)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Badge(context.Background(), string(rune('a'+i)), func() bool { return true })
+			errs <- err
+		}(i)
+	}
+	for range 4 {
+		select {
+		case <-backend.started:
+		case <-time.After(time.Second):
+			t.Fatal("backend did not start")
+		}
+	}
+	select {
+	case <-backend.started:
+		t.Fatal("backend concurrency exceeded")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(backend.release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	backend.mu.Lock()
+	peak := backend.peak
+	backend.mu.Unlock()
+	if peak > 4 {
+		t.Fatalf("peak=%d", peak)
+	}
+}
+func TestMissingAndEmptyBadgesUseSameLookup(t *testing.T) {
+	base := memory.New()
+	if err := base.Update(context.Background(), func(tx store.Tx) error { return tx.PutProject(store.Project{ID: "known"}) }); err != nil {
+		t.Fatal(err)
+	}
+	backend := &observedStore{Store: base, calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	s := New(backend, func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	a, err := s.Badge(context.Background(), "known", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Badge(context.Background(), "missing", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(a.SVG) != string(b.SVG) || string(a.JSON) != string(b.JSON) {
+		t.Fatal("empty results differ")
+	}
+	if backend.calls["known"] != 2 || backend.calls["missing"] != 2 {
+		t.Fatal("different lookup paths")
+	}
+}
+func TestWaiterCancellationDoesNotBlockLeader(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	s := New(backend, nil)
+	done := make(chan error, 1)
+	go func() { _, err := s.Badge(context.Background(), "slow", func() bool { return true }); done <- err }()
+	<-backend.started
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Badge(ctx, "slow", func() bool { return true }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter=%v", err)
+	}
+	close(backend.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
