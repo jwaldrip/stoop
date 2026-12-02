@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -108,10 +109,36 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	}
 	logs := &logx.Counters{}
 	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	httpClient := &http.Client{Transport: original}
+	type response struct {
+		code int
+		body string
+	}
+	call := func(path, token string) response {
+		req, err := http.NewRequest(http.MethodPost, server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response{res.StatusCode, string(body)}
+	}
 	token := signedToken(t, rsaKey, "https://metrics.stoop.build")
 	deleteToken := signedToken(t, rsaKey, "https://metrics.stoop.build/v1/delete")
-	if w := authRequest(h, "/v1/delete", token); w.Code != http.StatusUnauthorized {
-		t.Fatalf("claim token deleted: %d", w.Code)
+	if w := call("/v1/delete", token); w.code != http.StatusUnauthorized {
+		t.Fatalf("claim token deleted: %d", w.code)
 	}
 	if err := db.Update(ctx, func(tx store.Tx) error {
 		_, exists, err := tx.Job(fmt.Sprintf("%032x", 0))
@@ -125,18 +152,18 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if w := authRequest(h, "/v1/claim", deleteToken); w.Code != http.StatusUnauthorized {
-		t.Fatalf("delete token claimed: %d", w.Code)
+	if w := call("/v1/claim", deleteToken); w.code != http.StatusUnauthorized {
+		t.Fatalf("delete token claimed: %d", w.code)
 	}
 	for range 2 {
-		w := authRequest(h, "/v1/claim", token)
-		if w.Code != 200 || w.Body.String() != `{"badge":"xcgtpn6acuqzp2t6vefz63r7ar"}` {
-			t.Fatalf("claim=%d %s", w.Code, w.Body.String())
+		w := call("/v1/claim", token)
+		if w.code != 200 || w.body != `{"badge":"xcgtpn6acuqzp2t6vefz63r7ar"}` {
+			t.Fatalf("claim=%d %s", w.code, w.body)
 		}
 	}
-	w := authRequest(h, "/v1/delete", deleteToken)
-	if w.Code != 200 || w.Body.String() != `{"deleted_jobs":3,"complete":true}` {
-		t.Fatalf("delete=%d %s", w.Code, w.Body.String())
+	w := call("/v1/delete", deleteToken)
+	if w.code != 200 || w.body != `{"deleted_jobs":3,"complete":true}` {
+		t.Fatalf("delete=%d %s", w.code, w.body)
 	}
 	err = db.Update(ctx, func(tx store.Tx) error {
 		if _, exists, err := tx.Job(fmt.Sprintf("%032x", 0)); err != nil || exists {
@@ -154,9 +181,9 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w = authRequest(h, "/v1/claim", "")
-	if w.Code != 401 || w.Body.Len() != 0 {
-		t.Fatalf("missing token=%d", w.Code)
+	w = call("/v1/claim", "")
+	if w.code != 401 || w.body != "" {
+		t.Fatalf("missing token=%d", w.code)
 	}
 	var captured bytes.Buffer
 	logs.Flush(&captured)
