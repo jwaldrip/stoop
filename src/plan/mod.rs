@@ -218,6 +218,7 @@ fn plan_override(w: &gha::workflow::Workflow, id: &str) -> Result<(), String> {
             "STOOP_FULL",
             "STOOP_OFF",
             "STOOP_SHADOW",
+            "STOOP_NO_RECORD",
             "STOOP_MAX_AGE",
             "STOOP_STRICT_ACTIONS",
         ] {
@@ -361,6 +362,9 @@ fn build<S: attest::KeySource>(
     limits: sync::Limits,
     verifier_factory: impl FnOnce(attest::Policy, u64, u64) -> attest::Verifier<S>,
 ) -> Result<(), String> {
+    if run::env_switch("STOOP_NO_RECORD", true) {
+        return Ok(());
+    }
     let tree_started = (o.explain && run::env_flag("STOOP_DEBUG")).then(std::time::Instant::now);
     let mut tree = crate::gittree::GitTree::load(root, &o.rev).map_err(|e| e.0)?;
     let tree_elapsed = tree_started.map(|started| started.elapsed());
@@ -625,6 +629,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn check_role_override_in_plan_job_blocks_planning() {
+        for layer in [
+            "    env: {STOOP_NO_RECORD: '0'}\n    steps: []\n",
+            "    steps:\n      - run: echo x\n        env: {STOOP_NO_RECORD: '0'}\n",
+        ] {
+            let text =
+                format!("name: fixture\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n{layer}");
+            let workflow = gha::workflow::parse("ci.yml", &text).unwrap();
+            assert_eq!(
+                plan_override(&workflow, "stoop-plan").unwrap_err(),
+                "plan job overrides STOOP_NO_RECORD",
+                "planner accepted a check-role override"
+            );
+        }
+    }
     #[test]
     fn injected_planner_proves_an_attested_record() {
         if let Some(root) = std::env::var_os("STOOP_TEST_PLAN_CHILD") {
@@ -638,6 +659,9 @@ mod tests {
             if let Some(mode) = std::env::var_os("STOOP_TEST_PREFILTER") {
                 args.push("--prefilter".into());
                 args.push(mode);
+            }
+            if std::env::var_os("STOOP_TEST_SYNC").is_some() {
+                args.extend(["--sync".into(), "git".into()]);
             }
             let opts = parse(&args).unwrap().unwrap();
             let mut plan = json!({"skip": [], "jobs": []});
@@ -653,7 +677,14 @@ mod tests {
                 },
             )
             .unwrap();
-            if std::env::var_os("STOOP_TEST_SHADOW").is_some() {
+            if std::env::var_os("STOOP_TEST_CHECK_ROLE").is_some() {
+                assert_eq!(
+                    plan["skip"],
+                    json!([]),
+                    "check role skipped an admissible record"
+                );
+                assert_eq!(plan["jobs"], json!([]), "check role evaluated jobs");
+            } else if std::env::var_os("STOOP_TEST_SHADOW").is_some() {
                 assert_eq!(plan["skip"], json!([]));
                 assert_eq!(plan["jobs"][0]["code"], "full");
                 assert_eq!(plan["jobs"][0]["detail"], "STOOP_SHADOW enabled");
@@ -666,6 +697,7 @@ mod tests {
             }
             if std::env::var_os("STOOP_TEST_NO_RECORD").is_none()
                 && std::env::var_os("STOOP_TEST_SHADOW").is_none()
+                && std::env::var_os("STOOP_TEST_CHECK_ROLE").is_none()
             {
                 let checked = &plan["jobs"][0]["legs"][0]["checked"];
                 let counts = (
@@ -855,8 +887,11 @@ mod tests {
                 .env_remove("STOOP_FULL")
                 .env_remove("STOOP_SHADOW")
                 .env_remove("STOOP_OFF")
+                .env_remove("STOOP_NO_RECORD")
                 .env_remove("STOOP_ENV_SALT")
-                .env_remove("STOOP_ENV_SALT");
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file");
             command
         };
         let child = child_command().output().unwrap();
@@ -871,6 +906,23 @@ mod tests {
             .env("STOOP_SHADOW", "1")
             .output()
             .unwrap();
+        let check_store = root.join(".stoop");
+        let before =
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap();
+        let check = child_command()
+            .env("STOOP_NO_RECORD", "1")
+            .env("STOOP_TEST_CHECK_ROLE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert_eq!(
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap(),
+            before
+        );
         assert!(
             shadow.status.success(),
             "{}\n{}",
@@ -889,6 +941,81 @@ mod tests {
                 String::from_utf8_lossy(&child.stderr)
             );
         }
+        // Publish the admissible fixture to a local remote, then start with an untouched store.
+        let proof_bytes =
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap();
+        let job_bytes = jobs.export(key).unwrap();
+        let remote = root.join("fixture-remote.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(["remote", "add", "origin"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        for (ref_key, bytes) in [(key, job_bytes), (step.as_str(), proof_bytes)] {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = Command::new("git")
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let oid = String::from_utf8(output.stdout).unwrap();
+            assert!(Command::new("git")
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["update-ref", &sync::ref_name(ref_key), oid.trim()])
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::remove_dir_all(&check_store).unwrap();
+        std::fs::create_dir(&check_store).unwrap();
+        std::fs::write(check_store.join("sentinel"), b"unchanged").unwrap();
+        let no_import = child_command()
+            .env("STOOP_NO_RECORD", "1")
+            .env("STOOP_TEST_CHECK_ROLE", "1")
+            .env("STOOP_TEST_SYNC", "1")
+            .output()
+            .unwrap();
+        assert!(
+            no_import.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&no_import.stdout),
+            String::from_utf8_lossy(&no_import.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(&check_store).unwrap().count(),
+            1,
+            "check role imported an admissible record"
+        );
+        assert_eq!(
+            std::fs::read(check_store.join("sentinel")).unwrap(),
+            b"unchanged"
+        );
+        let imported = child_command()
+            .env("STOOP_TEST_SYNC", "1")
+            .output()
+            .unwrap();
+        assert!(
+            imported.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&imported.stdout),
+            String::from_utf8_lossy(&imported.stderr)
+        );
         assert!(jobs.forget(key).unwrap());
         let child = child_command()
             .env("STOOP_TEST_NO_RECORD", "1")

@@ -1556,18 +1556,12 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
             safe(&error.to_string())
         )
     })?;
-    store.stats_checked(key).map_err(|error| {
-        format!(
-            "stats file cannot be read safely ({})",
-            safe(&error.to_string())
-        )
-    })?;
     let count = proofs.len();
     if count == 0 {
         return Ok(0);
     }
     if store
-        .forget_locked(key)
+        .forget_checked_locked(key)
         .map_err(|error| error.to_string())?
     {
         Ok(count)
@@ -1604,7 +1598,6 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if may_record
         && runtime.launched
         && !runtime.diagnostic
-        && !runtime.lookup_timed_out
         && outcome.status != 0
         && (drop_on_failure || matched_failure)
     {
@@ -1614,10 +1607,21 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 .load_checked(&outcome.key)
                 .map(|proofs| !proofs.is_empty())
             {
-                Ok(true) => match store.lock_key(&outcome.key) {
-                    Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
-                    Err(error) => Err(error.to_string()),
-                },
+                Ok(true) => {
+                    let guard = if runtime.lookup_timed_out {
+                        let seconds = lookup_seconds().clamp(1, 3);
+                        store.lock_key_until(
+                            &outcome.key,
+                            Instant::now() + Duration::from_secs(seconds),
+                        )
+                    } else {
+                        store.lock_key(&outcome.key)
+                    };
+                    match guard {
+                        Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
                 Ok(false) => Ok(0),
                 Err(error) => Err(format!(
                     "proof file cannot be read safely ({})",
@@ -1638,14 +1642,32 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     );
                     if sync_configured {
                         eprintln!(
-                            "stoop: dropped {count} proofs for {} here; copies on the sync remote remain and will be used again",
+                            "stoop: dropped {count} proofs for {} here; copies on the sync remote, if any, are not invalidated and may be used again",
                             outcome.key
                         );
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key)
+                    eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key);
+                    match store.mark_refused(&outcome.key) {
+                        Ok(()) => {
+                            eprintln!(
+                                "stoop: future lookups for {} are refused until a proof is recorded or stoop forget {} is run with the same store",
+                                outcome.key, outcome.key
+                            );
+                            if sync_configured {
+                                eprintln!("stoop: copies on the sync remote, if any, are not invalidated and may be used again");
+                            }
+                        }
+                        Err(marker_error) => {
+                            eprintln!(
+                                "stoop: could not refuse future proofs for {} ({}); an existing proof may still be used",
+                                outcome.key,
+                                safe(&marker_error.to_string())
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1792,6 +1814,15 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     });
     if !o.pass_env.is_empty() {
+        if let Some(error) = &restore_usage_error {
+            eprintln!("stoop: {}", safe(error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
         if explain {
             if !o.quiet {
                 eprintln!("stoop: would run without a proof: OIDC request credentials are explicitly passed");
@@ -2827,6 +2858,13 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 result.lookup.reason_code = "other";
             }
         }
+        if cx.store.is_refused(key).unwrap_or(true) {
+            result.lookup.proofs.clear();
+            result.lookup.hit_idx = None;
+            result.lookup.restore = None;
+            result.lookup.why = "proof refused after failed command".into();
+            result.lookup.reason_code = "other";
+        }
         return Some(result.lookup);
     }
 }
@@ -2873,7 +2911,8 @@ fn lookup_worker(
     let scope = cx.scope;
     let store = cx.store;
     let max_age = cx.max_age;
-    let bypass = cx.bypass;
+    let refused = store.is_refused(key).unwrap_or(true);
+    let bypass = cx.bypass || refused;
     let explain = cx.explain;
     let no_record = o.no_record;
     let env_now = &cx.env_now;
@@ -2940,8 +2979,12 @@ fn lookup_worker(
     let mut remote_import = None;
     let mut seen = Seen::default();
     loop {
-        why = String::from("no proof yet");
-        reason_code = "no-proof";
+        why = if refused {
+            "proof refused after failed command".into()
+        } else {
+            "no proof yet".into()
+        };
+        reason_code = if refused { "other" } else { "no-proof" };
         first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
@@ -3737,7 +3780,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     if let Err(e) = store.save_stats(&key, &previous) {
                         eprintln!("stoop: could not save local cache witnesses: {e}");
                     }
-                    if !o.quiet {
+                    if store.is_refused(&key).unwrap_or(true) {
+                        eprintln!(
+                            "stoop: proof recorded for {key}, but the key is still refused; run stoop forget {key} with the same store to clear it"
+                        );
+                    } else if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
                         if let Some(captured) = &captured {
                             eprintln!(
@@ -6719,7 +6766,6 @@ mod lookup_deadline_tests {
             store.save_stats("k", &BTreeMap::new()).unwrap();
             let proof_path = root.join("proofs/k.json");
             let stats_path = root.join("stats/k.json");
-            let proof_before = std::fs::read(&proof_path).unwrap();
             let stats_before = std::fs::read(&stats_path).unwrap();
             assert_eq!(store.load_checked("k").unwrap().len(), 1);
 
@@ -6757,25 +6803,26 @@ mod lookup_deadline_tests {
                 assert_eq!(result, Ok(Ok(2)), "locked cleanup missed the newer proof");
                 assert!(!proof_path.exists());
                 assert!(!stats_path.exists());
-            } else {
-                let expected = if changed == "proofs" {
-                    "proof file cannot be read safely"
-                } else {
-                    "stats file cannot be read safely"
-                };
+            } else if changed == "stats" {
+                assert_eq!(result, Ok(Ok(1)), "unsafe stats prevented proof cleanup");
+                assert!(!proof_path.exists(), "refuted proof survived unsafe stats");
                 assert!(
-                    matches!(&result, Ok(Err(error)) if error.contains(expected)),
-                    "{changed}: locked cleanup accepted or blocked on the FIFO: {result:?}"
+                    std::fs::symlink_metadata(&stats_path)
+                        .unwrap()
+                        .file_type()
+                        .is_fifo(),
+                    "unsafe stats FIFO was removed"
                 );
-                assert!(std::fs::symlink_metadata(fifo_path.unwrap())
+            } else {
+                assert!(
+                    matches!(&result, Ok(Err(error)) if error.contains("proof file cannot be read safely")),
+                    "locked cleanup accepted or blocked on the proof FIFO: {result:?}"
+                );
+                assert!(std::fs::symlink_metadata(&proof_path)
                     .unwrap()
                     .file_type()
                     .is_fifo());
-                if changed == "proofs" {
-                    assert_eq!(std::fs::read(&stats_path).unwrap(), stats_before);
-                } else {
-                    assert_eq!(std::fs::read(&proof_path).unwrap(), proof_before);
-                }
+                assert_eq!(std::fs::read(&stats_path).unwrap(), stats_before);
             }
             std::fs::remove_dir_all(root).unwrap();
         }

@@ -151,6 +151,38 @@ fn token_passthrough_requires_an_explicit_flag_and_each_name() {
 }
 
 #[test]
+fn token_passthrough_refuses_linked_restore_before_launch() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    symlink("missing", f.0.join("out")).unwrap();
+    let out = f
+        .command(&[
+            "run",
+            "--allow-id-token",
+            "--restore",
+            "out",
+            "--",
+            "/bin/sh",
+            "-c",
+            "touch launched",
+        ])
+        .env("STOOP_PASS_ENV", TOKEN)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "OIDC pass-through failed to refuse the invalid restore declaration: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !f.0.join("launched").exists(),
+        "OIDC pass-through launched despite a restore usage error"
+    );
+}
+
+#[test]
 fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
     let f = Fixture::new();
     let script = f.0.join("allowed.sh");
