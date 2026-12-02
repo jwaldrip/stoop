@@ -22,6 +22,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type config struct {
@@ -83,7 +84,8 @@ func run() error {
 	}
 	defer client.Close()
 	counters := &logx.Counters{}
-	handler := &httpapi.Handler{Ingest: ingest.New(firestorestore.New(client), cfg.key, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
+	db := firestorestore.New(client)
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), Reads: totals.New(db, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
