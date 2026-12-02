@@ -1,14 +1,20 @@
-//! Recorded command durations through the real tracer and CLI.
-#![cfg(all(
+//! Recorded command durations through the CLI and, on supported Linux, the tracer.
+#![cfg(unix)]
+
+mod support;
+#[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-
-mod support;
 #[path = "../src/trace/version.rs"]
 mod tracer_version;
 
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
@@ -58,6 +64,10 @@ fn checked(output: &Output) {
     );
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn skip_line(output: &Output, key: &str) -> String {
     String::from_utf8_lossy(&output.stderr)
         .lines()
@@ -74,6 +84,10 @@ fn proof_line(output: &Output, key: &str) -> String {
         .to_owned()
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn duration_text(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
@@ -86,6 +100,10 @@ fn duration_text(ms: u64) -> String {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
     let workspace = Workspace::new();
@@ -121,6 +139,10 @@ fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
     assert!(proof_line(&listing, "timer").ends_with("\ttook 1s"));
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
     let workspace = Workspace::new();
@@ -158,4 +180,37 @@ fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
     checked(&listing);
     let line = proof_line(&listing, "manual");
     assert!(line.ends_with("\ttook ?"), "{line}");
+}
+
+#[test]
+fn listing_formats_recorded_and_unknown_durations() {
+    let workspace = Workspace::new();
+    for (key, duration) in [
+        ("unknown", None),
+        ("millis", Some(999)),
+        ("seconds", Some(1_999)),
+        ("minutes", Some(61_999)),
+        ("hours", Some(3_661_999)),
+    ] {
+        let path = workspace.proof_file(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut proof = json!({"created": 1, "argv": [], "env": {}, "inputs": []});
+        if let Some(duration) = duration {
+            proof["duration_ms"] = duration.into();
+        }
+        let file = json!({"v": 4, "key": key, "proofs": [proof]});
+        fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+    let listing = workspace.cli(&["ls"]);
+    checked(&listing);
+    for (key, expected) in [
+        ("unknown", "?"),
+        ("millis", "999ms"),
+        ("seconds", "1s"),
+        ("minutes", "1m 01s"),
+        ("hours", "1h 01m"),
+    ] {
+        let line = proof_line(&listing, key);
+        assert!(line.ends_with(&format!("\ttook {expected}")), "{line}");
+    }
 }
