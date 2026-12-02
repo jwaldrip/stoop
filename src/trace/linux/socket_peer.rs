@@ -14,6 +14,7 @@ pub(super) struct SocketId {
 
 pub(super) struct Peer {
     pub(super) socket: u64,
+    cookie: u64,
     peer_pidfd: OwnedFd,
 }
 
@@ -61,6 +62,21 @@ fn socket_option(fd: i32, option: i32) -> Option<i32> {
             fd,
             libc::SOL_SOCKET,
             option,
+            &mut value as *mut _ as *mut _,
+            &mut len,
+        )
+    };
+    (result == 0 && len as usize == std::mem::size_of_val(&value)).then_some(value)
+}
+
+fn socket_cookie(fd: i32) -> Option<u64> {
+    let mut value = 0u64;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_COOKIE,
             &mut value as *mut _ as *mut _,
             &mut len,
         )
@@ -116,6 +132,7 @@ pub(super) fn inspect(
     {
         return Err("socket is not an inspectable Unix stream or seqpacket");
     }
+    let cookie = socket_cookie(duplicate.as_raw_fd()).ok_or("socket cookie is unavailable")?;
     let peer_pidfd = socket_option(duplicate.as_raw_fd(), libc::SO_PEERPIDFD)
         .ok_or("SO_PEERPIDFD is unavailable or was refused")?;
     if peer_pidfd < 0 {
@@ -124,6 +141,7 @@ pub(super) fn inspect(
     let peer_pidfd = unsafe { OwnedFd::from_raw_fd(peer_pidfd) };
     Ok(Peer {
         socket: before.ino,
+        cookie,
         peer_pidfd,
     })
 }
@@ -144,10 +162,12 @@ fn pidfd_pid(info: &str) -> Option<i32> {
     (pid > 0).then_some(pid)
 }
 
-fn diag_peer(inode: u64) -> Option<u64> {
+fn diag_peer(peer: &Peer) -> Option<u64> {
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const UDIAG_SHOW_PEER: u32 = 4;
-    let inode = u32::try_from(inode).ok().filter(|inode| *inode != 0)?;
+    let inode = u32::try_from(peer.socket)
+        .ok()
+        .filter(|inode| *inode != 0)?;
     let raw = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 4) };
     if raw < 0 {
         return None;
@@ -162,8 +182,8 @@ fn diag_peer(inode: u64) -> Option<u64> {
     request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
     request[24..28].copy_from_slice(&inode.to_ne_bytes());
     request[28..32].copy_from_slice(&UDIAG_SHOW_PEER.to_ne_bytes());
-    request[32..36].copy_from_slice(&u32::MAX.to_ne_bytes());
-    request[36..40].copy_from_slice(&u32::MAX.to_ne_bytes());
+    request[32..36].copy_from_slice(&(peer.cookie as u32).to_ne_bytes());
+    request[36..40].copy_from_slice(&((peer.cookie >> 32) as u32).to_ne_bytes());
     let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     let sent = unsafe {
@@ -209,10 +229,10 @@ fn diag_peer(inode: u64) -> Option<u64> {
     {
         return None;
     }
-    parse_diag(&response[..len as usize], inode)
+    parse_diag(&response[..len as usize], inode, peer.cookie)
 }
 
-fn parse_diag(bytes: &[u8], inode: u32) -> Option<u64> {
+fn parse_diag(bytes: &[u8], inode: u32, cookie: u64) -> Option<u64> {
     let u16_at = |at| Some(u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let len = u32_at(0)? as usize;
@@ -222,6 +242,8 @@ fn parse_diag(bytes: &[u8], inode: u32) -> Option<u64> {
         || u32_at(8)? != 1
         || bytes[16] != libc::AF_UNIX as u8
         || u32_at(20)? != inode
+        || u32_at(24)? != cookie as u32
+        || u32_at(28)? != (cookie >> 32) as u32
     {
         return None;
     }
@@ -342,7 +364,7 @@ fn all_holders_traced_in(
 }
 
 pub(super) fn peer_inode(peer: &Peer) -> Option<u64> {
-    diag_peer(peer.socket)
+    diag_peer(peer)
 }
 
 pub(super) fn pair_is_owned(
@@ -359,9 +381,7 @@ pub(super) fn pair_is_owned(
     {
         return Err("peer pidfd is stale, unavailable, or outside the trace");
     }
-    if diag_peer(client.socket) != Some(server.socket)
-        || diag_peer(server.socket) != Some(client.socket)
-    {
+    if diag_peer(client) != Some(server.socket) || diag_peer(server) != Some(client.socket) {
         return Err("socket diagnostics could not match both endpoints");
     }
     all_holders_traced_in(Path::new("/proc"), [client.socket, server.socket], traced)?;
@@ -461,19 +481,23 @@ mod tests {
 
     #[test]
     fn malformed_or_unmatched_diag_is_refused() {
-        assert_eq!(parse_diag(&[], 1), None);
+        assert_eq!(parse_diag(&[], 1, 0), None);
         let mut response = [0u8; 40];
         response[0..4].copy_from_slice(&40u32.to_ne_bytes());
         response[4..6].copy_from_slice(&20u16.to_ne_bytes());
         response[8..12].copy_from_slice(&1u32.to_ne_bytes());
         response[16] = libc::AF_UNIX as u8;
         response[20..24].copy_from_slice(&7u32.to_ne_bytes());
+        response[24..28].copy_from_slice(&3u32.to_ne_bytes());
+        response[28..32].copy_from_slice(&4u32.to_ne_bytes());
         response[32..34].copy_from_slice(&8u16.to_ne_bytes());
         response[34..36].copy_from_slice(&2u16.to_ne_bytes());
         response[36..40].copy_from_slice(&9u32.to_ne_bytes());
-        assert_eq!(parse_diag(&response, 7), Some(9));
-        assert_eq!(parse_diag(&response, 8), None);
+        let cookie = (4u64 << 32) | 3;
+        assert_eq!(parse_diag(&response, 7, cookie), Some(9));
+        assert_eq!(parse_diag(&response, 8, cookie), None);
+        assert_eq!(parse_diag(&response, 7, cookie + 1), None);
         response[32..34].copy_from_slice(&99u16.to_ne_bytes());
-        assert_eq!(parse_diag(&response, 7), None);
+        assert_eq!(parse_diag(&response, 7, cookie), None);
     }
 }
