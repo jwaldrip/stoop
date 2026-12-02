@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
-const NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X64|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
+const NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X86|X64|ARM|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
 const LEGACY_KEY = /^stoop-v(\d+\.\d+\.\d+)-[A-Za-z0-9_-]+-\d+-\d+$(?![\s\S])/;
 
 function versionParts(version) {

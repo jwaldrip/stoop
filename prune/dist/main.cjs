@@ -19612,7 +19612,7 @@ function warning(message, properties = {}) {
 var import_promises = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
 var SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
-var NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X64|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
+var NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X86|X64|ARM|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
 var LEGACY_KEY = /^stoop-v(\d+\.\d+\.\d+)-[A-Za-z0-9_-]+-\d+-\d+$(?![\s\S])/;
 function versionParts(version) {
   const match = typeof version === "string" && SEMVER.exec(version);

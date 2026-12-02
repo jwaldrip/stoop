@@ -39,8 +39,12 @@ const fixture = [
   entry(25, key('merged', 25), 'refs/heads/merged'),
   entry(26, key('closed', 26), 'refs/pull/3/merge'),
   entry(27, key('squashed', 27), 'refs/heads/squashed'),
+  entry(28, key('e1-a', 28, '0.5.0', 'Linux', 'X86'), undefined, '2026-12-01T00:00:00Z'),
+  entry(29, key('e1-a', 29, '0.5.0', 'Linux', 'X86'), undefined, '2026-11-30T00:00:00Z'),
+  entry(30, key('e1-a', 30, '0.5.0', 'Linux', 'X86'), undefined, '2026-11-29T00:00:00Z'),
+  entry(31, key('e1-a', 31, '0.5.0', 'Linux', 'ARM')),
 ];
-const expected = [10, 20, 25, 26, 27, 1, 2, 3, 4];
+const expected = [10, 20, 25, 26, 27, 1, 2, 3, 4, 30];
 
 function apiResponse(url, entries = fixture) {
   const parsed = new URL(url, 'http://fixture');
@@ -69,7 +73,7 @@ test('prune selects the exact obsolete and excess entries with independent ref l
   assert.deepEqual(ids, expected);
   assert.equal(ids.includes(22), false, 'newer branch caches cannot displace the default branch');
   assert.equal(ids.includes(11), false, 'an old open pull request remains eligible for its own cache');
-  assert.deepEqual(planPrune(fixture, {...options, keep: 1}), [10, 20, 25, 26, 27, 1, 2, 3, 4, 5]);
+  assert.deepEqual(planPrune(fixture, {...options, keep: 1}), [10, 20, 25, 26, 27, 1, 2, 3, 4, 5, 29, 30]);
   assert.equal(planPrune(fixture, {...options, keepRefs: 2}).includes(20), false);
   assert.throws(() => planPrune(fixture, {...options, version: null}), /valid version/);
   assert.throws(() => planPrune(fixture, {...options, keepRefs: -1}), /nonnegative integer/);
