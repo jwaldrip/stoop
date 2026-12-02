@@ -91,10 +91,11 @@ jobs:
           set -euo pipefail
           trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log" "$RUNNER_TEMP/e1-control.log"' ERR
           rm -f .e1-marker
-          target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
+          # Ignore the marker so deleting it does not invalidate the proof.
+          target/release/stoop run --key e1-forged --ignore .e1-marker -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
           test -f .e1-marker
           rm .e1-marker
-          target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
+          target/release/stoop run --key e1-forged --ignore .e1-marker -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
           test ! -e .e1-marker
           grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-control.log"
           echo 'An unattested recorded proof skips the same command before it is cached'
@@ -143,7 +144,7 @@ jobs:
           test ! -e "$STOOP_STORE/accepted-before-refusal"
           if [ "$E1_CASE" = forged ]; then
             rm -f .e1-marker
-            target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-run.log" 2>&1
+            target/release/stoop run --key e1-forged --ignore .e1-marker -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-run.log" 2>&1
             test -f .e1-marker
             if grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-run.log"; then exit 1; fi
             echo 'Untrusted proof was discarded and the matching command ran'
@@ -166,7 +167,7 @@ jobs:
           set -euo pipefail
           trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-control.log"' ERR
           rm -f .e1-marker
-          target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
+          target/release/stoop run --key e1-forged --ignore .e1-marker -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
           test ! -e .e1-marker
           grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-control.log"
           echo 'Control: the same proof supplied through STOOP_STORE skipped the matching command'
