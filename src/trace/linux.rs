@@ -4983,7 +4983,7 @@ mod tests {
                     .as_str(),
                 expected_table
             );
-            let mut historical = bpf_filter(&baseline_nrs, &[libc::SYS_io_uring_setup as i64]);
+            let mut historical = bpf_filter(&baseline_nrs, &[libc::SYS_io_uring_setup]);
             #[cfg(target_arch = "x86_64")]
             {
                 assert_eq!(historical[3].code, 0x45);
