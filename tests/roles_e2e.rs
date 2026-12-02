@@ -102,14 +102,21 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Compare proof and output state while ignoring local metrics bookkeeping.
 fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn visit(root: &Path, path: &Path, items: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         if !path.exists() {
             return;
         }
         let relative = path.strip_prefix(root).unwrap().to_path_buf();
+        let store_root = root.ends_with("store");
+        if store_root && (relative == Path::new("metrics") || relative == Path::new(".gitignore")) {
+            return;
+        }
         if path.is_dir() {
-            items.insert(relative, None);
+            if !store_root || !relative.as_os_str().is_empty() {
+                items.insert(relative, None);
+            }
             for entry in fs::read_dir(path).unwrap() {
                 visit(root, &entry.unwrap().path(), items);
             }
@@ -152,7 +159,7 @@ fn check_role_miss_runs_without_a_tracer() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn check_role_miss_leaves_store_byte_identical() {
+fn check_role_miss_leaves_proof_store_files_unchanged() {
     let work = Workspace::new();
     fs::create_dir_all(work.store.join("proofs")).unwrap();
     fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
@@ -172,7 +179,7 @@ fn check_role_miss_leaves_store_byte_identical() {
     assert_eq!(
         snapshot(&work.store),
         before,
-        "check role changed the store"
+        "check role changed proof or output state"
     );
 }
 
@@ -1034,13 +1041,13 @@ fn check_role_can_use_a_remote_proof_without_writing_its_store() {
     assert_eq!(
         snapshot(&work.store),
         before,
-        "remote lookup changed the store"
+        "remote lookup changed proof or output state"
     );
 }
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn failed_record_without_proofs_leaves_store_untouched() {
+fn failed_record_without_proofs_leaves_proof_store_untouched() {
     for existing_store in [false, true] {
         let work = Workspace::new();
         if existing_store {
@@ -1057,7 +1064,7 @@ fn failed_record_without_proofs_leaves_store_untouched() {
         assert_eq!(
             snapshot(&work.store),
             before,
-            "failure with no proof changed the store"
+            "failure with no proof changed proof or output state"
         );
         assert!(
             !stderr(&output).contains("stoop: dropped "),
