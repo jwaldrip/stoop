@@ -11,7 +11,7 @@ import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
 import {saveState} from './lib/state.js';
-import {canReadCache, clearStore, fingerprint} from './lib/store.js';
+import {cachePaths, canReadCache, clearStore, fingerprint} from './lib/store.js';
 import {ArchiveRefusal, unpack} from './lib/unpack.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
@@ -100,8 +100,12 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
       check(signal);
       const archive = path.join(work, 'cache');
       const staged = path.join(work, 'store');
-      const found = await cacheApi.resolve(keys, [store]);
+      let found = await cacheApi.resolve(keys, cachePaths(store));
       check(signal);
+      if (!found) {
+        found = await cacheApi.resolve(keys, [store]);
+        check(signal);
+      }
       if (!found || !matchesCacheKey(keys.prefix, found.key)) return {storeState: 'cold'};
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {

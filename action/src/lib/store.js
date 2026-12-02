@@ -1,6 +1,38 @@
 import {createHash} from 'node:crypto';
 import {lstat, readdir, rm} from 'node:fs/promises';
 import path from 'node:path';
+import contract from '../../shared/metrics-exclusion.json' with {type: 'json'};
+
+/** @param {string} relative @param {string} kind */
+export function isLocalMetricsDirectory(relative, kind) {
+  return kind === 'directory' && relative === contract.directory;
+}
+
+/** The fixed patterns are also the cache-version input on restore. */
+export function cachePaths(store) {
+  const escaped = store.replace(/\\/g, process.platform === 'win32' ? '\\' : '\\\\')
+    .replace(/\[/g, '[[]').replace(/\?/g, '[?]').replace(/\*/g, '[*]');
+  const exclusion = isLocalMetricsDirectory(contract.directory, 'directory')
+    ? `!${path.join(escaped, contract.directory)}${path.sep}`
+    : '';
+  return exclusion ? [path.join(escaped, '*'), exclusion] : [path.join(escaped, '*')];
+}
+
+/** A symlink must never be hidden by the directory-only archive pattern. */
+export async function validateCacheMetrics(store) {
+  try {
+    const entry = await lstat(path.join(store, contract.directory));
+    if (entry.isSymbolicLink()) throw new Error('metrics entry is a symlink');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+/** Archive members below metrics imply a real parent directory. */
+export function isLocalMetricsMember(relative, isDirectory) {
+  const parts = relative.split('/');
+  return isLocalMetricsDirectory(parts[0], parts.length > 1 || isDirectory ? 'directory' : 'file');
+}
 
 /** @param {string} store */
 export async function fingerprint(store) {
@@ -15,6 +47,7 @@ export async function fingerprint(store) {
     }
     for (const entry of entries) {
       const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      if (isLocalMetricsDirectory(rel, entry.isDirectory() ? 'directory' : 'other')) continue;
       if (rel === 'attest-v1.json') continue;
       const name = path.join(dir, entry.name);
       if (entry.isDirectory()) {

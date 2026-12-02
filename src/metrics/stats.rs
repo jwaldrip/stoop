@@ -112,8 +112,26 @@ fn lock(dir: &Path) -> io::Result<File> {
     }
 }
 
+fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = parent.join(name);
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsafe metrics directory",
+        ));
+    }
+    Ok(dir)
+}
+
 fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
-    let dir = store.join("metrics/v1");
+    fs::create_dir_all(store)?;
+    let metrics = child_directory(store, super::exclusion::directory())?;
+    let dir = child_directory(&metrics, "v1")?;
     let _guard = lock(&dir)?;
     match OpenOptions::new()
         .write(true)
@@ -305,7 +323,11 @@ fn signed_duration(value: i128) -> String {
 }
 
 pub(crate) fn print(store: &Path, json: bool) {
-    let data = match load(&store.join("metrics/v1/days.json")) {
+    let data = match load(
+        &store
+            .join(super::exclusion::directory())
+            .join("v1/days.json"),
+    ) {
         Ok(data) => data,
         Err(error) => {
             if crate::run::env_flag("STOOP_DEBUG") {
@@ -524,6 +546,21 @@ mod tests {
         assert!(data.days.contains_key(&date(day - 400)));
         assert_eq!(data.days[&date(day)].checks, 1);
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metrics_directory_symlink_is_not_followed_on_write() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("stoop-metrics-link-{}", std::process::id()));
+        let store = base.join("store");
+        let outside = base.join("outside");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, store.join("metrics")).unwrap();
+        assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
+        assert!(!outside.join("v1").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]

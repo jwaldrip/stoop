@@ -68872,17 +68872,17 @@ function saveCacheV1(paths_1, key_1, options_1) {
     var _a2, _b, _c, _d, _e, _f;
     const compressionMethod = yield getCompressionMethod();
     let cacheId = -1;
-    const cachePaths = yield resolvePaths(paths);
+    const cachePaths2 = yield resolvePaths(paths);
     debug("Cache Paths:");
-    debug(`${JSON.stringify(cachePaths)}`);
-    if (cachePaths.length === 0) {
+    debug(`${JSON.stringify(cachePaths2)}`);
+    if (cachePaths2.length === 0) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
     const archivePath = path13.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
-      yield createTar(archiveFolder, cachePaths, compressionMethod);
+      yield createTar(archiveFolder, cachePaths2, compressionMethod);
       if (isDebug()) {
         yield listTar(archivePath, compressionMethod);
       }
@@ -68941,17 +68941,17 @@ function saveCacheV2(paths_1, key_1, options_1) {
     const compressionMethod = yield getCompressionMethod();
     const twirpClient = internalCacheTwirpClient();
     let cacheId = -1;
-    const cachePaths = yield resolvePaths(paths);
+    const cachePaths2 = yield resolvePaths(paths);
     debug("Cache Paths:");
-    debug(`${JSON.stringify(cachePaths)}`);
-    if (cachePaths.length === 0) {
+    debug(`${JSON.stringify(cachePaths2)}`);
+    if (cachePaths2.length === 0) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
     const archivePath = path13.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
-      yield createTar(archiveFolder, cachePaths, compressionMethod);
+      yield createTar(archiveFolder, cachePaths2, compressionMethod);
       if (isDebug()) {
         yield listTar(archivePath, compressionMethod);
       }
@@ -69170,6 +69170,39 @@ function loadState(core) {
 var import_node_crypto4 = require("node:crypto");
 var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
+
+// shared/metrics-exclusion.json
+var metrics_exclusion_default = {
+  v: 1,
+  directory: "metrics",
+  cases: [
+    { path: "metrics", kind: "directory", excluded: true },
+    { path: "metrics", kind: "file", excluded: false },
+    { path: "metrics", kind: "symlink", excluded: false },
+    { path: "proofs/metrics", kind: "directory", excluded: false },
+    { path: "metrics/nested", kind: "directory", excluded: false },
+    { path: "metrics-other", kind: "directory", excluded: false },
+    { path: "Metrics", kind: "directory", excluded: false }
+  ]
+};
+
+// src/lib/store.js
+function isLocalMetricsDirectory(relative3, kind) {
+  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
+}
+function cachePaths(store) {
+  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
+  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path.default.sep}` : "";
+  return exclusion ? [import_node_path.default.join(escaped, "*"), exclusion] : [import_node_path.default.join(escaped, "*")];
+}
+async function validateCacheMetrics(store) {
+  try {
+    const entry = await (0, import_promises2.lstat)(import_node_path.default.join(store, metrics_exclusion_default.directory));
+    if (entry.isSymbolicLink()) throw new Error("metrics entry is a symlink");
+  } catch (error2) {
+    if (error2.code !== "ENOENT") throw error2;
+  }
+}
 async function fingerprint(store) {
   const files = [];
   async function visit(dir, relative3) {
@@ -69182,6 +69215,7 @@ async function fingerprint(store) {
     }
     for (const entry of entries) {
       const rel = relative3 ? `${relative3}/${entry.name}` : entry.name;
+      if (isLocalMetricsDirectory(rel, entry.isDirectory() ? "directory" : "other")) continue;
       if (rel === "attest-v1.json") continue;
       const name = import_node_path.default.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -69274,12 +69308,13 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
     console.log("stoop: cache is read-only for this job; not saved");
     return;
   }
+  await validateCacheMetrics(state3.store);
   await (0, import_promises3.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
   if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
     await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env));
   }
   await (0, import_promises3.mkdir)(state3.store, { recursive: true });
-  if (await saveBounded(cacheApi, [state3.store], state3.key, coreApi, timeoutMs)) {
+  if (await saveBounded(cacheApi, cachePaths(state3.store), state3.key, coreApi, timeoutMs)) {
     console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
   }
 }
@@ -69290,7 +69325,8 @@ async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
   await attempt(coreApi, "save", async () => {
     await clearStore(state3.store);
     await (0, import_promises3.mkdir)(state3.store, { recursive: true });
-    if (await saveBounded(cacheApi, [state3.store], state3.key, coreApi, timeoutMs)) {
+    await (0, import_promises3.writeFile)(import_node_path2.default.join(state3.store, ".gitignore"), "*\n", { flag: "wx" });
+    if (await saveBounded(cacheApi, cachePaths(state3.store), state3.key, coreApi, timeoutMs)) {
       console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
     }
   });

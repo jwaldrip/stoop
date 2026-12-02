@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
+import {cachePaths} from '../src/lib/store.js';
+import {gunzipSync, zstdDecompressSync} from 'node:zlib';
 
 const originalEnv = {...process.env};
 const windows = process.platform === 'win32';
@@ -108,6 +110,10 @@ for (const format of ['gzip', 'zstd']) {
     await mkdir(workspace, {recursive: true});
     const proof = path.join(store, 'proofs', 'item');
     await writeFile(proof, 'a real toolkit archive');
+    await mkdir(path.join(store, 'proofs', 'metrics'));
+    await writeFile(path.join(store, 'proofs', 'metrics', 'kept'), 'nested-proof');
+    await mkdir(path.join(store, 'metrics', 'v1'), {recursive: true});
+    await writeFile(path.join(store, 'metrics', 'v1', 'days.json'), 'local-metrics-must-not-be-uploaded');
     const timestamp = new Date('2023-11-14T22:13:20Z');
     await utimes(proof, timestamp, timestamp);
     Object.assign(process.env, {RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: workspace,
@@ -125,23 +131,53 @@ for (const format of ['gzip', 'zstd']) {
     uploaded = undefined;
     const key = `test-${format}`;
     const backend = cacheBackend();
-    assert.equal(await backend.save([store], key), 1);
+    assert.equal(await backend.save(cachePaths(store), key), 1);
     assert.equal(process.env.COPYFILE_DISABLE, undefined, 'the save restores the caller environment');
     assert.deepEqual([...uploaded.subarray(0, format === 'gzip' ? 2 : 4)],
       format === 'gzip' ? [0x1f, 0x8b] : [0x28, 0xb5, 0x2f, 0xfd]);
-    const found = await backend.resolve({key, prefix: `test-${format}-`}, [store]);
+    const found = await backend.resolve({key, prefix: `test-${format}-`}, cachePaths(store));
     assert.equal(found.key, key);
     const archive = path.join(work, 'archive');
     await backend.download(found.location, archive, {maxBytes: 300 * 1024 * 1024, timeoutMs: 2000});
+    const contents = format === 'gzip' ? gunzipSync(uploaded) : zstdDecompressSync(uploaded);
+    assert.equal(contents.includes(Buffer.from('local-metrics-must-not-be-uploaded')), false);
+    const storePrefix = path.relative(workspace, store).split(path.sep).join('/');
+    assert.equal(contents.includes(Buffer.from(`${storePrefix}/metrics/`)), false);
+    assert.equal(contents.includes(Buffer.from(`${storePrefix}/metrics\0`)), false);
     const stage = path.join(work, 'stage');
     await unpack(archive, stage, store, workspace);
     const restored = path.join(stage, 'proofs', 'item');
     assert.equal(await readFile(restored, 'utf8'), 'a real toolkit archive');
+    assert.equal(await readFile(path.join(stage, 'proofs', 'metrics', 'kept'), 'utf8'), 'nested-proof');
+    await assert.rejects(readFile(path.join(stage, 'metrics', 'v1', 'days.json')));
     assert.equal((await stat(restored)).mtimeMs, timestamp.getTime());
     assert.equal((await stat(restored)).mode & 0o777, 0o600);
     assert.equal((await stat(path.dirname(restored))).mode & 0o777, 0o700);
   });
 }
+
+test('a top-level file named metrics remains in the toolkit archive', {skip: windows}, async (t) => {
+  preventDownloadTimeout(t);
+  const work = await mkdtemp(path.join(root, 'metrics-file-'));
+  const workspace = path.join(work, 'workspace');
+  const runnerTemp = path.join(work, 'temp');
+  const store = path.join(runnerTemp, 'stoop', 'store');
+  await mkdir(store, {recursive: true});
+  await mkdir(workspace);
+  await writeFile(path.join(store, 'metrics'), 'ordinary metrics file');
+  Object.assign(process.env, {RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: workspace});
+  process.env.PATH = originalEnv.PATH;
+  useService('v1');
+  uploaded = undefined;
+  const backend = cacheBackend();
+  const key = 'test-metrics-file';
+  assert.equal(await backend.save(cachePaths(store), key), 1);
+  const archive = path.join(work, 'archive');
+  await writeFile(archive, uploaded);
+  const stage = path.join(work, 'stage');
+  await unpack(archive, stage, store, workspace);
+  assert.equal(await readFile(path.join(stage, 'metrics'), 'utf8'), 'ordinary metrics file');
+});
 
 test('download enforces the compressed limit for declared and streamed lengths', async (t) => {
   preventDownloadTimeout(t);

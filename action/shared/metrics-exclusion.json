@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "directory": "metrics",
+  "cases": [
+    {"path": "metrics", "kind": "directory", "excluded": true},
+    {"path": "metrics", "kind": "file", "excluded": false},
+    {"path": "metrics", "kind": "symlink", "excluded": false},
+    {"path": "proofs/metrics", "kind": "directory", "excluded": false},
+    {"path": "metrics/nested", "kind": "directory", "excluded": false},
+    {"path": "metrics-other", "kind": "directory", "excluded": false},
+    {"path": "Metrics", "kind": "directory", "excluded": false}
+  ]
+}

@@ -1,6 +1,7 @@
 import {createReadStream} from 'node:fs';
 import {lstat, mkdir, open, rm} from 'node:fs/promises';
 import path from 'node:path';
+import {isLocalMetricsDirectory, isLocalMetricsMember} from './store.js';
 import {constants, createGunzip, createZstdDecompress} from 'node:zlib';
 
 /** Raised for every archive the unpacker refuses. Its message never echoes archive contents. */
@@ -194,6 +195,8 @@ async function readEntries(reader, stage, prefix, limits, signal) {
   let unpacked = 0;
   let pax = {};
   let longName;
+  let metricsFile = false;
+  let metricsDescendants = false;
   for (;;) {
     signal.throwIfAborted();
     const header = await reader.take(BLOCK);
@@ -233,6 +236,24 @@ async function readEntries(reader, stage, prefix, limits, signal) {
     if (isDirectory && size !== 0) refuse('a directory has data');
     if (size > limits.maxUnpackedBytes - unpacked) refuse('the archive is too large when unpacked');
     unpacked += size;
+    const metricsRoot = isLocalMetricsDirectory(relative, 'directory');
+    const localMetrics = isLocalMetricsMember(relative, isDirectory);
+    if (metricsRoot && !isDirectory) {
+      if (metricsDescendants) refuse('a member conflicts with a file');
+      metricsFile = true;
+    } else if (localMetrics && !metricsRoot) {
+      if (metricsFile) refuse('a member conflicts with a file');
+      metricsDescendants = true;
+    }
+    if (localMetrics) {
+      for (let remaining = size; remaining > 0;) {
+        const count = Math.min(remaining, CHUNK);
+        await reader.take(count);
+        remaining -= count;
+      }
+      await reader.take(padding(size));
+      continue;
+    }
     const parts = relative === '' ? [] : relative.split('/');
     if (isDirectory) {
       await mkdirPrivate(stage, parts, signal);

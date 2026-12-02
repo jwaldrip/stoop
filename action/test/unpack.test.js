@@ -56,6 +56,23 @@ async function refused(archive, reason, options = {}) {
 test.before(async () => { root = await mkdtemp(path.join(os.tmpdir(), 'stoop-unpack-')); });
 test.after(async () => { await rm(root, {recursive: true, force: true}); });
 
+test('restore excludes only the top-level metrics directory', async () => {
+  const ctx = await extract(gzipTar([
+    dir('metrics'),
+    file('metrics/v1/days.json', 'local'),
+    file('proofs/metrics/kept', 'nested'),
+  ]));
+  await assert.rejects(access(path.join(ctx.stage, 'metrics')));
+  assert.equal(await readFile(path.join(ctx.stage, 'proofs', 'metrics', 'kept'), 'utf8'), 'nested');
+  const ordinary = await extract(gzipTar([file('metrics', 'ordinary')]));
+  assert.equal(await readFile(path.join(ordinary.stage, 'metrics'), 'utf8'), 'ordinary');
+  await refused(gzipTar([{name: `${PREFIX}/metrics`, type: '2', link: 'proofs'}]), 'an unsupported member type');
+  await refused(gzipTar([file('metrics', 'ordinary'), file('metrics/v1/days.json', 'local')]),
+    'a member conflicts with a file');
+  await refused(gzipTar([file('metrics/v1/days.json', 'local'), file('metrics', 'ordinary')]),
+    'a member conflicts with a file');
+});
+
 test('pax metadata is capped at 64 KiB', async () => {
   assert.equal(Buffer.byteLength(sizedPax(65536)), 65536);
   await extract(gzipTar([paxHeader(sizedPax(65536)), file()]));

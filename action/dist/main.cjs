@@ -68875,17 +68875,17 @@ function saveCacheV1(paths_1, key_1, options_1) {
     var _a2, _b, _c, _d, _e, _f;
     const compressionMethod = yield getCompressionMethod();
     let cacheId = -1;
-    const cachePaths = yield resolvePaths(paths);
+    const cachePaths2 = yield resolvePaths(paths);
     debug("Cache Paths:");
-    debug(`${JSON.stringify(cachePaths)}`);
-    if (cachePaths.length === 0) {
+    debug(`${JSON.stringify(cachePaths2)}`);
+    if (cachePaths2.length === 0) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
     const archivePath = path13.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
-      yield createTar(archiveFolder, cachePaths, compressionMethod);
+      yield createTar(archiveFolder, cachePaths2, compressionMethod);
       if (isDebug()) {
         yield listTar(archivePath, compressionMethod);
       }
@@ -68944,17 +68944,17 @@ function saveCacheV2(paths_1, key_1, options_1) {
     const compressionMethod = yield getCompressionMethod();
     const twirpClient = internalCacheTwirpClient();
     let cacheId = -1;
-    const cachePaths = yield resolvePaths(paths);
+    const cachePaths2 = yield resolvePaths(paths);
     debug("Cache Paths:");
-    debug(`${JSON.stringify(cachePaths)}`);
-    if (cachePaths.length === 0) {
+    debug(`${JSON.stringify(cachePaths2)}`);
+    if (cachePaths2.length === 0) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
     const archivePath = path13.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
-      yield createTar(archiveFolder, cachePaths, compressionMethod);
+      yield createTar(archiveFolder, cachePaths2, compressionMethod);
       if (isDebug()) {
         yield listTar(archivePath, compressionMethod);
       }
@@ -69498,6 +69498,35 @@ function saveState2(core, state3) {
 var import_node_crypto6 = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
 var import_node_path2 = __toESM(require("node:path"), 1);
+
+// shared/metrics-exclusion.json
+var metrics_exclusion_default = {
+  v: 1,
+  directory: "metrics",
+  cases: [
+    { path: "metrics", kind: "directory", excluded: true },
+    { path: "metrics", kind: "file", excluded: false },
+    { path: "metrics", kind: "symlink", excluded: false },
+    { path: "proofs/metrics", kind: "directory", excluded: false },
+    { path: "metrics/nested", kind: "directory", excluded: false },
+    { path: "metrics-other", kind: "directory", excluded: false },
+    { path: "Metrics", kind: "directory", excluded: false }
+  ]
+};
+
+// src/lib/store.js
+function isLocalMetricsDirectory(relative3, kind) {
+  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
+}
+function cachePaths(store) {
+  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
+  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path2.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path2.default.sep}` : "";
+  return exclusion ? [import_node_path2.default.join(escaped, "*"), exclusion] : [import_node_path2.default.join(escaped, "*")];
+}
+function isLocalMetricsMember(relative3, isDirectory2) {
+  const parts = relative3.split("/");
+  return isLocalMetricsDirectory(parts[0], parts.length > 1 || isDirectory2 ? "directory" : "file");
+}
 async function fingerprint(store) {
   const files = [];
   async function visit(dir, relative3) {
@@ -69510,6 +69539,7 @@ async function fingerprint(store) {
     }
     for (const entry of entries) {
       const rel = relative3 ? `${relative3}/${entry.name}` : entry.name;
+      if (isLocalMetricsDirectory(rel, entry.isDirectory() ? "directory" : "other")) continue;
       if (rel === "attest-v1.json") continue;
       const name = import_node_path2.default.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -69702,6 +69732,8 @@ async function readEntries(reader, stage, prefix2, limits, signal) {
   let unpacked = 0;
   let pax = {};
   let longName;
+  let metricsFile = false;
+  let metricsDescendants = false;
   for (; ; ) {
     signal.throwIfAborted();
     const header = await reader.take(BLOCK);
@@ -69741,6 +69773,24 @@ async function readEntries(reader, stage, prefix2, limits, signal) {
     if (isDirectory2 && size !== 0) refuse("a directory has data");
     if (size > limits.maxUnpackedBytes - unpacked) refuse("the archive is too large when unpacked");
     unpacked += size;
+    const metricsRoot = isLocalMetricsDirectory(relative3, "directory");
+    const localMetrics = isLocalMetricsMember(relative3, isDirectory2);
+    if (metricsRoot && !isDirectory2) {
+      if (metricsDescendants) refuse("a member conflicts with a file");
+      metricsFile = true;
+    } else if (localMetrics && !metricsRoot) {
+      if (metricsFile) refuse("a member conflicts with a file");
+      metricsDescendants = true;
+    }
+    if (localMetrics) {
+      for (let remaining = size; remaining > 0; ) {
+        const count = Math.min(remaining, CHUNK);
+        await reader.take(count);
+        remaining -= count;
+      }
+      await reader.take(padding(size));
+      continue;
+    }
     const parts = relative3 === "" ? [] : relative3.split("/");
     if (isDirectory2) {
       await mkdirPrivate(stage, parts, signal);
@@ -69879,8 +69929,12 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       check(signal);
       const archive = import_node_path4.default.join(work, "cache");
       const staged = import_node_path4.default.join(work, "store");
-      const found = await cacheApi.resolve(keys, [store]);
+      let found = await cacheApi.resolve(keys, cachePaths(store));
       check(signal);
+      if (!found) {
+        found = await cacheApi.resolve(keys, [store]);
+        check(signal);
+      }
       if (!found || !matchesCacheKey(keys.prefix, found.key)) return { storeState: "cold" };
       restoredKey = found.key;
       await cacheApi.download(found.location, archive, {
