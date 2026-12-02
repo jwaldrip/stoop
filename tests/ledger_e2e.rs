@@ -173,6 +173,137 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("root");
+    let store = fixture.0.join("store");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "input").unwrap();
+    // This fixture has no repository, so Git's discovery of .git cannot affect the result.
+    fs::write(root.join(".stoopignore"), ".git\n").unwrap();
+    let command = |stale: &str, caller_value: &str, check: bool| {
+        let mut cmd = support::stoop();
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &fixture.0)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_REPORT", "off")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                "'maintenance.auto=true' 'fixture.flag=enabled'",
+            )
+            .env("GIT_CONFIG_KEY_0", "fixture.value")
+            .env("GIT_CONFIG_VALUE_0", caller_value)
+            .env("GIT_CONFIG_KEY_1", stale)
+            .env("GIT_CONFIG_VALUE_1", stale)
+            .env("GIT_CONFIG_KEY_2", stale)
+            .env("GIT_CONFIG_VALUE_2", stale)
+            .current_dir(&root)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "git",
+                "--env",
+                "GIT_CONFIG_KEY_1",
+                "--env",
+                "GIT_CONFIG_VALUE_2",
+            ]);
+        if check {
+            cmd.arg("--no-record");
+        }
+        cmd.args([
+            "--",
+            "sh",
+            "-c",
+            "cat input >/dev/null; git config --get maintenance.auto; git config --get gc.auto; git config --get fixture.value; sleep 1",
+        ]);
+        cmd.output().unwrap()
+    };
+
+    let recorded = command("stale-first", "preserved", false);
+    success(&recorded);
+    assert_eq!(recorded.stdout, b"false\n0\npreserved\n");
+    assert!(
+        text(&recorded).contains("stoop: recorded"),
+        "{}",
+        text(&recorded)
+    );
+
+    let proof_path = store.join("proofs/git.json");
+    let mut proof: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
+    let env = proof["proofs"][0]["env"].as_object().unwrap();
+    for name in [
+        "GIT_CONFIG_KEY_1",
+        "GIT_CONFIG_VALUE_1",
+        "GIT_CONFIG_KEY_2",
+        "GIT_CONFIG_VALUE_2",
+    ] {
+        assert!(!env.contains_key(name), "{name} was counted as an input");
+    }
+    for name in [
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+    ] {
+        assert!(env.contains_key(name), "{name} was not counted");
+    }
+
+    let skipped = command("stale-second", "preserved", true);
+    success(&skipped);
+    assert!(skipped.stdout.is_empty(), "{}", text(&skipped));
+    assert!(text(&skipped).contains("stoop: skip"), "{}", text(&skipped));
+    let rows = fixture.ledger();
+    assert_eq!(rows[0]["saved_ms"], 0);
+    assert_eq!(rows[1]["decision"], "skipped");
+    assert!(rows[1]["saved_ms"].as_u64().unwrap() > 0);
+
+    let changed_caller = command("stale-second", "changed", true);
+    success(&changed_caller);
+    assert_eq!(changed_caller.stdout, b"false\n0\nchanged\n");
+    assert!(
+        text(&changed_caller).contains("env changed"),
+        "{}",
+        text(&changed_caller)
+    );
+
+    // A proof that counts an injected value cannot match the caller's environment.
+    proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"] =
+        json!(blake3::hash(b"maintenance.auto").to_hex().to_string());
+    fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let negative = command("stale-second", "preserved", true);
+    success(&negative);
+    assert!(
+        text(&negative).contains("env changed"),
+        "{}",
+        text(&negative)
+    );
+    assert_eq!(fixture.ledger()[3]["decision"], "ran");
+
+    let output = run(fixture
+        .cmd()
+        .arg("summary")
+        .env("STOOP_SCOPE", "quality")
+        .env("GITHUB_EVENT_NAME", "pull_request"));
+    success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let totals: Value =
+        serde_json::from_str(stdout.strip_prefix("stoop: totals ").unwrap()).unwrap();
+    assert_eq!(totals["saved_ms"], rows[1]["saved_ms"]);
+    assert_eq!(totals["scope"], "quality");
+    assert_eq!(totals["event"], "pull_request");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_changed_package_filename_produces_input_reason_code() {
     let fixture = Fixture::new();
     let root = fixture.0.join("root");
@@ -349,6 +480,9 @@ fn summary_counts_every_decision_and_sums_timings() {
                 if *d == "failed" {
                     value["status"] = json!(1);
                 }
+                if *d == "skipped" {
+                    value["saved_ms"] = json!(47);
+                }
                 value
             })
             .collect::<Vec<_>>(),
@@ -358,6 +492,8 @@ fn summary_counts_every_decision_and_sums_timings() {
         .cmd()
         .arg("summary")
         .env("GITHUB_JOB", "lint")
+        .env("STOOP_SCOPE", "quality")
+        .env("GITHUB_EVENT_NAME", "pull_request")
         .env("GITHUB_RUN_ATTEMPT", "2")
         .env("STOOP_STORE_STATE", "verified")
         .env("STOOP_SHADOW", "1")
@@ -383,6 +519,9 @@ fn summary_counts_every_decision_and_sums_timings() {
     }
     assert_eq!(totals["lookup_ms"], 20);
     assert_eq!(totals["command_ms"], 30);
+    assert_eq!(totals["saved_ms"], 47);
+    assert_eq!(totals["scope"], "quality");
+    assert_eq!(totals["event"], "pull_request");
     assert_eq!(totals["dropped"], 45);
     assert_eq!(totals["mode"], "shadow");
     assert_eq!(totals["attempt"], 2);
@@ -390,6 +529,30 @@ fn summary_counts_every_decision_and_sums_timings() {
     let body = fs::read_to_string(summary).unwrap();
     assert!(body.contains("Misses by reason:"));
     assert!(body.contains("echo row 9"));
+}
+
+#[cfg(unix)]
+#[test]
+fn summary_accepts_legacy_rows_and_saturates_saved_time() {
+    let fixture = Fixture::new();
+    let mut first = row("skipped", 0);
+    first["saved_ms"] = json!(u64::MAX);
+    let mut second = row("skipped", 1);
+    second["saved_ms"] = json!(1);
+    write_rows(&fixture, &[first, second, row("ran", 2)]);
+    let output = run(fixture
+        .cmd()
+        .arg("summary")
+        .env_remove("STOOP_SCOPE")
+        .env_remove("GITHUB_EVENT_NAME"));
+    success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let totals: Value =
+        serde_json::from_str(stdout.strip_prefix("stoop: totals ").unwrap()).unwrap();
+    assert_eq!(totals["commands"], 3);
+    assert_eq!(totals["saved_ms"], u64::MAX);
+    assert_eq!(totals["scope"], "");
+    assert_eq!(totals["event"], "");
 }
 
 #[cfg(unix)]
@@ -878,9 +1041,19 @@ fn panic_before_runs_resolved_command_and_preserves_status() {
     let fixture = Fixture::new();
     let out = run(fixture
         .cmd()
-        .args(["run", "--", shell(), "-c", "exit 7"])
+        .args([
+            "run",
+            "--",
+            shell(),
+            "-c",
+            "git config --get maintenance.auto; exit 7",
+        ])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "true")
         .env("STOOP_TEST_PANIC", "before"));
     assert_eq!(out.status.code(), Some(7), "{}", text(&out));
+    assert_eq!(out.stdout, b"false\n");
     assert!(text(&out).contains("internal error before the command started"));
 }
 
