@@ -503,13 +503,17 @@ fn run_probes_until(
             }
             Ok((status, _)) => {
                 if !quiet {
-                    eprintln!("stoop: probe `{p}` failed ({status})");
+                    eprintln!("stoop: probe `{}` failed ({status})", safe(p));
                 }
                 return Err(ProbeFailure::Failed);
             }
             Err(e) => {
                 if !quiet && e.kind() != std::io::ErrorKind::TimedOut {
-                    eprintln!("stoop: cannot run probe `{p}`: {e}");
+                    eprintln!(
+                        "stoop: cannot run probe `{}`: {}",
+                        safe(p),
+                        safe(&e.to_string())
+                    );
                 }
                 return Err(if e.kind() == std::io::ErrorKind::TimedOut {
                     ProbeFailure::TimedOut
@@ -761,18 +765,9 @@ pub fn parse_age(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("cannot read {s:?} as a duration (try 90s, 30m, 12h, 7d)"))
 }
 
-/// A path or probe name as explain prints it. Control characters become `\u{..}`, so a name cannot
-/// start a line of its own on stderr, where the MCP server reads explain's lines.
+/// A path or probe name safe for one line of runner output.
 fn shown_text(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
-        } else {
-            shown.push(ch);
-        }
-    }
-    shown
+    safe(text)
 }
 
 fn ago(created: u64) -> String {
@@ -841,7 +836,39 @@ impl Drop for MaintenanceGuard {
     }
 }
 
+#[cfg(unix)]
+type PlainGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+#[cfg(unix)]
+static PLAIN_GUARD: OnceLock<PlainGuard> = OnceLock::new();
+
+#[cfg(unix)]
+pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
+    PLAIN_GUARD.set(guard).is_ok()
+}
+
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    claim_launch();
+    #[cfg(feature = "fault-injection")]
+    match std::env::var("STOOP_TEST_PANIC").as_deref() {
+        Ok("after-launch-claim") => panic!("injected after launch claim"),
+        Ok("abandoned-lookup-claim") => {
+            LOOKUP_PANIC_TEST.store(1, Ordering::SeqCst);
+            while LOOKUP_PANIC_TEST.load(Ordering::SeqCst) != 2 {
+                std::thread::yield_now();
+            }
+        }
+        _ => {}
+    }
+    #[cfg(unix)]
+    if let Some(guard) = PLAIN_GUARD.get() {
+        if let Err(error) = guard() {
+            eprintln!(
+                "stoop: cannot block job journal before a plain command: {}",
+                safe(&error)
+            );
+            return 2;
+        }
+    }
     let started = command_started();
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
@@ -900,6 +927,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
 
 pub enum How {
     Skipped {
+        #[cfg_attr(windows, allow(dead_code))] // Windows cannot publish this proof.
         proof: String,
         restored: Option<crate::outputs::Restored>,
     },
@@ -943,6 +971,7 @@ pub(crate) struct Report {
     pub(crate) command_ms: u64,
     pub(crate) dropped: usize,
     pub(crate) reason: String,
+    pub(crate) reason_code: &'static str,
 }
 
 #[allow(dead_code)]
@@ -950,7 +979,7 @@ pub(crate) struct Report {
 pub(crate) enum LaunchState {
     Idle,
     Deciding { plain_argv: Vec<OsString> },
-    Running { key: String },
+    Running { key: String, traced: bool },
     Finished { status: i32 },
 }
 
@@ -968,7 +997,74 @@ struct Runtime {
     matched: Option<u64>,
 }
 
-static LAUNCH_STATE: Mutex<LaunchState> = Mutex::new(LaunchState::Idle);
+struct LaunchCell {
+    state: LaunchState,
+    owner: Option<std::thread::ThreadId>,
+}
+
+static LAUNCH_STATE: Mutex<LaunchCell> = Mutex::new(LaunchCell {
+    state: LaunchState::Idle,
+    owner: None,
+});
+
+#[cfg(feature = "fault-injection")]
+static LOOKUP_PANIC_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn claim_owner(owner: &mut Option<std::thread::ThreadId>) -> bool {
+    let current = std::thread::current().id();
+    match owner {
+        Some(existing) => *existing == current,
+        None => {
+            *owner = Some(current);
+            true
+        }
+    }
+}
+
+fn claim_launch() {
+    let mut cell = LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let claimed = claim_owner(&mut cell.owner);
+    drop(cell);
+    if !claimed {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+pub(crate) fn claim_panic_launch() -> Option<Vec<OsString>> {
+    let mut cell = match LAUNCH_STATE.try_lock() {
+        Ok(cell) => cell,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let plain_argv = match &cell.state {
+        LaunchState::Deciding { plain_argv } if !plain_argv.is_empty() => plain_argv.clone(),
+        _ => return None,
+    };
+    claim_owner(&mut cell.owner).then_some(plain_argv)
+}
+
+#[cfg(feature = "fault-injection")]
+pub(crate) fn inject_lookup_panic_observed(parked: bool) {
+    if std::env::var("STOOP_TEST_PANIC").as_deref() != Ok("abandoned-lookup-claim") {
+        return;
+    }
+    let Some(root) = std::env::var_os("STOOP_TEST_PANIC_WAIT").map(PathBuf::from) else {
+        return;
+    };
+    if parked {
+        let _ = std::fs::write(root.join("panic-parked"), b"");
+    }
+    LOOKUP_PANIC_TEST.store(2, Ordering::SeqCst);
+    if !parked {
+        while !root.join("count").exists() {
+            std::thread::yield_now();
+        }
+    }
+}
 
 thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
@@ -977,24 +1073,28 @@ thread_local! {
 #[allow(dead_code)]
 pub(crate) fn launch_state() -> LaunchState {
     match LAUNCH_STATE.try_lock() {
-        Ok(state) => state.clone(),
-        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Ok(state) => state.state.clone(),
+        Err(TryLockError::Poisoned(error)) => error.into_inner().state.clone(),
         Err(TryLockError::WouldBlock) => LaunchState::Idle,
     }
 }
 
 pub(crate) fn set_launch_state(value: LaunchState) {
-    *LAUNCH_STATE
+    let mut cell = LAUNCH_STATE
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = value;
+        .unwrap_or_else(|error| error.into_inner());
+    if matches!(value, LaunchState::Idle | LaunchState::Finished { .. }) {
+        cell.owner = None;
+    }
+    cell.state = value;
 }
 
 fn set_unless_finished(value: LaunchState) {
     let mut state = LAUNCH_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !matches!(*state, LaunchState::Finished { .. }) {
-        *state = value;
+    if !matches!(state.state, LaunchState::Finished { .. }) {
+        state.state = value;
     }
 }
 
@@ -1003,13 +1103,29 @@ fn milliseconds(started: Instant) -> u64 {
 }
 
 fn command_started() -> Instant {
+    claim_launch();
     let key = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.launched = true;
         runtime.key.clone()
     });
-    set_unless_finished(LaunchState::Running { key });
+    set_unless_finished(LaunchState::Running { key, traced: false });
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before-tracer-promotion") {
+        panic!("injected before tracer promotion");
+    }
     Instant::now()
+}
+
+/// The Linux tracer calls this only after the kernel accepted EXITKILL.
+#[cfg(target_os = "linux")]
+pub(crate) fn tracer_armed() {
+    let mut state = LAUNCH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let LaunchState::Running { traced, .. } = &mut state.state {
+        *traced = true;
+    }
 }
 
 fn command_finished(started: Instant, status: i32) {
@@ -1021,7 +1137,10 @@ fn command_finished(started: Instant, status: i32) {
             .saturating_add(milliseconds(started));
         runtime.unit_run
     });
-    if !unit_run {
+    if unit_run {
+        let key = RUNTIME.with(|runtime| runtime.borrow().key.clone());
+        set_unless_finished(LaunchState::Running { key, traced: false });
+    } else {
         set_launch_state(LaunchState::Finished { status });
     }
 }
@@ -1037,6 +1156,7 @@ fn command_not_started(started: Instant, previously_started: bool) {
         set_unless_finished(if previously_started {
             LaunchState::Running {
                 key: runtime.key.clone(),
+                traced: false,
             }
         } else {
             LaunchState::Deciding {
@@ -1400,6 +1520,7 @@ pub(crate) struct Lookup {
     pub(crate) proofs: Vec<Proof>,
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
+    pub(crate) reason_code: &'static str,
     pub(crate) first_changed_input: Option<String>,
     pub(crate) seen: Seen,
     ignore_patterns: Option<Vec<String>>,
@@ -1796,6 +1917,18 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before") {
+        if let Some(path) = std::env::var_os("STOOP_TEST_PANIC_WAIT") {
+            let path = PathBuf::from(path);
+            let _ = std::fs::write(path.with_extension("ready"), b"ready");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !path.with_extension("go").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        panic!("injected before panic");
+    }
     if let Some(error) = restore_usage_error {
         let matching_record =
             Store::new(store_path.clone())
@@ -2121,6 +2254,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             runtime.lookup_timed_out = true;
             runtime.report.lookup_ms = milliseconds(lookup_started);
             runtime.report.reason = "lookup timed out".into();
+            runtime.report.reason_code = "other";
         });
         if explain {
             eprintln!("stoop: lookup for {key} passed STOOP_LOOKUP_TIMEOUT ({lookup_seconds}s); would run it plainly");
@@ -2140,6 +2274,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             let mut runtime = runtime.borrow_mut();
             runtime.report.lookup_ms = milliseconds(lookup.t0);
             runtime.report.reason = "unsafe .stoopignore".into();
+            runtime.report.reason_code = "other";
         });
         eprintln!(
             "stoop: .stoopignore cannot be used ({reason}); {}",
@@ -2166,6 +2301,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             let mut runtime = runtime.borrow_mut();
             runtime.report.lookup_ms = milliseconds(lookup.t0);
             runtime.report.reason = "unsafe proof file".into();
+            runtime.report.reason_code = "other";
         });
         if !o.quiet {
             eprintln!(
@@ -2192,6 +2328,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         let mut runtime = runtime.borrow_mut();
         runtime.report.lookup_ms = milliseconds(lookup.t0);
         runtime.report.reason.clone_from(&lookup.why);
+        runtime.report.reason_code = lookup.reason_code;
     });
     units::profile::record("run.lookup", started);
     let started = units::profile::start();
@@ -2368,6 +2505,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     ) = decision
     {
         lookup.why = reason;
+        lookup.reason_code = "other";
     }
     // The one call that dispatches an attribution pass (spec 3.1). Removing this statement returns every hooked run
     // to the legacy path. A full decision of the engine skips it. Under the switch no attribution pass decides a
@@ -2686,6 +2824,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 result.lookup.hit_idx = None;
                 result.lookup.restore = None;
                 result.lookup.why = "sync import failed".into();
+                result.lookup.reason_code = "other";
             }
         }
         return Some(result.lookup);
@@ -2718,6 +2857,15 @@ fn lookup_worker(
     control: &LookupControl,
     rejected: &HashMap<String, String>,
 ) -> LookupResult {
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
+        while !control.abandoned.load(Ordering::SeqCst)
+            || LOOKUP_PANIC_TEST.load(Ordering::SeqCst) != 1
+        {
+            std::thread::yield_now();
+        }
+        panic!("injected abandoned lookup panic");
+    }
     let o = cx.o;
     let cwd = cx.cwd;
     let root = cx.root;
@@ -2741,6 +2889,7 @@ fn lookup_worker(
                     proofs: Vec::new(),
                     hit_idx: None,
                     why: "unsafe .stoopignore".into(),
+                    reason_code: "other",
                     first_changed_input: None,
                     seen: Seen::default(),
                     restore: None,
@@ -2766,6 +2915,7 @@ fn lookup_worker(
                         proofs: Vec::new(),
                         hit_idx: None,
                         why: "unsafe proof file".into(),
+                        reason_code: "other",
                         first_changed_input: None,
                         seen: Seen::default(),
                         restore: None,
@@ -2783,6 +2933,7 @@ fn lookup_worker(
     let mut pulled = false;
     let mut probe_now: Option<Result<BTreeMap<String, String>, ProbeFailure>> = None;
     let mut why;
+    let mut reason_code;
     let mut first_changed_input;
     let mut hit_idx: Option<usize>;
     let mut pending_restore = None;
@@ -2790,10 +2941,12 @@ fn lookup_worker(
     let mut seen = Seen::default();
     loop {
         why = String::from("no proof yet");
+        reason_code = "no-proof";
         first_changed_input = None;
         hit_idx = None;
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
+            let mut candidate_reason = "other";
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
@@ -2805,16 +2958,20 @@ fn lookup_worker(
             } else if &p.scope != scope {
                 vec![("repository".to_string(), "changed")]
             } else if expired {
+                candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
             } else if &p.env != env_now {
+                candidate_reason = "environment";
                 vec![("env".to_string(), "changed")]
             } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
+                candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
             } else if p.allow_network != Some(o.allow_network)
                 || p.ignore
                     .as_ref()
                     .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set)
             {
+                candidate_reason = "options";
                 vec![("options".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
@@ -2822,6 +2979,9 @@ fn lookup_worker(
                 } else {
                     verify(root, &p.inputs, explain)
                 };
+                if !input_diffs.is_empty() {
+                    candidate_reason = "input";
+                }
                 if i == 0 {
                     first_is_changed_input = input_diffs
                         .first()
@@ -2840,8 +3000,12 @@ fn lookup_worker(
                         run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
                     });
                     match fresh {
-                        Err(_) => d.push(("probe".to_string(), "failed")),
+                        Err(_) => {
+                            candidate_reason = "probe";
+                            d.push(("probe".to_string(), "failed"));
+                        }
                         Ok(values) if *values != p.probes => {
+                            candidate_reason = "probe";
                             let which = values
                                 .keys()
                                 .chain(p.probes.keys())
@@ -2860,6 +3024,7 @@ fn lookup_worker(
                         .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
                 {
                     if let Some(reason) = rejected.get(&p.digest()) {
+                        candidate_reason = "output";
                         d.push((reason.clone(), ""));
                     } else {
                         candidate = Some(p.clone());
@@ -2875,6 +3040,9 @@ fn lookup_worker(
                             )
                         })
                         .collect();
+                    if !d.is_empty() {
+                        candidate_reason = "output";
+                    }
                 }
                 d
             };
@@ -2884,8 +3052,12 @@ fn lookup_worker(
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
                 });
                 match fresh {
-                    Err(_) => diffs.push(("probe".to_string(), "failed")),
+                    Err(_) => {
+                        candidate_reason = "probe";
+                        diffs.push(("probe".to_string(), "failed"));
+                    }
                     Ok(m) if *m != p.probes => {
+                        candidate_reason = "probe";
                         let which = m
                             .keys()
                             .chain(p.probes.keys())
@@ -2924,6 +3096,7 @@ fn lookup_worker(
                 break;
             }
             if i == 0 {
+                reason_code = candidate_reason;
                 let first = &diffs[0];
                 let more = if diffs.len() > 1 {
                     format!(" (+{} more)", diffs.len() - 1)
@@ -2992,6 +3165,7 @@ fn lookup_worker(
             proofs,
             hit_idx,
             why,
+            reason_code,
             first_changed_input,
             seen,
             restore: None,
@@ -3028,6 +3202,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         proofs,
         hit_idx,
         why,
+        reason_code,
         first_changed_input,
         seen,
         restore,
@@ -3076,6 +3251,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         Ok(totals) => restored = Some(totals),
                         Err(error) => {
                             *why = safe(&error);
+                            *reason_code = "restore";
                             *hit_idx = None;
                             failed = true;
                         }
@@ -3114,8 +3290,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     },
                 };
             }
-        } else {
-            *why = full_reason.clone().unwrap_or_else(|| why.clone());
+        } else if let Some(reason) = full_reason {
+            why.clone_from(reason);
+            *reason_code = "forced";
         }
     }
     // Release the outputs-store lock before the command starts, so no plan outlives the lookup.
@@ -3123,6 +3300,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
+            *reason_code = "forced";
         }
     }
     if explain {
@@ -3150,7 +3328,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             None => eprintln!("stoop: run {key}: {why}"),
         }
     }
-    RUNTIME.with(|runtime| runtime.borrow_mut().report.reason.clone_from(why));
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        runtime.report.reason.clone_from(why);
+        runtime.report.reason_code = *reason_code;
+    });
     if o.no_record {
         return Outcome {
             status: plain(&o.argv, &[]),
@@ -3501,7 +3683,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             });
             if let Some(path) = stale_stat(&stats, &proof.inputs, &previous) {
                 if !o.quiet {
-                    eprintln!("stoop: not recorded: {path} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record");
+                    eprintln!("stoop: not recorded: {} changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record", safe(path));
                 }
                 return Outcome {
                     status,
@@ -4787,6 +4969,12 @@ mod tests {
             "in\\u{a}stoop: skip forged-key: x\\u{d}\\u{7}"
         );
         assert_eq!(shown_text("it's a/path"), "it's a/path");
+        for path in ["input::error::x", "input##[error]x", "input\n::warning::x"] {
+            let rendered = shown_text(path);
+            assert!(!rendered.contains("::"), "{rendered}");
+            assert!(!rendered.contains("##["), "{rendered}");
+            assert_eq!(rendered.lines().count(), 1, "{rendered}");
+        }
     }
 }
 
@@ -5625,6 +5813,7 @@ mod restored_lookup_tests {
                 implicit_proof: true,
             }),
             no_record: true,
+            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
             quiet: true,
             ..Opts::default()
         };
@@ -5672,6 +5861,7 @@ mod restored_lookup_tests {
             proofs: vec![proof],
             hit_idx: Some(0),
             why: String::new(),
+            reason_code: "unknown",
             first_changed_input: None,
             seen: Seen::default(),
             restore: Some(plan),
@@ -5700,6 +5890,8 @@ mod restored_lookup_tests {
         let forced_outcome = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(forced_outcome.status, 1);
         assert!(!root.join("out").exists());
+        assert_eq!(hit.why, "STOOP_FULL is set");
+        assert_eq!(hit.reason_code, "forced");
         assert!(
             hit.restore.is_none(),
             "forced runs must release the store lock"
@@ -5717,6 +5909,42 @@ mod restored_lookup_tests {
         );
         cx.full_reason = &full_reason;
         cx.explain = false;
+        hit.why = "no proof yet".into();
+        hit.reason_code = "no-proof";
+        let hash = blake3::hash(b"hi").to_hex().to_string();
+        let object = store_path
+            .join("outputs/v1/objects")
+            .join(&hash[..2])
+            .join(&hash[2..]);
+        fs::write(&object, b"ho").unwrap();
+        initialize_runtime(&o, false, false, false);
+        let failed = legacy_finish(&cx, "k".into(), &mut hit);
+        assert_eq!(failed.status, 0);
+        assert!(matches!(failed.how, How::Untraced));
+        assert_eq!(hit.hit_idx, None);
+        assert!(hit.why.contains("does not match its hash"), "{}", hit.why);
+        let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
+        assert_eq!(report.reason, hit.why);
+        assert_eq!(report.reason_code, "restore");
+        assert!(
+            !RUNTIME.with(|runtime| runtime.borrow().matched_proof),
+            "an unforced restore failure is not a forced proof match"
+        );
+        assert!(!root.join("out").exists());
+
+        fs::write(&object, b"hi").unwrap();
+        hit.hit_idx = Some(0);
+        hit.restore = Some(
+            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                explicit: false,
+                key: "k",
+                proof: &hit.proofs[0],
+            })
+            .unwrap(),
+        );
         set_launch_state(LaunchState::Idle);
         let outcome = finish_legacy(&cx, "k".into(), &mut hit);
         assert!(matches!(
@@ -5737,6 +5965,140 @@ mod restored_lookup_tests {
             fs::read(store_path.join("proofs/k.json")).unwrap(),
             proof_bytes
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reason_override_tests {
+    use super::*;
+    use std::fs;
+
+    fn forced_report(hooked_miss: bool) -> Report {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-forced-reason-{}-{hooked_miss}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let store = Store::new(root.join(".stoop"));
+        if !hooked_miss {
+            let mut proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
+            }))
+            .unwrap();
+            proof.provenance = Some(trace::Provenance::current());
+            proof.allow_network = Some(false);
+            proof.ignore = Some(
+                units::universe::catalog_ignore(&root, &[], &[])
+                    .unwrap()
+                    .patterns(),
+            );
+            store.save("k", proof).unwrap();
+        }
+        let opts = Opts {
+            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            no_record: true,
+            quiet: true,
+            ..Opts::default()
+        };
+        let hook = hooked_miss.then(|| units::hook::Hook {
+            original: opts.argv.clone(),
+            argv: opts.argv.clone(),
+            removed: vec![],
+            spans: vec![],
+            placeholders: vec![],
+            shell_env_code: false,
+            placeholder: String::new(),
+        });
+        let (rel_cwd, scope, full_reason, salt) = (
+            String::new(),
+            None,
+            Some("STOOP_FULL is set".to_owned()),
+            None,
+        );
+        let cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        // An unsupported tracer deliberately rejects every lookup. Exercise the matched
+        // finish branch directly there; supported hosts must produce the hit via lookup.
+        let mut lookup = if !hooked_miss && !trace::supported() {
+            let proofs = store.load("k");
+            assert_eq!(proofs.len(), 1);
+            Lookup {
+                proofs,
+                hit_idx: Some(0),
+                why: "no proof yet".into(),
+                reason_code: "no-proof",
+                first_changed_input: None,
+                seen: Seen::default(),
+                restore: None,
+                ignore_patterns: None,
+                ignore_error: None,
+                store_error: None,
+                t0: Instant::now(),
+            }
+        } else {
+            lookup_until(&cx, "k", false, 0).expect("unlimited lookup")
+        };
+        assert_eq!(
+            lookup.hit_idx,
+            if hooked_miss { None } else { Some(0) },
+            "{}",
+            lookup.why
+        );
+        assert_eq!(lookup.reason_code, "no-proof");
+        initialize_runtime(&opts, false, false, true);
+        let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
+        assert_eq!(outcome.status, 0);
+        assert!(matches!(outcome.how, How::Untraced));
+        assert_eq!(
+            RUNTIME.with(|runtime| runtime.borrow().matched_proof),
+            !hooked_miss,
+            "forced-match invalidation must follow the validated hit, not its reason code"
+        );
+        let report = RUNTIME.with(|runtime| runtime.borrow().report.clone());
+        fs::remove_dir_all(root).unwrap();
+        report
+    }
+
+    #[test]
+    fn forced_hit_updates_the_runtime_reason_and_code() {
+        if super::launch_state_tests::isolated(
+            "run::reason_override_tests::forced_hit_updates_the_runtime_reason_and_code",
+        ) {
+            return;
+        }
+        let report = forced_report(false);
+        assert_eq!(report.reason, "STOOP_FULL is set");
+        assert_eq!(report.reason_code, "forced");
+    }
+
+    #[test]
+    fn forced_hook_miss_updates_the_runtime_reason_and_code() {
+        if super::launch_state_tests::isolated(
+            "run::reason_override_tests::forced_hook_miss_updates_the_runtime_reason_and_code",
+        ) {
+            return;
+        }
+        let report = forced_report(true);
+        assert_eq!(report.reason, "STOOP_FULL is set");
+        assert_eq!(report.reason_code, "forced");
     }
 }
 
@@ -5856,6 +6218,11 @@ mod role_fallback_tests {
 
     #[test]
     fn failed_untraced_record_with_no_proofs_leaves_the_store_absent() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::failed_untraced_record_with_no_proofs_leaves_the_store_absent",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         std::fs::remove_dir_all(f.0.join("store")).unwrap();
         let outcome = f.run(false, "exit 7");
@@ -5866,6 +6233,11 @@ mod role_fallback_tests {
 
     #[test]
     fn failed_untraced_check_keeps_prior_proof_bytes() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::failed_untraced_check_keeps_prior_proof_bytes",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(true, "exit 7");
@@ -5878,6 +6250,11 @@ mod role_fallback_tests {
 
     #[test]
     fn passing_untraced_record_run_keeps_prior_proof_bytes() {
+        if super::launch_state_tests::isolated(
+            "run::role_fallback_tests::passing_untraced_record_run_keeps_prior_proof_bytes",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let before = f.bytes();
         let outcome = f.run(false, "exit 0");
@@ -5946,6 +6323,110 @@ mod launch_state_tests {
                 .unwrap()
         );
         drop(guard);
+    }
+
+    #[test]
+    fn launch_claim_is_owned_reentrant_and_visible_across_threads() {
+        if isolated(
+            "run::launch_state_tests::launch_claim_is_owned_reentrant_and_visible_across_threads",
+        ) {
+            return;
+        }
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: vec!["resolved".into()],
+        });
+        assert!(
+            claim_panic_launch().is_some(),
+            "first caller did not win the claim"
+        );
+        assert!(
+            claim_panic_launch().is_some(),
+            "owner could not reclaim the launch"
+        );
+        assert!(
+            std::thread::spawn(claim_panic_launch)
+                .join()
+                .unwrap()
+                .is_none(),
+            "another thread claimed an owned launch"
+        );
+        set_launch_state(LaunchState::Finished { status: 7 });
+        assert!(
+            claim_panic_launch().is_none(),
+            "a finished launch was claimed from a stale decision"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sequential_runs_from_different_threads_release_the_launch_claim() {
+        if isolated(
+            "run::launch_state_tests::sequential_runs_from_different_threads_release_the_launch_claim",
+        ) {
+            return;
+        }
+        fn run_once() -> i32 {
+            run_outcome(
+                Opts {
+                    argv: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                    pass_env: vec![ID_TOKEN_VARS[0]],
+                    ..Opts::default()
+                },
+                false,
+            )
+            .status
+        }
+        assert_eq!(std::thread::spawn(run_once).join().unwrap(), 0);
+        assert!(
+            std::thread::spawn(|| {
+                let mut cell = LAUNCH_STATE.lock().unwrap();
+                claim_owner(&mut cell.owner)
+            })
+            .join()
+            .unwrap(),
+            "the finished command retained its launch claim"
+        );
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(run_once());
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(0),
+            "the next run could not acquire a fresh launch claim"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracer_promotion_only_marks_a_live_attached_command() {
+        if isolated("run::launch_state_tests::tracer_promotion_only_marks_a_live_attached_command")
+        {
+            return;
+        }
+        initialize_runtime(&Opts::default(), true, false, false);
+        set_launch_kind(Launch::Unit);
+        let started = command_started();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: false, .. }
+        ));
+        tracer_armed();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: true, .. }
+        ));
+        command_finished(started, 0);
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Running { traced: false, .. }
+        ));
+        set_launch_state(LaunchState::Finished { status: 7 });
+        tracer_armed();
+        assert!(matches!(
+            launch_state(),
+            LaunchState::Finished { status: 7 }
+        ));
     }
 
     #[test]
@@ -6042,10 +6523,10 @@ mod launch_state_tests {
         });
         let started = command_started();
         command_finished(started, 0);
-        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
         let failed_launch = command_started();
         command_not_started(failed_launch, true);
-        assert!(matches!(launch_state(), LaunchState::Running { key } if key == "suite"));
+        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
         RUNTIME.with(|runtime| *runtime.borrow_mut() = Runtime::default());
         set_launch_state(LaunchState::Idle);
     }
@@ -6441,6 +6922,7 @@ mod lookup_deadline_tests {
             proofs: vec![],
             hit_idx: None,
             why: "no proof yet".into(),
+            reason_code: "no-proof",
             first_changed_input: None,
             seen: Seen::default(),
             restore: None,
@@ -6561,5 +7043,51 @@ mod lookup_deadline_tests {
         drop(slot);
         task.join().unwrap();
         assert!(result.is_ok(), "abandon waited for the child slot");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod plain_guard_tests {
+    use super::{install_plain_guard, plain};
+    use std::ffi::OsString;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_failed_plain_guard_refuses_before_launch() {
+        const CHILD: &str = "STOOP_TEST_PLAIN_GUARD_CHILD";
+        if let Some(marker) = std::env::var_os(CHILD) {
+            assert!(install_plain_guard(Arc::new(|| Err(
+                "fixture refusal".into()
+            ))));
+            let argv = vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("printf ran > \"$1\""),
+                OsString::from("sh"),
+                marker.clone(),
+            ];
+            assert_eq!(plain(&argv, &[]), 2);
+            assert!(!std::path::Path::new(&marker).exists());
+            return;
+        }
+        let marker = std::env::temp_dir().join(format!("stoop-plain-guard-{}", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run::plain_guard_tests::a_failed_plain_guard_refuses_before_launch",
+                "--nocapture",
+            ])
+            .env(CHILD, &marker)
+            .output()
+            .unwrap();
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!ran, "plain command ran despite a failed guard");
     }
 }

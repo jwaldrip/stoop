@@ -1,0 +1,257 @@
+#[cfg(unix)]
+use crate::ledger::{self, Row};
+#[cfg(unix)]
+use crate::run;
+#[cfg(unix)]
+use serde::Serialize;
+#[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+
+#[cfg(unix)]
+const SUMMARY_LIMIT: usize = 512 * 1024;
+
+#[cfg(unix)]
+#[derive(Serialize)]
+struct Totals {
+    v: u8,
+    job: String,
+    mode: &'static str,
+    record: bool,
+    full: bool,
+    attempt: u64,
+    store: String,
+    commands: u64,
+    skipped: u64,
+    would_skip: u64,
+    would_skip_failed: u64,
+    ran: u64,
+    recorded: u64,
+    unrecorded: u64,
+    failed: u64,
+    untraced: u64,
+    plain: u64,
+    off: u64,
+    dropped: u64,
+    lookup_ms: u64,
+    command_ms: u64,
+}
+
+#[cfg(unix)]
+impl Totals {
+    fn new() -> Self {
+        let store = run::env_str("STOOP_STORE_STATE").unwrap_or_default();
+        Self {
+            v: 1,
+            job: crate::safe_workflow(&run::env_str("GITHUB_JOB").unwrap_or_default()),
+            mode: if run::env_switch("STOOP_OFF", true) {
+                "off"
+            } else if run::env_switch("STOOP_SHADOW", true) {
+                "shadow"
+            } else {
+                "on"
+            },
+            record: !run::env_switch("STOOP_NO_RECORD", true),
+            full: run::env_switch("STOOP_FULL", true),
+            attempt: run::env_str("GITHUB_RUN_ATTEMPT")
+                .and_then(|value| value.parse().ok())
+                .filter(|attempt| *attempt > 0)
+                .unwrap_or(1),
+            store: if matches!(
+                store.as_str(),
+                "restored" | "verified" | "untrusted" | "cold" | "none"
+            ) {
+                store
+            } else {
+                "unknown".into()
+            },
+            commands: 0,
+            skipped: 0,
+            would_skip: 0,
+            would_skip_failed: 0,
+            ran: 0,
+            recorded: 0,
+            unrecorded: 0,
+            failed: 0,
+            untraced: 0,
+            plain: 0,
+            off: 0,
+            dropped: 0,
+            lookup_ms: 0,
+            command_ms: 0,
+        }
+    }
+
+    fn add(&mut self, row: &Row) {
+        self.commands = self.commands.saturating_add(1);
+        let count = match row.decision.as_str() {
+            "skipped" => Some(&mut self.skipped),
+            "would-skip" => Some(&mut self.would_skip),
+            "would-skip-failed" => Some(&mut self.would_skip_failed),
+            "ran" => Some(&mut self.ran),
+            "recorded" => Some(&mut self.recorded),
+            "unrecorded" => Some(&mut self.unrecorded),
+            "failed" => None,
+            "untraced" => Some(&mut self.untraced),
+            "plain" => Some(&mut self.plain),
+            "off" => Some(&mut self.off),
+            _ => return,
+        };
+        if let Some(count) = count {
+            *count = count.saturating_add(1);
+        }
+        if row.status != 0 {
+            self.failed = self.failed.saturating_add(1);
+        }
+        self.dropped = self.dropped.saturating_add(row.dropped as u64);
+        self.lookup_ms = self.lookup_ms.saturating_add(row.lookup_ms);
+        self.command_ms = self.command_ms.saturating_add(row.command_ms);
+    }
+}
+
+#[cfg(unix)]
+fn markdown(text: &str) -> String {
+    let mut result = String::new();
+    for ch in text.chars() {
+        match ch {
+            '&' => result.push_str("&amp;"),
+            '<' => result.push_str("&lt;"),
+            '>' => result.push_str("&gt;"),
+            '|' => result.push_str("&#124;"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                ) =>
+            {
+                result.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            // Entities decode as text after Markdown parsing, so punctuation cannot form
+            // links, images, autolinks, emphasis, code, headings, or table separators.
+            c if c.is_ascii_punctuation() => result.push_str(&format!("&#{};", c as u32)),
+            c => result.push(c),
+        }
+    }
+    result
+}
+
+#[cfg(unix)]
+fn report(rows: &[Row], totals: &Totals) -> String {
+    let mut text = format!(
+        "## stoop\n\nCommands: {}. Skipped: {}. Would skip: {}. Would skip but failed: {}. Ran: {}. Recorded: {}. Unrecorded: {}. Failed: {}. Untraced: {}. Plain: {}. Off: {}.\n\n",
+        totals.commands, totals.skipped, totals.would_skip, totals.would_skip_failed, totals.ran,
+        totals.recorded, totals.unrecorded, totals.failed, totals.untraced, totals.plain, totals.off
+    );
+    let mut misses = BTreeMap::<&str, u64>::new();
+    for row in rows {
+        if matches!(
+            row.decision.as_str(),
+            "ran" | "unrecorded" | "plain" | "untraced"
+        ) {
+            *misses
+                .entry(ledger::reason_code(&row.reason_code))
+                .or_default() += 1;
+        }
+    }
+    if !misses.is_empty() {
+        text.push_str("Misses by reason:\n");
+        for (reason, count) in misses {
+            text.push_str(&format!("- {reason}: {count}\n"));
+        }
+        text.push('\n');
+    }
+    text.push_str(
+        "| Decision | Status | Directory | Command | Reason |\n| --- | ---: | --- | --- | --- |\n",
+    );
+    let mut included = 0;
+    for row in rows {
+        let line = format!(
+            "| {} | {} | {} | {} | {} |\n",
+            markdown(&row.decision),
+            row.status,
+            markdown(&row.dir),
+            markdown(&row.command),
+            markdown(&row.reason)
+        );
+        // Reserve enough room for a maximum-length count and the final newline.
+        if text.len().saturating_add(line.len()).saturating_add(64) > SUMMARY_LIMIT {
+            break;
+        }
+        text.push_str(&line);
+        included += 1;
+    }
+    if included < rows.len() {
+        text.push_str(&format!("\n{} more\n", rows.len() - included));
+    }
+    text
+}
+
+#[cfg(unix)]
+pub(crate) fn print() {
+    let rows = match ledger::with_reader(|file| {
+        let mut rows = Vec::new();
+        for line in BufReader::new(file).lines() {
+            match line
+                .ok()
+                .and_then(|line| serde_json::from_str::<Row>(&line).ok())
+            {
+                Some(row)
+                    if row.v == 1
+                        && matches!(
+                            row.decision.as_str(),
+                            "skipped"
+                                | "would-skip"
+                                | "would-skip-failed"
+                                | "ran"
+                                | "recorded"
+                                | "unrecorded"
+                                | "failed"
+                                | "untraced"
+                                | "plain"
+                                | "off"
+                        ) =>
+                {
+                    rows.push(row)
+                }
+                _ => eprintln!("stoop: ledger: invalid row; continuing"),
+            }
+        }
+        rows
+    }) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            eprintln!(
+                "stoop: ledger: {}; continuing",
+                crate::safe_workflow(&error.to_string())
+            );
+            Vec::new()
+        }
+    };
+    let mut totals = Totals::new();
+    for row in &rows {
+        totals.add(row);
+    }
+    println!(
+        "stoop: totals {}",
+        serde_json::to_string(&totals).expect("totals serialize")
+    );
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) {
+        let result = ledger::open_summary_file(std::path::Path::new(&path))
+            .and_then(|mut file| file.write_all(report(&rows, &totals).as_bytes()));
+        if let Err(error) = result {
+            eprintln!(
+                "stoop: summary: {}; continuing",
+                crate::safe_workflow(&error.to_string())
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[cfg(windows)]
+pub(crate) fn print() {}

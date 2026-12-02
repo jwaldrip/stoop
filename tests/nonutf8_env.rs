@@ -609,6 +609,8 @@ fn a_non_utf8_github_actions_opens_the_journal_and_blocks_it_on_failure() {
     fs::write(dir.path().join("step.sh"), "echo ok\n").unwrap();
     let output = stoop(dir.path(), &["sh", "step.sh"])
         .env("GITHUB_ACTIONS", raw(b"\xff"))
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
         .env("RUNNER_TEMP", &runner)
         .output()
         .unwrap();
@@ -630,6 +632,8 @@ fn a_non_utf8_github_actions_writes_the_oidc_block_marker() {
     fs::write(dir.path().join("step.sh"), "echo ok\n").unwrap();
     let output = stoop(dir.path(), &["sh", "--allow-id-token", "step.sh"])
         .env("GITHUB_ACTIONS", raw(b"\xff"))
+        .env("STOOP_SYNC", "git")
+        .env("STOOP_SYNC_WRITE", "1")
         .env("RUNNER_TEMP", &runner)
         .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_URL")
         .output()

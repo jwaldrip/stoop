@@ -1306,6 +1306,7 @@ mod tests {
             proofs: vec![],
             hit_idx: None,
             why: "options changed".into(),
+            reason_code: "options",
             first_changed_input: None,
             seen: Default::default(),
             restore: None,
