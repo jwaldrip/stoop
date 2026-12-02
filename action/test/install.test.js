@@ -25,6 +25,10 @@ let served = Buffer.alloc(0);
 let counter = 0;
 let requests = [];
 
+function preventDownloadTimeout(t) {
+  t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+}
+
 async function installFrom(bytes, manifest) {
   served = bytes;
   counter += 1;
@@ -92,15 +96,21 @@ test('the release packager member and all four target asset names install', {ski
   }
 });
 
-test('each release attempt uses one deadline across redirects', async () => {
+test('each release attempt uses one deadline across redirects', async (t) => {
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
   const originalFetch = globalThis.fetch;
   const signals = [];
+  const controllers = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    assert.equal(ms, 30);
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
   globalThis.fetch = async (_url, {signal}) => {
     signals.push(signal);
     if (signals.length === 1) return new Response(null, {status: 302, headers: {location: '/redirect'}});
-    if (signal.aborted) throw signal.reason;
-    await new Promise((resolve) => signal.addEventListener('abort', resolve, {once: true}));
+    controllers.at(-1).abort(new DOMException('release deadline', 'TimeoutError'));
     throw signal.reason;
   };
   try {
@@ -108,15 +118,18 @@ test('each release attempt uses one deadline across redirects', async () => {
       binDir: path.join(root, 'redirect-deadline'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
       testDownloadOptions: {timeoutMs: 30, pauses: []}});
     assert.equal(result.shim, true);
-    assert.match(result.reason, /abort|timeout/i);
+    assert.match(result.reason, /abort|timeout|deadline/i);
     assert.equal(signals.length, 2);
+    assert.equal(controllers.length, 1, 'the attempt has one deadline');
     assert.equal(signals[0], signals[1], 'redirects must share the attempt deadline');
+    assert.equal(signals[1].aborted, true);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('release redirects are followed to the archive within one attempt deadline', {skip: POSIX_ONLY}, async () => {
+test('release redirects are followed to the archive within one attempt deadline', {skip: POSIX_ONLY}, async (t) => {
+  preventDownloadTimeout(t);
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
   const originalFetch = globalThis.fetch;
   const urls = [];
@@ -165,7 +178,8 @@ test('a null release version installs the shim and asks for a pin', async () => 
   assert.equal(result.reason, 'pin a release');
 });
 
-test('a test download base must be loopback', async () => {
+test('a test download base must be loopback', async (t) => {
+  preventDownloadTimeout(t);
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
   const originalFetch = globalThis.fetch;
   let attempted = false;
@@ -260,7 +274,8 @@ test('supplied binary removes stale shell launchers without deleting the supplie
   }
 });
 
-test('release size cap rejects oversized declarations without waiting or retrying', async () => {
+test('release size cap rejects oversized declarations without waiting or retrying', async (t) => {
+  preventDownloadTimeout(t);
   const originalFetch = globalThis.fetch;
   for (const declared of ['5', 'invalid', String(64 * 1024 * 1024 + 1)]) {
     let calls = 0;
@@ -292,7 +307,8 @@ test('release size cap rejects oversized declarations without waiting or retryin
   }
 });
 
-test('release size cap rejects excess streamed bytes and permits exactly the cap', async () => {
+test('release size cap rejects excess streamed bytes and permits exactly the cap', async (t) => {
+  preventDownloadTimeout(t);
   const originalFetch = globalThis.fetch;
   try {
     for (const [length, expected] of [[5, 'release download exceeds size limit or has an invalid content length'],
@@ -368,7 +384,8 @@ test('an oversized streamed release closes the loopback response', async () => {
   }
 });
 
-test('default release cap is 64 MiB', async () => {
+test('default release cap is 64 MiB', async (t) => {
+  preventDownloadTimeout(t);
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, options) => new Response(new ReadableStream({
     start(controller) {

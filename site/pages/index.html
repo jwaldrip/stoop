@@ -90,12 +90,11 @@
 
 <section class="lines" id="ci">
   <div class="lines-body">
-    <h2>Two lines in GitHub Actions.</h2>
-    <p>Put this at the top of a workflow and every <code>run:</code> step goes through stoop. No per-step edits.</p>
-<pre><code><span class="k">defaults</span>:
-  <span class="k">run</span>:
-    <span class="k">shell</span>: stoop sh {0}</code></pre>
-    <p class="aside">Each step is keyed by its script, the workflow and the job. Steps that use an action (checkout, setup) run as usual, and the step that installs stoop sets <code>shell: bash</code> for itself. Share proofs between runs through your git remote with <code>--sync git</code>, or cache the <code>.stoop/</code> directory with the CI's own cache. Pull requests read; only the default branch writes.</p>
+    <h2>One step in GitHub Actions.</h2>
+    <p>Add the action after checkout, then wrap the commands you want it to check.</p>
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@&lt;40-hex-release-commit&gt;
+- <span class="k">run</span>: stoop run -- cargo test</code></pre>
+    <p class="aside">The action installs stoop and manages its job cache. Grant <code>id-token: write</code> to the recording job so pull requests can verify its store. Or set <code>shell: stoop sh {0}</code> to wrap whole shell steps. The action is not in a release yet; see the recipe for trying <code>main</code> and for the trust limits.</p>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
   </div>
   <figure class="lines-photo">

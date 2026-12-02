@@ -10,20 +10,24 @@ This guide is for an agent that uses stoop in someone's repository or in CI. It 
 curl -fsSL https://stoop.build/install.sh | sh
 ```
 
-That is the only install command. It puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names another absolute directory. Prebuilt binaries cover Linux and macOS on x86-64 and arm64.
+The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names another absolute directory. Prebuilt binaries cover Linux and macOS on x86-64 and arm64. The GitHub Action installs stoop for a job without this command.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `stoop run [options] -- CMD [ARGS]` | Skip CMD if its proof matches. Otherwise run it traced, and record a proof if it passes. This is the default, so `stoop -- CMD` works too. |
-| `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Runs nothing. |
+| `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Does not launch CMD; configured probes can run. |
 | `stoop sh SCRIPT [ARGS]` | Shell mode for CI: run a workflow's `run:` step through stoop. |
-| `stoop ls` | List the recorded proofs and job records. |
-| `stoop forget KEY` | Drop one proof, so the next run of that command runs. |
+| `stoop ls` | List recorded proofs and stores. |
+| `stoop forget KEY` | Drop the key's proofs, so the next run of that command runs. |
 | `stoop plan [options]` | Show which jobs of a GitHub Actions workflow would skip, and why. Experimental. |
 | `stoop pull` | Fetch the published proofs from the git remote once. |
 | `stoop prune` | Delete published proofs older than `--max-age`. Needs write access to the remote. |
+| `stoop prune --local [--max-age DUR] [--max-size SIZE]` | Prune the local store, retaining locked keys and unrecognized files. |
+| `stoop summary` | Print CI ledger totals and append a GitHub job summary when available. |
+| `stoop store attest --scope SCOPE` | Request a GitHub OIDC attestation for the selected store and scope. Check the printed result. |
+| `stoop store verify --scope SCOPE` | Verify a store's attestation; exits 1 on refusal. |
 | `stoop mcp` | Serve stoop to an MCP client. See the MCP section. |
 
 Options go before `--`. Everything after `--` is the command. Useful options:
@@ -37,14 +41,19 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--no-record` checks and runs as usual, but never writes a proof.
 - `--quiet` prints nothing about the decision.
 
+The CI ledger, `summary`, `prune --local`, store attestation and action are not in a release yet. Build from `main` to use them. For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, underscores or hyphens, and the same at attest and verify time. See https://stoop.build/docs/cli.html#ci-ledger for exit codes and trust limits.
+
 ## Exit codes
 
 | Command | Exit code |
 | --- | --- |
-| `run`, `sh` | 0 on a skip. Otherwise the command's own code, or 128 plus the signal if it was killed. 127 if it could not start. |
+| `run`, `sh` | 0 on a skip. Otherwise the command's own code, or 128 plus the signal if it was killed. 125 for an internal panic during a command or a unit run with no verdict. 127 if the full command could not start. |
 | `explain` | 0 if the command would be skipped. 1 if it would run. |
 | `forget` | 0 if proofs were dropped. 1 if none existed for the key. |
-| `prune` | 0 on success. 1 if the remote refused. |
+| `prune` | Remote prune: 0 on success, 1 if the remote refused. Local prune reports errors without failing; on Windows it exits 2. |
+| `summary` | 0 on supported platforms. 2 on Windows or for an argument. |
+| `store attest` | 0 even if attestation failed; read the printed result. |
+| `store verify` | 0 for a verified store, 1 on refusal. |
 | any | 2 for a usage error, such as an unknown option. |
 
 `pull` never fails a job. If the remote is unavailable it prints a warning and exits 0.
@@ -58,7 +67,7 @@ Each decision is one line on stderr:
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
 - `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.
 
-A run that fails records no proof, so the next run runs the command again.
+A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop attempts to drop the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends that attempt to other failed recording runs. Remote copies can remain.
 
 On macOS and Windows stoop does not trace, so it never skips and never records. It prints `stoop: not traced` and runs the command. Tracing needs Linux on x86-64 or arm64.
 
@@ -66,15 +75,15 @@ Use `explain` to see the decision without launching the command. It checks local
 
 ## GitHub Actions
 
-Put this at the top of a workflow. Every `run:` step then goes through stoop:
+After checkout, add `uses: jwaldrip/stoop@<40-hex-release-commit>` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To try unreleased `main`, build stoop and pass the binary path with the action's `binary` input.
 
-```yaml
-defaults:
-  run:
-    shell: stoop sh {0}
-```
+The first attempt of a default-branch push, schedule or workflow dispatch uses the record role; other runs and re-runs check proofs and run misses without tracing or recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give the recording job `id-token: write` to attest stores that pull requests can verify. Without an attestation, check jobs run cold. Default-branch jobs with that permission can attest stores, and a verified store can be up to seven days old. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
 
-Install stoop in an earlier step with the one-line installer. Pull request runs read proofs, and only the default branch should write them: set `STOOP_SYNC_WRITE` there. A fresh runner has no proofs, so either cache the `.stoop/` directory with the CI's own cache, or share proofs through the git remote with `STOOP_SYNC=git`. The recipes are at https://stoop.build/docs/ci.html.
+The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. Use separate `STOOP_MATRIX` values for matrix legs with separate stores. The action is not compatible with experimental job planning.
+
+Manual cache restores can trust entries a pull request's own runs saved. Git sync trusts anyone who can push `refs/stoop/*`; `STOOP_SYNC_WRITE` does not enforce server permissions. Restrict writers and read https://stoop.build/docs/ci.html#sync before enabling it.
+
+CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
 
 ## The changed-unit placeholder
 
@@ -86,7 +95,11 @@ A matching suite may set `unit_env` to a table of string overrides for unit laun
 
 ## What a skip means
 
-A skip is a claim that the files the command read last time it passed, the environment it saw and any probe output are all unchanged. stoop sees files and environment, not behavior. It cannot see:
+A skip is a claim that the files the command read last time it passed, the environment it saw and any probe output are all unchanged. Network permission and the effective ignore rules must also match the proof.
+
+`STOOP_LOOKUP_TIMEOUT` defaults to 300 seconds; 0 disables it. A timed-out lookup or pre-run probe runs the command plainly without recording, and a timed-out post-run probe keeps the command's status without recording. Some locks, restore planning, ordinary file reads and the post-run sync fetch are outside the deadline. See https://stoop.build/docs/cli.html#environment for the limits.
+
+stoop sees files and environment, not behavior. It cannot see:
 
 - The network. A run that connects out is not recorded unless a `--probe` covers it or `--allow-network` vouches for it.
 - The clock and randomness. A proof expires after 7 days by default. `STOOP_FULL=1` re-runs everything without skipping.
