@@ -17,6 +17,8 @@ const SUMMARY_LIMIT: usize = 512 * 1024;
 struct Totals {
     v: u8,
     job: String,
+    scope: String,
+    event: String,
     mode: &'static str,
     record: bool,
     full: bool,
@@ -36,6 +38,7 @@ struct Totals {
     dropped: u64,
     lookup_ms: u64,
     command_ms: u64,
+    saved_ms: u64,
 }
 
 #[cfg(unix)]
@@ -45,6 +48,8 @@ impl Totals {
         Self {
             v: 1,
             job: crate::safe_workflow(&run::env_str("GITHUB_JOB").unwrap_or_default()),
+            scope: crate::safe_workflow(&run::env_str("STOOP_SCOPE").unwrap_or_default()),
+            event: crate::safe_workflow(&run::env_str("GITHUB_EVENT_NAME").unwrap_or_default()),
             mode: if run::env_switch("STOOP_OFF", true) {
                 "off"
             } else if run::env_switch("STOOP_SHADOW", true) {
@@ -80,6 +85,7 @@ impl Totals {
             dropped: 0,
             lookup_ms: 0,
             command_ms: 0,
+            saved_ms: 0,
         }
     }
 
@@ -107,6 +113,7 @@ impl Totals {
         self.dropped = self.dropped.saturating_add(row.dropped as u64);
         self.lookup_ms = self.lookup_ms.saturating_add(row.lookup_ms);
         self.command_ms = self.command_ms.saturating_add(row.command_ms);
+        self.saved_ms = self.saved_ms.saturating_add(row.saved_ms);
     }
 }
 

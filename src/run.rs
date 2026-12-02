@@ -784,22 +784,42 @@ fn ago(created: u64) -> String {
         _ => format!("{}d ago", s / 86_400),
     }
 }
-/// Append Git's maintenance settings after the caller's configuration entries.
-fn maintenance_env() -> Vec<(OsString, OsString)> {
-    if env_switch("STOOP_OFF", true) {
-        return Vec::new();
-    }
+/// The caller's Git config count, when two settings can be appended.
+fn maintenance_count() -> Option<u32> {
     let count = match std::env::var_os("GIT_CONFIG_COUNT") {
         None => 0,
-        Some(value) => match value.to_str().and_then(|text| text.parse::<u32>().ok()) {
-            Some(count) => count,
-            None => return Vec::new(),
-        },
+        Some(value) => value.to_str()?.parse::<u32>().ok()?,
     };
-    let Some(total) = count.checked_add(2) else {
+    count.checked_add(2)?;
+    Some(count)
+}
+
+/// Names overwritten by the appended settings, excluding the caller's count and pairs.
+fn maintenance_override(name: &str, count: u32) -> bool {
+    let Some(index) = name
+        .strip_prefix("GIT_CONFIG_KEY_")
+        .or_else(|| name.strip_prefix("GIT_CONFIG_VALUE_"))
+    else {
+        return false;
+    };
+    if index.is_empty()
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+        || (index.len() > 1 && index.starts_with('0'))
+    {
+        return false;
+    }
+    index
+        .parse::<u32>()
+        .is_ok_and(|index| index == count || index == count + 1)
+}
+
+/// Append Git's maintenance settings after the caller's configuration entries.
+pub(crate) fn maintenance_env() -> Vec<(OsString, OsString)> {
+    let Some(count) = maintenance_count() else {
         return Vec::new();
     };
-    vec![
+    let total = count + 2;
+    let mut entries = vec![
         ("GIT_CONFIG_COUNT".into(), total.to_string().into()),
         (
             format!("GIT_CONFIG_KEY_{count}").into(),
@@ -811,7 +831,13 @@ fn maintenance_env() -> Vec<(OsString, OsString)> {
             "gc.auto".into(),
         ),
         (format!("GIT_CONFIG_VALUE_{}", count + 1).into(), "0".into()),
-    ]
+    ];
+    // Git applies parameters after numbered entries, so retain them and append the overrides there too.
+    if let Some(mut parameters) = std::env::var_os("GIT_CONFIG_PARAMETERS") {
+        parameters.push(" 'maintenance.auto=false' 'gc.auto=0'");
+        entries.push(("GIT_CONFIG_PARAMETERS".into(), parameters));
+    }
+    entries
 }
 
 /// The tracer uses fork/execvp, so its child inherits a temporary environment.
@@ -898,6 +924,12 @@ pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
     status
 }
 
+// Check-role commands can use the diagnostic: it does not produce proofs.
+#[cfg(any(target_os = "macos", test))]
+fn diagnostic_requested(explain: bool, _no_record: bool, requested: bool) -> bool {
+    !explain && requested
+}
+
 /// The opt-in macOS diagnostic: run the command once under DTrace and report what it did. Nothing
 /// is recorded, and the command's own status is returned. `None` means the tracer could not be
 /// armed and the command has not run, so the caller runs it untraced as usual. The report prints
@@ -928,7 +960,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
         key: key.to_owned(),
         measure: Default::default(),
         report: Report::default(),
-        how: diagnostic_how(diagnostic.trace.status),
+        how: diagnostic_how(diagnostic.trace.status, o.no_record),
     })
 }
 
@@ -1187,8 +1219,10 @@ pub struct Outcome {
 /// as it is when traced on Linux, and a command that passed is blocked, because nothing was
 /// recorded.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn diagnostic_how(status: i32) -> How {
-    if status == 0 {
+pub(crate) fn diagnostic_how(status: i32, no_record: bool) -> How {
+    if no_record {
+        How::Untraced
+    } else if status == 0 {
         How::Unrecorded("macOS DTrace diagnostic: never recorded".into())
     } else {
         How::Failed
@@ -2183,7 +2217,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             };
         }
         #[cfg(target_os = "macos")]
-        if !o.no_record && env_switch("STOOP_DTRACE_DIAGNOSTIC", false) {
+        if diagnostic_requested(
+            explain,
+            o.no_record,
+            env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
+        ) {
             if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
                 return outcome;
             }
@@ -2246,14 +2284,28 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             .join(" "),
         o.mention
     );
-    let candidates = ambient_env(&mention, &o.ignore_env);
+    let maintenance = maintenance_count();
+    let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
+    let mut candidates = ambient_env(&mention, &o.ignore_env);
+    candidates.retain(|name| !injected(name));
+    let forced = if o.env.iter().any(|name| injected(name)) {
+        std::borrow::Cow::Owned(
+            o.env
+                .iter()
+                .filter(|name| !injected(name))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(o.env.as_slice())
+    };
     let salt = env_salt();
-    let volatile = volatile::decide(&volatile::Request {
+    let mut volatile = volatile::decide(&volatile::Request {
         store: &volatile_store,
         key: &key,
         candidates: &candidates,
         mention: &mention,
-        forced: &o.env,
+        forced: &forced,
         ignore: &o.ignore_env,
         salt: salt.as_deref(),
         learn: learning_on(&o),
@@ -2262,6 +2314,10 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         persist: !explain && !o.no_record,
         now: now(),
     });
+    // Previously learned names can reenter the plan even when absent from candidates.
+    volatile.plan.counted.retain(|name| !injected(name));
+    volatile.plan.excluded.retain(|(name, _)| !injected(name));
+    volatile.plan.learned.retain(|name| !injected(name));
     for line in &volatile.changes {
         if !o.quiet {
             eprintln!("stoop: {line}");
@@ -5344,9 +5400,20 @@ mod diagnostic_how_tests {
 
     #[test]
     fn a_passing_diagnostic_run_is_blocked_and_a_failing_one_is_a_failed_step() {
-        assert!(matches!(diagnostic_how(0), How::Unrecorded(_)));
-        assert!(matches!(diagnostic_how(3), How::Failed));
-        assert!(matches!(diagnostic_how(-1), How::Failed));
+        assert!(matches!(diagnostic_how(0, false), How::Unrecorded(_)));
+        assert!(matches!(diagnostic_how(3, false), How::Failed));
+        assert!(matches!(diagnostic_how(-1, false), How::Failed));
+        assert!(matches!(diagnostic_how(0, true), How::Untraced));
+        assert!(matches!(diagnostic_how(3, true), How::Untraced));
+    }
+
+    #[test]
+    fn diagnostic_gate_is_independent_of_record_role() {
+        for no_record in [false, true] {
+            assert!(diagnostic_requested(false, no_record, true));
+            assert!(!diagnostic_requested(false, no_record, false));
+            assert!(!diagnostic_requested(true, no_record, true));
+        }
     }
 }
 
@@ -6757,6 +6824,28 @@ mod remote_merge_tests {
 #[cfg(test)]
 mod maintenance_guard_tests {
     use super::*;
+
+    #[test]
+    fn only_the_two_appended_pairs_are_overwritten() {
+        for name in [
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+            "GIT_CONFIG_KEY_2",
+            "GIT_CONFIG_VALUE_2",
+        ] {
+            assert!(maintenance_override(name, 1), "{name}");
+        }
+        for name in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_3",
+            "GIT_CONFIG_KEY_01",
+            "GIT_CONFIG_KEY_+1",
+        ] {
+            assert!(!maintenance_override(name, 1), "{name}");
+        }
+    }
 
     #[test]
     fn nested_maintenance_guards_restore_the_original_environment() {

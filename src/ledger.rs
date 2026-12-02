@@ -21,6 +21,8 @@ pub(crate) struct Row {
     pub full: bool,
     pub lookup_ms: u64,
     pub command_ms: u64,
+    #[serde(default)]
+    pub saved_ms: u64,
     pub dropped: usize,
     pub reason: String,
     #[serde(default)]
@@ -73,11 +75,17 @@ fn decision_text(decision: Decision) -> &'static str {
 }
 
 #[cfg(unix)]
-pub(crate) fn append(outcome: &Outcome, argv: &[OsString], root: &Path, cwd: &Path) {
+pub(crate) fn append(
+    outcome: &Outcome,
+    argv: &[OsString],
+    root: &Path,
+    cwd: &Path,
+    started: std::time::Instant,
+) {
     let Some(dir) = directory() else {
         return;
     };
-    let Some(row) = row_for(outcome, argv, root, cwd) else {
+    let Some(row) = row_for(outcome, argv, root, cwd, started) else {
         return;
     };
     if let Err(error) = unix::append_row(&dir, &row) {
@@ -89,7 +97,14 @@ pub(crate) fn append(outcome: &Outcome, argv: &[OsString], root: &Path, cwd: &Pa
 }
 
 #[cfg(windows)]
-pub(crate) fn append(_outcome: &Outcome, _argv: &[OsString], _root: &Path, _cwd: &Path) {}
+pub(crate) fn append(
+    _outcome: &Outcome,
+    _argv: &[OsString],
+    _root: &Path,
+    _cwd: &Path,
+    _started: std::time::Instant,
+) {
+}
 
 #[cfg(unix)]
 pub(crate) fn with_reader<T>(read: impl FnOnce(std::fs::File) -> T) -> std::io::Result<Option<T>> {
@@ -105,7 +120,13 @@ pub(crate) fn open_summary_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn row_for(outcome: &Outcome, argv: &[OsString], root: &Path, cwd: &Path) -> Option<Row> {
+fn row_for(
+    outcome: &Outcome,
+    argv: &[OsString],
+    root: &Path,
+    cwd: &Path,
+    started: std::time::Instant,
+) -> Option<Row> {
     let decision = outcome.report.decision?;
     let relative = crate::pathutil::cwd_key(root, cwd);
     Some(Row {
@@ -118,6 +139,10 @@ fn row_for(outcome: &Outcome, argv: &[OsString], root: &Path, cwd: &Path) -> Opt
         full: outcome.report.full,
         lookup_ms: outcome.report.lookup_ms,
         command_ms: outcome.report.command_ms,
+        saved_ms: outcome
+            .measure
+            .contribution(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+            .map_or(0, |counters| counters.saved_ms),
         dropped: outcome.report.dropped,
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
@@ -544,7 +569,14 @@ mod tests {
                 },
             };
             let argv = vec![OsString::from(format!("hello\n{}", "á".repeat(201)))];
-            let row = row_for(&outcome, &argv, Path::new("/work"), Path::new("/work/sub")).unwrap();
+            let row = row_for(
+                &outcome,
+                &argv,
+                Path::new("/work"),
+                Path::new("/work/sub"),
+                std::time::Instant::now(),
+            )
+            .unwrap();
             assert_eq!(row.decision, expected);
             assert_eq!(row.command.chars().count(), 200);
             assert_eq!(row.reason.chars().count(), 200);
@@ -558,7 +590,48 @@ mod tests {
             measure: Default::default(),
             report: Report::default(),
         };
-        assert!(row_for(&outcome, &[], Path::new("."), Path::new(".")).is_none());
+        assert!(row_for(
+            &outcome,
+            &[],
+            Path::new("."),
+            Path::new("."),
+            std::time::Instant::now()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn skipped_rows_use_net_saved_time_and_unknown_durations_are_zero() {
+        use crate::metrics::measure::Measure;
+        use std::time::{Duration, Instant};
+
+        let mut outcome = Outcome {
+            status: 0,
+            key: "key".into(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+            measure: Measure::Skip {
+                duration_ms: Some(60_000),
+                age_s: 0,
+                inputs: 0,
+            },
+            report: Report {
+                decision: Some(Decision::Skipped),
+                ..Report::default()
+            },
+        };
+        let started = Instant::now() - Duration::from_millis(200);
+        let row = row_for(&outcome, &[], Path::new("."), Path::new("."), started).unwrap();
+        assert!(row.saved_ms <= 59_800 && row.saved_ms > 0);
+        outcome.measure = Measure::Skip {
+            duration_ms: None,
+            age_s: 0,
+            inputs: 0,
+        };
+        let row = row_for(&outcome, &[], Path::new("."), Path::new("."), started).unwrap();
+        assert_eq!(row.saved_ms, 0);
     }
 }
 
@@ -588,6 +661,7 @@ mod windows_tests {
                 &[OsString::from("command")],
                 Path::new("."),
                 Path::new("."),
+                std::time::Instant::now(),
             );
             let temp = std::env::var_os("RUNNER_TEMP").unwrap();
             assert!(!Path::new(&temp).join("stoop").exists());

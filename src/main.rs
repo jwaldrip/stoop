@@ -621,6 +621,7 @@ fn install_panic_hook() {
                 eprintln!("stoop: internal error before the command started: {message}; running it plainly");
                 let mut command = std::process::Command::new(&plain_argv[0]);
                 command.args(&plain_argv[1..]);
+                command.envs(run::maintenance_env());
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::CommandExt;
@@ -687,7 +688,7 @@ fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -
     };
     #[cfg(feature = "fault-injection")]
     inject_after();
-    ledger::append(&outcome, &argv, &root, &cwd);
+    ledger::append(&outcome, &argv, &root, &cwd, started);
     metrics::note(&store, outcome.measure, started);
     outcome.status
 }
@@ -1351,7 +1352,7 @@ fn shell_publishing(
                     ..run::Report::default()
                 },
             };
-            ledger::append(&outcome, &o.argv, root, &cwd);
+            ledger::append(&outcome, &o.argv, root, &cwd, started);
         }
         return status;
     }
@@ -1367,7 +1368,7 @@ fn shell_publishing(
     let outcome = run::run_outcome(std::mem::take(o), false);
     #[cfg(feature = "fault-injection")]
     inject_after();
-    ledger::append(&outcome, &argv, root, &cwd);
+    ledger::append(&outcome, &argv, root, &cwd, started);
     let finished = (|| -> Result<(), String> {
         let _lock = state.lock()?;
         if state.blocked()? {
