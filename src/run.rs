@@ -1014,6 +1014,12 @@ fn claim_owner(owner: &mut Option<std::thread::ThreadId>) -> bool {
     }
 }
 
+fn clear_launch_owner() {
+    *LAUNCH_OWNER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
 fn claim_launch() {
     let claimed = claim_owner(
         &mut LAUNCH_OWNER
@@ -1068,9 +1074,13 @@ pub(crate) fn launch_state() -> LaunchState {
 }
 
 pub(crate) fn set_launch_state(value: LaunchState) {
+    let finished = matches!(value, LaunchState::Finished { .. });
     *LAUNCH_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = value;
+    if finished {
+        clear_launch_owner();
+    }
 }
 
 fn set_unless_finished(value: LaunchState) {
@@ -1529,6 +1539,7 @@ fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
         };
     });
     set_launch_state(LaunchState::Idle);
+    clear_launch_owner();
 }
 
 // The caller holds the key lock. A same-user process that ignores it can still replace
@@ -6321,6 +6332,41 @@ mod launch_state_tests {
         assert!(
             !std::thread::spawn(claim_panic_launch).join().unwrap(),
             "another thread claimed an owned launch"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sequential_runs_from_different_threads_release_the_launch_claim() {
+        if isolated(
+            "run::launch_state_tests::sequential_runs_from_different_threads_release_the_launch_claim",
+        ) {
+            return;
+        }
+        fn run_once() -> i32 {
+            run_outcome(
+                Opts {
+                    argv: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                    pass_env: vec![ID_TOKEN_VARS[0]],
+                    ..Opts::default()
+                },
+                false,
+            )
+            .status
+        }
+        assert_eq!(std::thread::spawn(run_once).join().unwrap(), 0);
+        assert!(
+            std::thread::spawn(claim_panic_launch).join().unwrap(),
+            "the finished command retained its launch claim"
+        );
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(run_once());
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(0),
+            "the next run could not acquire a fresh launch claim"
         );
     }
 
