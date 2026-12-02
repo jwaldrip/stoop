@@ -129,4 +129,7 @@ func runFoldContract(t *testing.T, s store.Store) {
 	if err != nil || cp != before {
 		t.Fatal("orphan refusal changed checkpoint")
 	}
+	if _, err := store.Advance(ctx, s, "2026-12-13", store.Day{Date: "2026-12-12"}, "2026-12-31"); !errors.Is(err, store.ErrBadDoc) {
+		t.Fatalf("orphan skipped by recovery=%v", err)
+	}
 }

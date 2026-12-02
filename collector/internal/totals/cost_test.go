@@ -18,9 +18,19 @@ type countedStore struct {
 	queries, docs, transactions int
 }
 
+type countedTx struct {
+	store.Tx
+	parent *countedStore
+}
+
+func (tx countedTx) HasDay(from, to string) (bool, error) {
+	tx.parent.queries++
+	return tx.Tx.HasDay(from, to)
+}
+
 func (s *countedStore) Update(ctx context.Context, fn func(store.Tx) error) error {
 	s.transactions++
-	return s.Store.Update(ctx, fn)
+	return s.Store.Update(ctx, func(tx store.Tx) error { return fn(countedTx{tx, s}) })
 }
 func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	s.queries += 5 * ((len(f.Days) + 14) / 15)
@@ -38,6 +48,14 @@ func (s *countedStore) Checkpoint(ctx context.Context) (store.Checkpoint, bool, 
 	s.docs++
 	return s.Store.Checkpoint(ctx)
 }
+func (s *countedStore) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
+	s.queries++
+	day, found, err := s.Store.FirstDay(ctx, source, from, to)
+	if found {
+		s.docs++
+	}
+	return day, found, err
+}
 func (s *countedStore) Days(ctx context.Context, from, to string) ([]store.Day, error) {
 	d, err := s.Store.Days(ctx, from, to)
 	s.docs += len(d)
@@ -52,7 +70,7 @@ func seedHistory(t *testing.T, history int, now time.Time) *memory.Store {
 	db := memory.New()
 	today := midnight(now)
 	first := today.AddDate(0, 0, -history-4)
-	if _, err := store.Skip(ctx, db, date(first.AddDate(0, 0, -1))); err != nil {
+	if _, err := store.Init(ctx, db, date(first.AddDate(0, 0, -1))); err != nil {
 		t.Fatal(err)
 	}
 	for i := range history {
@@ -135,7 +153,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 	db := memory.New()
 	today := midnight(now)
 	old := date(today.AddDate(0, 0, -800))
-	if _, err := store.Skip(ctx, db, old); err != nil {
+	if _, err := store.Init(ctx, db, old); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.MarkLaunch(ctx, store.CI, old); err != nil {
@@ -163,10 +181,10 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	cp, ok, err := db.Checkpoint(ctx)
-	if err != nil || !ok || cp.Through != date(today.AddDate(0, 0, -33)) || cp.Folded != 2 {
+	if err != nil || !ok || cp.Through != date(today.AddDate(0, 0, -35)) || cp.Folded != 0 || cp.Unverified != 765 {
 		t.Fatalf("checkpoint=%+v err=%v", cp, err)
 	}
-	if result.Last30.Jobs != 30 || result.Since.Jobs != 35 {
+	if result.Last30.Jobs != 30 || result.Since.Jobs != 35 || result.Since.Complete || result.Since.PendingDays != 0 {
 		t.Fatalf("result=%+v", result)
 	}
 	if counted.queries > 51 || counted.transactions > 3 {

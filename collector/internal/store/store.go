@@ -15,6 +15,8 @@ const (
 	Developer Source = schema.Developer
 )
 
+const JobTTLDays = 35
+
 var (
 	ErrUnavailable    = errors.New("store unavailable")
 	ErrIndexMissing   = errors.New("store index missing")
@@ -63,10 +65,12 @@ type Day struct {
 }
 
 type Checkpoint struct {
-	Through string
-	Folded  int64
-	CI      Agg
-	Dev     schema.Counters
+	Through           string
+	Folded            int64
+	Unverified        int64
+	UnverifiedThrough string
+	CI                Agg
+	Dev               schema.Counters
 }
 
 type Tx interface {
@@ -75,6 +79,7 @@ type Tx interface {
 	Launch() (string, string, error)
 	Checkpoint() (Checkpoint, bool, error)
 	Day(date string) (Day, bool, error)
+	HasDay(from, to string) (bool, error)
 	PutJob(Job) error
 	PutProject(Project) error
 	PutLaunch(ci, developer string) error
@@ -90,6 +95,7 @@ type Store interface {
 	ProjectsSince(context.Context, string) (int64, error)
 	Checkpoint(context.Context) (Checkpoint, bool, error)
 	Days(context.Context, string, string) ([]Day, error)
+	FirstDay(context.Context, Source, string, string) (string, bool, error)
 	Launch(context.Context) (string, string, error)
 	MarkLaunch(context.Context, Source, string) error
 	DeleteProject(context.Context, string, int) (int64, bool, error)

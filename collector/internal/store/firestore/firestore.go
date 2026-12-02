@@ -3,6 +3,7 @@ package firestorestore
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -19,7 +20,11 @@ type Store struct {
 }
 
 func New(client *firestore.Client) *Store {
-	return &Store{client: client, gate: make(chan struct{}, 1)}
+	s := &Store{client: client}
+	if os.Getenv("FIRESTORE_EMULATOR_HOST") != "" {
+		s.gate = make(chan struct{}, 1)
+	}
+	return s
 }
 func class(err error) error {
 	if err == nil {
@@ -249,6 +254,14 @@ func (t *tx) Day(date string) (store.Day, bool, error) {
 	d, err := readDay(date, snap.Data())
 	return d, err == nil, err
 }
+func (t *tx) HasDay(from, to string) (bool, error) {
+	if t.wrote {
+		return false, store.ErrReadAfterWrite
+	}
+	q := t.parent.client.Collection("days").OrderBy(firestore.DocumentID, firestore.Asc).StartAt(from).EndAt(to).Limit(1)
+	docs, err := t.transaction.Documents(q).GetAll()
+	return len(docs) > 0, err
+}
 func (t *tx) PutDay(d store.Day) error {
 	t.wrote = true
 	return t.transaction.Create(t.parent.client.Collection("days").Doc(d.Date), dayMap(d))
@@ -258,13 +271,14 @@ func (t *tx) PutCheckpoint(cp store.Checkpoint) error {
 	return t.transaction.Set(t.parent.client.Collection("checkpoints").Doc("totals"), checkpointMap(cp))
 }
 func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
-	// Serialize local transactions to avoid emulator lock-upgrade deadlocks.
-	// Other instances still rely on Firestore's transaction conflict handling.
-	select {
-	case s.gate <- struct{}{}:
-		defer func() { <-s.gate }()
-	case <-ctx.Done():
-		return store.ErrUnavailable
+	if s.gate != nil {
+		// The emulator can deadlock while upgrading concurrent transaction locks.
+		select {
+		case s.gate <- struct{}{}:
+			defer func() { <-s.gate }()
+		case <-ctx.Done():
+			return store.ErrUnavailable
+		}
 	}
 	return class(s.client.RunTransaction(ctx, func(_ context.Context, t *firestore.Transaction) error { return fn(&tx{parent: s, transaction: t}) }))
 }
@@ -281,6 +295,22 @@ func (s *Store) query(f store.Filter) (firestore.Query, error) {
 		q = q.Where("established", "==", true)
 	}
 	return q, nil
+}
+func (s *Store) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
+	if (source != store.CI && source != store.Developer) || !store.ValidDate(from) || !store.ValidDate(to) || from > to {
+		return "", false, store.ErrBadDoc
+	}
+	q := s.client.Collection("jobs").Where("established", "==", true).Where("source", "==", string(source)).
+		Where("day", ">=", from).Where("day", "<=", to).OrderBy("day", firestore.Asc).Limit(1).Select("day")
+	docs, err := q.Documents(ctx).GetAll()
+	if err != nil {
+		return "", false, class(err)
+	}
+	if len(docs) == 0 {
+		return "", false, nil
+	}
+	day, _ := docs[0].Data()["day"].(string)
+	return day, true, nil
 }
 func aggIn(ctx context.Context, q firestore.Query, names []string, tx *firestore.Transaction) (map[string]interface{}, error) {
 	a := q.NewAggregationQuery().WithCount("jobs")
@@ -489,10 +519,11 @@ func readDay(id string, m map[string]interface{}) (store.Day, error) {
 func checkpointMap(cp store.Checkpoint) map[string]interface{} {
 	m := dayMap(store.Day{CI: cp.CI, Dev: cp.Dev})
 	m["v"], m["through"], m["folded"] = int64(1), cp.Through, cp.Folded
+	m["unverified"], m["unverified_through"] = cp.Unverified, cp.UnverifiedThrough
 	return m
 }
 func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
-	names := append([]string{"v", "through", "folded", "jobs", "jobs_skipping", "developer"}, counterNames...)
+	names := append([]string{"v", "through", "folded", "unverified", "unverified_through", "jobs", "jobs_skipping", "developer"}, counterNames...)
 	if !fields(m, names...) {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
@@ -508,11 +539,23 @@ func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
 	if !ok || folded < 0 {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
+	unverified, ok := intField(m, "unverified")
+	if !ok {
+		return store.Checkpoint{}, store.ErrBadDoc
+	}
+	unverifiedThrough, ok := stringField(m, "unverified_through")
+	if !ok {
+		return store.Checkpoint{}, store.ErrBadDoc
+	}
 	d, err := decodeDay(through, m)
 	if err != nil {
 		return store.Checkpoint{}, err
 	}
-	return store.Checkpoint{Through: through, Folded: folded, CI: d.CI, Dev: d.Dev}, nil
+	cp := store.Checkpoint{Through: through, Folded: folded, Unverified: unverified, UnverifiedThrough: unverifiedThrough, CI: d.CI, Dev: d.Dev}
+	if !store.ValidCheckpoint(cp) {
+		return store.Checkpoint{}, store.ErrBadDoc
+	}
+	return cp, nil
 }
 func (s *Store) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) {
 	snap, err := s.client.Collection("checkpoints").Doc("totals").Get(ctx)

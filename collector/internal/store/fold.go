@@ -60,8 +60,24 @@ func validCounters(c schema.Counters) bool {
 func validDay(d Day) bool {
 	return ValidDate(d.Date) && d.CI.Jobs >= 0 && d.CI.JobsSkipping >= 0 && d.CI.JobsSkipping <= d.CI.Jobs && validCounters(d.CI.Counters) && validCounters(d.Dev)
 }
-func validCheckpoint(cp Checkpoint) bool {
-	return cp.Folded >= 0 && validDay(Day{Date: cp.Through, CI: cp.CI, Dev: cp.Dev})
+func ValidCheckpoint(cp Checkpoint) bool {
+	return cp.Folded >= 0 && cp.Unverified >= 0 &&
+		((cp.Unverified == 0 && cp.UnverifiedThrough == "") ||
+			(cp.Unverified > 0 && ValidDate(cp.UnverifiedThrough) && cp.UnverifiedThrough <= cp.Through)) &&
+		validDay(Day{Date: cp.Through, CI: cp.CI, Dev: cp.Dev})
+}
+
+func addDay(cp *Checkpoint, d Day) (err error) {
+	if cp.CI.Jobs, err = sum(cp.CI.Jobs, d.CI.Jobs); err != nil {
+		return err
+	}
+	if cp.CI.JobsSkipping, err = sum(cp.CI.JobsSkipping, d.CI.JobsSkipping); err != nil {
+		return err
+	}
+	if err = addCounters(&cp.CI.Counters, d.CI.Counters); err != nil {
+		return err
+	}
+	return addCounters(&cp.Dev, d.Dev)
 }
 
 // Fold creates a day and advances its cumulative checkpoint in one transaction.
@@ -75,7 +91,7 @@ func Fold(ctx context.Context, s Store, d Day) (Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		if exists && !validCheckpoint(cp) {
+		if exists && !ValidCheckpoint(cp) {
 			return ErrBadDoc
 		}
 		current = cp
@@ -104,18 +120,7 @@ func Fold(ctx context.Context, s Store, d Day) (Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		cp.CI.Jobs, err = sum(cp.CI.Jobs, d.CI.Jobs)
-		if err != nil {
-			return err
-		}
-		cp.CI.JobsSkipping, err = sum(cp.CI.JobsSkipping, d.CI.JobsSkipping)
-		if err != nil {
-			return err
-		}
-		if err = addCounters(&cp.CI.Counters, d.CI.Counters); err != nil {
-			return err
-		}
-		if err = addCounters(&cp.Dev, d.Dev); err != nil {
+		if err = addDay(&cp, d); err != nil {
 			return err
 		}
 		if err = tx.PutDay(d); err != nil {
@@ -130,8 +135,8 @@ func Fold(ctx context.Context, s Store, d Day) (Checkpoint, error) {
 	return current, err
 }
 
-// Skip advances the watermark without fabricating missing day totals.
-func Skip(ctx context.Context, s Store, through string) (Checkpoint, error) {
+// Init creates the checkpoint before the earliest known launch.
+func Init(ctx context.Context, s Store, through string) (Checkpoint, error) {
 	if !ValidDate(through) {
 		return Checkpoint{}, ErrBadDoc
 	}
@@ -141,15 +146,72 @@ func Skip(ctx context.Context, s Store, through string) (Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		if exists && !validCheckpoint(cp) {
+		if exists && !ValidCheckpoint(cp) {
 			return ErrBadDoc
 		}
 		current = cp
-		if exists && through <= cp.Through {
+		if exists {
 			return ErrExists
 		}
 		cp.Through = through
 		if err := tx.PutCheckpoint(cp); err != nil {
+			return err
+		}
+		current = cp
+		return nil
+	})
+	return current, err
+}
+
+// Advance includes retained late data and records days that may have expired.
+func Advance(ctx context.Context, s Store, from string, d Day, late string) (Checkpoint, error) {
+	after, err := next(d.Date)
+	if err != nil || !ValidDate(from) || !ValidDate(late) || from > after || d.Date > late || !validDay(d) ||
+		(from == after && (d.CI != (Agg{}) || d.Dev != (schema.Counters{}))) {
+		return Checkpoint{}, ErrBadDoc
+	}
+	var current Checkpoint
+	err = s.Update(ctx, func(tx Tx) error {
+		cp, exists, err := tx.Checkpoint()
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrOutOfOrder
+		}
+		if !ValidCheckpoint(cp) {
+			return ErrBadDoc
+		}
+		current = cp
+		if d.Date <= cp.Through {
+			return ErrExists
+		}
+		if from <= cp.Through {
+			return ErrOutOfOrder
+		}
+		first, err := next(cp.Through)
+		if err != nil {
+			return err
+		}
+		orphan, err := tx.HasDay(first, d.Date)
+		if err != nil {
+			return err
+		}
+		if orphan {
+			return ErrBadDoc
+		}
+		before, _ := time.Parse("2006-01-02", cp.Through)
+		end, _ := time.Parse("2006-01-02", d.Date)
+		days := (end.Unix() - before.Unix()) / 86400
+		cp.Unverified, err = sum(cp.Unverified, days)
+		if err != nil {
+			return err
+		}
+		if err = addDay(&cp, d); err != nil {
+			return err
+		}
+		cp.Through, cp.UnverifiedThrough = d.Date, d.Date
+		if err = tx.PutCheckpoint(cp); err != nil {
 			return err
 		}
 		current = cp

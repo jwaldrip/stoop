@@ -8,6 +8,7 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	"github.com/jwaldrip/stoop/collector/internal/store/memory"
+	"github.com/jwaldrip/stoop/collector/internal/store/storetest"
 )
 
 func TestFoldRefusesMissingCheckpointAndOverflow(t *testing.T) {
@@ -17,7 +18,7 @@ func TestFoldRefusesMissingCheckpointAndOverflow(t *testing.T) {
 	if _, err := store.Fold(ctx, db, day); !errors.Is(err, store.ErrOutOfOrder) {
 		t.Fatalf("missing=%v", err)
 	}
-	cp, err := store.Skip(ctx, db, "2026-12-01")
+	cp, err := store.Init(ctx, db, "2026-12-01")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,9 @@ func TestFoldRefusesMissingCheckpointAndOverflow(t *testing.T) {
 	if err != nil || !ok || got != cp {
 		t.Fatal("overflow changed checkpoint")
 	}
-	if _, err := store.Skip(ctx, db, "2026-12-01"); !errors.Is(err, store.ErrExists) {
+	if _, err := store.Init(ctx, db, "2026-12-01"); !errors.Is(err, store.ErrExists) {
 		t.Fatalf("backward skip=%v", err)
 	}
 }
+
+func TestRecoveryContract(t *testing.T) { storetest.Recovery(t, memory.New()) }

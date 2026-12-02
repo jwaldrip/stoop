@@ -41,11 +41,18 @@ type Window struct {
 	Metrics
 	Developer Metrics `json:"developer"`
 }
+type SinceWindow struct {
+	Window
+	Complete       bool   `json:"complete"`
+	CompleteFrom   string `json:"complete_from"`
+	UnverifiedDays int64  `json:"unverified_days"`
+	PendingDays    int64  `json:"pending_days"`
+}
 type Response struct {
-	V      int    `json:"v"`
-	AsOf   string `json:"as_of"`
-	Last30 Window `json:"last_30_days"`
-	Since  Window `json:"since_launch"`
+	V      int         `json:"v"`
+	AsOf   string      `json:"as_of"`
+	Last30 Window      `json:"last_30_days"`
+	Since  SinceWindow `json:"since_launch"`
 }
 type badgeResponse struct {
 	V      int    `json:"v"`
@@ -198,9 +205,15 @@ func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error)
 	}
 	f := &flight[[]byte]{done: make(chan struct{})}
 	s.totalFlight = f
-	s.nextTotalsAttempt = now.Add(time.Minute)
 	s.mu.Unlock()
+	go s.refreshTotals(f)
+	return await(ctx, f)
+}
 
+func (s *Service) refreshTotals(f *flight[[]byte]) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	now := s.now().UTC()
 	err := s.withGate(ctx, func() error {
 		result, err := s.computeTotals(ctx, now)
 		if err != nil {
@@ -214,13 +227,13 @@ func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error)
 	})
 	s.mu.Lock()
 	f.err = err
+	s.nextTotalsAttempt = s.now().UTC().Add(time.Minute)
 	if err == nil {
-		s.totals, s.totalsUntil = f.value, now.Add(cacheLife)
+		s.totals, s.totalsUntil = f.value, s.now().UTC().Add(cacheLife)
 	}
 	s.totalFlight = nil
 	close(f.done)
 	s.mu.Unlock()
-	return f.value, f.err
 }
 
 func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badge, error) {
@@ -248,7 +261,14 @@ func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badg
 	f := &flight[Badge]{done: make(chan struct{})}
 	s.badgeFlights[id] = f
 	s.mu.Unlock()
+	go s.refreshBadge(f, id)
+	return await(ctx, f)
+}
 
+func (s *Service) refreshBadge(f *flight[Badge], id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	now := s.now().UTC()
 	err := s.withGate(ctx, func() error {
 		var err error
 		f.value, err = s.computeBadge(ctx, id, now)
@@ -268,7 +288,7 @@ func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badg
 	delete(s.badgeFlights, id)
 	close(f.done)
 	s.mu.Unlock()
-	return f.value, f.err
+	return
 }
 
 func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {
@@ -327,57 +347,126 @@ func dateRange(from, to string) ([]string, error) {
 }
 
 func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, error) {
+	ciLaunch, devLaunch, err := s.store.Launch(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	cp, exists, err := s.store.Checkpoint(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	if fresh := s.now().UTC(); fresh.After(now) {
+		now = fresh
+	}
 	today := midnight(now)
 	to := date(today)
 	from := date(today.AddDate(0, 0, -29))
 	last := date(today.AddDate(0, 0, -3))
-	// A request admitted just before the 48-hour boundary may still be committing.
 	if now.Before(today.Add(time.Minute)) {
 		last = date(today.AddDate(0, 0, -4))
-	}
-	ciLaunch, devLaunch, err := s.store.Launch(ctx)
-	if err != nil {
-		return Response{}, err
 	}
 	for _, launch := range []string{ciLaunch, devLaunch} {
 		if launch != "" && (!store.ValidDate(launch) || launch > to) {
 			return Response{}, store.ErrBadDoc
 		}
 	}
-	cp, exists, err := s.store.Checkpoint(ctx)
-	if err != nil {
-		return Response{}, err
-	}
-	if exists && (!store.ValidDate(cp.Through) || cp.Through > last) {
+	if exists && (!store.ValidCheckpoint(cp) || cp.Through > last) {
 		return Response{}, store.ErrBadDoc
 	}
 	start := ciLaunch
 	if start == "" || (devLaunch != "" && devLaunch < start) {
 		start = devLaunch
 	}
-	if exists {
-		start, err = dayAfter(cp.Through)
-		if err != nil {
-			return Response{}, err
-		}
-	}
-	floor := date(today.AddDate(0, 0, -34))
-	if start != "" && (!exists || start < floor) {
-		if start < floor {
-			start = floor
-		}
+	if !exists && start != "" {
 		startDay, _ := time.Parse("2006-01-02", start)
 		through := date(startDay.AddDate(0, 0, -1))
 		if through > last {
 			through = last
 		}
-		cp, err = store.Skip(ctx, s.store, through)
+		cp, err = store.Init(ctx, s.store, through)
 		if err != nil && !errors.Is(err, store.ErrExists) {
 			return Response{}, err
 		}
 		exists = true
 	}
-	if exists {
+	safe := date(midnight(now.Add(time.Minute)).AddDate(0, 0, -(store.JobTTLDays - 1)))
+	safeDay, _ := time.Parse("2006-01-02", safe)
+	lateEnd := date(safeDay.AddDate(0, 0, -1))
+	if exists && cp.Through < lateEnd {
+		first, err := dayAfter(cp.Through)
+		if err != nil {
+			return Response{}, err
+		}
+		var found [2]string
+		earliest := ""
+		for i, part := range []struct {
+			source store.Source
+			launch string
+		}{{store.CI, ciLaunch}, {store.Developer, devLaunch}} {
+			if part.launch == "" {
+				continue
+			}
+			lo := first
+			if lo < part.launch {
+				lo = part.launch
+			}
+			if lo > lateEnd {
+				continue
+			}
+			day, ok, err := s.store.FirstDay(ctx, part.source, lo, lateEnd)
+			if err != nil {
+				return Response{}, err
+			}
+			if !ok {
+				continue
+			}
+			if !store.ValidDate(day) || day < lo || day > lateEnd {
+				day = lo
+			}
+			found[i] = day
+			if earliest == "" || day < earliest {
+				earliest = day
+			}
+		}
+		var d store.Day
+		var advanceFrom string
+		if earliest == "" {
+			d.Date = lateEnd
+			advanceFrom, err = dayAfter(lateEnd)
+			if err != nil {
+				return Response{}, err
+			}
+		} else {
+			begin, _ := time.Parse("2006-01-02", earliest)
+			d.Date = date(begin.AddDate(0, 0, 1))
+			if d.Date > lateEnd {
+				d.Date = lateEnd
+			}
+			advanceFrom = earliest
+			for i, source := range []store.Source{store.CI, store.Developer} {
+				if found[i] == "" || found[i] > d.Date {
+					continue
+				}
+				selected, err := dateRange(found[i], d.Date)
+				if err != nil {
+					return Response{}, err
+				}
+				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: source, Days: selected})
+				if err != nil {
+					return Response{}, err
+				}
+				if source == store.CI {
+					d.CI = value
+				} else {
+					d.Dev = value.Counters
+				}
+			}
+		}
+		cp, err = store.Advance(ctx, s.store, advanceFrom, d, lateEnd)
+		if err != nil && !errors.Is(err, store.ErrExists) && !errors.Is(err, store.ErrOutOfOrder) {
+			return Response{}, err
+		}
+	} else if exists {
 		for range 2 {
 			next, err := dayAfter(cp.Through)
 			if err != nil {
@@ -431,6 +520,9 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 		liveStart, err := dayAfter(cp.Through)
 		if err != nil {
 			return Response{}, err
+		}
+		if liveStart < safe {
+			liveStart = safe
 		}
 		for _, part := range []struct {
 			source    store.Source
@@ -491,8 +583,26 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 	if projects > maxSafe {
 		projects = maxSafe
 	}
-	if ciLaunch == "" {
-		ciLaunch = to
+	if start == "" {
+		start = to
 	}
-	return Response{V: 1, AsOf: now.Format(time.RFC3339), Last30: lastCI.window(from, to, &projects, &lastDev), Since: allCI.window(ciLaunch, to, nil, &allDev)}, nil
+	var pending int64
+	if exists && cp.Through < lateEnd {
+		a, _ := time.Parse("2006-01-02", cp.Through)
+		b, _ := time.Parse("2006-01-02", lateEnd)
+		pending = (b.Unix() - a.Unix()) / 86400
+	}
+	completeFrom := start
+	gapEnd := cp.UnverifiedThrough
+	if pending > 0 {
+		gapEnd = lateEnd
+	}
+	if gapEnd != "" {
+		completeFrom, err = dayAfter(gapEnd)
+		if err != nil {
+			return Response{}, err
+		}
+	}
+	since := SinceWindow{Window: allCI.window(start, to, nil, &allDev), Complete: cp.Unverified == 0 && pending == 0, CompleteFrom: completeFrom, UnverifiedDays: cp.Unverified, PendingDays: pending}
+	return Response{V: 1, AsOf: now.Format(time.RFC3339), Last30: lastCI.window(from, to, &projects, &lastDev), Since: since}, nil
 }

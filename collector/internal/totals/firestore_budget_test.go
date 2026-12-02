@@ -77,3 +77,63 @@ func TestFirestoreWorstCaseRefreshDeadline(t *testing.T) {
 		t.Fatalf("refresh took %s", elapsed)
 	}
 }
+
+func TestFirestoreRecoversRetainedOldJobs(t *testing.T) {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must be loopback")
+	}
+	ctx := context.Background()
+	client, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-recovery-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	db := firestorestore.New(client)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	today := midnight(now)
+	old := date(today.AddDate(0, 0, -800))
+	if _, err := store.Init(ctx, db, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []store.Source{store.CI, store.Developer} {
+		if err := db.MarkLaunch(ctx, source, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Update(ctx, func(tx store.Tx) error {
+		for _, source := range []store.Source{store.CI, store.Developer} {
+			for _, age := range []int{50, 40} {
+				j := store.Job{ID: fmt.Sprintf("%s-%d", source, age), PKey: "project", Source: source, Day: date(today.AddDate(0, 0, -age)), Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{1, 2, 2} {
+		req, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		body, err := New(db, func() time.Time { return now }).Totals(req, func() bool { return true })
+		cancel()
+		if err != nil {
+			t.Fatalf("refresh=%d err=%v", i, err)
+		}
+		var out Response
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Since.Jobs != want || out.Since.Developer.Checks != want || out.Since.Complete {
+			t.Fatalf("refresh=%d result=%+v", i, out)
+		}
+	}
+}

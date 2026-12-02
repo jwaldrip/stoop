@@ -17,6 +17,7 @@ import (
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
+	"github.com/jwaldrip/stoop/collector/internal/store/storetest"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -78,7 +79,7 @@ func TestFoldRetriesAndAmbiguousCommit(t *testing.T) {
 			client := wireClient(t, grpc.WithUnaryInterceptor(interceptor))
 			db := New(client)
 			ctx := context.Background()
-			if _, err := store.Skip(ctx, db, "2026-11-30"); err != nil {
+			if _, err := store.Init(ctx, db, "2026-11-30"); err != nil {
 				t.Fatal(err)
 			}
 			day := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, JobsSkipping: 1, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}}
@@ -161,7 +162,7 @@ func TestIndependentStoresFoldSameDayOnce(t *testing.T) {
 	first, second := New(client), New(client)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if _, err := store.Skip(ctx, first, "2026-11-30"); err != nil {
+	if _, err := store.Init(ctx, first, "2026-11-30"); err != nil {
 		t.Fatal(err)
 	}
 	day := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, JobsSkipping: 1, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}}
@@ -190,3 +191,56 @@ func TestIndependentStoresFoldSameDayOnce(t *testing.T) {
 		t.Fatalf("checkpoint=%+v err=%v", cp, err)
 	}
 }
+
+func TestProductionTransactionsDoNotShareEmulatorGate(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	interceptor := func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if strings.HasSuffix(method, "/Commit") {
+			if commit, ok := req.(*firestorepb.CommitRequest); ok {
+				for _, write := range commit.Writes {
+					if strings.HasSuffix(write.GetUpdate().GetName(), "/projects/slow") {
+						once.Do(func() { close(started) })
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				}
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}
+	client := wireClient(t, grpc.WithUnaryInterceptor(interceptor))
+	t.Setenv("FIRESTORE_EMULATOR_HOST", "")
+	db := New(client)
+	if db.gate != nil {
+		t.Fatal("production transaction gate enabled")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- db.Update(ctx, func(tx store.Tx) error { return tx.PutProject(store.Project{ID: "slow", ExpireAt: time.Now()}) })
+	}()
+	<-started
+	other := make(chan error, 1)
+	go func() {
+		other <- db.Update(ctx, func(tx store.Tx) error { return tx.PutProject(store.Project{ID: "fast", ExpireAt: time.Now()}) })
+	}()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("unrelated transaction waited on checkpoint gate")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryContract(t *testing.T) { storetest.Recovery(t, New(wireClient(t))) }

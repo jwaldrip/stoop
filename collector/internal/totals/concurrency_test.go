@@ -169,3 +169,75 @@ func TestWaiterCancellationDoesNotBlockLeader(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type blockedLaunch struct {
+	store.Store
+	started chan struct{}
+	release chan struct{}
+	calls   int
+	mu      sync.Mutex
+}
+
+func (s *blockedLaunch) Launch(ctx context.Context) (string, string, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	close(s.started)
+	select {
+	case <-s.release:
+		return s.Store.Launch(ctx)
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+}
+func TestCanceledTotalsLeaderDoesNotPoisonFollowers(t *testing.T) {
+	backend := &blockedLaunch{Store: memory.New(), started: make(chan struct{}), release: make(chan struct{})}
+	s := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := s.Totals(ctx, func() bool { return true }); first <- err }()
+	<-backend.started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader=%v", err)
+	}
+	next := make(chan error, 1)
+	go func() { _, err := s.Totals(context.Background(), func() bool { return true }); next <- err }()
+	close(backend.release)
+	if err := <-next; err != nil {
+		t.Fatalf("follower=%v", err)
+	}
+	if _, err := s.Totals(context.Background(), func() bool { return true }); err != nil {
+		t.Fatalf("cache=%v", err)
+	}
+	backend.mu.Lock()
+	calls := backend.calls
+	backend.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("backend calls=%d", calls)
+	}
+}
+func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	s := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := s.Badge(ctx, "slow", func() bool { return true }); first <- err }()
+	<-backend.started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader=%v", err)
+	}
+	next := make(chan error, 1)
+	go func() { _, err := s.Badge(context.Background(), "slow", func() bool { return true }); next <- err }()
+	close(backend.release)
+	if err := <-next; err != nil {
+		t.Fatalf("follower=%v", err)
+	}
+	backend.mu.Lock()
+	calls := backend.calls["slow"]
+	backend.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("aggregate calls=%d", calls)
+	}
+}

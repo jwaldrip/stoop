@@ -68,6 +68,17 @@ func (t *tx) Day(date string) (store.Day, bool, error) {
 	d, ok := t.parent.days[date]
 	return d, ok, nil
 }
+func (t *tx) HasDay(from, to string) (bool, error) {
+	if t.wrote {
+		return false, store.ErrReadAfterWrite
+	}
+	for day := range t.parent.days {
+		if day >= from && day <= to {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (t *tx) PutDay(d store.Day) error {
 	t.wrote = true
 	if t.days == nil {
@@ -139,6 +150,23 @@ func match(j store.Job, f store.Filter) bool {
 }
 func valid(f store.Filter) bool {
 	return len(f.Days) > 0 && len(f.Days) <= 30 && (f.PKey != "" || f.Established) && (f.Source == store.CI || f.Source == store.Developer)
+}
+func (s *Store) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
+	if (source != store.CI && source != store.Developer) || !store.ValidDate(from) || !store.ValidDate(to) || from > to {
+		return "", false, store.ErrBadDoc
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return "", false, store.ErrUnavailable
+	}
+	first := ""
+	for _, j := range s.jobs {
+		if j.Established && j.Source == source && j.Day >= from && j.Day <= to && (first == "" || j.Day < first) {
+			first = j.Day
+		}
+	}
+	return first, first != "", nil
 }
 func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
 	if !valid(f) {
