@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
-import {mkdtemp, mkdir, access, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, access, readFile, rm, writeFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
@@ -133,7 +133,8 @@ test('stalled cache reservation exits after the save deadline and drains both st
     assert.equal(received, 1);
     assert.match(result.stdout, /::warning title=stoop::store save timed out after 300 s; not saved/);
     const contents = await import('node:fs/promises').then((fs) => fs.readdir(f.store));
-    assert.deepEqual(contents, []);
+    assert.deepEqual(contents, ['.gitignore']);
+    assert.equal(await readFile(path.join(f.store, '.gitignore'), 'utf8'), '*\n');
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

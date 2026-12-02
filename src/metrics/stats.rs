@@ -170,7 +170,12 @@ fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
     data.days.entry(date(day)).or_default().add(contribution);
     let body = serde_json::to_vec(&data).map_err(io::Error::other)?;
     let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&temporary, body)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(&body)?;
+    drop(file);
     fs::rename(temporary, path)
 }
 
@@ -560,6 +565,27 @@ mod tests {
         symlink(&outside, store.join("metrics")).unwrap();
         assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
         assert!(!outside.join("v1").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metrics_temporary_file_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("stoop-metrics-temp-link-{}", std::process::id()));
+        let store = base.join("store");
+        let dir = store.join("metrics/v1");
+        fs::create_dir_all(&dir).unwrap();
+        let outside = base.join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        symlink(
+            &outside,
+            dir.join(format!("days.tmp{}", std::process::id())),
+        )
+        .unwrap();
+        assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
         fs::remove_dir_all(base).unwrap();
     }
 
