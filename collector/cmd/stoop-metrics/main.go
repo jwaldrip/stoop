@@ -21,19 +21,20 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type config struct {
-	key                             []byte
-	project, database, origin, port string
-	reports, developer              bool
+	key                                             []byte
+	project, database, origin, port, deleteAudience string
+	reports, developer                              bool
 }
 
 func readConfig() (config, error) {
 	var c config
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "PUBLIC_ORIGIN", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -46,6 +47,7 @@ func readConfig() (config, error) {
 	c.project = os.Getenv("GOOGLE_CLOUD_PROJECT")
 	c.database = os.Getenv("FIRESTORE_DATABASE")
 	c.origin = os.Getenv("PUBLIC_ORIGIN")
+	c.deleteAudience = os.Getenv("DELETE_AUDIENCE")
 	c.port = os.Getenv("PORT")
 	c.reports, err = strconv.ParseBool(os.Getenv("REPORTS_ACCEPTED"))
 	if err != nil {
@@ -59,6 +61,10 @@ func readConfig() (config, error) {
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
 		return config{}, errors.New("invalid public origin")
 	}
+	audience, err := url.Parse(c.deleteAudience)
+	if err != nil || audience.Scheme != "https" || audience.Host == "" || audience.User != nil || audience.RawQuery != "" || audience.Fragment != "" || c.deleteAudience == c.origin {
+		return config{}, errors.New("invalid delete audience")
+	}
 	port, err := strconv.Atoi(c.port)
 	if err != nil || port < 1 || port > 65535 {
 		return config{}, errors.New("invalid port")
@@ -68,7 +74,7 @@ func readConfig() (config, error) {
 
 func newServer(addr string, handler http.Handler) *http.Server {
 	// Requests rejected by net/http's parser precede the handler and its response headers.
-	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 }
 
 func run() error {

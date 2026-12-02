@@ -109,7 +109,6 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 					*prev = day
 				}
 			}
-			markerChanged := *last != oldLast || *prev != oldPrev
 			cutoff := now.AddDate(0, 0, -29).Format("2006-01-02")
 			established := prior != "" && prior >= cutoff && prior < day
 			midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -127,10 +126,9 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 			if err := tx.PutJob(job); err != nil {
 				return err
 			}
-			if markerChanged {
-				if err := tx.PutProject(project); err != nil {
-					return err
-				}
+			// The marker serializes new jobs against the final deletion check.
+			if err := tx.PutProject(project); err != nil {
+				return err
 			}
 			if launchChanged {
 				return tx.PutLaunch(ciLaunch, devLaunch)
