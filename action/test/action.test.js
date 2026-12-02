@@ -12,6 +12,7 @@ import {pax, tarArchive} from '../fixtures/tar-fixture.mjs';
 import {archiveFor} from '../fixtures/cache-plant/index.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
+import {resolveRole} from '../src/lib/role.js';
 import {runBinary} from '../src/lib/install.js';
 
 const execFile = promisify(execFileCallback);
@@ -561,6 +562,22 @@ test('bundled main and post exchange GitHub state after a failed subprocess', as
   assert.equal(JSON.parse(await readFile(`${marker}.env`, 'utf8')).store, state.store);
   const witness = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'post-witness', 'post.cjs')], {env: postEnv});
   assert.match(witness.stdout, /stoop post ran summary with the exported store after the failed step/);
+});
+
+test('E1 consumer invokes the bundled action in check role on a main push', async () => {
+  const ctx = await context({GITHUB_EVENT_NAME: 'push', ACTIONS_CACHE_MODE: 'none'});
+  assert.equal(resolveRole(ctx.env, ctx.payload).role, 'record');
+  const event = path.join(ctx.env.RUNNER_TEMP, 'event.json');
+  const stateFile = path.join(ctx.env.RUNNER_TEMP, 'state');
+  const envFile = path.join(ctx.env.RUNNER_TEMP, 'environment');
+  const pathFile = path.join(ctx.env.RUNNER_TEMP, 'path');
+  await writeFile(event, JSON.stringify({repository: {default_branch: 'main'}}));
+  for (const file of [stateFile, envFile, pathFile]) await writeFile(file, '');
+  const env = {...ctx.env, GITHUB_EVENT_PATH: event, GITHUB_ACTIONS: 'true', INPUT_BINARY: launcher,
+    INPUT_SCOPE: 'e1-check-absolute', GITHUB_STATE: stateFile, GITHUB_ENV: envFile, GITHUB_PATH: pathFile};
+  const result = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'check-role', 'index.cjs')], {env, timeout: 30000});
+  assert.match(result.stdout, /mode on, check role, store none/);
+  assert.match(await readFile(envFile, 'utf8'), /STOOP_NO_RECORD<<[^\r\n]+\r?\n1\r?\n/);
 });
 
 test('check role never saves a changed store', async () => {
