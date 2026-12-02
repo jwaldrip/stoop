@@ -1,0 +1,22 @@
+name: Example checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  id-token: write
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        with:
+          mode: on
+          scope: example
+      - run: stoop run -- cargo test
+      - run: stoop run -- cargo check
+  # stoop: exempt -- This job summarizes results.
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo complete

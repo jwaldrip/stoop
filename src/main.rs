@@ -87,6 +87,7 @@ USAGE
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
   stoop plan [options]                          plan experimental job skips
+  stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop prune --outputs [--grace DUR]            remove unused local outputs
@@ -226,7 +227,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -261,6 +262,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
             summary::print();
             return 0;
         }
+    }
+    if cmd == "gha" {
+        return gha::lint::command(&args);
     }
     if cmd == "prune" && local_prune_requested(&args) {
         return local_prune(&args);
