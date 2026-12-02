@@ -1,7 +1,9 @@
 use std::path::{Component, Path};
 
 use serde_json::{json, Map, Value};
+use yaml_rust2::parser::MarkedEventReceiver;
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
+use yaml_rust2::scanner::Marker;
 use yaml_rust2::{Yaml, YamlLoader};
 
 #[derive(Default)]
@@ -75,6 +77,84 @@ pub(crate) fn parse_document(text: &str) -> Result<Value, String> {
         return Err("YAML must contain one document".into());
     }
     convert(&docs[0])
+}
+/// Parse with the same rules as the planner and retain source lines for each node.
+pub(crate) fn parse_marked(
+    text: &str,
+) -> Result<(Value, std::collections::HashMap<Vec<String>, usize>), String> {
+    let value = parse_document(text)?;
+    #[derive(Default)]
+    struct Marks {
+        lines: std::collections::HashMap<Vec<String>, usize>,
+        stack: Vec<Frame>,
+    }
+    enum Frame {
+        Map {
+            path: Vec<String>,
+            key: Option<String>,
+        },
+        Seq {
+            path: Vec<String>,
+            next: usize,
+        },
+    }
+    impl Marks {
+        fn child(&mut self) -> Vec<String> {
+            match self.stack.last_mut() {
+                Some(Frame::Map { path, key, .. }) => {
+                    let mut child = path.clone();
+                    child.push(key.take().unwrap_or_default());
+                    child
+                }
+                Some(Frame::Seq { path, next }) => {
+                    let mut child = path.clone();
+                    child.push(next.to_string());
+                    *next += 1;
+                    child
+                }
+                None => Vec::new(),
+            }
+        }
+    }
+    impl MarkedEventReceiver for Marks {
+        fn on_event(&mut self, event: Event, mark: Marker) {
+            match event {
+                Event::Scalar(value, ..)
+                    if matches!(self.stack.last(), Some(Frame::Map { key: None, .. })) =>
+                {
+                    if let Some(Frame::Map { path, key }) = self.stack.last_mut() {
+                        let mut child = path.clone();
+                        child.push(value.clone());
+                        self.lines.insert(child, mark.line());
+                        *key = Some(value);
+                    }
+                }
+                Event::Scalar(..) | Event::Alias(..) => {
+                    let path = self.child();
+                    self.lines.entry(path).or_insert(mark.line());
+                }
+                Event::MappingStart(..) => {
+                    let path = self.child();
+                    self.lines.entry(path.clone()).or_insert(mark.line());
+                    self.stack.push(Frame::Map { path, key: None });
+                }
+                Event::SequenceStart(..) => {
+                    let path = self.child();
+                    self.lines.entry(path.clone()).or_insert(mark.line());
+                    self.stack.push(Frame::Seq { path, next: 0 });
+                }
+                Event::MappingEnd | Event::SequenceEnd => {
+                    self.stack.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut marks = Marks::default();
+    Parser::new_from_str(text)
+        .load(&mut marks, true)
+        .map_err(|e| e.to_string())?;
+    Ok((value, marks.lines))
 }
 
 pub fn parse(path: &str, text: &str) -> Result<Workflow, String> {

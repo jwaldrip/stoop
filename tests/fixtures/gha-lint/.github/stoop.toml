@@ -1,0 +1,22 @@
+version = 1
+
+[action]
+mode = "on"
+pins = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+
+[coverage]
+pending = []
+twins = []
+
+[checks]
+patterns = []
+
+[shells]
+prefixes = ["ci-sandbox", "ci-sandbox --docker"]
+
+[callers]
+scan = ["scripts", "package.json"]
+allow = ["scripts/approved.sh"]
+
+[scripts]
+inputs = ["example/runner:script"]

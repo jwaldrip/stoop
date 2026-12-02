@@ -187,6 +187,37 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
 <p>Archive and runner-copy comparison covers committed files, including committed <code>node_modules</code>. It does not continuously monitor the action directory or verify dependencies installed or changed after the snapshot. The runner's preinstalled tools, tool cache, preinstalled actions, and toolchains downloaded by actions remain outside this check. See <a href="blind-spots.html#actions">action and tool limits</a>.</p>
 <p>Container and service images must be pinned to digests or the job runs. Optional <code>STOOP_STRICT_ACTIONS=1</code> rejects floating remote action refs at recording and planning; it is off by default.</p>
 <p class="status">Tested: the sync suite runs against a bare git remote, and the ref mechanics (push, shallow fetch, delete) were checked against GitHub. Not yet verified: a full authenticated sync run inside a hosted CI provider.</p>
+<h2 id="gha-lint">Lint GitHub Actions policy</h2>
+<p><code>stoop gha lint</code> reads <code>.github/stoop.toml</code> and the repository's workflow files. Run it from anywhere inside the checkout. Use <code>--config path</code> to choose another configuration file, or <code>--format json</code> for structured findings. Text findings have the form <code>path:line: G1: message</code>. Exit status is 0 for clean, 1 for findings, and 2 for invalid arguments, configuration, or unreadable input.</p>
+<pre><code>version = 1
+
+[action]
+mode = '${{ vars.STOOP_MODE }}'
+pins = ['0123456789abcdef0123456789abcdef01234567']
+
+[coverage]
+pending = ['legacy.yml/*', 'checks.yml/migrating']
+twins = [['ci.yml/test', 'nightly.yml/test']]
+
+[checks]
+patterns = ['\bmy-check-command\b']
+
+[shells]
+prefixes = ['ci-sandbox', 'ci-sandbox --docker']
+
+[callers]
+scan = ['scripts', '**/package.json']
+allow = ['scripts/ci-affected.mjs']
+
+[scripts]
+inputs = ['example/runner:script']</code></pre>
+<p><code>version</code> must be 1. <code>action.mode</code> is the exact action input value required in every covered job; <code>action.pins</code> contains exactly one full, 40-digit hexadecimal commit SHA. A scope is a literal name of 1 to 128 letters, digits, underscores, or hyphens. The setup may use only <code>mode</code>, <code>scope</code>, <code>lookup-timeout</code>, and <code>dtrace</code>.</p>
+<p><code>coverage.pending</code> lists workflow filename and job ID pairs. A trailing <code>/*</code> covers every job in that workflow. Each <code>coverage.twins</code> entry is a list of two or more workflow/job pairs permitted to share a scope. The named jobs must use the same scope, and each scope needs a job that can record on the default branch. Local reusable-workflow callers are followed when checking permissions and recording. For conditional jobs, recording is established by a literal true condition, <code>success()</code>, <code>always()</code>, <code>!cancelled()</code>, or a simple comparison with <code>github.event_name</code>; other conditions cannot establish a recording job.</p>
+<p><code>checks.patterns</code> adds regular expressions to the built-in test, lint, typecheck, build, and validation recognizers. <code>shells.prefixes</code> lists permitted literal prefixes before a bash command that enables errexit. <code>callers.scan</code> lists repository-relative files, directories, or globs to search for calls; <code>callers.allow</code> lists file globs allowed to contain them. In a Git checkout the scan considers tracked and unignored files. <code>scripts.inputs</code> names action inputs containing scripts as <code>owner/action:input</code>. Configuring an input trusts that action to run its commands and stop on failure. The linter checks the script, but cannot verify the action's interpreter or failure handling.</p>
+<p>Every job must be covered, pending, a reusable-workflow call, or have an adjacent <code># stoop: exempt -- reason</code> comment. Covered jobs need <code>id-token: write</code> and a single pinned setup before the first call. Annotate each flag immediately above the command with <code># stoop: --flag -- fact with a path</code>. An unwrapped check needs <code># stoop: unwrapped -- reason</code> or <code># stoop: delegated -- fact with a path</code>. Remove annotations when their command or flag is removed.</p>
+<p>Scripts that invoke stoop use printable ASCII and one simple command per line. A workflow <code>run</code> script must use bash with errexit and literal environment, defaults, and container structure. Covered jobs cannot set <code>STOOP_*</code>, use sync transports, or cache the stoop store themselves. <code>--restore</code> cannot be combined with an environment, secrets, macOS, Windows, a probe, or network permission. The linter rejects YAML line breaks that GitHub's YAML reader could interpret differently. These rules analyze the declared scripts and configured caller files; they do not inspect commands assembled dynamically at runtime.</p>
+<p>The JSON result has <code>schema: \"stoop.gha.lint/1\"</code> and a <code>findings</code> array. Each finding contains <code>path</code>, one-based <code>line</code>, <code>rule</code>, and <code>message</code>.</p>
+
 
 <h2 id="nightly">The nightly full run</h2>
 <p>A file trace can't see the clock. Re-prove everything on a schedule so a test that depends on today's date can't hide behind a proof for long:</p>

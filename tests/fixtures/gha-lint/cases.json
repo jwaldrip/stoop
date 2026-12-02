@@ -1,0 +1,13 @@
+[
+  {"rule":"G1","path":".github/workflows/check.yml","from":"jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","to":"jwaldrip/stoop@main"},
+  {"rule":"G2","path":".github/workflows/check.yml","from":"stoop run -- cargo check","to":"stoop run --sync git -- cargo check"},
+  {"rule":"G3","path":".github/workflows/check.yml","from":"stoop run -- cargo check","to":"node --test test.js"},
+  {"rule":"G4","path":".github/workflows/check.yml","from":"  # stoop: exempt -- This job summarizes results.\n","to":""},
+  {"rule":"G5","path":".github/workflows/check.yml","from":"  checks:\n","to":"  checks:\n    env:\n      STOOP_OFF: '1'\n"},
+  {"rule":"G6","path":".github/workflows/check.yml","from":"  id-token: write","to":"  id-token: read"},
+  {"rule":"G7","path":".github/workflows/check.yml","from":"stoop run -- cargo check","to":"stoop run -- cargo check || true"},
+  {"rule":"G8","path":".github/workflows/check.yml","from":"name: Example checks","to":"name: Example checks # hidden\u2028text"},
+  {"rule":"G9","path":".github/workflows/check.yml","from":"  # stoop: exempt -- This job summarizes results.\n","to":"  other:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n        with:\n          mode: on\n          scope: example\n      - run: stoop run -- cargo test\n  # stoop: exempt -- This job summarizes results.\n"},
+  {"rule":"G10","path":"package.json","from":"node --test","to":"stoop run -- node --test"},
+  {"rule":"G11","path":".github/workflows/check.yml","from":"    runs-on: ubuntu-latest\n    steps:\n      - uses: jwaldrip/stoop","to":"    environment: production\n    runs-on: ubuntu-latest\n    steps:\n      - uses: jwaldrip/stoop" ,"extra_from":"      - run: stoop run -- cargo check","extra_to":"      # stoop: --restore -- build/output.bin is a declared output\n      - run: stoop run --restore build/output.bin -- cargo check"}
+]
