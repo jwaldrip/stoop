@@ -12,6 +12,7 @@ test('mode table, overrides and malformed entries', () => {
     ['on, lint=shadow, docs=off', 'lint', 'shadow'], ['on, lint=shadow, docs=off', 'docs', 'off'],
     ['on, lint=shadow, docs=off', 'test', 'on'], ['lint=off', 'lint', 'off'],
     ['lint=off', 'test', 'on'], [' shadow , lint = on ', 'lint', 'on'],
+    ['on, 1-e1=off', '1-e1', 'off'], ['on, 1-e1=off', 'e1-b', 'on'],
   ]) assert.equal(resolveMode(input, job).mode, mode, input);
   for (const input of ['oops', 'on,shadow', 'lint=off,lint=on', 'lint=oops', 'lint=on=off',
     'on,', ',on', '=on', 'bad.job=on', 'ON']) {
