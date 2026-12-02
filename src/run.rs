@@ -847,6 +847,18 @@ pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
 }
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    claim_launch();
+    #[cfg(feature = "fault-injection")]
+    match std::env::var("STOOP_TEST_PANIC").as_deref() {
+        Ok("after-launch-claim") => panic!("injected after launch claim"),
+        Ok("abandoned-lookup-claim") => {
+            LOOKUP_PANIC_TEST.store(1, Ordering::SeqCst);
+            while LOOKUP_PANIC_TEST.load(Ordering::SeqCst) != 2 {
+                std::thread::yield_now();
+            }
+        }
+        _ => {}
+    }
     #[cfg(unix)]
     if let Some(guard) = PLAIN_GUARD.get() {
         if let Err(error) = guard() {
@@ -986,6 +998,61 @@ struct Runtime {
 }
 
 static LAUNCH_STATE: Mutex<LaunchState> = Mutex::new(LaunchState::Idle);
+static LAUNCH_OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(feature = "fault-injection")]
+static LOOKUP_PANIC_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn claim_owner(owner: &mut Option<std::thread::ThreadId>) -> bool {
+    let current = std::thread::current().id();
+    match owner {
+        Some(existing) => *existing == current,
+        None => {
+            *owner = Some(current);
+            true
+        }
+    }
+}
+
+fn claim_launch() {
+    let claimed = claim_owner(
+        &mut LAUNCH_OWNER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    if !claimed {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+pub(crate) fn claim_panic_launch() -> bool {
+    match LAUNCH_OWNER.try_lock() {
+        Ok(mut owner) => claim_owner(&mut owner),
+        Err(TryLockError::Poisoned(error)) => claim_owner(&mut error.into_inner()),
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub(crate) fn inject_lookup_panic_observed(parked: bool) {
+    if std::env::var("STOOP_TEST_PANIC").as_deref() != Ok("abandoned-lookup-claim") {
+        return;
+    }
+    let Some(root) = std::env::var_os("STOOP_TEST_PANIC_WAIT").map(PathBuf::from) else {
+        return;
+    };
+    if parked {
+        let _ = std::fs::write(root.join("panic-parked"), b"");
+    }
+    LOOKUP_PANIC_TEST.store(2, Ordering::SeqCst);
+    if !parked {
+        while !root.join("count").exists() {
+            std::thread::yield_now();
+        }
+    }
+}
 
 thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
@@ -1020,6 +1087,7 @@ fn milliseconds(started: Instant) -> u64 {
 }
 
 fn command_started() -> Instant {
+    claim_launch();
     let key = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.launched = true;
@@ -2773,6 +2841,15 @@ fn lookup_worker(
     control: &LookupControl,
     rejected: &HashMap<String, String>,
 ) -> LookupResult {
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
+        while !control.abandoned.load(Ordering::SeqCst)
+            || LOOKUP_PANIC_TEST.load(Ordering::SeqCst) != 1
+        {
+            std::thread::yield_now();
+        }
+        panic!("injected abandoned lookup panic");
+    }
     let o = cx.o;
     let cwd = cx.cwd;
     let root = cx.root;
@@ -6206,6 +6283,21 @@ mod launch_state_tests {
                 .unwrap()
         );
         drop(guard);
+    }
+
+    #[test]
+    fn launch_claim_is_owned_reentrant_and_visible_across_threads() {
+        if isolated(
+            "run::launch_state_tests::launch_claim_is_owned_reentrant_and_visible_across_threads",
+        ) {
+            return;
+        }
+        assert!(claim_panic_launch(), "first caller did not win the claim");
+        assert!(claim_panic_launch(), "owner could not reclaim the launch");
+        assert!(
+            !std::thread::spawn(claim_panic_launch).join().unwrap(),
+            "another thread claimed an owned launch"
+        );
     }
 
     #[cfg(target_os = "linux")]

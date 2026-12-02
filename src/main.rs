@@ -552,6 +552,16 @@ fn install_panic_hook() {
                 std::process::exit(125);
             }
             run::LaunchState::Deciding { plain_argv } if !plain_argv.is_empty() => {
+                if !run::claim_panic_launch() {
+                    eprintln!("stoop: internal error before the command started: {message}; launch owned by another thread");
+                    #[cfg(feature = "fault-injection")]
+                    run::inject_lookup_panic_observed(true);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                #[cfg(feature = "fault-injection")]
+                run::inject_lookup_panic_observed(false);
                 if !panic_may_launch() {
                     eprintln!("stoop: internal error before the command started: {message}; refusing to launch without a safe intent and journal");
                     std::process::exit(125);

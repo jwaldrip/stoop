@@ -886,6 +886,74 @@ fn panic_before_runs_resolved_command_and_preserves_status() {
 
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
+fn panic_after_launch_claim_recovers_on_the_owner() {
+    let fixture = Fixture::new();
+    let out = run(fixture
+        .cmd()
+        .args(["run", "--", shell(), "-c", "printf x >> count; exit 7"])
+        .env("STOOP_NO_RECORD", "1")
+        .env("STOOP_TEST_PANIC", "after-launch-claim"));
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out));
+    assert_eq!(fs::read(fixture.0.join("count")).unwrap(), b"x");
+    assert!(text(&out).contains("injected after launch claim; running it plainly"));
+}
+
+#[cfg(all(feature = "fault-injection", target_os = "linux"))]
+#[test]
+fn panic_abandoned_lookup_does_not_relaunch_a_claimed_command() {
+    let fixture = Fixture::new();
+    let mut command = fixture.cmd();
+    command
+        .args([
+            "run",
+            "--",
+            shell(),
+            "-c",
+            "printf x >> count; while [ ! -f release ]; do sleep 0.02; done; exit 7",
+        ])
+        .env("STOOP_NO_RECORD", "1")
+        .env("STOOP_LOOKUP_TIMEOUT", "1")
+        .env("STOOP_TEST_PANIC", "abandoned-lookup-claim")
+        .env("STOOP_TEST_PANIC_WAIT", &fixture.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let count = fixture.0.join("count");
+    let parked = fixture.0.join("panic-parked");
+    let mut reached_race = false;
+    while std::time::Instant::now() < deadline {
+        let launches = fs::read(&count).unwrap_or_default().len();
+        if launches >= 2 || (launches == 1 && parked.exists()) {
+            reached_race = true;
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fs::write(fixture.0.join("release"), b"").unwrap();
+    if !reached_race {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        reached_race,
+        "race did not reach the launch: {}",
+        text(&out)
+    );
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out));
+    assert_eq!(
+        fs::read(&count).unwrap_or_default(),
+        b"x",
+        "abandoned lookup launched the command a second time"
+    );
+    assert!(parked.exists(), "the competing panic was not parked");
+}
+
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
 fn panic_before_explain_never_launches_the_command() {
     let fixture = Fixture::new();
     let out = run(fixture
