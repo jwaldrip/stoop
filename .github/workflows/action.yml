@@ -312,7 +312,10 @@ jobs:
       - name: Restore the record job store
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/stoop/store
+          # The cache version hashes these exact paths; they must equal cachePaths() in action/src/lib/store.js.
+          path: |
+            ${{ runner.temp }}/stoop/store/*
+            !${{ runner.temp }}/stoop/store/metrics/
           key: ${{ needs.e1_record.outputs.key }}
           fail-on-cache-miss: true
       - name: Verify the attestation and reject one changed byte
