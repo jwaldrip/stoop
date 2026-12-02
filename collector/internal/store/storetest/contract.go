@@ -120,13 +120,16 @@ func Run(t *testing.T, s store.Store) {
 		t.Fatalf("projects=%d %v", n, err)
 	}
 	d := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, Counters: schema.Counters{Checks: 1}}}
-	if err := s.CreateDay(ctx, d); err != nil {
+	if _, err := store.Skip(ctx, s, "2026-11-30"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateDay(ctx, d); !errors.Is(err, store.ErrExists) {
+	if _, err := store.Fold(ctx, s, d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Fold(ctx, s, d); !errors.Is(err, store.ErrExists) {
 		t.Fatalf("duplicate day: %v", err)
 	}
-	days, err := s.Days(ctx)
+	days, err := s.Days(ctx, "2026-12-01", "2026-12-01")
 	if err != nil || len(days) != 1 || days[0].Date != d.Date {
 		t.Fatalf("days=%+v %v", days, err)
 	}
@@ -148,4 +151,5 @@ func Run(t *testing.T, s store.Store) {
 	if err != nil || removed != 22 || !complete {
 		t.Fatalf("final delete=%d/%v %v", removed, complete, err)
 	}
+	runFoldContract(t, s)
 }

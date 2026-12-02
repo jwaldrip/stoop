@@ -49,7 +49,7 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
         if: steps.scope.outputs.run == 'true'
         with:
-          version: '>= 500.0.0'
+          version: '580.0.0'
           install_components: beta,cloud-firestore-emulator
       - uses: actions/setup-java@v4
         if: steps.scope.outputs.run == 'true'

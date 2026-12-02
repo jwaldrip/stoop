@@ -1,0 +1,157 @@
+package firestorestore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/firestore"
+	"cloud.google.com/go/firestore/apiv1/firestorepb"
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+	"github.com/jwaldrip/stoop/collector/internal/store"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+func emulatorAddress(t *testing.T) string {
+	t.Helper()
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must be loopback")
+	}
+	return host
+}
+func wireClient(t *testing.T, opts ...grpc.DialOption) *firestore.Client {
+	t.Helper()
+	host := emulatorAddress(t)
+	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	conn, err := grpc.NewClient(host, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	client, err := firestore.NewClient(context.Background(), fmt.Sprintf("stoop-wire-%d", time.Now().UnixNano()), option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+func TestFoldRetriesAndAmbiguousCommit(t *testing.T) {
+	for _, mode := range []string{"abort", "ambiguous"} {
+		t.Run(mode, func(t *testing.T) {
+			var armed, landed atomic.Bool
+			interceptor := func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if strings.HasSuffix(method, "/Commit") && armed.Load() {
+					if mode == "abort" && armed.CompareAndSwap(true, false) {
+						return status.Error(codes.Aborted, "injected")
+					}
+					if mode == "ambiguous" {
+						if landed.CompareAndSwap(false, true) {
+							if err := invoke(ctx, method, req, reply, cc, opts...); err != nil {
+								return err
+							}
+						}
+						return status.Error(codes.Unavailable, "injected")
+					}
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}
+			client := wireClient(t, grpc.WithUnaryInterceptor(interceptor))
+			db := New(client)
+			ctx := context.Background()
+			if _, err := store.Skip(ctx, db, "2026-11-30"); err != nil {
+				t.Fatal(err)
+			}
+			day := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, JobsSkipping: 1, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}}
+			armed.Store(true)
+			attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err := store.Fold(attemptCtx, db, day)
+			cancel()
+			armed.Store(false)
+			if mode == "abort" && err != nil {
+				t.Fatal(err)
+			}
+			if mode == "ambiguous" && !errors.Is(err, store.ErrUnavailable) {
+				t.Fatalf("ambiguous=%v", err)
+			}
+			cp, err := store.Fold(ctx, db, day)
+			if !errors.Is(err, store.ErrExists) || cp.Folded != 1 || cp.CI.Jobs != 1 {
+				t.Fatalf("retry=%+v err=%v", cp, err)
+			}
+		})
+	}
+}
+
+type transactionIDs struct {
+	mu     sync.Mutex
+	values [][]byte
+}
+type observingStream struct {
+	grpc.ClientStream
+	ids *transactionIDs
+}
+
+func (s observingStream) SendMsg(message interface{}) error {
+	var id []byte
+	switch m := message.(type) {
+	case *firestorepb.RunAggregationQueryRequest:
+		id = m.GetTransaction()
+	case *firestorepb.RunQueryRequest:
+		id = m.GetTransaction()
+	}
+	if id != nil {
+		s.ids.mu.Lock()
+		s.ids.values = append(s.ids.values, append([]byte(nil), id...))
+		s.ids.mu.Unlock()
+	}
+	return s.ClientStream.SendMsg(message)
+}
+func TestAggregateUsesOneSnapshot(t *testing.T) {
+	var ids transactionIDs
+	interceptor := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		stream, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return observingStream{ClientStream: stream, ids: &ids}, nil
+	}
+	client := wireClient(t, grpc.WithStreamInterceptor(interceptor))
+	db := New(client)
+	days := make([]string, 30)
+	base := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	for i := range days {
+		days[i] = base.AddDate(0, 0, i-29).Format("2006-01-02")
+	}
+	if _, err := db.Aggregate(context.Background(), store.Filter{PKey: "project", Source: store.CI, Days: days}); err != nil {
+		t.Fatal(err)
+	}
+	ids.mu.Lock()
+	defer ids.mu.Unlock()
+	if len(ids.values) != 10 {
+		t.Fatalf("query count=%d", len(ids.values))
+	}
+	for _, id := range ids.values {
+		if len(id) == 0 || !bytes.Equal(id, ids.values[0]) {
+			t.Fatal("queries used different transactions")
+		}
+	}
+}

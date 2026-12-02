@@ -42,3 +42,31 @@ func TestCacheOnlyConsumesLimitOnMiss(t *testing.T) {
 		t.Fatalf("expired result=%v", err)
 	}
 }
+
+type failingRefresh struct {
+	store.Store
+	calls int
+}
+
+func (s *failingRefresh) Launch(context.Context) (string, string, error) {
+	s.calls++
+	return "", "", store.ErrUnavailable
+}
+
+func TestFailedRefreshHasMinimumInterval(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	db := &failingRefresh{Store: memory.New()}
+	service := New(db, func() time.Time { return now })
+	for range 2 {
+		if _, err := service.Totals(context.Background(), func() bool { return true }); !errors.Is(err, store.ErrUnavailable) {
+			t.Fatalf("refresh=%v", err)
+		}
+	}
+	if db.calls != 1 {
+		t.Fatalf("calls=%d", db.calls)
+	}
+	now = now.Add(time.Minute)
+	if _, err := service.Totals(context.Background(), func() bool { return true }); !errors.Is(err, store.ErrUnavailable) || db.calls != 2 {
+		t.Fatalf("retry=%v calls=%d", err, db.calls)
+	}
+}

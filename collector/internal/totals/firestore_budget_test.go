@@ -1,0 +1,79 @@
+package totals
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+	"github.com/jwaldrip/stoop/collector/internal/store"
+	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
+)
+
+func TestFirestoreWorstCaseRefreshDeadline(t *testing.T) {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must be loopback")
+	}
+	ctx := context.Background()
+	client, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-cost-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	db := firestorestore.New(client)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	today := midnight(now)
+	first := date(today.AddDate(0, 0, -34))
+	if err := db.MarkLaunch(ctx, store.CI, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkLaunch(ctx, store.Developer, first); err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(ctx, func(tx store.Tx) error {
+		for i := range 35 {
+			day := date(today.AddDate(0, 0, i-34))
+			for _, source := range []store.Source{store.CI, store.Developer} {
+				j := store.Job{ID: fmt.Sprintf("%s-%d", source, i), PKey: "project", Source: source, Day: day, Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 100, LargestSavedMS: 100}}
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	body, err := New(db, func() time.Time { return now }).Totals(request, func() bool { return true })
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("refresh after %s: %v", elapsed, err)
+	}
+	var result Response
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Last30.Jobs != 30 || result.Since.Jobs != 35 {
+		t.Fatalf("result=%+v", result)
+	}
+	if elapsed >= 2500*time.Millisecond {
+		t.Fatalf("refresh took %s", elapsed)
+	}
+}

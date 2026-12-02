@@ -34,14 +34,12 @@ func TestFoldWaitsForFinalizationGrace(t *testing.T) {
 	if before.Last30.Jobs != 1 {
 		t.Fatal("grace omitted live job")
 	}
-	folded, err := db.Days(ctx)
+	cp, ok, err := db.Checkpoint(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range folded {
-		if d.Date == "2026-11-29" {
-			t.Fatal("folded before grace elapsed")
-		}
+	if ok && cp.Through >= "2026-11-29" {
+		t.Fatal("folded before grace elapsed")
 	}
 	now = time.Date(2026, 12, 2, 0, 1, 0, 0, time.UTC)
 	payload, err = New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
@@ -55,11 +53,8 @@ func TestFoldWaitsForFinalizationGrace(t *testing.T) {
 	if after.Last30.Jobs != 1 {
 		t.Fatal("fold lost job")
 	}
-	folded, err = db.Days(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(folded) != 1 || folded[0].Date != "2026-11-29" {
-		t.Fatalf("folded=%+v", folded)
+	cp, ok, err = db.Checkpoint(ctx)
+	if err != nil || !ok || cp.Through != "2026-11-29" || cp.Folded != 1 {
+		t.Fatalf("checkpoint=%+v present=%v err=%v", cp, ok, err)
 	}
 }

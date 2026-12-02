@@ -135,16 +135,17 @@ func await[T any](ctx context.Context, f *flight[T]) (T, error) {
 }
 
 type Service struct {
-	store        store.Store
-	now          func() time.Time
-	mu           sync.Mutex
-	totals       []byte
-	totalsUntil  time.Time
-	badges       map[string]*list.Element
-	lru          *list.List
-	totalFlight  *flight[[]byte]
-	badgeFlights map[string]*flight[Badge]
-	gate         chan struct{}
+	store             store.Store
+	now               func() time.Time
+	mu                sync.Mutex
+	totals            []byte
+	totalsUntil       time.Time
+	nextTotalsAttempt time.Time
+	badges            map[string]*list.Element
+	lru               *list.List
+	totalFlight       *flight[[]byte]
+	badgeFlights      map[string]*flight[Badge]
+	gate              chan struct{}
 }
 
 func New(s store.Store, now func() time.Time) *Service {
@@ -187,12 +188,17 @@ func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error)
 		s.mu.Unlock()
 		return await(ctx, f)
 	}
+	if now.Before(s.nextTotalsAttempt) {
+		s.mu.Unlock()
+		return nil, store.ErrUnavailable
+	}
 	if !allow() {
 		s.mu.Unlock()
 		return nil, ErrRate
 	}
 	f := &flight[[]byte]{done: make(chan struct{})}
 	s.totalFlight = f
+	s.nextTotalsAttempt = now.Add(time.Minute)
 	s.mu.Unlock()
 
 	err := s.withGate(ctx, func() error {
@@ -299,115 +305,191 @@ func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (B
 	return Badge{JSON: payload, SVG: svg}, nil
 }
 
+func dayAfter(value string) (string, error) {
+	if !store.ValidDate(value) {
+		return "", store.ErrBadDoc
+	}
+	day, _ := time.Parse("2006-01-02", value)
+	return date(day.AddDate(0, 0, 1)), nil
+}
+
+func dateRange(from, to string) ([]string, error) {
+	if !store.ValidRange(from, to) {
+		return nil, store.ErrBadDoc
+	}
+	first, _ := time.Parse("2006-01-02", from)
+	last, _ := time.Parse("2006-01-02", to)
+	result := make([]string, 0, 30)
+	for d := first; !d.After(last); d = d.AddDate(0, 0, 1) {
+		result = append(result, date(d))
+	}
+	return result, nil
+}
+
 func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, error) {
 	today := midnight(now)
-	// A request admitted just before the 48-hour boundary may still be committing.
-	liveDays := 3
-	if now.Before(today.Add(time.Minute)) {
-		liveDays = 4
-	}
-	foldThrough := today.AddDate(0, 0, -liveDays)
 	to := date(today)
 	from := date(today.AddDate(0, 0, -29))
+	last := date(today.AddDate(0, 0, -3))
+	// A request admitted just before the 48-hour boundary may still be committing.
+	if now.Before(today.Add(time.Minute)) {
+		last = date(today.AddDate(0, 0, -4))
+	}
 	ciLaunch, devLaunch, err := s.store.Launch(ctx)
 	if err != nil {
 		return Response{}, err
 	}
-	stored, err := s.store.Days(ctx)
+	for _, launch := range []string{ciLaunch, devLaunch} {
+		if launch != "" && (!store.ValidDate(launch) || launch > to) {
+			return Response{}, store.ErrBadDoc
+		}
+	}
+	cp, exists, err := s.store.Checkpoint(ctx)
 	if err != nil {
 		return Response{}, err
 	}
-	existing := map[string]bool{}
-	for _, d := range stored {
-		existing[d.Date] = true
+	if exists && (!store.ValidDate(cp.Through) || cp.Through > last) {
+		return Response{}, store.ErrBadDoc
 	}
 	start := ciLaunch
 	if start == "" || (devLaunch != "" && devLaunch < start) {
 		start = devLaunch
 	}
-	if start != "" {
-		first, err := time.Parse("2006-01-02", start)
+	if exists {
+		start, err = dayAfter(cp.Through)
 		if err != nil {
-			return Response{}, store.ErrBadDoc
+			return Response{}, err
 		}
-		cut := today.AddDate(0, 0, -34)
-		if first.Before(cut) {
-			first = cut
+	}
+	floor := date(today.AddDate(0, 0, -34))
+	if start != "" && (!exists || start < floor) {
+		if start < floor {
+			start = floor
 		}
-		last := foldThrough
-		for d := first; !d.After(last); d = d.AddDate(0, 0, 1) {
-			day := date(d)
-			if existing[day] {
-				continue
+		startDay, _ := time.Parse("2006-01-02", start)
+		through := date(startDay.AddDate(0, 0, -1))
+		if through > last {
+			through = last
+		}
+		cp, err = store.Skip(ctx, s.store, through)
+		if err != nil && !errors.Is(err, store.ErrExists) {
+			return Response{}, err
+		}
+		exists = true
+	}
+	if exists {
+		for range 2 {
+			next, err := dayAfter(cp.Through)
+			if err != nil {
+				return Response{}, err
 			}
-			var folded store.Day
-			folded.Date = day
-			if ciLaunch != "" && day >= ciLaunch {
-				folded.CI, err = s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.CI, Days: []string{day}})
+			if next > last {
+				break
+			}
+			d := store.Day{Date: next}
+			if ciLaunch != "" && next >= ciLaunch {
+				d.CI, err = s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.CI, Days: []string{next}})
 				if err != nil {
 					return Response{}, err
 				}
 			}
-			if devLaunch != "" && day >= devLaunch {
-				a, e := s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.Developer, Days: []string{day}})
-				if e != nil {
-					return Response{}, e
+			if devLaunch != "" && next >= devLaunch {
+				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.Developer, Days: []string{next}})
+				if err != nil {
+					return Response{}, err
 				}
-				folded.Dev = a.Counters
+				d.Dev = value.Counters
 			}
-			if err = s.store.CreateDay(ctx, folded); err != nil && !errors.Is(err, store.ErrExists) {
+			cp, err = store.Fold(ctx, s.store, d)
+			if err != nil && !errors.Is(err, store.ErrExists) {
 				return Response{}, err
 			}
-		}
-		stored, err = s.store.Days(ctx)
-		if err != nil {
-			return Response{}, err
 		}
 	}
 	var lastCI, lastDev, allCI, allDev accumulator
-	for _, d := range stored {
-		if d.Date > date(foldThrough) {
-			continue
-		}
-		if err = allCI.add(d.CI); err != nil {
+	if exists {
+		if err = allCI.add(cp.CI); err != nil {
 			return Response{}, err
 		}
-		if err = allDev.add(store.Agg{Counters: d.Dev}); err != nil {
+		if err = allDev.add(store.Agg{Counters: cp.Dev}); err != nil {
 			return Response{}, err
 		}
-		if d.Date >= from {
-			if err = lastCI.add(d.CI); err != nil {
+		if cp.Through >= from {
+			windowDays, err := s.store.Days(ctx, from, cp.Through)
+			if err != nil {
 				return Response{}, err
 			}
-			if err = lastDev.add(store.Agg{Counters: d.Dev}); err != nil {
-				return Response{}, err
+			for _, d := range windowDays {
+				if err = lastCI.add(d.CI); err != nil {
+					return Response{}, err
+				}
+				if err = lastDev.add(store.Agg{Counters: d.Dev}); err != nil {
+					return Response{}, err
+				}
 			}
 		}
-	}
-	for _, part := range []struct {
-		source    store.Source
-		last, all *accumulator
-	}{{store.CI, &lastCI, &allCI}, {store.Developer, &lastDev, &allDev}} {
-		a, e := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: days(today, liveDays)})
-		if e != nil {
-			return Response{}, e
+		liveStart, err := dayAfter(cp.Through)
+		if err != nil {
+			return Response{}, err
 		}
-		if e = part.last.add(a); e != nil {
-			return Response{}, e
-		}
-		if e = part.all.add(a); e != nil {
-			return Response{}, e
+		for _, part := range []struct {
+			source    store.Source
+			launch    string
+			last, all *accumulator
+		}{
+			{store.CI, ciLaunch, &lastCI, &allCI}, {store.Developer, devLaunch, &lastDev, &allDev},
+		} {
+			if part.launch == "" {
+				continue
+			}
+			partStart := liveStart
+			if partStart < part.launch {
+				partStart = part.launch
+			}
+			if partStart < from {
+				end := date(today.AddDate(0, 0, -30))
+				if partStart <= end {
+					rangeDays, err := dateRange(partStart, end)
+					if err != nil {
+						return Response{}, err
+					}
+					value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: rangeDays})
+					if err != nil {
+						return Response{}, err
+					}
+					if err = part.all.add(value); err != nil {
+						return Response{}, err
+					}
+				}
+				partStart = from
+			}
+			if partStart <= to {
+				rangeDays, err := dateRange(partStart, to)
+				if err != nil {
+					return Response{}, err
+				}
+				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: rangeDays})
+				if err != nil {
+					return Response{}, err
+				}
+				if err = part.last.add(value); err != nil {
+					return Response{}, err
+				}
+				if err = part.all.add(value); err != nil {
+					return Response{}, err
+				}
+			}
 		}
 	}
 	projects, err := s.store.ProjectsSince(ctx, from)
 	if err != nil {
 		return Response{}, err
 	}
-	if projects > maxSafe {
-		projects = maxSafe
-	}
 	if projects < 0 {
 		return Response{}, store.ErrBadDoc
+	}
+	if projects > maxSafe {
+		projects = maxSafe
 	}
 	if ciLaunch == "" {
 		ciLaunch = to

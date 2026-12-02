@@ -27,6 +27,7 @@
     {"collection":"jobs","key":"report","fields":["pkey","source","day","established","seq","accepted_at","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","expire_at"],"kept":"35 days after the job day"},
     {"collection":"projects","key":"pkey","fields":["last_day","prev_day","dev_last_day","dev_prev_day","expire_at"],"kept":"35 days after the later last day"},
     {"collection":"days","key":"date","fields":["jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"kept":"indefinitely"},
+    {"collection":"checkpoints","key":"totals","fields":["v","through","folded","jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"kept":"indefinitely"},
     {"collection":"meta","key":"launch","fields":["first_day","developer_first_day"],"kept":"indefinitely"}
   ],
   "switches": ["STOOP_REPORT","DO_NOT_TRACK","STOOP_REPORT_URL","stoop.report"]
