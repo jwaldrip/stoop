@@ -1,8 +1,10 @@
 name: Action post witness
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - action.yml
+      - action/**
       - .github/workflows/action-witness.yml
   workflow_dispatch:
 permissions:

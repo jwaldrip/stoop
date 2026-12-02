@@ -211,7 +211,7 @@ test('recorded scope restores across jobs and isolates other scopes', async () =
   await mkdir(recorded.store, {recursive: true});
   await writeFile(path.join(recorded.store, 'proof'), 'recorded');
   await finish({...record, state: recorded});
-  assert.equal(record.cacheApi.saves[0].key, 'stoop-0.4.0-test-Linux-X64-e1-a.123-1');
+  assert.equal(record.cacheApi.saves[0].key, `stoop-0.4.0-test-${record.env.RUNNER_OS}-X64-e1-a.123-1`);
 
   for (const [scope, expected] of [['e1-a', 'verified'], ['e1-b', 'cold']]) {
     const check = await context({GITHUB_EVENT_NAME: 'merge_group', GITHUB_JOB: 'another-job'});
@@ -527,7 +527,7 @@ test('shim handles sh arguments and explain without executing', {skip: process.p
     (error) => error.code === 1 && error.stdout.includes('would run'));
 });
 
-test('bundled main and post exchange GitHub state and run summary', async () => {
+test('bundled main and post exchange GitHub state after a failed subprocess', async () => {
   const ctx = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'none'});
   const stateFile = path.join(ctx.env.RUNNER_TEMP, 'state');
   const envFile = path.join(ctx.env.RUNNER_TEMP, 'environment');
@@ -551,11 +551,15 @@ test('bundled main and post exchange GitHub state and run summary', async () => 
   assert.equal(exported.STOOP_SCOPE, 'bundled');
   assert.equal(exported.STOOP_LOOKUP_TIMEOUT, '30s');
   assert.equal(exported.STOOP_NO_RECORD, '1');
+  await assert.rejects(execFile(process.execPath, ['-e', 'process.exit(23)'], {env}),
+    (error) => error.code === 23);
   const postEnv = {...env, ...exported, STATE_stoop: match[2]};
   const post = await execFile(process.execPath, [path.join(actionDir, 'dist', 'post.cjs')], {env: postEnv, timeout: 30000});
   assert.match(post.stdout, /stoop: totals /);
   assert.equal(await readFile(marker, 'utf8'), 'summary ran');
   assert.equal(JSON.parse(await readFile(`${marker}.env`, 'utf8')).store, state.store);
+  const witness = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'post-witness', 'post.cjs')], {env: postEnv});
+  assert.match(witness.stdout, /stoop post ran summary with the exported store after the failed step/);
 });
 
 test('check role never saves a changed store', async () => {
