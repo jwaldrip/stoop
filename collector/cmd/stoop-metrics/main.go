@@ -21,6 +21,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
 )
 
@@ -67,7 +68,7 @@ func readConfig() (config, error) {
 
 func newServer(addr string, handler http.Handler) *http.Server {
 	// Requests rejected by net/http's parser precede the handler and its response headers.
-	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 }
 
 func run() error {
@@ -83,7 +84,8 @@ func run() error {
 	}
 	defer client.Close()
 	counters := &logx.Counters{}
-	handler := &httpapi.Handler{Ingest: ingest.New(firestorestore.New(client), cfg.key, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
+	db := firestorestore.New(client)
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), Verifier: oidc.New(cfg.origin), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
