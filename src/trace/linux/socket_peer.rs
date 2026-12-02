@@ -311,6 +311,14 @@ fn complete_proc_namespace() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn descriptor_read_error(error: std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "a task descriptor disappeared during census",
+        std::io::ErrorKind::PermissionDenied => "a task descriptor read was denied",
+        _ => "task descriptor is uninspectable",
+    }
+}
+
 /// No inaccessible process or descriptor may be assumed not to hold the socket.
 fn all_holders_traced_in(
     proc_root: &Path,
@@ -343,8 +351,7 @@ fn all_holders_traced_in(
                 .map_err(|_| "task descriptor directory is unavailable")?;
             for descriptor in descriptors {
                 let descriptor = descriptor.map_err(|_| "task descriptor census changed")?;
-                let target = fs::read_link(descriptor.path())
-                    .map_err(|_| "task descriptor is uninspectable")?;
+                let target = fs::read_link(descriptor.path()).map_err(descriptor_read_error)?;
                 for (index, name) in wanted.iter().enumerate() {
                     if target.as_os_str() == name.as_str() {
                         found[index] = true;
@@ -447,6 +454,22 @@ mod tests {
         assert!(safe_socket_type(Some(libc::SOCK_SEQPACKET)));
         assert!(!safe_socket_type(Some(libc::SOCK_DGRAM)));
         assert!(!safe_socket_type(None));
+    }
+
+    #[test]
+    fn descriptor_read_errors_never_authorize_incomplete_censuses() {
+        assert_eq!(
+            descriptor_read_error(std::io::Error::from_raw_os_error(libc::ENOENT)),
+            "a task descriptor disappeared during census"
+        );
+        assert_eq!(
+            descriptor_read_error(std::io::Error::from_raw_os_error(libc::EACCES)),
+            "a task descriptor read was denied"
+        );
+        assert_eq!(
+            descriptor_read_error(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            "task descriptor is uninspectable"
+        );
     }
 
     #[test]
