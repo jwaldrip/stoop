@@ -280,6 +280,47 @@ fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
 }
 
 #[test]
+fn an_outside_client_accepted_by_the_trace_is_not_recorded() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let w = Ws::new("foreign-unix-client");
+    w.write(
+        "server.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
+server.bind("owned.sock")
+server.listen()
+peer, _ = server.accept()
+assert peer.recv(1) == b"x"
+peer.close()
+server.close()
+os.unlink("owned.sock")
+"#,
+    );
+    let path = w.root.join("owned.sock");
+    let client = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < until {
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                stream.write_all(b"x").unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let (code, output) = w.sh("python3 server.py");
+    assert!(client.join().unwrap(), "outside client could not connect");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("accepted a connection"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_file_the_command_never_read_does_not_matter() {
     let w = Ws::new("unrelated");
     w.sh("cat in.txt > /dev/null");
