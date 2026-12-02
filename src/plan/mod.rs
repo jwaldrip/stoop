@@ -643,6 +643,9 @@ mod tests {
                 args.push("--prefilter".into());
                 args.push(mode);
             }
+            if std::env::var_os("STOOP_TEST_SYNC").is_some() {
+                args.extend(["--sync".into(), "git".into()]);
+            }
             let opts = parse(&args).unwrap().unwrap();
             let mut plan = json!({"skip": [], "jobs": []});
             build(
@@ -867,8 +870,11 @@ mod tests {
                 .env_remove("STOOP_FULL")
                 .env_remove("STOOP_SHADOW")
                 .env_remove("STOOP_OFF")
+                .env_remove("STOOP_NO_RECORD")
                 .env_remove("STOOP_ENV_SALT")
-                .env_remove("STOOP_ENV_SALT");
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file");
             command
         };
         let child = child_command().output().unwrap();
@@ -918,6 +924,81 @@ mod tests {
                 String::from_utf8_lossy(&child.stderr)
             );
         }
+        // Publish the admissible fixture to a local remote, then start with an untouched store.
+        let proof_bytes =
+            std::fs::read(check_store.join("proofs").join(format!("{step}.json"))).unwrap();
+        let job_bytes = jobs.export(key).unwrap();
+        let remote = root.join("fixture-remote.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(["remote", "add", "origin"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        for (ref_key, bytes) in [(key, job_bytes), (step.as_str(), proof_bytes)] {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = Command::new("git")
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let oid = String::from_utf8(output.stdout).unwrap();
+            assert!(Command::new("git")
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["update-ref", &sync::ref_name(ref_key), oid.trim()])
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::remove_dir_all(&check_store).unwrap();
+        std::fs::create_dir(&check_store).unwrap();
+        std::fs::write(check_store.join("sentinel"), b"unchanged").unwrap();
+        let no_import = child_command()
+            .env("STOOP_NO_RECORD", "1")
+            .env("STOOP_TEST_CHECK_ROLE", "1")
+            .env("STOOP_TEST_SYNC", "1")
+            .output()
+            .unwrap();
+        assert!(
+            no_import.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&no_import.stdout),
+            String::from_utf8_lossy(&no_import.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(&check_store).unwrap().count(),
+            1,
+            "check role imported an admissible record"
+        );
+        assert_eq!(
+            std::fs::read(check_store.join("sentinel")).unwrap(),
+            b"unchanged"
+        );
+        let imported = child_command()
+            .env("STOOP_TEST_SYNC", "1")
+            .output()
+            .unwrap();
+        assert!(
+            imported.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&imported.stdout),
+            String::from_utf8_lossy(&imported.stderr)
+        );
         assert!(jobs.forget(key).unwrap());
         let child = child_command()
             .env("STOOP_TEST_NO_RECORD", "1")
