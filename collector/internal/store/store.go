@@ -1,0 +1,84 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+)
+
+type Source string
+
+const (
+	CI        Source = schema.GitHubActions
+	Developer Source = schema.Developer
+)
+
+var (
+	ErrUnavailable    = errors.New("store unavailable")
+	ErrIndexMissing   = errors.New("store index missing")
+	ErrBadDoc         = errors.New("invalid stored document")
+	ErrExists         = errors.New("day already exists")
+	ErrReadAfterWrite = errors.New("transaction read after write")
+)
+
+type Job struct {
+	ID          string          `firestore:"-"`
+	PKey        string          `firestore:"pkey"`
+	Source      Source          `firestore:"source"`
+	Day         string          `firestore:"day"`
+	Established bool            `firestore:"established"`
+	Seq         int64           `firestore:"seq"`
+	AcceptedAt  time.Time       `firestore:"accepted_at"`
+	Counters    schema.Counters `firestore:"-"`
+	ExpireAt    time.Time       `firestore:"expire_at"`
+}
+
+type Project struct {
+	ID         string    `firestore:"-"`
+	LastDay    string    `firestore:"last_day"`
+	PrevDay    string    `firestore:"prev_day"`
+	DevLastDay string    `firestore:"dev_last_day"`
+	DevPrevDay string    `firestore:"dev_prev_day"`
+	ExpireAt   time.Time `firestore:"expire_at"`
+}
+
+type Filter struct {
+	PKey        string
+	Established bool
+	Source      Source
+	Days        []string
+}
+type Agg struct {
+	Jobs         int64
+	JobsSkipping int64
+	Counters     schema.Counters
+}
+type Day struct {
+	Date string
+	CI   Agg
+	Dev  schema.Counters
+}
+
+type Tx interface {
+	Job(id string) (Job, bool, error)
+	Project(pkey string) (Project, bool, error)
+	Launch() (string, string, error)
+	PutJob(Job) error
+	PutProject(Project) error
+	PutLaunch(ci, developer string) error
+}
+
+type Store interface {
+	Update(context.Context, func(Tx) error) error
+	Count(context.Context, Filter) (int64, error)
+	Aggregate(context.Context, Filter) (Agg, error)
+	HasProject(context.Context, string) (bool, error)
+	ProjectsSince(context.Context, string) (int64, error)
+	Days(context.Context) ([]Day, error)
+	CreateDay(context.Context, Day) error
+	Launch(context.Context) (string, string, error)
+	MarkLaunch(context.Context, Source, string) error
+	DeleteProject(context.Context, string, int) (int64, bool, error)
+}

@@ -1,0 +1,13 @@
+{
+  "indexes": [
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"pkey","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"pkey","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"skipped","order":"ASCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"pkey","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"largest_saved_ms","order":"DESCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"pkey","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"longest_unchanged_s","order":"DESCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"skipped","order":"ASCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"largest_saved_ms","order":"DESCENDING"}]},
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"longest_unchanged_s","order":"DESCENDING"}]}
+  ],
+  "fieldOverrides": []
+}

@@ -1,0 +1,151 @@
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+	"github.com/jwaldrip/stoop/collector/internal/store"
+)
+
+// Run exercises the same transaction and read contract for each backend.
+func Run(t *testing.T, s store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	job := func(id string) store.Job {
+		return store.Job{ID: id, PKey: "project", Source: store.CI, Day: "2026-12-02", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}
+	}
+	err := s.Update(ctx, func(tx store.Tx) error {
+		if err := tx.PutJob(job("rollback")); err != nil {
+			return err
+		}
+		_, _, err := tx.Job("rollback")
+		return err
+	})
+	if !errors.Is(err, store.ErrReadAfterWrite) {
+		t.Fatalf("read after write: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := range 32 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("job-%02d", i)
+			errs <- s.Update(ctx, func(tx store.Tx) error {
+				_, exists, err := tx.Job(id)
+				if err != nil {
+					return err
+				}
+				if exists {
+					return fmt.Errorf("unexpected existing row")
+				}
+				return tx.PutJob(job(id))
+			})
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := store.Filter{PKey: "project", Source: store.CI, Days: []string{"2026-12-02"}}
+	count, err := s.Count(ctx, f)
+	if err != nil || count != 32 {
+		t.Fatalf("count=%d err=%v", count, err)
+	}
+	agg, err := s.Aggregate(ctx, f)
+	if err != nil || agg.Jobs != 32 || agg.Counters.Checks != 32 {
+		t.Fatalf("aggregate=%+v err=%v", agg, err)
+	}
+	errs = make(chan error, 16)
+	for i := range 16 {
+		wg.Add(1)
+		go func(seq int64) {
+			defer wg.Done()
+			errs <- s.Update(ctx, func(tx store.Tx) error {
+				j, ok, err := tx.Job("job-00")
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return store.ErrBadDoc
+				}
+				if seq > j.Seq {
+					j.Seq = seq
+					j.Counters.Checks = seq
+					return tx.PutJob(j)
+				}
+				return nil
+			})
+		}(int64(16 - i))
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = s.Update(ctx, func(tx store.Tx) error {
+		j, ok, err := tx.Job("job-00")
+		if err != nil {
+			return err
+		}
+		if !ok || j.Seq != 16 {
+			return fmt.Errorf("wrong final sequence")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := store.Project{ID: "project", LastDay: "2026-12-02", PrevDay: "2026-12-01", ExpireAt: now.AddDate(0, 0, 35)}
+	if err := s.Update(ctx, func(tx store.Tx) error { return tx.PutProject(p) }); err != nil {
+		t.Fatal(err)
+	}
+	exists, err := s.HasProject(ctx, "project")
+	if err != nil || !exists {
+		t.Fatalf("project=%v %v", exists, err)
+	}
+	n, err := s.ProjectsSince(ctx, "2026-11-03")
+	if err != nil || n != 1 {
+		t.Fatalf("projects=%d %v", n, err)
+	}
+	d := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, Counters: schema.Counters{Checks: 1}}}
+	if err := s.CreateDay(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateDay(ctx, d); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("duplicate day: %v", err)
+	}
+	days, err := s.Days(ctx)
+	if err != nil || len(days) != 1 || days[0].Date != d.Date {
+		t.Fatalf("days=%+v %v", days, err)
+	}
+	if err := s.MarkLaunch(ctx, store.CI, "2026-12-01"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkLaunch(ctx, store.CI, "2026-12-02"); err != nil {
+		t.Fatal(err)
+	}
+	ci, dev, err := s.Launch(ctx)
+	if err != nil || ci != "2026-12-01" || dev != "" {
+		t.Fatalf("launch=%s/%s %v", ci, dev, err)
+	}
+	removed, complete, err := s.DeleteProject(ctx, "project", 10)
+	if err != nil || removed != 10 || complete {
+		t.Fatalf("partial delete=%d/%v %v", removed, complete, err)
+	}
+	removed, complete, err = s.DeleteProject(ctx, "project", 100)
+	if err != nil || removed != 22 || !complete {
+		t.Fatalf("final delete=%d/%v %v", removed, complete, err)
+	}
+}
