@@ -158,7 +158,10 @@ func TestWaiterCancellationDoesNotBlockLeader(t *testing.T) {
 	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
 	s := New(backend, nil)
 	done := make(chan error, 1)
-	go func() { _, err := s.Badge(context.Background(), "slow", true, func() bool { return true }); done <- err }()
+	go func() {
+		_, err := s.Badge(context.Background(), "slow", true, func() bool { return true })
+		done <- err
+	}()
 	<-backend.started
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -230,7 +233,10 @@ func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
 		t.Fatalf("leader=%v", err)
 	}
 	next := make(chan error, 1)
-	go func() { _, err := s.Badge(context.Background(), "slow", true, func() bool { return true }); next <- err }()
+	go func() {
+		_, err := s.Badge(context.Background(), "slow", true, func() bool { return true })
+		next <- err
+	}()
 	close(backend.release)
 	if err := <-next; err != nil {
 		t.Fatalf("follower=%v", err)
@@ -250,7 +256,10 @@ func TestAbandonedBadgesCannotStarveTotals(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 3)
 	for i := range 3 {
-		go func(i int) { _, err := s.Badge(ctx, string(rune('a'+i)), true, func() bool { return true }); done <- err }(i)
+		go func(i int) {
+			_, err := s.Badge(ctx, string(rune('a'+i)), true, func() bool { return true })
+			done <- err
+		}(i)
 	}
 	for range 3 {
 		<-backend.started
