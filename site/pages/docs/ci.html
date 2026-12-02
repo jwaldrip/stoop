@@ -1,6 +1,7 @@
 <!--meta {"title": "CI recipes", "description": "Use stoop in GitHub Actions, GitLab CI, CircleCI and Buildkite, and share proofs through a CI cache or your git remote.", "lede": "Where stoop earns its keep. Wrap the steps, then give runs a way to share what they proved.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">The shape of it</h2>
 <p>Install stoop, wrap the commands that can safely skip, and give fresh runners a way to reuse proofs. The GitHub Action installs stoop and manages its cache. Other providers can use their CI cache or git sync.</p>
+<p class="note">The action, restored outputs, output and local pruning, CI ledger, job summary, store attestation, check role and shadow mode need stoop 0.4.0 or later.</p>
 <div class="note">
   <p><strong>Choose who can write.</strong> A proof lets a later run skip a check. Limit proof writers to trusted jobs, and check the trust limits of the sharing method before using its proofs.</p>
 </div>
@@ -12,7 +13,7 @@
 <p>On GitHub, stoop requires the payload's push ref or pull request number, head, and base to agree with the runtime context and checks the repository's default branch. A pull request needs a canonical <code>refs/pull/&lt;number&gt;/merge</code> ref; <code>pull_request_target</code> always runs the full hook. A missing, unreadable, oversized, or conflicting CI context also forces a full run. Elsewhere, set <code>STOOP_DEFAULT_BRANCH</code> or configure <code>default_branch</code> if the sync remote's local HEAD is unavailable. The check only causes extra work; it never grants sync write access.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
-<p class="note">The action, job summary, local store pruning, and store attestation are not in a release yet. Once a release is available, pin its full commit SHA below. To try the action from <code>main</code> now, build stoop on the runner and pass its path with the <code>binary</code> input; an unreleased action without that input uses the plain-command shim.</p>
+<p>Pin the action to its full release commit SHA. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
 <p>Add the action after checkout and use <code>stoop sh</code> as the job's shell:</p>
 <pre><code><span class="k">name</span>: CI
 <span class="k">on</span>:
@@ -32,7 +33,7 @@
         <span class="k">shell</span>: stoop sh {0}
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@&lt;40-hex-release-commit&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
       - <span class="k">run</span>: cargo fmt --check
       - <span class="k">run</span>: cargo clippy --all-targets -- -D warnings
       - <span class="k">run</span>: cargo test</code></pre>
@@ -50,7 +51,7 @@
       <span class="k">id-token</span>: write
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@&lt;40-hex-release-commit&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
         <span class="k">with</span>:
           <span class="k">mode</span>: shadow
       - <span class="k">run</span>: stoop run -- cargo fmt --check
@@ -89,7 +90,7 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
 <h3 id="github-cache">Without the action: the Actions cache</h3>
 <p><strong>Trust warning:</strong> a pull request can restore a cache saved by its own runs. Those runs can save forged proofs under the same prefix, so this manual recipe trusts entries the pull request author can write. Saving only on main does not prevent that. Use the action's verified store for untrusted pull requests, or avoid restoring this cache there. See <a href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">GitHub's cache access rules</a>.</p>
 <p>When every cache writer is trusted, install stoop separately and cache <code>.stoop/</code>. This example saves only on main:</p>
-<p>Restored outputs and local outputs pruning are not in a release yet. Build from source to use them. Before saving a cache that includes captured outputs, run <code>stoop prune --outputs</code> to remove unreferenced data; the default one-hour grace protects recent files. The prune step needs no remote.</p>
+<p>Before saving a cache that includes captured outputs, run <code>stoop prune --outputs</code> to remove unreferenced data; the default one-hour grace protects recent files. The prune step needs no remote.</p>
 <pre><code>      - <span class="k">uses</span>: actions/cache/restore@v4
         <span class="k">with</span>:
           <span class="k">path</span>: .stoop
@@ -98,13 +99,12 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
       <span class="c"># ... your run: steps ...</span>
       - <span class="k">if</span>: github.ref == 'refs/heads/main'
         <span class="k">shell</span>: bash
-        <span class="k">run</span>: stoop prune --outputs    <span class="c"># source build with restored outputs</span>
+        <span class="k">run</span>: stoop prune --outputs    <span class="c"># remove unreferenced outputs</span>
       - <span class="k">if</span>: github.ref == 'refs/heads/main'
         <span class="k">uses</span>: actions/cache/save@v4
         <span class="k">with</span>:
           <span class="k">path</span>: .stoop
           <span class="k">key</span>: stoop-${{ github.job }}-${{ github.run_id }}</code></pre>
-<p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
 <p>For a build whose output is absent before it runs, name that path with <code>stoop run --restore out -- your-build-command</code>. Cache <code>.stoop/</code> as above to carry the proof, manifest and output bytes together. Git sync carries proofs only. Restore reads plaintext bytes from the cache, so do not put secrets in captured outputs or let untrusted jobs write the cache that trusted jobs restore.</p>
 
 <h3 id="namespace">Namespace runners</h3>

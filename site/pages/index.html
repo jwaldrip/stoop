@@ -92,9 +92,9 @@
   <div class="lines-body">
     <h2>One step in GitHub Actions.</h2>
     <p>Add the action after checkout, then wrap the commands you want it to check.</p>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@&lt;40-hex-release-commit&gt;
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
 - <span class="k">run</span>: stoop run -- cargo test</code></pre>
-    <p class="aside">The action installs stoop and manages its job cache. Grant <code>id-token: write</code> to the recording job so pull requests can verify its store. Or set <code>shell: stoop sh {0}</code> to wrap whole shell steps. The action is not in a release yet; see the recipe for trying <code>main</code> and for the trust limits.</p>
+    <p class="aside">The action installs stoop and manages its job cache. Grant <code>id-token: write</code> to the recording job so pull requests can verify its store. Or set <code>shell: stoop sh {0}</code> to wrap whole shell steps. See the recipe for the trust limits.</p>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
   </div>
   <figure class="lines-photo">
@@ -114,7 +114,6 @@
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>
     </table>
-    <p class="note">Restored outputs are not in a release yet. v0.3.1 does not have <code>--restore</code>. To use it today, build stoop from <code>main</code>.</p>
   </div>
   <div>
     <figure class="fog">

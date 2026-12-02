@@ -47,7 +47,7 @@ stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose res
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout, then wrap the commands you want it to check:</p>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@&lt;40-hex-release-commit&gt;
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
 - <span class="k">run</span>: stoop run -- cargo test</code></pre>
-<p>The action is not in a release yet. The recipe explains how to try <code>main</code>, attest the recording job's store and use <code>shell: stoop sh {0}</code> when you want to wrap whole shell steps.</p>
+<p>The recipe explains how to attest the recording job's store and use <code>shell: stoop sh {0}</code> when you want to wrap whole shell steps.</p>
 <p><a href="ci.html">CI recipes</a> has the full workflow, plus GitLab CI, CircleCI and Buildkite.</p>

@@ -65,13 +65,13 @@ After checkout, add the action once, then wrap the commands you want it to check
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: jwaldrip/stoop@<40-hex-release-commit>
+  - uses: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
   - run: stoop run -- cargo test
 ```
 
 The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. To wrap every shell step instead, set `defaults.run.shell: stoop sh {0}` at the job level.
 
-The action and these CI commands are not in a release yet. To try `main`, build a binary and pass its path as the action's `binary` input. See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
+See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 
 ## Experimental job planning
 
@@ -100,8 +100,6 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 | Probe or unknown setup | The job runs |
 
 The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step recorded with `--restore` is unplannable.
-
-> Restored outputs are not in a release yet. v0.3.1 does not have `--restore`. To use it today, build stoop from `main`.
 
 JSON output has schema `stoop.plan/1`: top-level `workflow`, `path`, `rev`, `plan_job`, `full`, `skip` and `jobs`. Each job has `id`, `gated`, `decision`, `code`, `detail` and `legs`. Each leg includes its key, decision, record, checked counts, assumed input counts and the first mismatch when available. In GitHub format, `skip` is a comma-delimited output such as `,test,`; the full JSON is also emitted when it fits the output limit.
 
