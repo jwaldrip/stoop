@@ -9,8 +9,10 @@ import {fileURLToPath} from 'node:url';
 import {setup} from '../src/main.js';
 import {finish} from '../src/post.js';
 import {pax, tarArchive} from '../fixtures/tar-fixture.mjs';
+import {archiveFor} from '../fixtures/cache-plant/index.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
+import {resolveRole} from '../src/lib/role.js';
 import {runBinary} from '../src/lib/install.js';
 
 const execFile = promisify(execFileCallback);
@@ -45,8 +47,8 @@ function cacheFixture(restore) {
     },
   };
 }
-async function context(overrides = {}) {
-  const temp = await mkdtemp(path.join(root, 'run-'));
+async function context(overrides = {}, tempRoot = root) {
+  const temp = await mkdtemp(path.join(tempRoot, 'run-'));
   const workspace = path.join(temp, 'workspace');
   await mkdir(workspace);
   const env = {...process.env};
@@ -562,6 +564,22 @@ test('bundled main and post exchange GitHub state after a failed subprocess', as
   assert.match(witness.stdout, /stoop post ran summary with the exported store after the failed step/);
 });
 
+test('E1 consumer invokes the bundled action in check role on a main push', async () => {
+  const ctx = await context({GITHUB_EVENT_NAME: 'push', ACTIONS_CACHE_MODE: 'none'});
+  assert.equal(resolveRole(ctx.env, ctx.payload).role, 'record');
+  const event = path.join(ctx.env.RUNNER_TEMP, 'event.json');
+  const stateFile = path.join(ctx.env.RUNNER_TEMP, 'state');
+  const envFile = path.join(ctx.env.RUNNER_TEMP, 'environment');
+  const pathFile = path.join(ctx.env.RUNNER_TEMP, 'path');
+  await writeFile(event, JSON.stringify({repository: {default_branch: 'main'}}));
+  for (const file of [stateFile, envFile, pathFile]) await writeFile(file, '');
+  const env = {...ctx.env, GITHUB_EVENT_PATH: event, GITHUB_ACTIONS: 'true', INPUT_BINARY: launcher,
+    INPUT_SCOPE: 'e1-check-absolute', GITHUB_STATE: stateFile, GITHUB_ENV: envFile, GITHUB_PATH: pathFile};
+  const result = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'check-role', 'index.cjs')], {env, timeout: 30000});
+  assert.match(result.stdout, /mode on, check role, store none/);
+  assert.match(await readFile(envFile, 'utf8'), /STOOP_NO_RECORD<<[^\r\n]+\r?\n1\r?\n/);
+});
+
 test('check role never saves a changed store', async () => {
   const ctx = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'write'});
   const state = await setup(ctx);
@@ -609,6 +627,56 @@ test('write-only and none cache modes never restore', async () => {
     const state = await setup(ctx);
     assert.equal(state.storeState, 'none');
     assert.equal(ctx.cacheApi.restores.length, 0, mode);
+  }
+});
+
+test('E1 cache fixtures are refused by check-role setup with a read-only cache', async (t) => {
+  const cases = [
+    ['absolute', process.platform === 'win32' ? 'a member path has a forbidden character' : 'a member is outside the store'],
+    ['parent', 'a member path escapes the store'],
+    ['link', 'an unsupported member type'],
+    ['oversize', 'the archive is too large when unpacked'],
+    ['unknown', 'an unsupported member type'],
+    ['forged', null],
+  ];
+  for (const [kind, reason] of cases) {
+    await t.test(kind, async () => {
+      const shortRoot = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+      const ctx = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'read', STUB_VERIFY_CODE: '1'}, shortRoot);
+      try {
+        ctx.inputScope = `e1-check-${kind}`;
+        const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+        const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+        const archive = kind === 'forged'
+          ? tarArchive([{name: `${prefix}/proof`, data: 'unattested'}])
+          : archiveFor(kind, store, ctx.env.GITHUB_WORKSPACE);
+        ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
+        let state;
+        const lines = await capture(async () => { state = await setup(ctx); });
+        assert.equal(state.role, 'check');
+        assert.equal(state.storeState, 'untrusted');
+        assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, 'untrusted');
+        assert.equal(ctx.cacheApi.saves.length, 0);
+        if (reason) assert.ok(lines.includes(`stoop: store archive refused: ${reason}`), lines.join(' | '));
+        await assert.rejects(access(path.join(store, 'accepted-before-refusal')));
+        await assert.rejects(access(path.join(ctx.env.RUNNER_TEMP, 'stoop', `e1-sentinel-${kind}`)));
+        await assert.rejects(access(path.join(store, 'proof')));
+        if (kind === 'forged') {
+          const control = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'read', STUB_VERIFY_CODE: '0'}, shortRoot);
+          try {
+            control.inputScope = ctx.inputScope;
+            control.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
+            const accepted = await setup(control);
+            assert.equal(accepted.storeState, 'verified');
+            assert.equal(await readFile(path.join(accepted.store, 'proof'), 'utf8'), 'unattested');
+          } finally {
+            await rm(control.env.RUNNER_TEMP, {recursive: true, force: true});
+          }
+        }
+      } finally {
+        await rm(ctx.env.RUNNER_TEMP, {recursive: true, force: true});
+      }
+    });
   }
 });
 

@@ -39,11 +39,8 @@ jobs:
 
   e1_build:
     name: E1 build
-    # Fork and Dependabot pull requests may have no writable cache token.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.actor != 'dependabot[bot]')
+    # Pull requests exercise the same refusal cases with local fixtures because their cache is read-only.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -60,7 +57,7 @@ jobs:
 
   e1_prime:
     name: E1 prime (${{ matrix.case }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_build
     runs-on: ubuntu-latest
     permissions:
@@ -114,7 +111,7 @@ jobs:
 
   e1_check:
     name: E1 check (${{ matrix.case }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_prime
     runs-on: ubuntu-latest
     permissions:
@@ -136,7 +133,7 @@ jobs:
           chmod +x target/release/stoop
           echo "E1_START_NS=$(date +%s%N)" >> "$GITHUB_ENV"
       - name: Set up stoop
-        uses: ./
+        uses: ./action/fixtures/check-role
         with:
           binary: target/release/stoop
           scope: e1-check-${{ matrix.case }}
@@ -182,7 +179,7 @@ jobs:
 
   e1_check_logs:
     name: E1 refusal log assertions
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_check
     runs-on: ubuntu-latest
     permissions:
