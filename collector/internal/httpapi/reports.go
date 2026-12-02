@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
-	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type Handler struct {
