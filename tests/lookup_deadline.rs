@@ -93,7 +93,7 @@ fn bounded_output(mut command: Command) -> Output {
 fn recorded(out: &Output) {
     assert!(out.status.success(), "{}", err(out));
     assert!(
-        err(out).contains("recorded"),
+        err(out).contains("stoop: recorded "),
         "proof not recorded: {}",
         err(out)
     );
@@ -116,7 +116,10 @@ fn timed_out(out: &Output, elapsed: Duration) {
         "lookup did not return after deadline: {elapsed:?}"
     );
     assert!(
-        !err(out).contains("recorded"),
+        !err(out)
+            .lines()
+            .any(|line| line.starts_with("stoop: recorded ")
+                || line.starts_with("stoop: proof recorded ")),
         "timeout recorded a proof: {}",
         err(out)
     );
@@ -157,7 +160,14 @@ fn fifo_proof_failure_runs_plainly_and_keeps_fifo() {
             "failure dropped the FIFO proof: {}",
             err(&out)
         );
-        assert!(!err(&out).contains("recorded"), "{}", err(&out));
+        assert!(
+            !err(&out)
+                .lines()
+                .any(|line| line.starts_with("stoop: recorded ")
+                    || line.starts_with("stoop: proof recorded ")),
+            "{}",
+            err(&out)
+        );
         assert!(
             fs::symlink_metadata(&proof).unwrap().file_type().is_fifo(),
             "failure replaced the proof FIFO"
