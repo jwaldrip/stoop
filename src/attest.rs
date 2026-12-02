@@ -97,6 +97,7 @@ pub(crate) fn refusal_fix(reason: &str) -> Option<&'static str> {
 }
 
 /// A token's claims are not verified at publication, and even escaped values may be secrets.
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 fn diagnostic_value(value: &str) -> &str {
     if value.len() <= 256
         && value
@@ -109,6 +110,7 @@ fn diagnostic_value(value: &str) -> &str {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 fn emit_warning(message: &str) {
     let message = crate::plan::output::escape(message);
     eprintln!("{message}");
@@ -117,12 +119,14 @@ fn emit_warning(message: &str) {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 fn warn_refusal(reason: &str, fix: &str) {
     emit_warning(&format!(
         "stoop: sync: stoop plan will refuse this job record: {reason}. {fix}"
     ));
 }
 
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 fn warn_unusable_record(claims: &Value) {
     let default_ref = run::env_str("GITHUB_EVENT_PATH")
         .and_then(|path| std::fs::read(path).ok())
@@ -221,6 +225,7 @@ pub fn audience(job_key: &str, record: &JobRecord) -> Result<String, String> {
 /// Recording side, called when a record is published. The token comes from the runner's
 /// OIDC endpoint. Without one the record is published unattested, which planning refuses,
 /// so a missing token never fails the step.
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
     // A job without `id-token: write` has no request URL. That is the normal case for a
     // job that does not attest, so it says nothing on every publication.
@@ -237,6 +242,7 @@ pub fn mint(job_key: &str, record: &JobRecord) -> Option<String> {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
 fn warn_unattested(reason: &str) {
     emit_warning(&format!("stoop: sync: job record is unattested: {reason}"));
 }
@@ -1058,6 +1064,7 @@ fn curl(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
 
 fn curl_command(url: &str) -> Command {
     let mut command = Command::new("curl");
+    crate::journal::configure_locked_helper(&mut command);
     command
         .args([
             "-q",
@@ -1087,7 +1094,8 @@ fn curl_command(url: &str) -> Command {
 #[allow(dead_code)]
 pub(crate) mod tests;
 
-#[cfg(test)]
+// These end-to-end cases exercise journal publication, which is Unix-only.
+#[cfg(all(test, unix))]
 mod e2e;
 
 #[cfg(test)]

@@ -218,6 +218,7 @@ impl Git {
         #[cfg(test)]
         assert_fixture_url(url);
         let mut command = Command::new("git");
+        crate::journal::configure_locked_helper(&mut command);
         command
             .current_dir(&self.dir)
             .args(["-c", "http.followRedirects=false", "ls-remote", "--", url])
@@ -285,6 +286,7 @@ impl Git {
         if Instant::now() >= deadline {
             return Err("action verification timed out".into());
         }
+        crate::journal::configure_locked_helper(&mut command);
         command
             .current_dir(&self.dir)
             .stdout(Stdio::piped())

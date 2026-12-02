@@ -888,6 +888,7 @@ pub fn run<'a>(
         let _ = kill_and_reap(pid);
         return Err(e);
     }
+    crate::run::tracer_armed();
     cont(pid, 0);
     let mut root_finished = false;
     let mut wait_failed = false;

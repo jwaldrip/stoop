@@ -15,6 +15,12 @@ use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn test_stoop() -> std::process::Command {
+    let mut command = support::stoop();
+    command.env_remove("GITHUB_ACTIONS");
+    command
+}
 struct Workspace(PathBuf);
 impl Workspace {
     fn new() -> Self {
@@ -27,7 +33,7 @@ impl Workspace {
         Self(root)
     }
     fn invoke(&self, verb: &str, opts: &[&str], script: &str, env: &[(&str, &str)]) -> Output {
-        let mut command = support::stoop();
+        let mut command = test_stoop();
         command
             .current_dir(&self.0)
             .args([verb, "--key", "capture"])
@@ -301,7 +307,7 @@ fn mutant_echoing_invalid_restore_environment_leaks_its_value() {
     use std::os::unix::ffi::OsStringExt;
     let work = Workspace::new();
     let secret = std::ffi::OsString::from_vec(b"private-value-\xff".to_vec());
-    let output = support::stoop()
+    let output = test_stoop()
         .current_dir(&work.0)
         .args(["run", "--", "sh", "-c", "touch ran"])
         .env("STOOP_RESTORE", secret)
@@ -457,7 +463,7 @@ fn mismatched_owner_and_unwritable_store_still_record_proofs() {
 #[test]
 fn changed_unit_hooks_do_not_capture_outputs() {
     let work = Workspace::new();
-    let mut command = support::stoop();
+    let mut command = test_stoop();
     let output = command
         .current_dir(&work.0)
         .args([
@@ -505,7 +511,7 @@ fn changed_unit_hooks_do_not_capture_outputs() {
 fn roots_from_flags_and_environment_are_normalized_and_combined() {
     let work = Workspace::new();
     let store = work.0.join("captured");
-    let mut command = support::stoop();
+    let mut command = test_stoop();
     let output = command
         .current_dir(&work.0)
         .args([
@@ -700,7 +706,7 @@ fn mutant_recomputing_default_store_after_launch_follows_retargeted_alias() {
     fs::create_dir(&original).unwrap();
     fs::create_dir(&replacement).unwrap();
     symlink(&original, &alias).unwrap();
-    let output = support::stoop()
+    let output = test_stoop()
         .current_dir(&work.0)
         .args(["run", "--key", "capture", "--restore", "out", "--store"])
         .arg(&alias)
@@ -1151,7 +1157,7 @@ fn status_fd_reports_restored_counts() {
     let status_path = work.0.join("counter/status");
     let status_file = fs::File::create(&status_path).unwrap();
     let source = status_file.as_raw_fd();
-    let mut command = support::stoop();
+    let mut command = test_stoop();
     command
         .current_dir(&work.0)
         .args([
@@ -1203,7 +1209,7 @@ fn bounded_with(
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    let mut command = support::stoop();
+    let mut command = test_stoop();
     command
         .current_dir(&work.0)
         .args(["run", "--key", "capture"])
@@ -1259,7 +1265,7 @@ fn mutant_holding_the_store_lock_during_a_forced_run_deadlocks() {
 fn probe_that_starts_a_restoring_stoop_returns() {
     let work = Workspace::new();
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
-    let program = support::stoop();
+    let program = test_stoop();
     let binary = program.get_program().to_str().unwrap();
     // The inner run is forced, so it always captures, and a capture opens the store with an
     // exclusive lock. A probe that ran while this run held its shared lock would block there.
@@ -1455,7 +1461,7 @@ fn rehashed_manifest_with_escaping_link_chain_is_refused() {
 }
 
 fn upkeep(work: &Workspace, args: &[&str]) -> Output {
-    support::stoop()
+    test_stoop()
         .current_dir(&work.0)
         .args(args)
         .env_remove("STOOP_STORE")
@@ -1561,7 +1567,7 @@ fn mutant_marking_only_one_key_deletes_the_other_keys_outputs() {
     let work = Workspace::new();
     for (key, value) in [("first", "first"), ("second", "second")] {
         fs::write(work.0.join("input"), format!("{value}\n")).unwrap();
-        let result = support::stoop()
+        let result = test_stoop()
             .current_dir(&work.0)
             .args([
                 "run",
@@ -1656,7 +1662,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         .open(work.0.join(".stoop/outputs/v1/lock"))
         .unwrap();
     let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done; while [ ! -f counter/capture-go ]; do sleep 0.01; done";
-    let mut capture = support::stoop()
+    let mut capture = test_stoop()
         .current_dir(&work.0)
         .args([
             "run",
@@ -1697,7 +1703,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
     // SAFETY: lock is a valid descriptor owned by this test.
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     fs::write(work.0.join("counter/capture-go"), b"go").unwrap();
-    let mut pruning = support::stoop()
+    let mut pruning = test_stoop()
         .current_dir(&work.0)
         .args(["prune", "--outputs", "--grace", "0"])
         .env_remove("STOOP_STORE")
@@ -1758,7 +1764,7 @@ fn mutant_extension_filter_skips_empty_key() {
     fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
     let script = "mkdir -p counter; printf x >> counter/runs; mkdir out; printf hi > out/a";
     let invoke = || {
-        support::stoop()
+        test_stoop()
             .current_dir(&work.0)
             .args([
                 "run",
@@ -1824,7 +1830,7 @@ fn a_proof_imported_after_its_outputs_were_pruned_runs_the_command() {
     fs::write(work.0.join(".stoopignore"), "counter\nout\n").unwrap();
     let script = "mkdir -p counter out; printf 'run\\n' >> counter/runs; printf hi > out/a";
     let invoke = || {
-        let mut command = support::stoop();
+        let mut command = test_stoop();
         common::clear_env(&mut command);
         command
             .current_dir(&work.0)
@@ -1870,7 +1876,7 @@ fn a_proof_imported_after_its_outputs_were_pruned_runs_the_command() {
     );
     assert!(!object_path(&work, b"hi").exists());
 
-    let mut pull = support::stoop();
+    let mut pull = test_stoop();
     common::clear_env(&mut pull);
     let imported = pull
         .current_dir(&work.0)

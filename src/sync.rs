@@ -88,6 +88,7 @@ impl Remote {
         c.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file");
+        crate::journal::configure_locked_helper(&mut c);
         c
     }
 
@@ -214,6 +215,7 @@ impl Remote {
         Ok(Some((oid, blob)))
     }
 
+    #[cfg_attr(windows, allow(dead_code))] // Job publication is Unix-only.
     pub fn push_job(
         &self,
         key: &str,

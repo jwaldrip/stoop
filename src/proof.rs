@@ -128,6 +128,10 @@ impl ProofFile {
         (file.v == PROOF_VERSION).then_some(file)
     }
 }
+#[cfg(unix)]
+pub(crate) fn readable_proof_key(bytes: &[u8]) -> Option<String> {
+    ProofFile::decode(bytes).map(|file| file.key)
+}
 
 /// Validate a remote snapshot before either lookup or import uses it.
 fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
@@ -172,6 +176,17 @@ struct StatsFile {
     v: u32,
     key: String,
     files: BTreeMap<String, SeenStat>,
+}
+impl StatsFile {
+    fn decode(bytes: &[u8], key: &str) -> Option<Self> {
+        let file: Self = serde_json::from_slice(bytes).ok()?;
+        (file.v == 1 && file.key == key).then_some(file)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn readable_stats(bytes: &[u8], key: &str) -> bool {
+    StatsFile::decode(bytes, key).is_some()
 }
 
 #[derive(Serialize)]
@@ -446,9 +461,9 @@ impl Store {
         let Some(bytes) = read_checked(&self.stats_file(key))? else {
             return Ok(BTreeMap::new());
         };
-        Ok(match serde_json::from_slice::<StatsFile>(&bytes) {
-            Ok(file) if file.v == 1 && file.key == key => file.files,
-            _ => BTreeMap::new(),
+        Ok(match StatsFile::decode(&bytes, key) {
+            Some(file) => file.files,
+            None => BTreeMap::new(),
         })
     }
 
