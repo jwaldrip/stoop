@@ -155,3 +155,38 @@ func TestAggregateUsesOneSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentStoresFoldSameDayOnce(t *testing.T) {
+	client := wireClient(t)
+	first, second := New(client), New(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := store.Skip(ctx, first, "2026-11-30"); err != nil {
+		t.Fatal(err)
+	}
+	day := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, JobsSkipping: 1, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, db := range []*Store{first, second} {
+		go func(db *Store) { <-start; _, err := store.Fold(ctx, db, day); results <- err }(db)
+	}
+	close(start)
+	wins, duplicates := 0, 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			wins++
+		} else if errors.Is(err, store.ErrExists) {
+			duplicates++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if wins != 1 || duplicates != 1 {
+		t.Fatalf("wins=%d duplicates=%d", wins, duplicates)
+	}
+	cp, ok, err := first.Checkpoint(ctx)
+	if err != nil || !ok || cp.Folded != 1 || cp.CI.Jobs != 1 {
+		t.Fatalf("checkpoint=%+v err=%v", cp, err)
+	}
+}
