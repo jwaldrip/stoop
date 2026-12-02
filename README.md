@@ -56,7 +56,7 @@ Proofs are specific to their operating system, architecture, tracer and tracer v
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
-Failed recording runs normally retain prior proofs. A forced run with a matching proof that fails attempts to drop that key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs. The action sets it in the record role. Copies on a sync remote can remain.
+Failed recording runs normally retain prior proofs. A forced run with a matching proof that fails attempts to drop that key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs. The action sets it for record-role jobs using the binary in on or shadow mode. Copies on a sync remote can remain.
 
 ## One step in GitHub Actions
 
