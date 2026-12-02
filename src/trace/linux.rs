@@ -3661,8 +3661,13 @@ impl Tracer<'_> {
         if !self.pending_accept.is_empty() {
             self.flag("it accepted a connection whose peer could not be inspected");
         }
-        if !self.owned_connects.is_empty() || !self.owned_accepts.is_empty() {
-            self.flag("it used a Unix socket whose peer ownership could not be established");
+        if !self.owned_connects.is_empty() {
+            self.flag(
+                "it connected to a local service whose peer ownership could not be established",
+            );
+        }
+        if !self.owned_accepts.is_empty() {
+            self.flag("it accepted a connection whose peer ownership could not be established");
         }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t

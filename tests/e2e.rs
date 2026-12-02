@@ -307,6 +307,37 @@ os.unlink("owned.sock")
 }
 
 #[test]
+fn a_shared_descriptor_table_cannot_authorize_a_unix_peer() {
+    let w = Ws::new("shared-unix-fds");
+    w.write(
+        "shared-socket.py",
+        r#"import os, socket, threading
+server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
+server.bind("owned.sock")
+server.listen()
+def client():
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(4)
+    conn.connect("owned.sock")
+    conn.sendall(b"x")
+    conn.close()
+t = threading.Thread(target=client)
+t.start()
+peer, _ = server.accept()
+assert peer.recv(1) == b"x"
+peer.close()
+server.close()
+t.join()
+os.unlink("owned.sock")
+"#,
+    );
+    let (code, output) = w.sh("python3 shared-socket.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("not recorded"), "{output}");
+}
+
+#[test]
 fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
     use std::os::unix::net::UnixListener;
 
