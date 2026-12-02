@@ -1,7 +1,7 @@
 //! `stoop explain` for a hooked suite (spec 4.16). A suite with a filter gets two lines after the
 //! decision explain already prints: the tracked counts, then whether a changed run would start an
-//! attribution pass, or the reason it would not. Explain reads the store and takes no lock, so each
-//! state checks that nothing is written, created or launched. The lines come from the Linux tracer,
+//! attribution pass, or the reason it would not. Explain does not lock or change the suite store, so each
+//! state checks that no proof or suite file is written or created and nothing is launched. The lines come from the Linux tracer,
 //! so these tests run on Linux x86-64 and arm64 only.
 #![cfg(all(
     target_os = "linux",
@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use units_common::*;
 
@@ -135,7 +135,7 @@ fn explain_words(s: &Suite, words: &[&str], env: &[(&str, &str)], options: &[&st
     spawning(|| command.output()).unwrap()
 }
 
-/// Every entry under `.stoop`, directories included, so a folder that explain creates is a change.
+/// Proof and suite entries under `.stoop`, excluding local metrics bookkeeping.
 fn store_tree(s: &Suite) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut tree = BTreeMap::new();
     let mut pending = vec![s.root.join(".stoop")];
@@ -144,8 +144,13 @@ fn store_tree(s: &Suite) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
             continue;
         };
         let rel = path.strip_prefix(&s.root).unwrap().to_path_buf();
+        if rel == Path::new(".stoop/metrics") || rel == Path::new(".stoop/.gitignore") {
+            continue;
+        }
         if meta.is_dir() {
-            tree.insert(rel, None);
+            if rel != Path::new(".stoop") {
+                tree.insert(rel, None);
+            }
             for entry in fs::read_dir(&path).unwrap() {
                 pending.push(entry.unwrap().path());
             }
@@ -156,8 +161,7 @@ fn store_tree(s: &Suite) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     tree
 }
 
-/// Explain in its current state, then the same checks every test makes: the store, every file and
-/// folder in it, is byte-identical afterwards, and explain launched nothing.
+/// Explain in its current state, then check proof and suite files stay unchanged and nothing launches.
 fn explain_is_read_only(
     s: &Suite,
     words: &[&str],
@@ -484,7 +488,7 @@ fn a_unit_with_a_join_separator_is_explained() {
 }
 
 // E16: an argument that is not UTF-8 cannot be written to a bundle, so no roster is recordable.
-// Explain names the refusal, and writes nothing.
+// Explain names the refusal and does not change proof or suite files.
 #[test]
 fn an_argument_that_is_not_utf8_is_explained_as_unrecordable() {
     let s = Suite::new();

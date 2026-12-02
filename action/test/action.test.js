@@ -259,6 +259,30 @@ test('post saves changed record stores only when cache writes are allowed', asyn
   }
 });
 
+test('post refuses a metrics symlink instead of excluding it', {skip: process.platform === 'win32'}, async () => {
+  const ctx = await context();
+  const state = await setup(ctx);
+  await mkdir(path.join(state.store, 'proofs'), {recursive: true});
+  await writeFile(path.join(state.store, 'proofs', 'item'), 'proof');
+  await symlink('proofs', path.join(state.store, 'metrics'));
+  await finish({...ctx, state});
+  assert.equal(ctx.cacheApi.saves.length, 0);
+  assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('metrics entry is a symlink')));
+});
+
+test('restore falls back to a legacy cache version after a filtered-cache miss', async () => {
+  const ctx = await context();
+  const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+  const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+  ctx.cacheApi = cacheFixture(async (paths, keys) => paths.length === 1 && paths[0] === store
+    ? {key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'legacy'}])}
+    : null);
+  const state = await setup(ctx);
+  assert.equal(ctx.cacheApi.restores.length, 2);
+  assert.equal(state.storeState, 'restored');
+  assert.equal(await readFile(path.join(state.store, 'proof'), 'utf8'), 'legacy');
+});
+
 test('post removes stale attestation when minting is unavailable', async () => {
   const ctx = await context();
   const state = await setup(ctx);
@@ -318,7 +342,7 @@ test('cache scope enforces its exact 128-byte boundary', async () => {
     const ctx = await context({GITHUB_JOB: job, STOOP_MATRIX: matrix});
     const state = await setup(ctx);
     assert.equal(state.storeState, accepted ? 'cold' : 'untrusted');
-    assert.equal(ctx.cacheApi.restores.length, accepted ? 1 : 0);
+    assert.equal(ctx.cacheApi.restores.length, accepted ? 2 : 0);
     await mkdir(state.store, {recursive: true});
     await writeFile(path.join(state.store, 'proof'), 'changed');
     await finish({...ctx, state});

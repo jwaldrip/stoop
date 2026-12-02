@@ -578,7 +578,7 @@ fn s21_ci_keeps_the_full_form() {
     assert_eq!(launched(&s), [""]);
 }
 
-/// S22: explain names the launches the next run makes, and writes nothing. Its argv is the first launch's argv.
+/// S22: explain names the next launches without changing proof or suite files.
 #[test]
 fn s22_explain_predicts_the_launches_the_next_run_makes() {
     let s = Suite::new();

@@ -459,7 +459,7 @@ fn t13_explain_and_the_run_agree_in_every_state() {
     agree(&u, &[], "full");
 }
 
-/// T14 (D14): explain changes nothing in the store, launches nothing, and takes no lock. A busy suite does not stop it.
+/// T14 (D14): explain leaves proof and suite files unchanged, launches nothing, and takes no suite lock.
 #[test]
 fn t14_explain_writes_nothing_launches_nothing_and_takes_no_lock() {
     let s = Suite::new();
@@ -471,7 +471,11 @@ fn t14_explain_writes_nothing_launches_nothing_and_takes_no_lock() {
     drop(held);
     assert_eq!(decision(&out), "skip", "{}", stderr(&out));
     assert!(s.launches().is_empty(), "explain launches nothing");
-    assert_eq!(s.store_snapshot(), before, "explain writes nothing");
+    assert_eq!(
+        s.store_snapshot(),
+        before,
+        "explain changed proof or suite files"
+    );
 }
 
 /// The forced-failure setup of T15 and T16: a suite whose units hold proofs, and a full form that fails once the

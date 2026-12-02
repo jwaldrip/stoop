@@ -407,7 +407,7 @@ impl Suite {
         proofs
     }
 
-    /// Every file under `.stoop`, by root-relative path, so a test can prove nothing changed.
+    /// Proof and suite files under `.stoop`, excluding local metrics bookkeeping.
     pub fn store_snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut pending = vec![self.root.join(".stoop")];
@@ -417,6 +417,10 @@ impl Suite {
             };
             for entry in entries {
                 let path = entry.unwrap().path();
+                let rel = path.strip_prefix(&self.root).unwrap().to_path_buf();
+                if rel == Path::new(".stoop/metrics") || rel == Path::new(".stoop/.gitignore") {
+                    continue;
+                }
                 if path.is_dir() {
                     // A directory's stamp changes when an entry in it is made or removed, even one removed again.
                     let meta = fs::metadata(&path).unwrap();
@@ -426,11 +430,9 @@ impl Suite {
                         meta.ctime(),
                         meta.ctime_nsec()
                     );
-                    let rel = path.strip_prefix(&self.root).unwrap().to_path_buf();
                     files.insert(rel, stamp.into_bytes());
                     pending.push(path);
                 } else {
-                    let rel = path.strip_prefix(&self.root).unwrap().to_path_buf();
                     files.insert(rel, fs::read(&path).unwrap());
                 }
             }

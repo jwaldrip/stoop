@@ -530,6 +530,7 @@ mod tests {
                 status: 7,
                 key: "key".into(),
                 how: How::Untraced,
+                measure: Default::default(),
                 report: Report {
                     decision: Some(decision),
                     record: true,
@@ -554,6 +555,7 @@ mod tests {
             status: 2,
             key: String::new(),
             how: How::Untraced,
+            measure: Default::default(),
             report: Report::default(),
         };
         assert!(row_for(&outcome, &[], Path::new("."), Path::new(".")).is_none());
@@ -575,6 +577,7 @@ mod windows_tests {
                 status: 0,
                 key: "key".into(),
                 how: How::Untraced,
+                measure: Default::default(),
                 report: Report {
                     decision: Some(Decision::Ran),
                     ..Report::default()

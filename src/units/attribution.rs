@@ -130,6 +130,7 @@ pub(crate) fn pass(
     Some(Outcome {
         status,
         key: key.to_owned(),
+        measure: Default::default(),
         report: Default::default(),
         how: How::Units,
     })

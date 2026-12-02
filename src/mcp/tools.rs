@@ -448,6 +448,7 @@ fn explain(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> Ste
     let cwd = cwd_arg(root, args)?;
     let mut words = vec![
         "explain".to_string(),
+        "--no-metrics".into(),
         "--root".into(),
         scope::as_arg(root)?,
         "--".into(),

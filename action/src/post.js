@@ -1,5 +1,5 @@
 import * as core from '@actions/core';
-import {access, mkdir, rm} from 'node:fs/promises';
+import {access, mkdir, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBackend} from './lib/cache-backend.js';
 import {exitAfterDrain} from './lib/exit.js';
@@ -7,7 +7,7 @@ import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {runBinary} from './lib/install.js';
 import {loadState} from './lib/state.js';
-import {canWriteCache, clearStore, fingerprint} from './lib/store.js';
+import {cachePaths, canWriteCache, clearStore, fingerprint, validateCacheMetrics} from './lib/store.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
 const SAVE_TIMEOUT_MS = 300000;
@@ -84,12 +84,13 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
     console.log('stoop: cache is read-only for this job; not saved');
     return;
   }
+  await validateCacheMetrics(state.store);
   await rm(path.join(state.store, 'attest-v1.json'), {force: true});
   if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
     await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env));
   }
   await mkdir(state.store, {recursive: true});
-  if (await saveBounded(cacheApi, [state.store], state.key, coreApi, timeoutMs)) {
+  if (await saveBounded(cacheApi, cachePaths(state.store), state.key, coreApi, timeoutMs)) {
     console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
   }
 }
@@ -102,7 +103,8 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
   await attempt(coreApi, 'save', async () => {
     await clearStore(state.store);
     await mkdir(state.store, {recursive: true});
-    if (await saveBounded(cacheApi, [state.store], state.key, coreApi, timeoutMs)) {
+    await writeFile(path.join(state.store, '.gitignore'), '*\n', {flag: 'wx'});
+    if (await saveBounded(cacheApi, cachePaths(state.store), state.key, coreApi, timeoutMs)) {
       console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
     }
   });

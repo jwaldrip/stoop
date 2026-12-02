@@ -690,6 +690,9 @@ fn collect_store_files(
         if kind.is_symlink() {
             return Err(format!("{:?} is a symlink", path));
         }
+        if crate::metrics::exclusion::is_local_metrics_dir(relative, kind.is_dir()) {
+            continue;
+        }
         let in_locks = excluded || relative == Path::new("locks");
         if kind.is_dir() {
             collect_store_files(store, &path, in_locks, files)?;
@@ -728,7 +731,7 @@ fn validate_store_scope(scope: &str) -> Result<(), String> {
 
 /// Hash `scope\0<scope>\n` first, followed by sorted lines
 /// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n`.
-/// The root attestation and files under the root locks/ are excluded.
+/// The root attestation, root locks/ and the real root metrics/ directory are excluded.
 pub(crate) fn store_digest(store: &Path, scope: &str) -> Result<String, String> {
     validate_store_scope(scope)?;
     let metadata = fs::symlink_metadata(store)

@@ -81,6 +81,7 @@ USAGE
   stoop explain [options] -- <command> [args...] say what would run and why
   stoop sh <script> [args...]                   shell mode for CI (see below)
   stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
+  stoop stats [--json] [--store DIR]             show local savings and overhead
   stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
   stoop plan [options]                          plan experimental job skips
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -117,6 +118,7 @@ OPTIONS
   --sync-write      publish proofs to the remote (trusted runs only)
   --ignore PATTERN  paths whose reads do not count (also .stoopignore)
   --no-record       check and run, but never write a proof (untrusted jobs)
+  --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
   --literal         treat placeholders as ordinary text (no changed-unit hooks)
   --quiet           print nothing about the decision
@@ -187,15 +189,16 @@ BLIND SPOTS
 ";
 
 fn main() {
+    let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "fault-injection")]
     inject_before();
-    std::process::exit(real_main(args));
+    std::process::exit(real_main(args, started));
 }
 
-fn real_main(mut args: Vec<OsString>) -> i32 {
+fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     let Some(first) = args.first() else {
         print!("{HELP}");
         return 0;
@@ -211,7 +214,7 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store"),
+            | "summary" | "store" | "stats"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -219,6 +222,9 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
         }
         _ => "run".to_string(),
     };
+    if cmd == "stats" {
+        return stats_command(&args);
+    }
     if cmd == "store" {
         return store_command(&args);
     }
@@ -266,6 +272,14 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
+    if o.caller_skips && cmd != "explain" {
+        eprintln!("stoop: --caller-skips is for stoop explain only");
+        return 2;
+    }
+    if o.no_metrics && cmd != "explain" {
+        eprintln!("stoop: --no-metrics is for stoop explain only");
+        return 2;
+    }
     if o.status_fd.is_some() && cmd != "run" {
         eprintln!("stoop: --status-fd is for stoop run only");
         return 2;
@@ -447,19 +461,26 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 eprintln!("stoop: {e}");
                 2
             }
-            Ok(r) => match r.pull_all(&store_for(&o), &jobs_for(&o)) {
-                Ok(n) => {
-                    if !o.quiet {
-                        eprintln!("stoop: pulled {n} new proofs");
+            Ok(r) => {
+                let result = match r.pull_all(&store_for(&o), &jobs_for(&o)) {
+                    Ok(n) => {
+                        if !o.quiet {
+                            eprintln!("stoop: pulled {n} new proofs");
+                        }
+                        0
                     }
-                    0
-                }
-                // Sync never fails a job: a remote that is down means a cold run, not a red build.
-                Err(e) => {
-                    eprintln!("stoop: sync: could not pull proofs ({e}); continuing");
-                    0
-                }
-            },
+                    Err(e) => {
+                        eprintln!("stoop: sync: could not pull proofs ({e}); continuing");
+                        0
+                    }
+                };
+                metrics::stats::note(
+                    &metrics::stats::store_path(&o),
+                    metrics::measure::Measure::Overhead,
+                    started,
+                );
+                result
+            }
         },
         "prune" if o.prune_outputs => {
             let (root, proof_store, outputs, explicit) = match run::upkeep_paths(&o) {
@@ -515,7 +536,7 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 eprintln!("stoop: sh needs a script path");
                 return 2;
             };
-            shell_mode(&mut o, script, &rest[1..])
+            shell_mode(&mut o, script, &rest[1..], started)
         }
         c => {
             o.argv = rest;
@@ -523,9 +544,17 @@ fn real_main(mut args: Vec<OsString>) -> i32 {
                 set_panic_intent(PanicIntent::Run);
             }
             match o.status_fd.take() {
-                Some(fd) if c == "run" => report_run(o, fd),
-                _ if c == "explain" => run::run(o, true),
-                _ => run_and_record(o, true),
+                Some(fd) if c == "run" => report_run(o, fd, started),
+                _ if c == "explain" => {
+                    let store = metrics::stats::store_path(&o);
+                    let no_metrics = o.no_metrics;
+                    let outcome = run::run(o, true);
+                    if !no_metrics {
+                        metrics::stats::note(&store, outcome.measure, started);
+                    }
+                    outcome.status
+                }
+                _ => run_and_record(o, true, started),
             }
         }
     }
@@ -628,9 +657,10 @@ fn block_job_locked(state: &journal::JobState, reason: &str) -> Result<(), Strin
     state.block_locked(reason.as_bytes())
 }
 
-fn run_and_record(o: Opts, observe_runners: bool) -> i32 {
+fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(&o, &cwd);
+    let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
     let outcome = if observe_runners {
         run::run_observed(o)
@@ -640,6 +670,7 @@ fn run_and_record(o: Opts, observe_runners: bool) -> i32 {
     #[cfg(feature = "fault-injection")]
     inject_after();
     ledger::append(&outcome, &argv, &root, &cwd);
+    metrics::stats::note(&store, outcome.measure, started);
     outcome.status
 }
 
@@ -666,6 +697,33 @@ fn inject_after() {
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("after") {
         panic!("injected after panic");
     }
+}
+
+fn stats_command(args: &[OsString]) -> i32 {
+    let mut options = Opts::default();
+    let mut json = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--json") if !json => json = true,
+            Some("--store") if options.store.is_none() => {
+                let Some(path) = args.next() else {
+                    eprintln!("stoop: --store needs a value");
+                    return 2;
+                };
+                options.store = Some(PathBuf::from(path));
+            }
+            _ => {
+                eprintln!(
+                    "stoop: unknown stats option {}",
+                    run::safe(&arg.to_string_lossy())
+                );
+                return 2;
+            }
+        }
+    }
+    metrics::stats::print(&metrics::stats::store_path(&options), json);
+    0
 }
 
 fn store_command(args: &[OsString]) -> i32 {
@@ -958,6 +1016,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--no-learn-volatile" => o.no_learn_volatile = true,
             "--volatile" => o.volatile_forget = true,
             "--units" => o.units_forget = true,
+            "--caller-skips" => o.caller_skips = true,
+            "--no-metrics" => o.no_metrics = true,
             "--max-age" => o.max_age = Some(run::parse_age(&val("--max-age")?)?),
             "--probe" => o.probes.push(val("--probe")?),
             "--sync" => o.sync = Some(val("--sync")?),
@@ -980,7 +1040,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
 /// `stoop sh {0}`: GitHub Actions hands over a script file for each `run:` step.
 /// The file's name changes every time, so the key comes from its contents, and
 /// the file itself is not an input.
-fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
+fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::time::Instant) -> i32 {
     let body = match std::fs::read(script) {
         Ok(b) => b,
         Err(e) => {
@@ -1032,17 +1092,25 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString]) -> i32 {
         && remote.as_ref().is_some_and(|remote| remote.write);
     if !publishing {
         set_panic_intent(PanicIntent::Run);
-        return run_and_record(std::mem::take(o), false);
+        return run_and_record(std::mem::take(o), false, started);
     }
     #[cfg(not(unix))]
     {
         eprintln!("stoop: job records are not published from Windows");
         set_panic_intent(PanicIntent::Run);
-        run_and_record(std::mem::take(o), false)
+        run_and_record(std::mem::take(o), false, started)
     }
     #[cfg(unix)]
     {
-        shell_publishing(o, &root, matrix.as_deref(), remote.as_ref(), script, &body)
+        shell_publishing(
+            o,
+            &root,
+            matrix.as_deref(),
+            remote.as_ref(),
+            script,
+            &body,
+            started,
+        )
     }
 }
 
@@ -1082,6 +1150,7 @@ fn shell_publishing(
     remote: Option<&sync::Remote>,
     script: &OsStr,
     body: &[u8],
+    started: std::time::Instant,
 ) -> i32 {
     set_panic_intent(PanicIntent::PublishingShell(None));
     let state = match journal::JobState::open() {
@@ -1184,6 +1253,7 @@ fn shell_publishing(
                 status,
                 key: o.key.clone().unwrap_or_default(),
                 how: run::How::Unrecorded(reason.into()),
+                measure: Default::default(),
                 report: run::Report {
                     decision: Some(run::Decision::Plain),
                     record: false,
@@ -1200,9 +1270,10 @@ fn shell_publishing(
         return status;
     }
     let Some(claim) = claim else {
-        return run_and_record(std::mem::take(o), false);
+        return run_and_record(std::mem::take(o), false, started);
     };
     let proofs = store_for(o);
+    let metric_store = proofs.path().to_path_buf();
     let jobs = jobs_for(o);
     o.defer_push = true;
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -1242,6 +1313,7 @@ fn shell_publishing(
     if let Err(error) = finished {
         warn_job_record(&error);
     }
+    metrics::stats::note(&metric_store, outcome.measure, started);
     outcome.status
 }
 
@@ -1295,7 +1367,7 @@ fn take_status_fd(_fd: i32) {}
 
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
-fn report_run(o: Opts, fd: i32) -> i32 {
+fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     if let Err(error) = check_status_fd(fd) {
         eprintln!("stoop: {error}");
         return 2;
@@ -1309,6 +1381,7 @@ fn report_run(o: Opts, fd: i32) -> i32 {
         );
         return 2;
     }
+    let metric_store = metrics::stats::store_path(&o);
     let outcome = run::run_observed(o);
     let (decision, how, traced) = match &outcome.how {
         run::How::Skipped { .. } => ("skipped", "skipped", true),
@@ -1328,6 +1401,7 @@ fn report_run(o: Opts, fd: i32) -> i32 {
         status["restored"] = serde_json::json!(restored);
     }
     emit_decision(fd, status);
+    metrics::stats::note(&metric_store, outcome.measure, started);
     outcome.status
 }
 
@@ -1451,7 +1525,10 @@ mod windows_ci_tests {
             fs::remove_dir_all(dir).unwrap();
             return;
         }
-        assert_eq!(real_main(vec!["summary".into()]), 2);
+        assert_eq!(
+            real_main(vec!["summary".into()], std::time::Instant::now()),
+            2
+        );
     }
 
     #[test]
@@ -1464,12 +1541,15 @@ mod windows_ci_tests {
             return;
         }
         assert_eq!(
-            real_main(vec![
-                "prune".into(),
-                "--local".into(),
-                "--max-size".into(),
-                "0".into()
-            ]),
+            real_main(
+                vec![
+                    "prune".into(),
+                    "--local".into(),
+                    "--max-size".into(),
+                    "0".into()
+                ],
+                std::time::Instant::now()
+            ),
             2
         );
     }

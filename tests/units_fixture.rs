@@ -1148,7 +1148,7 @@ mod pins {
 
     // P6: explain never records or persists, `run.rs:852` (eligibility excludes explain),
     // `run.rs:1060` and `:1228`, and it returns at `run.rs:1476-1490` with status 1 and the
-    // decision line. It launches nothing and leaves every file under `.stoop` byte-identical.
+    // decision line. It launches nothing and leaves proof and suite files byte-identical.
     #[test]
     fn p6_explain_after_a_change_launches_nothing_and_writes_nothing() {
         let s = Suite::new();

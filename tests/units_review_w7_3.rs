@@ -144,7 +144,7 @@ fn lock_free(s: &Suite) {
     }
 }
 
-/// Explains (writing nothing, launching nothing), runs, and compares with the direct full form when `compare` is set.
+/// Explains without changing proof or suite files, then runs and compares with the direct full form when requested.
 /// Returns (explain output, run output, launches, direct status or -1).
 fn judge(
     name: &str,

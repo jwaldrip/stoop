@@ -203,6 +203,50 @@ fn lock_contents_and_existing_attestation_do_not_change_digest() {
 }
 
 #[test]
+fn local_metrics_do_not_change_store_attestation() {
+    let store = Store::new();
+    let before = store_digest(&store.0, SCOPE).unwrap();
+    fs::create_dir_all(store.0.join("metrics/v1")).unwrap();
+    fs::write(store.0.join("metrics/v1/days.json"), b"first").unwrap();
+    assert_eq!(store_digest(&store.0, SCOPE).unwrap(), before);
+    store.attest(|_| {}, |_| {});
+    fs::write(store.0.join("metrics/v1/days.json"), b"second").unwrap();
+    assert_eq!(store_digest(&store.0, SCOPE).unwrap(), before);
+    store
+        .verify()
+        .expect("metrics must not invalidate the attestation");
+}
+
+#[test]
+fn metrics_file_and_nested_metrics_directory_are_attested() {
+    let store = Store::new();
+    let before = store_digest(&store.0, SCOPE).unwrap();
+    fs::write(store.0.join("metrics"), b"ordinary file").unwrap();
+    assert_ne!(store_digest(&store.0, SCOPE).unwrap(), before);
+    store.attest(|_| {}, |_| {});
+    fs::write(store.0.join("metrics"), b"modified file").unwrap();
+    store.refuses("store digest does not match attestation");
+
+    fs::remove_file(store.0.join("metrics")).unwrap();
+    fs::create_dir_all(store.0.join("proofs/metrics")).unwrap();
+    fs::write(store.0.join("proofs/metrics/item"), b"nested").unwrap();
+    assert_ne!(store_digest(&store.0, SCOPE).unwrap(), before);
+    store.attest(|_| {}, |_| {});
+    fs::write(store.0.join("proofs/metrics/item"), b"changed").unwrap();
+    store.refuses("store digest does not match attestation");
+}
+
+#[cfg(unix)]
+#[test]
+fn metrics_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+    let store = Store::new();
+    symlink("proofs", store.0.join("metrics")).unwrap();
+    let error = store_digest(&store.0, SCOPE).unwrap_err();
+    assert!(error.contains("symlink"), "{error}");
+}
+
+#[test]
 fn token_audience_must_match_even_when_document_digest_matches() {
     let store = Store::new();
     store.attest(|_| {}, |claims| claims["aud"] = json!("stoop:s-wrong"));

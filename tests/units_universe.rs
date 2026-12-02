@@ -93,6 +93,10 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         for entry in fs::read_dir(current).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap();
+            if rel == Path::new("metrics") || rel == Path::new(".gitignore") {
+                continue;
+            }
             if entry.file_type().unwrap().is_dir() {
                 visit(base, &path, result);
             } else {
@@ -211,6 +215,7 @@ fn editing_gitignore_changes_explain_count_without_changing_directory_names() {
     f.git(&["init", "-q"]);
     f.file("a.t");
     fs::write(f.root.join(".gitignore"), "a.t\n").unwrap();
+    fs::create_dir(f.root.join(".stoop")).unwrap();
     let listing = || {
         let mut names: Vec<_> = fs::read_dir(&f.root)
             .unwrap()
@@ -231,6 +236,7 @@ fn editing_stoopignore_changes_explain_count_without_changing_directory_names() 
     let f = Fixture::new();
     f.file("a.t");
     fs::write(f.root.join(".stoopignore"), "a.t\n").unwrap();
+    fs::create_dir(f.root.join(".stoop")).unwrap();
     let listing = || {
         let mut names: Vec<_> = fs::read_dir(&f.root)
             .unwrap()
