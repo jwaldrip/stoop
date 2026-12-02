@@ -3656,6 +3656,12 @@ impl Tracer<'_> {
         ));
     }
 
+    fn refuse_local_connect_detail(&mut self, what: &str, reason: &str) {
+        self.flag(&format!(
+            "it connected to a local service ({what}), whose behavior a file trace cannot see; pass --allow-network to record it anyway; {reason}"
+        ));
+    }
+
     fn finish(mut self) -> Trace {
         self.drain_pending_connect();
         if !self.pending_accept.is_empty() {
@@ -3663,11 +3669,8 @@ impl Tracer<'_> {
         }
         if !self.owned_connects.is_empty() {
             for (_, (what, _)) in std::mem::take(&mut self.owned_connects) {
-                self.refuse_local_connect(&what);
+                self.refuse_local_connect_detail(&what, "peer ownership could not be established");
             }
-            self.flag(
-                "it connected to a local service whose peer ownership could not be established",
-            );
         }
         if !self.owned_accepts.is_empty() {
             self.flag("it accepted a connection whose peer ownership could not be established");
@@ -3706,10 +3709,7 @@ impl Tracer<'_> {
         let server = self.owned_accepts.remove(&client_inode).unwrap();
         match socket_peer::pair_is_owned(&client, &server, &self.live_tasks) {
             Ok(()) => self.internal_socket(),
-            Err(reason) => {
-                self.refuse_local_connect(&what);
-                self.flag(&format!("it connected to a local service ({what}) whose peer ownership could not be established: {reason}"));
-            }
+            Err(reason) => self.refuse_local_connect_detail(&what, reason),
         }
     }
 
@@ -3769,10 +3769,7 @@ impl Tracer<'_> {
                         self.reconcile_owned_socket(inode);
                     }
                 }
-                Err(reason) => {
-                    self.refuse_local_connect(&pending.what);
-                    self.flag(&format!("it connected to a local service ({}) whose peer could not be inspected: {reason}", pending.what));
-                }
+                Err(reason) => self.refuse_local_connect_detail(&pending.what, reason),
             }
             return;
         }
@@ -5742,14 +5739,14 @@ for path in sys.argv[1:]:
                 ],
             );
             tracer.finish_connect(tid, Some(result));
-            let mut expected = vec![
-                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway",
-            ];
-            if result == 0 {
-                expected.push("it connected to a local service (/stoop-test-missing.sock) whose peer could not be inspected: socket descriptor was unavailable at syscall entry");
-            }
+            let expected = if result == 0 {
+                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway; socket descriptor was unavailable at syscall entry"
+            } else {
+                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"
+            };
             assert_eq!(
-                tracer.t.unsound, expected,
+                tracer.t.unsound,
+                [expected],
                 "connect result {result} must be refused"
             );
         }

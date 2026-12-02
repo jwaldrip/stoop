@@ -91,14 +91,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
       - name: Configure Rust target
         run: rustup target add '${{ matrix.target }}'
-      - name: Test
-        run: cargo test --locked
       - name: Prove owned Unix socket recording with complete proc access
         if: runner.os == 'Linux'
         run: |
           binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
           sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
+      - name: Test
+        run: cargo test --locked
       - name: Build release
         run: cargo build --release --locked --target '${{ matrix.target }}'
       - name: Package release

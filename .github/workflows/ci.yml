@@ -29,6 +29,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Prove owned Unix socket recording with complete proc access
+        run: |
+          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
+          sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
       - name: Compare recorder performance with base
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
@@ -42,11 +47,6 @@ jobs:
           git switch --detach "$head"
           STOOP_BENCH_BASE_BIN="$RUNNER_TEMP/stoop-base/release/stoop" STOOP_DEBUG=1 cargo test --release --test record_e2e recorder_base_vs_head_timing_fixture -- --nocapture
       - run: cargo test
-      - name: Prove owned Unix socket recording with complete proc access
-        run: |
-          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
-          sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
       - name: Test panic recovery with fault injection
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
@@ -85,12 +85,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the shells the hook tests run under
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
-      - run: cargo test
       - name: Prove owned Unix socket recording with complete proc access
         run: |
           binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
           sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
+      - run: cargo test
 
   macos:
     name: build and unit tests (macOS, untraced)
