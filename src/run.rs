@@ -6269,7 +6269,6 @@ mod lookup_deadline_tests {
             store.save_stats("k", &BTreeMap::new()).unwrap();
             let proof_path = root.join("proofs/k.json");
             let stats_path = root.join("stats/k.json");
-            let proof_before = std::fs::read(&proof_path).unwrap();
             let stats_before = std::fs::read(&stats_path).unwrap();
             assert_eq!(store.load_checked("k").unwrap().len(), 1);
 
@@ -6307,25 +6306,26 @@ mod lookup_deadline_tests {
                 assert_eq!(result, Ok(Ok(2)), "locked cleanup missed the newer proof");
                 assert!(!proof_path.exists());
                 assert!(!stats_path.exists());
-            } else {
-                let expected = if changed == "proofs" {
-                    "proof file cannot be read safely"
-                } else {
-                    "stats file cannot be read safely"
-                };
+            } else if changed == "stats" {
+                assert_eq!(result, Ok(Ok(1)), "unsafe stats prevented proof cleanup");
+                assert!(!proof_path.exists(), "refuted proof survived unsafe stats");
                 assert!(
-                    matches!(&result, Ok(Err(error)) if error.contains(expected)),
-                    "{changed}: locked cleanup accepted or blocked on the FIFO: {result:?}"
+                    std::fs::symlink_metadata(&stats_path)
+                        .unwrap()
+                        .file_type()
+                        .is_fifo(),
+                    "unsafe stats FIFO was removed"
                 );
-                assert!(std::fs::symlink_metadata(fifo_path.unwrap())
+            } else {
+                assert!(
+                    matches!(&result, Ok(Err(error)) if error.contains("proof file cannot be read safely")),
+                    "locked cleanup accepted or blocked on the proof FIFO: {result:?}"
+                );
+                assert!(std::fs::symlink_metadata(&proof_path)
                     .unwrap()
                     .file_type()
                     .is_fifo());
-                if changed == "proofs" {
-                    assert_eq!(std::fs::read(&stats_path).unwrap(), stats_before);
-                } else {
-                    assert_eq!(std::fs::read(&proof_path).unwrap(), proof_before);
-                }
+                assert_eq!(std::fs::read(&stats_path).unwrap(), stats_before);
             }
             std::fs::remove_dir_all(root).unwrap();
         }
