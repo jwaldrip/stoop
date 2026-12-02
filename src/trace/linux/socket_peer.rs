@@ -351,7 +351,25 @@ fn all_holders_traced_in(
                 .map_err(|_| "task descriptor directory is unavailable")?;
             for descriptor in descriptors {
                 let descriptor = descriptor.map_err(|_| "task descriptor census changed")?;
-                let target = fs::read_link(descriptor.path()).map_err(descriptor_read_error)?;
+                let target = fs::read_link(descriptor.path()).map_err(|error| {
+                    if std::env::var_os("STOOP_CENSUS_DEBUG").is_some() {
+                        let command = fs::read_to_string(task.path().join("comm"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        eprintln!(
+                            "CENSUS_DEBUG tgid={} tid={} fd={} tracer={} traced={} errno={:?} comm={:?}",
+                            process.file_name().to_string_lossy(),
+                            tid,
+                            descriptor.file_name().to_string_lossy(),
+                            std::process::id(),
+                            traced.contains(&tid),
+                            error.raw_os_error(),
+                            command
+                        );
+                    }
+                    descriptor_read_error(error)
+                })?;
                 for (index, name) in wanted.iter().enumerate() {
                     if target.as_os_str() == name.as_str() {
                         found[index] = true;
