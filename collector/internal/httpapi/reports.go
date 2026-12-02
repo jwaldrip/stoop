@@ -26,6 +26,7 @@ type Handler struct {
 	DeleteVerifier           TokenVerifier
 	Store                    store.Store
 	Key                      []byte
+	ReadsAccepted            bool
 	ReportsAccepted          bool
 	DeveloperReportsAccepted bool
 }

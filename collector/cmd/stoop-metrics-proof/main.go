@@ -58,6 +58,7 @@ func main() {
 	origin := flag.String("origin", "", "collector origin")
 	audience := flag.String("claim-audience", "", "claim token audience")
 	accepted := flag.String("reports-accepted", "", "true or false")
+	readsAccepted := flag.String("reads-accepted", "", "true or false")
 	claim := flag.Bool("claim", false, "exercise a read-only claim")
 	flag.Parse()
 	base, err := parseOrigin(*origin)
@@ -69,12 +70,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "proof: reports-accepted must be true or false")
 		os.Exit(2)
 	}
+	if *readsAccepted != "true" && *readsAccepted != "false" {
+		fmt.Fprintln(os.Stderr, "proof: reads-accepted must be true or false")
+		os.Exit(2)
+	}
 	if *claim && (*audience == "" || *audience != base.String()) {
 		fmt.Fprintln(os.Stderr, "proof: claim audience must equal origin")
 		os.Exit(2)
 	}
 	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	p := runner{client: client, origin: base, audience: *audience, accepted: *accepted == "true", token: actionsToken(client), out: os.Stdout}
+	p := runner{client: client, origin: base, audience: *audience, accepted: *accepted == "true", readsAccepted: *readsAccepted == "true", token: actionsToken(client), out: os.Stdout}
 	if err := p.run(context.Background(), *claim); err != nil {
 		fmt.Fprintln(os.Stderr, "proof:", err)
 		os.Exit(1)

@@ -23,12 +23,13 @@ import (
 
 type tokenSource func(context.Context, string) (string, error)
 type runner struct {
-	client   *http.Client
-	origin   *url.URL
-	audience string
-	accepted bool
-	token    tokenSource
-	out      io.Writer
+	client        *http.Client
+	origin        *url.URL
+	audience      string
+	accepted      bool
+	readsAccepted bool
+	token         tokenSource
+	out           io.Writer
 }
 type badgeDocument struct {
 	V      int           `json:"v"`
@@ -161,20 +162,28 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if err != nil {
 		return err
 	}
-	svg, err := p.check(ctx, "empty badge SVG", http.MethodGet, "/b/"+id+".svg", "", "", nil, 200, "public, max-age=3600", "image/svg+xml")
-	if err != nil {
-		return err
-	}
-	expected, err := badge.SVG("ci", nil)
-	if err != nil || !bytes.Equal(svg, expected) {
-		return errors.New("empty badge SVG: unexpected content")
-	}
-	result, err := p.check(ctx, "empty badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 200, "public, max-age=600", "application/json")
-	if err != nil {
-		return err
-	}
-	if err = checkedBadgeJSON(result, true); err != nil {
-		return err
+	if p.readsAccepted {
+		svg, err := p.check(ctx, "empty badge SVG", http.MethodGet, "/b/"+id+".svg", "", "", nil, 200, "public, max-age=3600", "image/svg+xml")
+		if err != nil {
+			return err
+		}
+		expected, err := badge.SVG("ci", nil)
+		if err != nil || !bytes.Equal(svg, expected) {
+			return errors.New("empty badge SVG: unexpected content")
+		}
+		result, err := p.check(ctx, "empty badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 200, "public, max-age=600", "application/json")
+		if err != nil {
+			return err
+		}
+		if err = checkedBadgeJSON(result, true); err != nil {
+			return err
+		}
+	} else {
+		for _, ext := range []string{"svg", "json"} {
+			if _, err := p.check(ctx, "disabled badge "+ext, http.MethodGet, "/b/"+id+"."+ext, "", "", nil, 410, "no-store", ""); err != nil {
+				return err
+			}
+		}
 	}
 	for _, x := range []struct{ label, path string }{{"invalid badge", "/b/A" + id[1:] + ".svg"}, {"unknown route", "/v1/not-a-route"}} {
 		if _, err = p.check(ctx, x.label, http.MethodGet, x.path, "", "", nil, 404, "no-store", ""); err != nil {
@@ -242,12 +251,16 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if _, err = p.check(ctx, "claim audience", http.MethodPost, "/v1/claim", "", negative, nil, 401, "no-store", ""); err != nil {
 		return err
 	}
-	body, err = p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "public, max-age=600", "application/json")
-	if err != nil {
-		return err
-	}
-	if err = checkedBadgeJSON(body, false); err != nil {
-		return err
+	if p.readsAccepted {
+		body, err = p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "public, max-age=600", "application/json")
+		if err != nil {
+			return err
+		}
+		if err = checkedBadgeJSON(body, false); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled and CDN cache may persist")
 	}
 	fmt.Fprintln(p.out, "ok claim checks")
 	return nil

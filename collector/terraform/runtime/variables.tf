@@ -35,11 +35,18 @@ variable "reports_accepted" {
   description = "Accept ordinary reports; set false to return 410."
   type        = bool
   nullable    = false
-  default     = true
+  default     = false
 }
 
 variable "developer_reports_accepted" {
   description = "Accept developer reports; set false to return 410."
+  type        = bool
+  nullable    = false
+  default     = false
+}
+
+variable "reads_accepted" {
+  description = "Accept uncached reads; set false to return 410."
   type        = bool
   nullable    = false
   default     = true

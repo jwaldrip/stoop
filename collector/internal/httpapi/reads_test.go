@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,7 +82,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	if err = db.MarkLaunch(ctx, store.Developer, "2026-12-01"); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}}
+	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true}
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -124,7 +127,7 @@ func runReadContract(t *testing.T, db store.Store) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := totals.New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+			_, err := totals.New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 			errs <- err
 		}()
 	}
@@ -146,5 +149,116 @@ func runReadContract(t *testing.T, db store.Store) {
 	again := get("/b/" + a + ".svg")
 	if again.Body.String() != svg.Body.String() {
 		t.Fatal("developer changed CI badge")
+	}
+}
+
+type readSwitchStore struct {
+	store.Store
+	launches   atomic.Int64
+	aggregates atomic.Int64
+}
+
+func (s *readSwitchStore) Launch(ctx context.Context) (string, string, error) {
+	s.launches.Add(1)
+	return s.Store.Launch(ctx)
+}
+
+func (s *readSwitchStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
+	s.aggregates.Add(1)
+	return s.Store.Aggregate(ctx, f)
+}
+
+func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
+	var clock atomic.Int64
+	fixed := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	clock.Store(fixed.Unix())
+	db := &readSwitchStore{Store: memory.New()}
+	reads := totals.New(db, func() time.Time { return time.Unix(clock.Load(), 0) })
+	limiter := limits.New(func() time.Time { return fixed })
+	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
+	defer enabled.Close()
+	disabled := httptest.NewServer(&Handler{Reads: reads, Limits: limiter, Logs: &logx.Counters{}})
+	defer disabled.Close()
+	type response struct {
+		status int
+		header http.Header
+		body   []byte
+	}
+	request := func(server *httptest.Server, method, path string) response {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response{res.StatusCode, res.Header, body}
+	}
+	assertError := func(got response, status int) {
+		t.Helper()
+		if got.status != status || got.header.Get("Cache-Control") != "no-store" || len(got.body) != 0 {
+			t.Fatalf("status=%d cache=%q body=%q, want %d with no-store and empty body", got.status, got.header.Get("Cache-Control"), got.body, status)
+		}
+	}
+	badge := "/b/" + strings.Repeat("a", 26)
+	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
+		assertError(request(disabled, http.MethodGet, path), http.StatusGone)
+	}
+	for _, path := range []string{"/v1/totals", badge + ".svg"} {
+		got := request(disabled, http.MethodPost, path)
+		assertError(got, http.StatusMethodNotAllowed)
+		if got.header.Get("Allow") != http.MethodGet {
+			t.Fatalf("%s: Allow=%q", path, got.header.Get("Allow"))
+		}
+	}
+	assertError(request(disabled, http.MethodGet, "/b/invalid.svg"), http.StatusNotFound)
+	assertError(request(disabled, http.MethodPost, "/b/invalid.svg"), http.StatusNotFound)
+	if db.launches.Load() != 0 || db.aggregates.Load() != 0 {
+		t.Fatal("disabled cold reads reached backend")
+	}
+	total := request(enabled, http.MethodGet, "/v1/totals")
+	svg := request(enabled, http.MethodGet, badge+".svg")
+	json := request(enabled, http.MethodGet, badge+".json")
+	if total.status != http.StatusOK || svg.status != http.StatusOK || json.status != http.StatusOK {
+		t.Fatalf("warming failed: total=%d svg=%d json=%d", total.status, svg.status, json.status)
+	}
+	launches, aggregates := db.launches.Load(), db.aggregates.Load()
+	if launches == 0 || aggregates == 0 {
+		t.Fatalf("warming did not reach backend: launches=%d aggregates=%d", launches, aggregates)
+	}
+	for _, tc := range []struct {
+		path, cache string
+		body        []byte
+	}{
+		{"/v1/totals", "public, max-age=600", total.body},
+		{badge + ".svg", "public, max-age=3600", svg.body},
+		{badge + ".json", "public, max-age=600", json.body},
+	} {
+		got := request(disabled, http.MethodGet, tc.path)
+		if got.status != http.StatusOK || got.header.Get("Cache-Control") != tc.cache || !bytes.Equal(got.body, tc.body) {
+			t.Fatalf("warm %s: status=%d cache=%q", tc.path, got.status, got.header.Get("Cache-Control"))
+		}
+	}
+	clock.Add(int64((10 * time.Minute).Seconds()))
+	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
+		assertError(request(disabled, http.MethodGet, path), http.StatusGone)
+	}
+	if db.launches.Load() != launches || db.aggregates.Load() != aggregates {
+		t.Fatal("disabled warm or expired reads reached backend")
+	}
+	for i := range 298 {
+		if !limiter.Read() {
+			t.Fatalf("read token %d missing", i)
+		}
+	}
+	if limiter.Read() {
+		t.Fatal("warming did not consume exactly two read tokens")
 	}
 }

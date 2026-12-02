@@ -5,7 +5,7 @@ output "service_uri" {
 
 output "hosting_origin" {
   description = "Firebase Hosting default origin."
-  value       = google_firebase_hosting_site.metrics.default_url
+  value       = module.contract.hosting_origin
 }
 
 output "public_origin" {
@@ -23,7 +23,7 @@ output "developer_reports_accepted" {
   value       = var.developer_reports_accepted
 }
 
-output "required_dns_updates" {
-  description = "DNS updates reported by Firebase Hosting for the custom domain."
-  value       = coalesce(google_firebase_hosting_custom_domain.metrics.required_dns_updates, [])
+output "reads_accepted" {
+  description = "Whether uncached reads are accepted."
+  value       = var.reads_accepted
 }

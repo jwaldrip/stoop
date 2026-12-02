@@ -10,6 +10,30 @@ output "artifact_repository" {
   value = "collector"
 }
 
+output "bootstrap_account_id" {
+  value = "stoop-metrics-bootstrap"
+}
+
+output "bootstrap_account_email" {
+  value = "stoop-metrics-bootstrap@${var.project_id}.iam.gserviceaccount.com"
+}
+
+output "deploy_account_id" {
+  value = "stoop-metrics-deploy"
+}
+
+output "deploy_account_email" {
+  value = "stoop-metrics-deploy@${var.project_id}.iam.gserviceaccount.com"
+}
+
+output "proof_account_id" {
+  value = "stoop-metrics-proof"
+}
+
+output "proof_account_email" {
+  value = "stoop-metrics-proof@${var.project_id}.iam.gserviceaccount.com"
+}
+
 output "runtime_account_id" {
   value = "stoop-metrics-run"
 }
@@ -42,6 +66,10 @@ output "hosting_site_id" {
   value = "${var.project_id}-metrics"
 }
 
+output "hosting_origin" {
+  value = "https://${var.project_id}-metrics.web.app"
+}
+
 output "public_origin" {
   value = "https://metrics.stoop.build"
 }
@@ -50,37 +78,10 @@ output "delete_audience" {
   value = "https://metrics.stoop.build/v1/delete"
 }
 
-output "product_apis" {
-  value = toset([
-    "artifactregistry.googleapis.com",
-    "cloudscheduler.googleapis.com",
-    "firebase.googleapis.com",
-    "firebasehosting.googleapis.com",
-    "firebaserules.googleapis.com",
-    "firestore.googleapis.com",
-    "logging.googleapis.com",
-    "run.googleapis.com",
-    "secretmanager.googleapis.com",
-  ])
+output "registry_keep_count" {
+  value = 10
 }
 
-output "deployer_roles" {
-  value = toset([
-    "roles/serviceusage.serviceUsageAdmin",
-    "roles/iam.serviceAccountCreator",
-    "roles/iam.serviceAccountUser",
-    "roles/resourcemanager.projectIamAdmin",
-    "roles/artifactregistry.admin",
-    "roles/firebase.editor",
-    "roles/datastore.owner",
-    "roles/secretmanager.admin",
-    "roles/run.admin",
-    "roles/cloudscheduler.admin",
-    "roles/logging.configWriter",
-    "roles/logging.viewer",
-  ])
-}
-
-output "iam_grant_condition" {
-  value = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/datastore.user'])"
+output "registry_untagged_age" {
+  value = "604800s"
 }

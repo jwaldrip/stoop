@@ -4,13 +4,14 @@ resource "google_cloud_run_v2_service" "collector" {
   location             = module.contract.region
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = true
+  default_uri_disabled = false
   deletion_protection  = false
   labels = {
     stoop-commit = var.commit_sha
   }
 
   template {
-    service_account                  = data.google_service_account.runtime.email
+    service_account                  = module.contract.runtime_account_email
     timeout                          = "30s"
     max_instance_request_concurrency = 80
 
@@ -47,6 +48,10 @@ resource "google_cloud_run_v2_service" "collector" {
         value = tostring(var.developer_reports_accepted)
       }
       env {
+        name  = "READS_ACCEPTED"
+        value = tostring(var.reads_accepted)
+      }
+      env {
         name  = "PUBLIC_ORIGIN"
         value = module.contract.public_origin
       }
@@ -58,7 +63,7 @@ resource "google_cloud_run_v2_service" "collector" {
         name = "PKEY_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.pkey.secret_id
+            secret  = module.contract.secret_name
             version = "1"
           }
         }
@@ -66,12 +71,13 @@ resource "google_cloud_run_v2_service" "collector" {
     }
   }
 
-  depends_on = [
-    google_firestore_field.expire_at,
-    google_firestore_index.collector,
-    google_firebaserules_release.firestore,
-    google_logging_project_exclusion.requests,
-    google_secret_manager_secret_version.pkey,
-    time_sleep.secret_iam,
-  ]
+  lifecycle {
+    precondition {
+      condition = length(local.firestore_index_config.fieldOverrides) == 0 && alltrue([
+        for index in local.firestore_index_config.indexes : index.queryScope == "COLLECTION"
+      ])
+      error_message = "The index JSON must contain only COLLECTION indexes and no field overrides."
+    }
+  }
+  depends_on = [google_firestore_index.collector]
 }

@@ -1,105 +1,71 @@
 mock_provider "google" {
-  mock_data "google_project" {
-    defaults = { number = "123456789012" }
+  mock_data "google_secret_manager_secret" {
+    defaults = { id = "projects/stoop-ci-test/secrets/stoop-metrics-pkey" }
   }
-
-  mock_data "google_project_iam_policy" {
-    defaults = {
-      policy_data = jsonencode({
-        bindings = [
-          {
-            role    = "roles/datastore.user"
-            members = ["serviceAccount:stoop-metrics-run@stoop-ci-test.iam.gserviceaccount.com"]
-          },
-          {
-            role    = "roles/resourcemanager.projectIamAdmin"
-            members = ["serviceAccount:ci@stoop-ci-test.iam.gserviceaccount.com"]
-            condition = {
-              expression = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/datastore.user'])"
-            }
-          }
-        ]
-      })
-    }
+  mock_resource "google_secret_manager_secret_version" {
+    defaults = { version = "1" }
   }
 }
 mock_provider "google-beta" {}
-mock_provider "time" {}
 
 variables {
-  project_id     = "stoop-ci-test"
-  deployer_email = "ci@stoop-ci-test.iam.gserviceaccount.com"
+  project_id = "stoop-ci-test"
 }
 
 run "bootstrap_resources" {
   command = apply
 
   assert {
-    condition = toset(keys(google_project_service.product)) == module.contract.product_apis && alltrue([
-      for service in google_project_service.product : !service.disable_on_destroy && !service.disable_dependent_services
+    condition     = google_artifact_registry_repository.collector.format == "DOCKER" && google_artifact_registry_repository.collector.deletion_policy == "PREVENT" && !one(google_artifact_registry_repository.collector.docker_config).immutable_tags && !google_artifact_registry_repository.collector.cleanup_policy_dry_run
+    error_message = "The protected Docker registry must use movable protection tags and enforce cleanup."
+  }
+  assert {
+    condition     = length(google_artifact_registry_repository.collector.cleanup_policies) == 3 && one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "keep-recent"]).action == "KEEP" && one(one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "keep-recent"]).most_recent_versions).keep_count == 10 && one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "keep-protected"]).action == "KEEP" && one(one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "keep-protected"]).condition).tag_state == "TAGGED" && toset(one(one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "keep-protected"]).condition).tag_prefixes) == toset(["serving", "rollback", "candidate"]) && one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "delete-untagged"]).action == "DELETE" && one(one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "delete-untagged"]).condition).tag_state == "UNTAGGED" && one(one([for policy in google_artifact_registry_repository.collector.cleanup_policies : policy if policy.id == "delete-untagged"]).condition).older_than == "604800s"
+    error_message = "Keep the ten latest and protected tagged versions; delete only untagged versions older than seven days."
+  }
+  assert {
+    condition     = google_firestore_database.collector.name == "(default)" && google_firestore_database.collector.type == "FIRESTORE_NATIVE" && google_firestore_database.collector.location_id == "us-central1" && google_firestore_database.collector.deletion_policy == "PREVENT" && google_firestore_database.collector.delete_protection_state == "DELETE_PROTECTION_ENABLED"
+    error_message = "The default Firestore database must retain both deletion protections."
+  }
+  assert {
+    condition = toset(keys(google_firestore_field.expire_at)) == toset(["jobs", "projects"]) && alltrue([
+      for field in google_firestore_field.expire_at :
+      field.field == "expire_at" && length(field.ttl_config) == 1 && length(field.index_config) == 1 && length(one(field.index_config).indexes) == 0
     ])
-    error_message = "Only the nine product APIs should be enabled, without disabling them on destroy."
+    error_message = "Both collections need TTL and no single-field indexing on expire_at."
   }
-
   assert {
-    condition     = google_project_iam_member.runtime_datastore.role == "roles/datastore.user" && google_project_iam_member.runtime_datastore.member == "serviceAccount:${module.contract.runtime_account_email}" && google_project_iam_member.runtime_datastore.member != "serviceAccount:${var.deployer_email}"
-    error_message = "The sole bootstrap IAM grant must give datastore access to runtime, not the deployer."
+    condition     = google_secret_manager_secret_version.pkey.secret == "projects/stoop-ci-test/secrets/stoop-metrics-pkey" && google_secret_manager_secret_version.pkey.version == "1" && google_secret_manager_secret_version.pkey.deletion_policy == "PREVENT" && google_secret_manager_secret_version.pkey.secret_data_wo_version == "1" && !google_secret_manager_secret_version.pkey.is_secret_data_base64
+    error_message = "The existing secret must receive protected, write-only version 1 as base64 text."
   }
-
   assert {
-    condition     = google_artifact_registry_repository.collector.deletion_policy == "PREVENT" && google_service_account.runtime.deletion_policy == "PREVENT" && one(google_artifact_registry_repository.collector.docker_config).immutable_tags
-    error_message = "The registry and runtime account must be protected, with immutable image tags."
+    condition     = one(one(google_firebaserules_ruleset.firestore.source).files).content == file("${path.module}/firestore.rules") && file("${path.module}/firestore.rules") == "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /{document=**} {\n      allow read, write: if false;\n    }\n  }\n}\n" && google_firebaserules_release.firestore.name == "cloud.firestore" && google_firebaserules_release.firestore.ruleset_name == google_firebaserules_ruleset.firestore.name
+    error_message = "The default database must release the deny-all rules source."
+  }
+  assert {
+    condition     = google_firebase_hosting_site.metrics.site_id == "stoop-ci-test-metrics" && google_firebase_hosting_site.metrics.deletion_policy == "PREVENT" && google_firebase_hosting_custom_domain.metrics.custom_domain == "metrics.stoop.build" && !google_firebase_hosting_custom_domain.metrics.wait_dns_verification && google_firebase_hosting_custom_domain.metrics.deletion_policy == "PREVENT"
+    error_message = "The Hosting site and custom domain must be protected."
+  }
+  assert {
+    condition     = google_logging_project_exclusion.requests.filter == "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"stoop-metrics\" AND log_id(\"run.googleapis.com/requests\")"
+    error_message = "The collector request-log exclusion must match the expected filter."
   }
 }
 
-run "reject_compute_editor" {
+run "repeat_bootstrap" {
   command = plan
-  override_data {
-    target = data.google_project_iam_policy.safety
-    values = {
-      policy_data = jsonencode({
-        bindings = [{ role = "roles/editor", members = ["serviceAccount:123456789012-compute@developer.gserviceaccount.com"] }]
-      })
-    }
+  assert {
+    condition     = google_secret_manager_secret_version.pkey.version == "1" && google_secret_manager_secret_version.pkey.secret_data_wo_version == "1"
+    error_message = "A repeat plan must retain version 1."
   }
-  expect_failures = [data.google_project_iam_policy.safety]
 }
 
-run "reject_other_account_owner" {
-  command = plan
-  override_data {
-    target = data.google_project_iam_policy.safety
-    values = {
-      policy_data = jsonencode({
-        bindings = [{ role = "roles/owner", members = ["serviceAccount:other@stoop-ci-test.iam.gserviceaccount.com"] }]
-      })
-    }
+run "reject_nonfirst_secret_version" {
+  command   = apply
+  state_key = "reject_nonfirst_secret_version"
+  override_resource {
+    target = google_secret_manager_secret_version.pkey
+    values = { version = "2" }
   }
-  expect_failures = [data.google_project_iam_policy.safety]
-}
-
-run "reject_unconditional_iam_admin" {
-  command = plan
-  override_data {
-    target = data.google_project_iam_policy.safety
-    values = {
-      policy_data = jsonencode({
-        bindings = [{ role = "roles/resourcemanager.projectIamAdmin", members = ["serviceAccount:ci@stoop-ci-test.iam.gserviceaccount.com"] }]
-      })
-    }
-  }
-  expect_failures = [data.google_project_iam_policy.safety]
-}
-
-run "reject_runtime_owner" {
-  command = plan
-  override_data {
-    target = data.google_project_iam_policy.safety
-    values = {
-      policy_data = jsonencode({
-        bindings = [{ role = "roles/owner", members = ["serviceAccount:stoop-metrics-run@stoop-ci-test.iam.gserviceaccount.com"] }]
-      })
-    }
-  }
-  expect_failures = [data.google_project_iam_policy.safety]
+  expect_failures = [google_secret_manager_secret_version.pkey]
 }

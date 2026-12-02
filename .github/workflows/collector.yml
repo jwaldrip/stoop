@@ -10,15 +10,19 @@ permissions:
 
 env:
   STOOP_REPORT: "off"
+  # Main deployment gates execute on the commit being deployed.
+  STOOP_FULL: ${{ github.event_name == 'push' && '1' || '0' }}
 
 concurrency:
-  group: collector-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('collector-pr-{0}', github.ref) || format('collector-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,12 +38,14 @@ jobs:
           if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
             echo 'Running: base unavailable.'
-          elif git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/cmd/ collector/internal/ collector/badge/ collector/e2e/ collector/schema/ collector/scripts/ collector/go.mod collector/go.sum src/metrics/ .github/workflows/collector.yml; then
-            echo 'run=false' >> "$GITHUB_OUTPUT"
-            echo 'Skipped: collector inputs unchanged.'
           else
-            echo 'run=true' >> "$GITHUB_OUTPUT"
-            echo 'Running: collector inputs changed.'
+            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/ src/metrics/ .github/workflows/collector.yml .github/workflows/collector-deploy.yml .github/test-collector-deploy.py; then
+              echo 'run=false' >> "$GITHUB_OUTPUT"
+              echo 'Skipped: collector inputs unchanged.'
+            else
+              echo 'run=true' >> "$GITHUB_OUTPUT"
+              echo 'Running: collector inputs changed.'
+            fi
           fi
       - uses: actions/setup-go@v5
         if: steps.scope.outputs.run == 'true'
@@ -107,6 +113,8 @@ jobs:
   terraform:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,7 +130,7 @@ jobs:
           if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
             echo 'Running: base unavailable.'
-          elif git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/terraform/ collector/internal/store/firestore/indexes.json .github/workflows/collector.yml .github/workflows/collector-deploy.yml .github/test-collector-deploy.py; then
+          elif git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/ src/metrics/ .github/workflows/collector.yml .github/workflows/collector-deploy.yml .github/test-collector-deploy.py; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
             echo 'Skipped: infrastructure inputs unchanged.'
           else
@@ -153,3 +161,20 @@ jobs:
           stoop run --allow-network -- terraform -chdir=collector/terraform/runtime test
           stoop run -- python3 .github/test-collector-deploy.py
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_plan_test.py'
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_trust_test.py'
+          stoop run -- python3 collector/scripts/test-check-secret-version.py
+          stoop run -- bash -n collector/scripts/validate-ci-context.sh collector/scripts/preflight-release.sh collector/scripts/serving-image.sh collector/scripts/protect-image.sh collector/scripts/verify-cloud-trust.sh collector/terraform/owner-setup.sh
+
+  # Dormant until a separately approved activation change.
+  release:
+    needs: [test, terraform]
+    if: >-
+      false && !cancelled() && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && github.repository_id == '1461965814' &&
+      needs.test.result == 'success' && needs.terraform.result == 'success' &&
+      needs.test.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/collector-deploy.yml

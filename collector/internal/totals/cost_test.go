@@ -129,7 +129,7 @@ func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 			wantWindow, wantAll := bruteCounts(history, now)
 			for refresh := range 2 {
 				counted := &countedStore{Store: db}
-				payload, err := New(counted, func() time.Time { return now }).Totals(context.Background(), func() bool { return true })
+				payload, err := New(counted, func() time.Time { return now }).Totals(context.Background(), true, func() bool { return true })
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -172,7 +172,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	counted := &countedStore{Store: db}
-	payload, err := New(counted, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	payload, err := New(counted, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestTwoServicesShareFoldSafely(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b, err := New(db, func() time.Time { return now }).Totals(context.Background(), func() bool { return true })
+			b, err := New(db, func() time.Time { return now }).Totals(context.Background(), true, func() bool { return true })
 			out <- result{b, err}
 		}()
 	}
