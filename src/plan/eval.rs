@@ -1463,6 +1463,7 @@ mod tests {
     fn proof(inputs: Vec<Input>) -> Proof {
         Proof {
             created: 90,
+            duration_ms: None,
             argv: vec![],
             cwd: Some(String::new()),
             scope: None,

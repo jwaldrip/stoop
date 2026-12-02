@@ -165,7 +165,7 @@ fn records_manifest_and_bytes_without_changing_skip() {
             .lines()
             .find(|line| line.starts_with("stoop: skip capture:"))
             .unwrap();
-        assert!(line.ends_with("ms)"), "{line}");
+        assert!(line.contains("ms); the recorded run took "), "{line}");
         line.split_once(" since ").unwrap().0.to_owned()
     };
     assert_eq!(decision(&without), decision(&with));

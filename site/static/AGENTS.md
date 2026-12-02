@@ -19,7 +19,7 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop run [options] -- CMD [ARGS]` | Skip CMD if its proof matches. Otherwise run it traced, and record a proof if it passes. This is the default, so `stoop -- CMD` works too. |
 | `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Does not launch CMD; configured probes can run. |
 | `stoop sh SCRIPT [ARGS]` | Shell mode for CI: run a workflow's `run:` step through stoop. |
-| `stoop ls` | List recorded proofs and stores. |
+| `stoop ls` | List recorded proofs and stores. The newest proof's recorded run time appears as `took D`, or `took ?` when unknown. |
 | `stoop forget KEY` | Drop the key's local proofs and clear its refusal state. |
 | `stoop plan [options]` | Show which jobs of a GitHub Actions workflow would skip, and why. Experimental. |
 | `stoop pull` | Fetch the published proofs from the git remote once. |
@@ -62,7 +62,7 @@ For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, under
 
 Each decision is one line on stderr:
 
-- `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run.
+- `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes tracing overhead.
 - `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, `env changed`, `proof expired`, or `STOOP_FULL is set`.
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
 - `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.

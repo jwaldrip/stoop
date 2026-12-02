@@ -60,6 +60,7 @@ fn entry(root: &Path, path: &str, listed: bool) -> Input {
 fn proof(inputs: Vec<Input>) -> Proof {
     Proof {
         created: 1,
+        duration_ms: None,
         argv: Vec::new(),
         cwd: None,
         scope: None,
