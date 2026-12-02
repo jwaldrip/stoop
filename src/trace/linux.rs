@@ -5719,12 +5719,24 @@ for path in sys.argv[1:]:
             let mut tracer = empty_tracer();
             tracer.check_connect(
                 tid,
-                &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
+                &[
+                    u64::MAX,
+                    address.as_ptr() as u64,
+                    address.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
             );
             tracer.finish_connect(tid, Some(result));
+            let expected = if result == 0 {
+                "it connected to a local service (/stoop-test-missing.sock) whose peer could not be inspected: socket descriptor was unavailable at syscall entry"
+            } else {
+                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"
+            };
             assert_eq!(
                 tracer.t.unsound,
-                ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
+                [expected],
                 "connect result {result} must be refused"
             );
         }
