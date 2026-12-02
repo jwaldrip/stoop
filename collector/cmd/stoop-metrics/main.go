@@ -1,0 +1,117 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/httpapi"
+	"github.com/jwaldrip/stoop/collector/internal/ingest"
+	"github.com/jwaldrip/stoop/collector/internal/limits"
+	"github.com/jwaldrip/stoop/collector/internal/logx"
+	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
+)
+
+type config struct {
+	key                             []byte
+	project, database, origin, port string
+	reports, developer              bool
+}
+
+func readConfig() (config, error) {
+	var c config
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "PUBLIC_ORIGIN", "PORT"} {
+		if os.Getenv(name) == "" {
+			return c, errors.New("required configuration missing")
+		}
+	}
+	var err error
+	c.key, err = base64.StdEncoding.DecodeString(os.Getenv("PKEY_SECRET"))
+	if err != nil || len(c.key) != 32 {
+		return config{}, errors.New("invalid secret configuration")
+	}
+	c.project = os.Getenv("GOOGLE_CLOUD_PROJECT")
+	c.database = os.Getenv("FIRESTORE_DATABASE")
+	c.origin = os.Getenv("PUBLIC_ORIGIN")
+	c.port = os.Getenv("PORT")
+	c.reports, err = strconv.ParseBool(os.Getenv("REPORTS_ACCEPTED"))
+	if err != nil {
+		return config{}, errors.New("invalid report switch")
+	}
+	c.developer, err = strconv.ParseBool(os.Getenv("DEVELOPER_REPORTS_ACCEPTED"))
+	if err != nil {
+		return config{}, errors.New("invalid developer switch")
+	}
+	origin, err := url.Parse(c.origin)
+	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+		return config{}, errors.New("invalid public origin")
+	}
+	port, err := strconv.Atoi(c.port)
+	if err != nil || port < 1 || port > 65535 {
+		return config{}, errors.New("invalid port")
+	}
+	return c, nil
+}
+
+func run() error {
+	cfg, err := readConfig()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	client, err := firestore.NewClientWithDatabase(ctx, cfg.project, cfg.database)
+	if err != nil {
+		return errors.New("cannot initialize store")
+	}
+	defer client.Close()
+	counters := &logx.Counters{}
+	handler := &httpapi.Handler{Ingest: ingest.New(firestorestore.New(client), cfg.key, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
+	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0)}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	go func() {
+		for {
+			select {
+			case <-ticker.C:
+				counters.Flush(os.Stderr)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			return errors.New("server shutdown failed")
+		}
+		return nil
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return errors.New("server stopped")
+		}
+		return nil
+	}
+}
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "stoop-metrics:", err)
+		os.Exit(1)
+	}
+}

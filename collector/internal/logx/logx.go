@@ -11,7 +11,8 @@ type Event uint8
 const (
 	AcceptedCI Event = iota
 	AcceptedDeveloper
-	Ignored
+	IgnoredCI
+	IgnoredDeveloper
 	Invalid
 	Limited
 	Unavailable
@@ -29,6 +30,6 @@ func (c *Counters) Inc(event Event) {
 
 // Flush emits aggregate counters only; request values and errors are never accepted.
 func (c *Counters) Flush(w io.Writer) {
-	fmt.Fprintf(w, "accepted_ci=%d accepted_developer=%d ignored=%d invalid=%d limited=%d unavailable=%d panicked=%d\n",
-		c.values[AcceptedCI].Swap(0), c.values[AcceptedDeveloper].Swap(0), c.values[Ignored].Swap(0), c.values[Invalid].Swap(0), c.values[Limited].Swap(0), c.values[Unavailable].Swap(0), c.values[Panicked].Swap(0))
+	fmt.Fprintf(w, "accepted_ci=%d accepted_developer=%d ignored_ci=%d ignored_developer=%d invalid=%d limited=%d unavailable=%d panicked=%d\n",
+		c.values[AcceptedCI].Swap(0), c.values[AcceptedDeveloper].Swap(0), c.values[IgnoredCI].Swap(0), c.values[IgnoredDeveloper].Swap(0), c.values[Invalid].Swap(0), c.values[Limited].Swap(0), c.values[Unavailable].Swap(0), c.values[Panicked].Swap(0))
 }

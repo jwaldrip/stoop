@@ -1,0 +1,10 @@
+package memory_test
+
+import (
+	"testing"
+
+	"github.com/jwaldrip/stoop/collector/internal/store/memory"
+	"github.com/jwaldrip/stoop/collector/internal/store/storetest"
+)
+
+func TestContract(t *testing.T) { storetest.Run(t, memory.New()) }

@@ -103,3 +103,20 @@ func TestCanonicalWire(t *testing.T) {
 		}
 	}
 }
+
+func TestValidUpperBounds(t *testing.T) {
+	r := Report{
+		V: 1, Source: GitHubActions, Report: strings.Repeat("a", 32),
+		Seq: 1_000_000, Project: strings.Repeat("b", 64),
+		Counters: Counters{Checks: 1_000_000, Skipped: 1_000_000, SkippedUnknown: 999_999,
+			SavedMS: 604_800_000, OverheadMS: 604_800_000, LargestSavedMS: 432_000_000,
+			LongestUnchangedS: 31_536_000, InputsChecked: 10_000_000_000},
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+}

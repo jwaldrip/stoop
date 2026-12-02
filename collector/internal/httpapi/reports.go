@@ -86,7 +86,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
-	err = h.Ingest.Accept(r.Context(), report)
+	changed, err := h.Ingest.Accept(r.Context(), report)
 	switch {
 	case errors.Is(err, ingest.ErrCap):
 		h.Logs.Inc(logx.Limited)
@@ -95,7 +95,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Logs.Inc(logx.Unavailable)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:
-		if report.Source == schema.Developer {
+		if !changed && report.Source == schema.Developer {
+			h.Logs.Inc(logx.IgnoredDeveloper)
+		} else if !changed {
+			h.Logs.Inc(logx.IgnoredCI)
+		} else if report.Source == schema.Developer {
 			h.Logs.Inc(logx.AcceptedDeveloper)
 		} else {
 			h.Logs.Inc(logx.AcceptedCI)
