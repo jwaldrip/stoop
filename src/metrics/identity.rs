@@ -131,6 +131,7 @@ pub(crate) fn project(canonical: &str) -> String {
     output
 }
 
+#[cfg(unix)]
 pub(crate) fn actions_project() -> Option<String> {
     let server = std::env::var("GITHUB_SERVER_URL").ok()?;
     let repo = std::env::var("GITHUB_REPOSITORY").ok()?;

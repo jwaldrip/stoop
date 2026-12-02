@@ -1,5 +1,6 @@
 pub(crate) mod exclusion;
 pub(crate) mod format;
+#[cfg(any(unix, test))]
 pub(crate) mod identity;
 #[cfg(unix)]
 mod job;
@@ -73,6 +74,7 @@ fn eligible(mode: Mode) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn observe_opt_out(args: &[OsString]) {
     if args.first().is_some_and(|arg| arg == "mcp") {
         return;
@@ -87,19 +89,21 @@ pub(crate) fn observe_opt_out(args: &[OsString]) {
         return;
     }
     if mode(false) == Mode::Off && eligible(Mode::Off) {
-        #[cfg(unix)]
         set_off();
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn observe_opt_out(_: &[OsString]) {}
+
 pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
     stats::note(store, measure, started);
     let mode = mode(true);
-    if mode == Mode::Disabled || !eligible(mode) {
-        return;
-    }
     #[cfg(unix)]
     {
+        if mode == Mode::Disabled || !eligible(mode) {
+            return;
+        }
         if mode == Mode::Off {
             return;
         }
@@ -117,6 +121,10 @@ pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
         if result.is_ok() && mode == Mode::On {
             transmit(false);
         }
+    }
+    #[cfg(not(unix))]
+    if mode != Mode::Disabled {
+        eligible(mode);
     }
 }
 
