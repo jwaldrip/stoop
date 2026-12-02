@@ -1139,12 +1139,7 @@ pub fn run<'a>(
                     tr.mark_shared_context();
                 }
                 let child = event_message(p);
-                if event == libc::PTRACE_EVENT_VFORK || tr.pending_shared_clone.remove(&p) {
-                    tr.shared_vm_tasks.insert(p);
-                    if let Some(child) = child {
-                        tr.shared_vm_tasks.insert(child);
-                    }
-                }
+                tr.note_vm_fork(p, child, event == libc::PTRACE_EVENT_VFORK);
                 if tr.rec.is_some() {
                     match child {
                         Some(child) if tr.live_tasks.len() < MAX_EXEC_TASKS => {
@@ -2545,6 +2540,16 @@ impl Tracer<'_> {
         self.confirmed_reads.clear();
         self.t.atomic_landings.clear();
         self.landing_inodes.clear();
+    }
+
+    fn note_vm_fork(&mut self, parent: i32, child: Option<i32>, vfork: bool) {
+        let shared = self.pending_shared_clone.remove(&parent);
+        if vfork || shared {
+            self.shared_vm_tasks.insert(parent);
+            if let Some(child) = child {
+                self.shared_vm_tasks.insert(child);
+            }
+        }
     }
 
     /// The spelling a call names, joined onto its directory and not yet mapped through a proc
@@ -5491,6 +5496,18 @@ for path in sys.argv[1:]:
             before.t.unsound,
             ["it may have exchanged a descriptor outside the traced process tree"]
         );
+    }
+
+    #[test]
+    fn vfork_consumes_the_pending_clone_marker_before_exec() {
+        let mut tracer = empty_tracer();
+        tracer.pending_shared_clone.insert(10);
+        tracer.note_vm_fork(10, Some(11), true);
+        assert!(tracer.pending_shared_clone.is_empty());
+        assert!(tracer.shared_vm_tasks.contains(&10));
+        assert!(tracer.shared_vm_tasks.contains(&11));
+        tracer.shared_vm_tasks.remove(&11);
+        assert!(!tracer.shared_vm_tasks.contains(&11));
     }
     #[test]
     fn openat2_refuses_uninspectable_or_shared_arguments() {
