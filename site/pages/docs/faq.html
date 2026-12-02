@@ -25,7 +25,8 @@
 <p>The tracer is built on <code>ptrace</code> and seccomp. On macOS stoop still builds, and runs the command without tracing, so one workflow works on both; it just never skips there.</p>
 
 <h2 id="untrusted">Is it safe on pull requests from forks?</h2>
-<p>Proofs only matter if something reads them. Pull request runs can read the default branch's proofs and should never write shared ones: keep <code>STOOP_SYNC_WRITE</code> unset there, save the CI cache only from the default branch, and use <code>--no-record</code> if you want a job to write nothing even locally.</p>
+<p>The GitHub Action runs pull requests in check mode and accepts a restored store only after verifying its attestation. The recording job needs <code>id-token: write</code>; without an attested store, check jobs run cold. A verified store may be up to seven days old, and any default-branch job with the permission on a trusted event can attest one. The action is not in a release yet. See <a href="ci.html#github-actions">the action's trust limits</a>.</p>
+<p>Manual cache restores have a different trust boundary: a pull request can save entries that its own later runs restore, even when your recipe saves only from main. Git sync trusts anyone able to push <code>refs/stoop/*</code>. See <a href="ci.html#github-cache">the manual cache warning</a> and <a href="ci.html#sync">git sync</a>.</p>
 
 <h2 id="prior-art">Is tracing new?</h2>
 <p>No. Build tools have watched file access before, among them <a href="https://github.com/kgaughan/memoize.py">memoize.py</a> with strace and <a href="https://gittup.org/tup/">tup</a>. stoop applies the idea to CI steps: any command, no build file, proofs shared between runs.</p>
