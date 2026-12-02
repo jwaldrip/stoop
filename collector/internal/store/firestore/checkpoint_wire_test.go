@@ -77,7 +77,7 @@ func TestFoldRetriesAndAmbiguousCommit(t *testing.T) {
 				return invoke(ctx, method, req, reply, cc, opts...)
 			}
 			client := wireClient(t, grpc.WithUnaryInterceptor(interceptor))
-			db := New(client)
+			db := NewForEmulator(client)
 			ctx := context.Background()
 			if _, err := store.Init(ctx, db, "2026-11-30"); err != nil {
 				t.Fatal(err)
@@ -136,7 +136,7 @@ func TestAggregateUsesOneSnapshot(t *testing.T) {
 		return observingStream{ClientStream: stream, ids: &ids}, nil
 	}
 	client := wireClient(t, grpc.WithStreamInterceptor(interceptor))
-	db := New(client)
+	db := NewForEmulator(client)
 	days := make([]string, 30)
 	base := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	for i := range days {
@@ -159,7 +159,7 @@ func TestAggregateUsesOneSnapshot(t *testing.T) {
 
 func TestIndependentStoresFoldSameDayOnce(t *testing.T) {
 	client := wireClient(t)
-	first, second := New(client), New(client)
+	first, second := NewForEmulator(client), NewForEmulator(client)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err := store.Init(ctx, first, "2026-11-30"); err != nil {
@@ -213,7 +213,6 @@ func TestProductionTransactionsDoNotShareEmulatorGate(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	}
 	client := wireClient(t, grpc.WithUnaryInterceptor(interceptor))
-	t.Setenv("FIRESTORE_EMULATOR_HOST", "")
 	db := New(client)
 	if db.gate != nil {
 		t.Fatal("production transaction gate enabled")
@@ -243,4 +242,14 @@ func TestProductionTransactionsDoNotShareEmulatorGate(t *testing.T) {
 	}
 }
 
-func TestRecoveryContract(t *testing.T) { storetest.Recovery(t, New(wireClient(t))) }
+func TestRecoveryContract(t *testing.T) { storetest.Recovery(t, NewForEmulator(wireClient(t))) }
+
+func TestEmulatorGateIsExplicit(t *testing.T) {
+	t.Setenv("FIRESTORE_EMULATOR_HOST", "127.0.0.1:8080")
+	if New(nil).gate != nil {
+		t.Fatal("ambient emulator variable enabled the gate")
+	}
+	if NewForEmulator(nil).gate == nil {
+		t.Fatal("explicit emulator gate missing")
+	}
+}

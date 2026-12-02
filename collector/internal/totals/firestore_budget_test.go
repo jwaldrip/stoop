@@ -33,7 +33,7 @@ func TestFirestoreWorstCaseRefreshDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	db := firestorestore.New(client)
+	db := firestorestore.NewForEmulator(client)
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	today := midnight(now)
 	first := date(today.AddDate(0, 0, -34))
@@ -96,7 +96,7 @@ func TestFirestoreRecoversRetainedOldJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	db := firestorestore.New(client)
+	db := firestorestore.NewForEmulator(client)
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	today := midnight(now)
 	old := date(today.AddDate(0, 0, -800))
@@ -134,6 +134,52 @@ func TestFirestoreRecoversRetainedOldJobs(t *testing.T) {
 		}
 		if out.Since.Jobs != want || out.Since.Developer.Checks != want || out.Since.Complete {
 			t.Fatalf("refresh=%d result=%+v", i, out)
+		}
+	}
+}
+
+func TestFirestoreRecoveryDoesNotCountBeforeLaunch(t *testing.T) {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must be loopback")
+	}
+	ctx := context.Background()
+	client, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-launch-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	db := firestorestore.NewForEmulator(client)
+	launch := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	if err := db.MarkLaunch(ctx, store.CI, date(launch)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		offset     int
+		unverified int64
+	}{{0, 0}, {33, 0}, {34, 0}, {35, 1}} {
+		now := launch.AddDate(0, 0, tc.offset)
+		body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r Response
+		if err := json.Unmarshal(body, &r); err != nil {
+			t.Fatal(err)
+		}
+		cp, _, err := db.Checkpoint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cp.Unverified != tc.unverified || r.Since.UnverifiedDays != tc.unverified || r.Since.PendingDays != 0 || r.Since.CompleteFrom < r.Since.From {
+			t.Fatalf("offset=%d cp=%+v since=%+v", tc.offset, cp, r.Since)
 		}
 	}
 }

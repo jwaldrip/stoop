@@ -34,6 +34,9 @@ type config struct {
 
 func readConfig() (config, error) {
 	var c config
+	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
+		return c, errors.New("emulator configuration is forbidden")
+	}
 	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")

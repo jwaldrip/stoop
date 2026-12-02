@@ -3,6 +3,7 @@ package totals
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -183,5 +184,87 @@ func TestSinceLaunchUsesEarlierSource(t *testing.T) {
 	}
 	if r.Since.From != "2026-11-20" {
 		t.Fatalf("from=%q", r.Since.From)
+	}
+}
+
+func TestRecoveryCountsOnlyFromLaunch(t *testing.T) {
+	ctx := context.Background()
+	db := memory.New()
+	launch := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	if err := db.MarkLaunch(ctx, store.CI, date(launch)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		offset     int
+		unverified int64
+		complete   bool
+	}{
+		{0, 0, true}, {33, 0, true}, {34, 0, true}, {35, 1, false},
+	} {
+		now := launch.AddDate(0, 0, tc.offset)
+		body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out Response
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		cp, _, err := db.Checkpoint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cp.Unverified != tc.unverified || out.Since.UnverifiedDays != tc.unverified || out.Since.Complete != tc.complete || out.Since.PendingDays != 0 || out.Since.CompleteFrom < out.Since.From {
+			t.Fatalf("offset=%d checkpoint=%+v since=%+v", tc.offset, cp, out.Since)
+		}
+	}
+}
+
+func TestPendingExcludesPrelaunchDays(t *testing.T) {
+	ctx := context.Background()
+	db := memory.New()
+	if err := db.MarkLaunch(ctx, store.CI, "2026-01-01"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Init(ctx, db, "2025-12-20"); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(ctx, func(tx store.Tx) error {
+		return tx.PutJob(store.Job{ID: "old", PKey: "p", Source: store.CI, Day: "2026-01-01", Established: true, Counters: schema.Counters{Checks: 1}})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 2, 10, 12, 0, 0, 0, time.UTC)
+	body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Response
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Since.UnverifiedDays != 2 || out.Since.PendingDays != 4 || out.Since.CompleteFrom != "2026-01-07" {
+		t.Fatalf("since=%+v", out.Since)
+	}
+}
+
+func TestTotalsRejectsImpossibleCheckpointCounts(t *testing.T) {
+	for _, n := range []int64{3, 9_007_199_254_740_992} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			ctx := context.Background()
+			db := memory.New()
+			if err := db.MarkLaunch(ctx, store.CI, "2026-01-01"); err != nil {
+				t.Fatal(err)
+			}
+			cp := store.Checkpoint{Through: "2026-01-02", UnverifiedThrough: "2026-01-02", Unverified: n}
+			if err := db.Update(ctx, func(tx store.Tx) error { return tx.PutCheckpoint(cp) }); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 1, 6, 12, 0, 0, 0, time.UTC)
+			if _, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true }); !errors.Is(err, store.ErrBadDoc) {
+				t.Fatalf("count %d accepted: %v", n, err)
+			}
+		})
 	}
 }

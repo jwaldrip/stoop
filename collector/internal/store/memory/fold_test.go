@@ -39,3 +39,22 @@ func TestFoldRefusesMissingCheckpointAndOverflow(t *testing.T) {
 }
 
 func TestRecoveryContract(t *testing.T) { storetest.Recovery(t, memory.New()) }
+
+func TestCheckpointLaunchAndSafeIntegerBounds(t *testing.T) {
+	cp := store.Checkpoint{Through: "2026-01-02", UnverifiedThrough: "2026-01-02", Unverified: 2}
+	if !store.ValidCheckpoint(cp, "2026-01-01") {
+		t.Fatal("valid launch span rejected")
+	}
+	cp.Unverified = 3
+	if store.ValidCheckpoint(cp, "2026-01-01") {
+		t.Fatal("count exceeds launch span")
+	}
+	cp.Unverified = 9_007_199_254_740_992
+	if store.ValidCheckpointFields(cp) || store.ValidCheckpoint(cp, "2026-01-01") {
+		t.Fatal("unsafe integer accepted")
+	}
+	cp.Unverified = 1
+	if store.ValidCheckpoint(cp, "2026-01-03") || store.ValidCheckpoint(cp, "") {
+		t.Fatal("unverified data before launch accepted")
+	}
+}

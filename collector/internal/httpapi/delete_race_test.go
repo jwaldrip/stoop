@@ -73,7 +73,7 @@ func TestDeleteRetainsMarkerForConcurrentIngest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	db := firestorestore.New(client)
+	db := firestorestore.NewForEmulator(client)
 	key := make([]byte, 32)
 	project, _ := identity.RepositoryProject("Example/Repo")
 	pkey, _ := identity.PKey(key, project)

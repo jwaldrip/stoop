@@ -13,6 +13,9 @@ import (
 func Recovery(t *testing.T, s store.Store) {
 	t.Helper()
 	ctx := context.Background()
+	if err := s.MarkLaunch(ctx, store.CI, "2026-09-01"); err != nil {
+		t.Fatal(err)
+	}
 	cp, err := store.Init(ctx, s, "2026-08-31")
 	if err != nil {
 		t.Fatal(err)

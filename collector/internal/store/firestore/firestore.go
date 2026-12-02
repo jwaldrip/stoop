@@ -3,7 +3,6 @@ package firestorestore
 import (
 	"context"
 	"errors"
-	"os"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -20,11 +19,12 @@ type Store struct {
 }
 
 func New(client *firestore.Client) *Store {
-	s := &Store{client: client}
-	if os.Getenv("FIRESTORE_EMULATOR_HOST") != "" {
-		s.gate = make(chan struct{}, 1)
-	}
-	return s
+	return &Store{client: client}
+}
+
+// NewForEmulator enables the emulator's transaction lock workaround.
+func NewForEmulator(client *firestore.Client) *Store {
+	return &Store{client: client, gate: make(chan struct{}, 1)}
 }
 func class(err error) error {
 	if err == nil {
@@ -552,7 +552,7 @@ func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
 		return store.Checkpoint{}, err
 	}
 	cp := store.Checkpoint{Through: through, Folded: folded, Unverified: unverified, UnverifiedThrough: unverifiedThrough, CI: d.CI, Dev: d.Dev}
-	if !store.ValidCheckpoint(cp) {
+	if !store.ValidCheckpointFields(cp) {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
 	return cp, nil

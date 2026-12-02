@@ -153,13 +153,14 @@ type Service struct {
 	totalFlight       *flight[[]byte]
 	badgeFlights      map[string]*flight[Badge]
 	gate              chan struct{}
+	badgeGate         chan struct{}
 }
 
 func New(s store.Store, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: s, now: now, badges: map[string]*list.Element{}, lru: list.New(), badgeFlights: map[string]*flight[Badge]{}, gate: make(chan struct{}, 4)}
+	return &Service{store: s, now: now, badges: map[string]*list.Element{}, lru: list.New(), badgeFlights: map[string]*flight[Badge]{}, gate: make(chan struct{}, 4), badgeGate: make(chan struct{}, 3)}
 }
 func (s *Service) acquire(ctx context.Context) error {
 	select {
@@ -181,6 +182,16 @@ func (s *Service) withGate(ctx context.Context, fn func() error) (err error) {
 		}
 	}()
 	return fn()
+}
+
+func (s *Service) withBadgeGate(ctx context.Context, fn func() error) error {
+	select {
+	case s.badgeGate <- struct{}{}:
+		defer func() { <-s.badgeGate }()
+		return s.withGate(ctx, fn)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error) {
@@ -269,7 +280,7 @@ func (s *Service) refreshBadge(f *flight[Badge], id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 	now := s.now().UTC()
-	err := s.withGate(ctx, func() error {
+	err := s.withBadgeGate(ctx, func() error {
 		var err error
 		f.value, err = s.computeBadge(ctx, id, now)
 		return err
@@ -370,12 +381,12 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 			return Response{}, store.ErrBadDoc
 		}
 	}
-	if exists && (!store.ValidCheckpoint(cp) || cp.Through > last) {
-		return Response{}, store.ErrBadDoc
+	start, err := store.EarliestLaunch(ciLaunch, devLaunch)
+	if err != nil {
+		return Response{}, err
 	}
-	start := ciLaunch
-	if start == "" || (devLaunch != "" && devLaunch < start) {
-		start = devLaunch
+	if exists && (!store.ValidCheckpoint(cp, start) || cp.Through > last) {
+		return Response{}, store.ErrBadDoc
 	}
 	if !exists && start != "" {
 		startDay, _ := time.Parse("2006-01-02", start)
@@ -586,11 +597,23 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 	if start == "" {
 		start = to
 	}
+	if exists && !store.ValidCheckpoint(cp, start) {
+		return Response{}, store.ErrBadDoc
+	}
 	var pending int64
 	if exists && cp.Through < lateEnd {
-		a, _ := time.Parse("2006-01-02", cp.Through)
-		b, _ := time.Parse("2006-01-02", lateEnd)
-		pending = (b.Unix() - a.Unix()) / 86400
+		first, err := dayAfter(cp.Through)
+		if err != nil {
+			return Response{}, err
+		}
+		if first < start {
+			first = start
+		}
+		if first <= lateEnd {
+			a, _ := time.Parse("2006-01-02", first)
+			b, _ := time.Parse("2006-01-02", lateEnd)
+			pending = (b.Unix()-a.Unix())/86400 + 1
+		}
 	}
 	completeFrom := start
 	gapEnd := cp.UnverifiedThrough
@@ -601,6 +624,9 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 		completeFrom, err = dayAfter(gapEnd)
 		if err != nil {
 			return Response{}, err
+		}
+		if completeFrom < start {
+			completeFrom = start
 		}
 	}
 	since := SinceWindow{Window: allCI.window(start, to, nil, &allDev), Complete: cp.Unverified == 0 && pending == 0, CompleteFrom: completeFrom, UnverifiedDays: cp.Unverified, PendingDays: pending}

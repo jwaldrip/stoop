@@ -60,11 +60,60 @@ func validCounters(c schema.Counters) bool {
 func validDay(d Day) bool {
 	return ValidDate(d.Date) && d.CI.Jobs >= 0 && d.CI.JobsSkipping >= 0 && d.CI.JobsSkipping <= d.CI.Jobs && validCounters(d.CI.Counters) && validCounters(d.Dev)
 }
-func ValidCheckpoint(cp Checkpoint) bool {
-	return cp.Folded >= 0 && cp.Unverified >= 0 &&
+
+const maxSafeInteger int64 = 9_007_199_254_740_991
+
+// ValidCheckpointFields checks the stored shape before launch metadata is read.
+func ValidCheckpointFields(cp Checkpoint) bool {
+	return cp.Folded >= 0 && cp.Unverified >= 0 && cp.Unverified <= maxSafeInteger &&
 		((cp.Unverified == 0 && cp.UnverifiedThrough == "") ||
 			(cp.Unverified > 0 && ValidDate(cp.UnverifiedThrough) && cp.UnverifiedThrough <= cp.Through)) &&
 		validDay(Day{Date: cp.Through, CI: cp.CI, Dev: cp.Dev})
+}
+
+// EarliestLaunch returns the first launch across both sources.
+func EarliestLaunch(ci, dev string) (string, error) {
+	if (ci != "" && !ValidDate(ci)) || (dev != "" && !ValidDate(dev)) {
+		return "", ErrBadDoc
+	}
+	if ci == "" || (dev != "" && dev < ci) {
+		return dev, nil
+	}
+	return ci, nil
+}
+
+// ValidCheckpoint includes the launch-window bound on disclosure counts.
+func ValidCheckpoint(cp Checkpoint, launch string) bool {
+	if !ValidCheckpointFields(cp) {
+		return false
+	}
+	if cp.Unverified == 0 {
+		return launch == "" || ValidDate(launch)
+	}
+	if !ValidDate(launch) || launch > cp.UnverifiedThrough {
+		return false
+	}
+	first, _ := time.Parse("2006-01-02", launch)
+	last, _ := time.Parse("2006-01-02", cp.UnverifiedThrough)
+	return cp.Unverified <= (last.Unix()-first.Unix())/86400+1
+}
+
+func validateCheckpoint(tx Tx, cp Checkpoint) error {
+	if !ValidCheckpointFields(cp) {
+		return ErrBadDoc
+	}
+	if cp.Unverified == 0 {
+		return nil
+	}
+	ci, dev, err := tx.Launch()
+	if err != nil {
+		return err
+	}
+	launch, err := EarliestLaunch(ci, dev)
+	if err != nil || !ValidCheckpoint(cp, launch) {
+		return ErrBadDoc
+	}
+	return nil
 }
 
 func addDay(cp *Checkpoint, d Day) (err error) {
@@ -91,8 +140,10 @@ func Fold(ctx context.Context, s Store, d Day) (Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		if exists && !ValidCheckpoint(cp) {
-			return ErrBadDoc
+		if exists {
+			if err := validateCheckpoint(tx, cp); err != nil {
+				return err
+			}
 		}
 		current = cp
 		_, dayExists, err := tx.Day(d.Date)
@@ -146,8 +197,10 @@ func Init(ctx context.Context, s Store, through string) (Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		if exists && !ValidCheckpoint(cp) {
-			return ErrBadDoc
+		if exists {
+			if err := validateCheckpoint(tx, cp); err != nil {
+				return err
+			}
 		}
 		current = cp
 		if exists {
@@ -179,7 +232,15 @@ func Advance(ctx context.Context, s Store, from string, d Day, late string) (Che
 		if !exists {
 			return ErrOutOfOrder
 		}
-		if !ValidCheckpoint(cp) {
+		ci, dev, err := tx.Launch()
+		if err != nil {
+			return err
+		}
+		launch, err := EarliestLaunch(ci, dev)
+		if err != nil || !ValidCheckpoint(cp, launch) {
+			return ErrBadDoc
+		}
+		if launch != "" && from < launch && (d.CI != (Agg{}) || d.Dev != (schema.Counters{})) {
 			return ErrBadDoc
 		}
 		current = cp
@@ -200,17 +261,26 @@ func Advance(ctx context.Context, s Store, from string, d Day, late string) (Che
 		if orphan {
 			return ErrBadDoc
 		}
-		before, _ := time.Parse("2006-01-02", cp.Through)
-		end, _ := time.Parse("2006-01-02", d.Date)
-		days := (end.Unix() - before.Unix()) / 86400
-		cp.Unverified, err = sum(cp.Unverified, days)
-		if err != nil {
-			return err
+		countFrom := first
+		if launch != "" && countFrom < launch {
+			countFrom = launch
+		}
+		if launch != "" && countFrom <= d.Date {
+			begin, _ := time.Parse("2006-01-02", countFrom)
+			end, _ := time.Parse("2006-01-02", d.Date)
+			days := (end.Unix()-begin.Unix())/86400 + 1
+			if cp.Unverified > maxSafeInteger-days {
+				return ErrBadDoc
+			}
+			cp.Unverified += days
+			cp.UnverifiedThrough = d.Date
+		} else if d.CI != (Agg{}) || d.Dev != (schema.Counters{}) {
+			return ErrBadDoc
 		}
 		if err = addDay(&cp, d); err != nil {
 			return err
 		}
-		cp.Through, cp.UnverifiedThrough = d.Date, d.Date
+		cp.Through = d.Date
 		if err = tx.PutCheckpoint(cp); err != nil {
 			return err
 		}

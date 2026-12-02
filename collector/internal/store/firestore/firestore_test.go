@@ -107,12 +107,12 @@ func TestEmulatorContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	storetest.Run(t, New(client))
-	empty, err := New(client).Aggregate(ctx, store.Filter{PKey: "missing", Source: store.CI, Days: []string{"2026-12-02"}})
+	storetest.Run(t, NewForEmulator(client))
+	empty, err := NewForEmulator(client).Aggregate(ctx, store.Filter{PKey: "missing", Source: store.CI, Days: []string{"2026-12-02"}})
 	if err != nil || empty.Jobs != 0 || empty.Counters.Checks != 0 {
 		t.Fatalf("empty aggregate=%+v err=%v", empty, err)
 	}
-	db := New(client)
+	db := NewForEmulator(client)
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	err = db.Update(ctx, func(tx store.Tx) error {
 		if err := tx.PutJob(store.Job{ID: "proof-job", PKey: "proof", Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}); err != nil {

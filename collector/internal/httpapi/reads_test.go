@@ -41,7 +41,7 @@ func TestReadFirestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	runReadContract(t, firestorestore.New(client))
+	runReadContract(t, firestorestore.NewForEmulator(client))
 }
 func runReadContract(t *testing.T, db store.Store) {
 	t.Helper()

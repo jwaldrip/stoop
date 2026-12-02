@@ -104,7 +104,7 @@ func TestBackendConcurrencyIsBounded(t *testing.T) {
 			errs <- err
 		}(i)
 	}
-	for range 4 {
+	for range 3 {
 		select {
 		case <-backend.started:
 		case <-time.After(time.Second):
@@ -127,7 +127,7 @@ func TestBackendConcurrencyIsBounded(t *testing.T) {
 	backend.mu.Lock()
 	peak := backend.peak
 	backend.mu.Unlock()
-	if peak > 4 {
+	if peak > 3 {
 		t.Fatalf("peak=%d", peak)
 	}
 }
@@ -239,5 +239,30 @@ func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
 	backend.mu.Unlock()
 	if calls != 2 {
 		t.Fatalf("aggregate calls=%d", calls)
+	}
+}
+
+func TestAbandonedBadgesCannotStarveTotals(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 8), release: make(chan struct{}), blockAll: true}
+	defer close(backend.release)
+	s := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 3)
+	for i := range 3 {
+		go func(i int) { _, err := s.Badge(ctx, string(rune('a'+i)), func() bool { return true }); done <- err }(i)
+	}
+	for range 3 {
+		<-backend.started
+	}
+	cancel()
+	for range 3 {
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("badge cancellation=%v", err)
+		}
+	}
+	totalCtx, totalCancel := context.WithTimeout(context.Background(), time.Second)
+	defer totalCancel()
+	if _, err := s.Totals(totalCtx, func() bool { return true }); err != nil {
+		t.Fatalf("totals starved: %v", err)
 	}
 }
