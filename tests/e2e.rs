@@ -262,6 +262,7 @@ t.join()
 }
 
 #[test]
+#[ignore = "requires permission to inspect every task descriptor in the initial PID namespace"]
 fn a_unix_socket_inside_the_trace_records_and_a_changed_input_runs() {
     let w = Ws::new("owned-unix-socket");
     w.write(

@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn holder_census_refuses_unknown_or_outside_holders() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let root =
             std::env::temp_dir().join(format!("stoop-socket-holders-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -475,6 +475,21 @@ mod tests {
         assert_eq!(
             all_holders_traced_in(&root, [44, 45], &traced),
             Err("task descriptor is uninspectable")
+        );
+        fs::remove_file(outsider.join("3")).unwrap();
+        fs::set_permissions(&outsider, fs::Permissions::from_mode(0)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                all_holders_traced_in(&root, [44, 45], &traced),
+                Err("task descriptor directory is unavailable")
+            );
+        }
+        fs::set_permissions(&outsider, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&outsider).unwrap();
+        fs::write(&outsider, b"not a descriptor directory").unwrap();
+        assert_eq!(
+            all_holders_traced_in(&root, [44, 45], &traced),
+            Err("task descriptor directory is unavailable")
         );
         fs::remove_dir_all(root).unwrap();
     }
