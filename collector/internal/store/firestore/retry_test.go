@@ -50,7 +50,7 @@ func TestAbortedReadIsRetried(t *testing.T) {
 	}
 	defer client.Close()
 	attempts := 0
-	err = New(client).Update(ctx, func(tx store.Tx) error { attempts++; _, _, err := tx.Job("missing"); return err })
+	err = NewForEmulator(client).Update(ctx, func(tx store.Tx) error { attempts++; _, _, err := tx.Job("missing"); return err })
 	if err != nil || !aborted.Load() || attempts < 2 {
 		t.Fatalf("aborted=%v attempts=%d error=%v", aborted.Load(), attempts, err)
 	}

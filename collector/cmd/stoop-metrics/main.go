@@ -23,6 +23,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type config struct {
@@ -33,6 +34,9 @@ type config struct {
 
 func readConfig() (config, error) {
 	var c config
+	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
+		return c, errors.New("emulator configuration is forbidden")
+	}
 	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
@@ -92,6 +96,7 @@ func run() error {
 	db := firestorestore.New(client)
 	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
+	handler.Reads = totals.New(db, nil)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	go func() {

@@ -121,7 +121,7 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 				return store.ErrBadDoc
 			}
 			project.ExpireAt = expiry.AddDate(0, 0, 35)
-			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, ExpireAt: midnight.AddDate(0, 0, 35)}
+			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, ExpireAt: midnight.AddDate(0, 0, store.JobTTLDays)}
 			changed = true
 			if err := tx.PutJob(job); err != nil {
 				return err

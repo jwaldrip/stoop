@@ -31,7 +31,7 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 	if err := json.Unmarshal(b, &spec); err != nil {
 		t.Fatal(err)
 	}
-	maps := map[string]map[string]interface{}{"jobs": jobMap(store.Job{}), "projects": projectMap(store.Project{}), "days": dayMap(store.Day{}), "meta": {"first_day": "", "developer_first_day": ""}}
+	maps := map[string]map[string]interface{}{"jobs": jobMap(store.Job{}), "projects": projectMap(store.Project{}), "days": dayMap(store.Day{}), "checkpoints": checkpointMap(store.Checkpoint{}), "meta": {"first_day": "", "developer_first_day": ""}}
 	for _, entry := range spec.Stored {
 		m, ok := maps[entry.Collection]
 		if !ok {
@@ -107,12 +107,12 @@ func TestEmulatorContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	storetest.Run(t, New(client))
-	empty, err := New(client).Aggregate(ctx, store.Filter{PKey: "missing", Source: store.CI, Days: []string{"2026-12-02"}})
+	storetest.Run(t, NewForEmulator(client))
+	empty, err := NewForEmulator(client).Aggregate(ctx, store.Filter{PKey: "missing", Source: store.CI, Days: []string{"2026-12-02"}})
 	if err != nil || empty.Jobs != 0 || empty.Counters.Checks != 0 {
 		t.Fatalf("empty aggregate=%+v err=%v", empty, err)
 	}
-	db := New(client)
+	db := NewForEmulator(client)
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	err = db.Update(ctx, func(tx store.Tx) error {
 		if err := tx.PutJob(store.Job{ID: "proof-job", PKey: "proof", Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}); err != nil {
@@ -149,7 +149,7 @@ func TestEmulatorContract(t *testing.T) {
 	if err := json.Unmarshal(b, &spec); err != nil {
 		t.Fatal(err)
 	}
-	ids := map[string]string{"jobs": "proof-job", "projects": "proof", "days": "2026-12-01", "meta": "launch"}
+	ids := map[string]string{"jobs": "proof-job", "projects": "proof", "days": "2026-12-01", "checkpoints": "totals", "meta": "launch"}
 	for _, entry := range spec.Stored {
 		doc, err := client.Collection(entry.Collection).Doc(ids[entry.Collection]).Get(ctx)
 		if err != nil {

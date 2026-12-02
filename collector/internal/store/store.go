@@ -15,11 +15,14 @@ const (
 	Developer Source = schema.Developer
 )
 
+const JobTTLDays = 35
+
 var (
 	ErrUnavailable    = errors.New("store unavailable")
 	ErrIndexMissing   = errors.New("store index missing")
 	ErrBadDoc         = errors.New("invalid stored document")
 	ErrExists         = errors.New("day already exists")
+	ErrOutOfOrder     = errors.New("fold out of order")
 	ErrReadAfterWrite = errors.New("transaction read after write")
 )
 
@@ -61,13 +64,27 @@ type Day struct {
 	Dev  schema.Counters
 }
 
+type Checkpoint struct {
+	Through           string
+	Folded            int64
+	Unverified        int64
+	UnverifiedThrough string
+	CI                Agg
+	Dev               schema.Counters
+}
+
 type Tx interface {
 	Job(id string) (Job, bool, error)
 	Project(pkey string) (Project, bool, error)
 	Launch() (string, string, error)
+	Checkpoint() (Checkpoint, bool, error)
+	Day(date string) (Day, bool, error)
+	HasDay(from, to string) (bool, error)
 	PutJob(Job) error
 	PutProject(Project) error
 	PutLaunch(ci, developer string) error
+	PutDay(Day) error
+	PutCheckpoint(Checkpoint) error
 }
 
 type Store interface {
@@ -76,8 +93,9 @@ type Store interface {
 	Aggregate(context.Context, Filter) (Agg, error)
 	HasProject(context.Context, string) (bool, error)
 	ProjectsSince(context.Context, string) (int64, error)
-	Days(context.Context) ([]Day, error)
-	CreateDay(context.Context, Day) error
+	Checkpoint(context.Context) (Checkpoint, bool, error)
+	Days(context.Context, string, string) ([]Day, error)
+	FirstDay(context.Context, Source, string, string) (string, bool, error)
 	Launch(context.Context) (string, string, error)
 	MarkLaunch(context.Context, Source, string) error
 	DeleteProject(context.Context, string, int) (int64, bool, error)

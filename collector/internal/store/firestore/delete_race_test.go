@@ -31,7 +31,7 @@ func TestDeleteRejectsReplacedReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	db := New(client)
+	db := NewForEmulator(client)
 	now := time.Now().UTC()
 	job := store.Job{ID: "shared", PKey: "first", Source: store.CI, Day: "2026-12-01", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}
 	ref := client.Collection("jobs").Doc(job.ID)

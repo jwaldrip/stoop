@@ -120,13 +120,16 @@ func Run(t *testing.T, s store.Store) {
 		t.Fatalf("projects=%d %v", n, err)
 	}
 	d := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, Counters: schema.Counters{Checks: 1}}}
-	if err := s.CreateDay(ctx, d); err != nil {
+	if _, err := store.Init(ctx, s, "2026-11-30"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateDay(ctx, d); !errors.Is(err, store.ErrExists) {
+	if _, err := store.Fold(ctx, s, d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Fold(ctx, s, d); !errors.Is(err, store.ErrExists) {
 		t.Fatalf("duplicate day: %v", err)
 	}
-	days, err := s.Days(ctx)
+	days, err := s.Days(ctx, "2026-12-01", "2026-12-01")
 	if err != nil || len(days) != 1 || days[0].Date != d.Date {
 		t.Fatalf("days=%+v %v", days, err)
 	}
@@ -148,4 +151,41 @@ func Run(t *testing.T, s store.Store) {
 	if err != nil || removed != 22 || !complete {
 		t.Fatalf("final delete=%d/%v %v", removed, complete, err)
 	}
+	err = s.Update(ctx, func(tx store.Tx) error {
+		for i, j := range []store.Job{
+			{ID: "first-ci", PKey: "first", Source: store.CI, Day: "2020-10-05", Established: true},
+			{ID: "first-ci-2", PKey: "first", Source: store.CI, Day: "2020-10-09", Established: true},
+			{ID: "first-dev", PKey: "first", Source: store.Developer, Day: "2020-10-04", Established: true},
+			{ID: "first-unestablished", PKey: "first", Source: store.CI, Day: "2020-10-03"},
+		} {
+			j.Seq = int64(i + 1)
+			j.ExpireAt = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		source         store.Source
+		from, to, want string
+		found          bool
+	}{
+		{store.CI, "2020-10-01", "2020-10-31", "2020-10-05", true},
+		{store.CI, "2020-10-06", "2020-10-31", "2020-10-09", true},
+		{store.CI, "2020-10-10", "2020-10-31", "", false},
+		{store.Developer, "2019-01-01", "2020-10-31", "2020-10-04", true},
+	} {
+		got, found, err := s.FirstDay(ctx, tc.source, tc.from, tc.to)
+		if err != nil || got != tc.want || found != tc.found {
+			t.Fatalf("first day=%q/%v err=%v", got, found, err)
+		}
+	}
+	if _, _, err := s.FirstDay(ctx, store.CI, "bad", "2020-10-31"); !errors.Is(err, store.ErrBadDoc) {
+		t.Fatalf("bad range=%v", err)
+	}
+	runFoldContract(t, s)
 }

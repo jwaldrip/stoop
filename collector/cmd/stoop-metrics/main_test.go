@@ -1,9 +1,21 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func environment(t *testing.T) {
 	t.Helper()
+	emulator, present := os.LookupEnv("FIRESTORE_EMULATOR_HOST")
+	if err := os.Unsetenv("FIRESTORE_EMULATOR_HOST"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if present {
+			_ = os.Setenv("FIRESTORE_EMULATOR_HOST", emulator)
+		}
+	})
 	for k, v := range map[string]string{"PKEY_SECRET": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "GOOGLE_CLOUD_PROJECT": "local-test", "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "true", "DEVELOPER_REPORTS_ACCEPTED": "false", "PUBLIC_ORIGIN": "https://metrics.stoop.build", "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete", "PORT": "8080"} {
 		t.Setenv(k, v)
 	}
@@ -19,6 +31,18 @@ func TestRequiredConfiguration(t *testing.T) {
 			t.Setenv(tc.name, tc.value)
 			if _, err := readConfig(); err == nil {
 				t.Fatal("invalid configuration accepted")
+			}
+		})
+	}
+}
+
+func TestRejectsEmulatorVariable(t *testing.T) {
+	for _, value := range []string{"", "127.0.0.1:8080"} {
+		t.Run(value, func(t *testing.T) {
+			environment(t)
+			t.Setenv("FIRESTORE_EMULATOR_HOST", value)
+			if _, err := readConfig(); err == nil {
+				t.Fatal("emulator variable accepted")
 			}
 		})
 	}

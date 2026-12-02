@@ -14,6 +14,8 @@ type Store struct {
 	jobs                map[string]store.Job
 	projects            map[string]store.Project
 	days                map[string]store.Day
+	checkpoint          store.Checkpoint
+	checkpointExists    bool
 	ciLaunch, devLaunch string
 }
 
@@ -28,6 +30,9 @@ type tx struct {
 	projects            map[string]store.Project
 	ciLaunch, devLaunch string
 	launchSet           bool
+	days                map[string]store.Day
+	checkpoint          store.Checkpoint
+	checkpointSet       bool
 }
 
 func (t *tx) Job(id string) (store.Job, bool, error) {
@@ -50,6 +55,45 @@ func (t *tx) Launch() (string, string, error) {
 	}
 	return t.parent.ciLaunch, t.parent.devLaunch, nil
 }
+func (t *tx) Checkpoint() (store.Checkpoint, bool, error) {
+	if t.wrote {
+		return store.Checkpoint{}, false, store.ErrReadAfterWrite
+	}
+	return t.parent.checkpoint, t.parent.checkpointExists, nil
+}
+func (t *tx) Day(date string) (store.Day, bool, error) {
+	if t.wrote {
+		return store.Day{}, false, store.ErrReadAfterWrite
+	}
+	d, ok := t.parent.days[date]
+	return d, ok, nil
+}
+func (t *tx) HasDay(from, to string) (bool, error) {
+	if t.wrote {
+		return false, store.ErrReadAfterWrite
+	}
+	for day := range t.parent.days {
+		if day >= from && day <= to {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (t *tx) PutDay(d store.Day) error {
+	t.wrote = true
+	if t.days == nil {
+		t.days = make(map[string]store.Day)
+	}
+	if _, ok := t.days[d.Date]; ok {
+		return store.ErrExists
+	}
+	t.days[d.Date] = d
+	return nil
+}
+func (t *tx) PutCheckpoint(cp store.Checkpoint) error {
+	t.wrote, t.checkpoint, t.checkpointSet = true, cp, true
+	return nil
+}
 func (t *tx) PutLaunch(ci, developer string) error {
 	t.wrote = true
 	t.ciLaunch, t.devLaunch, t.launchSet = ci, developer, true
@@ -70,6 +114,11 @@ func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return store.ErrUnavailable
 	}
+	for date := range t.days {
+		if _, exists := s.days[date]; exists {
+			return store.ErrExists
+		}
+	}
 	for id, j := range t.jobs {
 		s.jobs[id] = j
 	}
@@ -78,6 +127,12 @@ func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
 	}
 	if t.launchSet {
 		s.ciLaunch, s.devLaunch = t.ciLaunch, t.devLaunch
+	}
+	for date, d := range t.days {
+		s.days[date] = d
+	}
+	if t.checkpointSet {
+		s.checkpoint, s.checkpointExists = t.checkpoint, true
 	}
 	return nil
 }
@@ -95,6 +150,23 @@ func match(j store.Job, f store.Filter) bool {
 }
 func valid(f store.Filter) bool {
 	return len(f.Days) > 0 && len(f.Days) <= 30 && (f.PKey != "" || f.Established) && (f.Source == store.CI || f.Source == store.Developer)
+}
+func (s *Store) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
+	if (source != store.CI && source != store.Developer) || !store.ValidDate(from) || !store.ValidDate(to) || from > to {
+		return "", false, store.ErrBadDoc
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return "", false, store.ErrUnavailable
+	}
+	first := ""
+	for _, j := range s.jobs {
+		if j.Established && j.Source == source && j.Day >= from && j.Day <= to && (first == "" || j.Day < first) {
+			first = j.Day
+		}
+	}
+	return first, first != "", nil
 }
 func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
 	if !valid(f) {
@@ -171,30 +243,31 @@ func (s *Store) ProjectsSince(ctx context.Context, from string) (int64, error) {
 	}
 	return n, nil
 }
-func (s *Store) Days(ctx context.Context) ([]store.Day, error) {
+func (s *Store) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return store.Checkpoint{}, false, store.ErrUnavailable
+	}
+	return s.checkpoint, s.checkpointExists, nil
+}
+func (s *Store) Days(ctx context.Context, from, to string) ([]store.Day, error) {
+	if !store.ValidRange(from, to) {
+		return nil, store.ErrBadDoc
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, store.ErrUnavailable
 	}
-	out := make([]store.Day, 0, len(s.days))
+	out := make([]store.Day, 0, 30)
 	for _, d := range s.days {
-		out = append(out, d)
+		if d.Date >= from && d.Date <= to {
+			out = append(out, d)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
 	return out, nil
-}
-func (s *Store) CreateDay(ctx context.Context, d store.Day) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ctx.Err() != nil {
-		return store.ErrUnavailable
-	}
-	if _, ok := s.days[d.Date]; ok {
-		return store.ErrExists
-	}
-	s.days[d.Date] = d
-	return nil
 }
 func (s *Store) Launch(ctx context.Context) (string, string, error) {
 	s.mu.Lock()
