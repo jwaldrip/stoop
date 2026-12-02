@@ -173,6 +173,10 @@ enum Op {
     },
     /// A connection: what is on the other side is not a file.
     Connect,
+    /// Observe accepted sockets so outside peers cannot feed a recorded run.
+    Accept,
+    /// A descriptor may have crossed the process-tree boundary.
+    DescriptorExchange,
     UnitSendTo,
     UnitSendMsg,
     UnitSendMmsg,
@@ -304,9 +308,18 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             ],
         ),
         (s(libc::SYS_truncate), vec![Truncate { path: 0 }]),
-        (s(libc::SYS_recvmsg), vec![UncertainOidState]),
-        (s(libc::SYS_recvmmsg), vec![UncertainOidState]),
-        (s(libc::SYS_pidfd_getfd), vec![UncertainOidState]),
+        (
+            s(libc::SYS_recvmsg),
+            vec![UncertainOidState, DescriptorExchange],
+        ),
+        (
+            s(libc::SYS_recvmmsg),
+            vec![UncertainOidState, DescriptorExchange],
+        ),
+        (
+            s(libc::SYS_pidfd_getfd),
+            vec![UncertainOidState, DescriptorExchange],
+        ),
         (s(libc::SYS_fchown), vec![OwnerFd { fd: 0 }]),
         (
             s(libc::SYS_fchownat),
@@ -326,6 +339,8 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             }],
         ),
         (s(libc::SYS_connect), vec![Connect]),
+        (s(libc::SYS_accept), vec![Accept]),
+        (s(libc::SYS_accept4), vec![Accept]),
         (s(libc::SYS_clone), vec![Clone { modern: false }]),
         (s(libc::SYS_clone3), vec![Clone { modern: true }]),
         (
@@ -397,6 +412,8 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             }],
         ),
         (s(libc::SYS_fchmod), vec![Fchmod { fd: 0 }]),
+        (s(libc::SYS_sendmsg), vec![DescriptorExchange]),
+        (s(libc::SYS_sendmmsg), vec![DescriptorExchange]),
     ];
     if observe_reads {
         t.extend([
@@ -404,14 +421,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             (s(libc::SYS_lseek), vec![SeekFd]),
             (s(libc::SYS_dup3), vec![ReplaceFd]),
             (s(libc::SYS_close_range), vec![ForgetDescriptors]),
-            (s(libc::SYS_sendmsg), vec![ForgetDescriptors]),
-            (s(libc::SYS_sendmmsg), vec![ForgetDescriptors]),
             (s(libc::SYS_ioctl), vec![SeekFd]),
         ]);
         for (nr, ops) in &mut t {
             if *nr == s(libc::SYS_recvmsg)
                 || *nr == s(libc::SYS_recvmmsg)
                 || *nr == s(libc::SYS_pidfd_getfd)
+                || *nr == s(libc::SYS_sendmsg)
+                || *nr == s(libc::SYS_sendmmsg)
             {
                 ops.push(ForgetDescriptors);
             }
@@ -702,6 +719,7 @@ struct PendingConnect {
     what: String,
     address: u64,
     bytes: Vec<u8>,
+    fd: i32,
     cwd: Option<PathBuf>,
 }
 
@@ -711,6 +729,56 @@ fn connect_address_unchanged(
     cwd: Option<&Path>,
 ) -> bool {
     address == Some(pending.bytes.as_slice()) && pending.cwd.as_deref() == cwd
+}
+
+/// Read the kernel's peer credentials from the tracee's connected Unix socket.
+/// If the kernel or sandbox will not duplicate the descriptor, callers refuse
+/// the proof rather than infer ownership from the socket path.
+fn unix_peer_pid(tid: i32, fd: i32) -> Option<i32> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let tgid: i32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tgid, 0) } as i32;
+    if pidfd < 0 {
+        return None;
+    }
+    let socket = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, fd, 0) } as i32;
+    unsafe { libc::close(pidfd) };
+    if socket < 0 {
+        return None;
+    }
+    let mut domain: libc::c_int = 0;
+    let mut domain_len = std::mem::size_of_val(&domain) as libc::socklen_t;
+    let domain_ok = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            &mut domain as *mut _ as *mut _,
+            &mut domain_len,
+        )
+    } == 0
+        && domain_len as usize == std::mem::size_of_val(&domain)
+        && domain == libc::AF_UNIX;
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut credentials_len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    let peer_ok = domain_ok
+        && unsafe {
+            libc::getsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut credentials as *mut _ as *mut _,
+                &mut credentials_len,
+            )
+        } == 0
+        && credentials_len as usize == std::mem::size_of_val(&credentials);
+    unsafe { libc::close(socket) };
+    (peer_ok && credentials.pid > 0).then_some(credentials.pid)
 }
 
 /// What priors need beyond the trace: where paths live, what is excluded, and how much
@@ -740,6 +808,9 @@ struct Tracer<'a> {
     pending_witness: HashMap<i32, PendingWitness>,
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
+    pending_accept: HashSet<i32>,
+    internal_socket_seen: bool,
+    descriptor_exchange_seen: bool,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
     consumption_candidates: Option<&'a HashSet<String>>,
@@ -747,6 +818,8 @@ struct Tracer<'a> {
     confirmed_reads: HashMap<PathBuf, Seen>,
     landing_inodes: HashMap<(u64, u64), String>,
     shared_context: bool,
+    shared_vm_tasks: HashSet<i32>,
+    pending_shared_clone: HashSet<i32>,
     live_tasks: HashSet<i32>,
     syscall: i64,
     allow_network: bool,
@@ -823,6 +896,9 @@ pub fn run<'a>(
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
+        pending_accept: HashSet::new(),
+        internal_socket_seen: false,
+        descriptor_exchange_seen: false,
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
         consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
@@ -830,6 +906,8 @@ pub fn run<'a>(
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
         shared_context: false,
+        shared_vm_tasks: HashSet::new(),
+        pending_shared_clone: HashSet::new(),
         live_tasks: HashSet::from([pid]),
         syscall: 0,
         execs: observe_execs.then(|| ExecObserver::new(pid)),
@@ -945,7 +1023,11 @@ pub fn run<'a>(
         }
         if tr.rec.is_some() {
             if tr.live_tasks.len() < MAX_EXEC_TASKS {
-                tr.live_tasks.insert(p);
+                if tr.live_tasks.insert(p) {
+                    // A child's stop can arrive before its parent's fork event.
+                    // Its memory relationship is unknown until it executes a new image.
+                    tr.shared_vm_tasks.insert(p);
+                }
             } else if !tr.live_tasks.contains(&p) {
                 tr.t.footprint.unknown = true;
             }
@@ -954,6 +1036,9 @@ pub fn run<'a>(
         if tr.pending_connect.contains_key(&p) {
             let result = syscall_exit_result_if_stopped(p, st);
             tr.finish_connect(p, result);
+        }
+        if tr.pending_accept.remove(&p) {
+            tr.finish_accept(p, syscall_exit_result_if_stopped(p, st));
         }
         // Topology syscalls resume with PTRACE_SYSCALL, so their next syscall
         // stop occurs after the kernel has applied or rejected the mutation.
@@ -971,6 +1056,8 @@ pub fn run<'a>(
         if libc::WIFEXITED(st) {
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
+            tr.shared_vm_tasks.remove(&p);
+            tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
                 tr.t.exec_failed = !root_execed;
@@ -985,6 +1072,8 @@ pub fn run<'a>(
         if libc::WIFSIGNALED(st) {
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
+            tr.shared_vm_tasks.remove(&p);
+            tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
                 root_finished = true;
@@ -1024,7 +1113,8 @@ pub fn run<'a>(
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
-                        || tr.pending_connect.contains_key(&p),
+                        || tr.pending_connect.contains_key(&p)
+                        || tr.pending_accept.contains(&p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
@@ -1035,7 +1125,8 @@ pub fn run<'a>(
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
-                        || tr.pending_connect.contains_key(&p),
+                        || tr.pending_connect.contains_key(&p)
+                        || tr.pending_accept.contains(&p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
@@ -1047,8 +1138,15 @@ pub fn run<'a>(
                 if event == libc::PTRACE_EVENT_VFORK {
                     tr.mark_shared_context();
                 }
+                let child = event_message(p);
+                if event == libc::PTRACE_EVENT_VFORK || tr.pending_shared_clone.remove(&p) {
+                    tr.shared_vm_tasks.insert(p);
+                    if let Some(child) = child {
+                        tr.shared_vm_tasks.insert(child);
+                    }
+                }
                 if tr.rec.is_some() {
-                    match event_message(p) {
+                    match child {
                         Some(child) if tr.live_tasks.len() < MAX_EXEC_TASKS => {
                             tr.live_tasks.insert(child);
                         }
@@ -1063,6 +1161,8 @@ pub fn run<'a>(
             e if e == libc::PTRACE_EVENT_EXEC => {
                 tr.consumption_fds.retain(|(owner, _), _| *owner != p);
                 tr.pending_consumption.remove(&p);
+                tr.shared_vm_tasks.remove(&p);
+                tr.pending_shared_clone.remove(&p);
                 if p == pid {
                     root_execed = true;
                 }
@@ -3513,6 +3613,9 @@ impl Tracer<'_> {
 
     fn finish(mut self) -> Trace {
         self.drain_pending_connect();
+        if !self.pending_accept.is_empty() {
+            self.flag("it accepted a connection whose peer could not be inspected");
+        }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t
     }
@@ -3523,10 +3626,40 @@ impl Tracer<'_> {
         }
     }
 
+    fn traced_unix_peer(&self, tid: i32, fd: i32) -> bool {
+        unix_peer_pid(tid, fd).is_some_and(|peer| self.live_tasks.contains(&peer))
+    }
+
+    fn internal_socket(&mut self) {
+        self.internal_socket_seen = true;
+        if self.descriptor_exchange_seen {
+            self.flag("it may have exchanged a descriptor outside the traced process tree");
+        }
+    }
+
+    fn descriptor_exchange(&mut self) {
+        self.descriptor_exchange_seen = true;
+        if self.internal_socket_seen {
+            self.flag("it may have exchanged a descriptor outside the traced process tree");
+        }
+    }
+
+    fn finish_accept(&mut self, tid: i32, result: Option<i64>) {
+        match result {
+            Some(fd) if fd >= 0 && i32::try_from(fd).ok().is_some_and(|fd| self.traced_unix_peer(tid, fd)) => self.internal_socket(),
+            Some(fd) if fd < 0 => {}
+            _ => self.flag("it accepted a connection whose peer is outside the traced process tree or cannot be inspected"),
+        }
+    }
+
     fn finish_connect(&mut self, tid: i32, result: Option<i64>) {
         let Some(pending) = self.pending_connect.remove(&tid) else {
             return;
         };
+        if result == Some(0) && self.traced_unix_peer(tid, pending.fd) {
+            self.internal_socket();
+            return;
+        }
         if result != Some(-(libc::ENOENT as i64)) {
             self.refuse_local_connect(&pending.what);
             return;
@@ -3606,6 +3739,7 @@ impl Tracer<'_> {
                     PendingConnect {
                         path,
                         what,
+                        fd: args[0] as i32,
                         address: args[1],
                         bytes: sa,
                         cwd,
@@ -3723,9 +3857,9 @@ impl Tracer<'_> {
     }
 
     fn openat2(&mut self, pid: i32, args: &[u64; 6]) {
-        // Another thread could change open_how after the entry stop. Do not record a
-        // partial observation when the trace has ever shared its address space.
-        if self.shared_context {
+        // Another thread could change open_how after the entry stop. Refuse
+        // while this task may still share its address space.
+        if self.shared_vm_tasks.contains(&pid) || !self.pending_shared_clone.is_empty() {
             self.flag("it used openat2 with shared process memory");
             return;
         }
@@ -4436,6 +4570,13 @@ impl Tracer<'_> {
                     } else {
                         Some(args[0])
                     };
+                    if self.shared_vm_tasks.contains(&pid)
+                        || flags.is_none_or(|f| f & libc::CLONE_VM as u64 != 0)
+                    {
+                        self.pending_shared_clone.insert(pid);
+                    } else {
+                        self.pending_shared_clone.remove(&pid);
+                    }
                     if flags.is_none_or(|f| f & libc::CLONE_FILES as u64 != 0) {
                         self.shared_fds = true;
                         self.pending_consumption.clear();
@@ -4455,6 +4596,16 @@ impl Tracer<'_> {
                 Op::Connect => {
                     if !self.allow_network {
                         self.check_connect(pid, &args);
+                    }
+                }
+                Op::Accept => {
+                    if !self.allow_network {
+                        self.pending_accept.insert(pid);
+                    }
+                }
+                Op::DescriptorExchange => {
+                    if !self.allow_network {
+                        self.descriptor_exchange();
                     }
                 }
                 Op::UnitSendTo => {
@@ -4533,8 +4684,7 @@ mod tests {
             ];
             let legacy_nrs: Vec<_> = legacy.iter().map(|(nr, _)| *nr).collect();
             let floor_nrs: Vec<_> = floor.iter().map(|(nr, _)| *nr).collect();
-            // Keep the historical snapshot for the rest of the table. openat2 is
-            // now handled instead of refused, without changing the BPF program.
+            // Keep the historical snapshot for every unchanged syscall.
             let mut baseline = legacy.clone();
             let openat2 = baseline
                 .iter_mut()
@@ -4544,6 +4694,29 @@ mod tests {
             openat2.1 = vec![Op::Unsound(
                 "it used openat2, which the tracer cannot follow",
             )];
+            for nr in [libc::SYS_accept, libc::SYS_accept4] {
+                assert_eq!(
+                    legacy.iter().find(|(n, _)| *n == nr).unwrap().1,
+                    vec![Op::Accept]
+                );
+            }
+            baseline.retain(|(nr, _)| ![libc::SYS_accept, libc::SYS_accept4].contains(nr));
+            for (nr, ops) in &mut baseline {
+                if [libc::SYS_recvmsg, libc::SYS_recvmmsg, libc::SYS_pidfd_getfd].contains(nr) {
+                    assert!(ops.contains(&Op::DescriptorExchange));
+                    ops.retain(|op| *op != Op::DescriptorExchange);
+                }
+            }
+            baseline.retain(|(nr, _)| ![libc::SYS_sendmsg, libc::SYS_sendmmsg].contains(nr));
+            if observe_reads {
+                let ioctl = baseline
+                    .iter()
+                    .position(|(nr, _)| *nr == libc::SYS_ioctl)
+                    .unwrap();
+                baseline.insert(ioctl, (libc::SYS_sendmsg, vec![Op::ForgetDescriptors]));
+                baseline.insert(ioctl + 1, (libc::SYS_sendmmsg, vec![Op::ForgetDescriptors]));
+            }
+            let baseline_nrs: Vec<_> = baseline.iter().map(|(nr, _)| *nr).collect();
             let mut expected = legacy_nrs.clone();
             expected.extend(additional.into_iter().filter(|nr| !legacy_nrs.contains(nr)));
             assert_eq!(floor_nrs, expected);
@@ -4597,7 +4770,7 @@ mod tests {
                 expected_table
             );
             assert_eq!(
-                blake3::hash(format!("{:?}", filter(&legacy_nrs)).as_bytes())
+                blake3::hash(format!("{:?}", filter(&baseline_nrs)).as_bytes())
                     .to_hex()
                     .as_str(),
                 expected_filter
@@ -5284,6 +5457,9 @@ for path in sys.argv[1:]:
             pending_witness: HashMap::new(),
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
+            pending_accept: HashSet::new(),
+            internal_socket_seen: false,
+            descriptor_exchange_seen: false,
             consumption_fds: HashMap::new(),
             observe_consumption: false,
             consumption_candidates: None,
@@ -5291,6 +5467,8 @@ for path in sys.argv[1:]:
             confirmed_reads: HashMap::new(),
             landing_inodes: HashMap::new(),
             shared_context: false,
+            shared_vm_tasks: HashSet::new(),
+            pending_shared_clone: HashSet::new(),
             live_tasks: HashSet::new(),
             syscall: 0,
             allow_network: false,
@@ -5298,6 +5476,21 @@ for path in sys.argv[1:]:
             execs: None,
             t: Trace::default(),
         }
+    }
+
+    #[test]
+    fn descriptor_exchange_and_internal_sockets_refuse_in_either_order() {
+        let mut before = empty_tracer();
+        before.descriptor_exchange();
+        before.internal_socket();
+        let mut after = empty_tracer();
+        after.internal_socket();
+        after.descriptor_exchange();
+        assert_eq!(before.t.unsound, after.t.unsound);
+        assert_eq!(
+            before.t.unsound,
+            ["it may have exchanged a descriptor outside the traced process tree"]
+        );
     }
     #[test]
     fn openat2_refuses_uninspectable_or_shared_arguments() {
@@ -5309,7 +5502,7 @@ for path in sys.argv[1:]:
             ["it used openat2 with an unreadable open_how"]
         );
         let mut tracer = empty_tracer();
-        tracer.shared_context = true;
+        tracer.shared_vm_tasks.insert(tid);
         tracer.openat2(tid, &[0, 0, 0, 24, 0, 0]);
         assert_eq!(
             tracer.t.unsound,

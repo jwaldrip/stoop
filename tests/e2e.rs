@@ -172,6 +172,68 @@ fn openat2_path_resolution_flags_remain_unrecorded() {
 }
 
 #[test]
+fn a_unix_socket_inside_the_trace_records_and_a_changed_input_runs() {
+    let w = Ws::new("owned-unix-socket");
+    w.write(
+        "owned.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.bind("owned.sock")
+server.listen()
+child = os.fork()
+if child == 0:
+    client = socket.socket(socket.AF_UNIX)
+    client.connect("owned.sock")
+    client.sendall(b"x")
+    assert client.recv(1) == b"y"
+    client.close()
+    os._exit(0)
+peer, _ = server.accept()
+assert peer.recv(1) == b"x"
+assert open("in.txt", "rb").read()
+peer.sendall(b"y")
+peer.close()
+server.close()
+assert os.waitpid(child, 0)[1] == 0
+os.unlink("owned.sock")
+"#,
+    );
+    let (code, first) = w.sh("python3 owned.py");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh("python3 owned.py");
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    w.write("in.txt", "changed");
+    let (code, changed) = w.sh("python3 owned.py");
+    assert_eq!(code, 0, "{changed}");
+    assert!(
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
+    use std::os::unix::net::UnixListener;
+
+    let w = Ws::new("foreign-unix-socket");
+    let listener = UnixListener::bind(w.root.join("foreign.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (_peer, _) = listener.accept().unwrap();
+    });
+    let (code, output) = w.sh(
+        "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"foreign.sock\"); s.close()'",
+    );
+    server.join().unwrap();
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_file_the_command_never_read_does_not_matter() {
     let w = Ws::new("unrelated");
     w.sh("cat in.txt > /dev/null");
