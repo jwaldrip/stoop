@@ -89,6 +89,7 @@ jobs:
           STOOP_STORE: ${{ runner.temp }}/stoop/store
         run: |
           set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log" "$RUNNER_TEMP/e1-control.log"' ERR
           rm -f .e1-marker
           target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
           test -f .e1-marker
@@ -134,6 +135,7 @@ jobs:
         id: check
         run: |
           set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-run.log"' ERR
           elapsed_ms=$(( ($(date +%s%N) - E1_START_NS) / 1000000 ))
           echo "E1 setup (install and restore): ${elapsed_ms} ms"
           test "$STOOP_STORE_STATE" = untrusted
@@ -162,6 +164,7 @@ jobs:
         if: matrix.case == 'forged'
         run: |
           set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-control.log"' ERR
           rm -f .e1-marker
           target/release/stoop run --key e1-forged -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
           test ! -e .e1-marker
@@ -232,6 +235,7 @@ jobs:
         id: record
         run: |
           set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log"' ERR
           elapsed_ms=$(( ($(date +%s%N) - E1_START_NS) / 1000000 ))
           echo "E1 setup (install and restore): ${elapsed_ms} ms"
           rm -f .e1-marker
@@ -266,6 +270,7 @@ jobs:
           E1_SCOPE: ${{ needs.e1_record.outputs.scope }}
         run: |
           set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-verify.log" "$RUNNER_TEMP/e1-tamper.log"' ERR
           chmod +x target/release/stoop
           store="$RUNNER_TEMP/stoop/store"
           target/release/stoop store verify --store "$store" --scope "$E1_SCOPE" > "$RUNNER_TEMP/e1-verify.log" 2>&1
