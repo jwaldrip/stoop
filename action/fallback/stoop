@@ -85,7 +85,7 @@ while [ "$#" -gt 0 ]; do
       shift
       break
       ;;
-    --key | --root | --store | --restore | --outputs-store | --env | --ignore | --ignore-env | --max-age | --probe | --sync | --status-fd)
+    --key | --root | --store | --restore | --outputs-store | --grace | --env | --ignore | --ignore-env | --max-age | --probe | --sync | --status-fd)
       shift
       [ "$#" -gt 0 ] && shift
       ;;
@@ -103,6 +103,6 @@ if [ "$command" = sh ]; then
     echo 'stoop: sh needs a script path' >&2
     exit 2
   fi
-  run_plain bash --noprofile --norc -eo pipefail "$@"
+  run_plain bash --noprofile --norc -eo pipefail -- "$@"
 fi
 run_plain "$@"

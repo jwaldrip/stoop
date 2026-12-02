@@ -36,3 +36,279 @@ jobs:
       - name: Test
         working-directory: action
         run: npm test
+
+  e1_build:
+    name: E1 build
+    # Fork and Dependabot pull requests may have no writable cache token.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build stoop
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release/stoop
+          if-no-files-found: error
+          retention-days: 1
+
+  e1_prime:
+    name: E1 prime (${{ matrix.case }})
+    if: github.event_name == 'pull_request'
+    needs: e1_build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [forged, absolute, parent, link, oversize, unknown]
+    env:
+      STOOP_LEARN_VOLATILE: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - name: Install fixture dependencies
+        run: |
+          chmod +x target/release/stoop
+          cd action
+          npm ci
+      - name: Record a matching unattested proof
+        if: matrix.case == 'forged'
+        env:
+          STOOP_STORE: ${{ runner.temp }}/stoop/store
+        run: |
+          set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log" "$RUNNER_TEMP/e1-control.log" "$RUNNER_TEMP/e1-input-control.log"' ERR
+          rm -f .e1-marker
+          # Ignore the marker so deleting it does not invalidate the proof.
+          ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
+          test -f .e1-marker
+          rm .e1-marker
+          ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
+          test ! -e .e1-marker
+          grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-control.log"
+          echo 'An unattested recorded proof skips the same command before it is cached'
+          cp -p action/fixtures/e1-command.sh "$RUNNER_TEMP/e1-command.original"
+          printf '\n# changed input control\n' >> action/fixtures/e1-command.sh
+          ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-input-control.log" 2>&1
+          test -f .e1-marker
+          if grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-input-control.log"; then exit 1; fi
+          cp -p "$RUNNER_TEMP/e1-command.original" action/fixtures/e1-command.sh
+          rm .e1-marker
+          echo 'Control: changing the fixture source invalidated the recorded proof'
+      - name: Plant check-scope cache entry
+        uses: ./action/fixtures/cache-plant
+        with:
+          case: ${{ matrix.case }}
+
+  e1_check:
+    name: E1 check (${{ matrix.case }})
+    if: github.event_name == 'pull_request'
+    needs: e1_prime
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [forged, absolute, parent, link, oversize, unknown]
+    env:
+      STOOP_MATRIX: ${{ matrix.case }}
+      E1_CASE: ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - name: Prepare binary and setup timer
+        run: |
+          chmod +x target/release/stoop
+          echo "E1_START_NS=$(date +%s%N)" >> "$GITHUB_ENV"
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+      - name: Check refusal and run the command
+        id: check
+        run: |
+          set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-run.log"' ERR
+          elapsed_ms=$(( ($(date +%s%N) - E1_START_NS) / 1000000 ))
+          echo "E1 setup (install and restore): ${elapsed_ms} ms"
+          test "$STOOP_STORE_STATE" = untrusted
+          test ! -e "$RUNNER_TEMP/stoop/e1-sentinel-$E1_CASE"
+          test ! -e "$STOOP_STORE/accepted-before-refusal"
+          if [ "$E1_CASE" = forged ]; then
+            rm -f .e1-marker
+            ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-run.log" 2>&1
+            test -f .e1-marker
+            if grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-run.log"; then exit 1; fi
+            echo 'Untrusted proof was discarded and the matching command ran'
+            E1_VERSION="$(target/release/stoop --version | awk '{print $2}')"
+            export E1_VERSION
+            node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; console.log('key=' + cacheKeys(process.env.E1_VERSION, process.env).key)" >> "$GITHUB_OUTPUT"
+          else
+            echo "Archive fixture $E1_CASE was refused without publishing staged files or creating the sentinel"
+          fi
+      - name: Restore the same unattested proof for the control
+        if: matrix.case == 'forged'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/stoop/store
+          key: ${{ steps.check.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Prove the unattested proof would skip directly
+        if: matrix.case == 'forged'
+        run: |
+          set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-control.log"' ERR
+          rm -f .e1-marker
+          ./action/fixtures/e1-run.sh > "$RUNNER_TEMP/e1-control.log" 2>&1
+          test ! -e .e1-marker
+          grep -Fq 'stoop: skip ' "$RUNNER_TEMP/e1-control.log"
+          echo 'Control: the same proof supplied through STOOP_STORE skipped the matching command'
+
+  e1_check_logs:
+    name: E1 refusal log assertions
+    if: github.event_name == 'pull_request'
+    needs: e1_check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check each action result and refusal reason
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/e1-jobs.json"
+          for fixture in forged absolute parent link oversize unknown; do
+            id=$(jq -r --arg name "E1 check ($fixture)" '[.jobs[] | select(.name == $name)] | last | .id // empty' "$RUNNER_TEMP/e1-jobs.json")
+            test -n "$id"
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/e1-job.log"
+            grep -Fq 'check role, store untrusted' "$RUNNER_TEMP/e1-job.log"
+            case "$fixture" in
+              forged) reason='' ;;
+              absolute) reason='a member is outside the store' ;;
+              parent) reason='a member path escapes the store' ;;
+              link|unknown) reason='an unsupported member type' ;;
+              oversize) reason='the archive is too large when unpacked' ;;
+            esac
+            if [ -n "$reason" ]; then
+              grep -Fq "stoop: store archive refused: $reason" "$RUNNER_TEMP/e1-job.log"
+            fi
+            echo "E1 $fixture: untrusted state and expected refusal observed"
+          done
+
+  e1_record:
+    name: E1 attested record
+    # A rerun is deliberately a check role, so only the first attempt can record.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    needs: e1_build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    outputs:
+      key: ${{ steps.record.outputs.key }}
+      scope: ${{ steps.record.outputs.scope }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - name: Prepare binary and setup timer
+        run: |
+          chmod +x target/release/stoop
+          echo "E1_START_NS=$(date +%s%N)" >> "$GITHUB_ENV"
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+      - name: Record a proof for attestation
+        id: record
+        run: |
+          set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-record.log"' ERR
+          elapsed_ms=$(( ($(date +%s%N) - E1_START_NS) / 1000000 ))
+          echo "E1 setup (install and restore): ${elapsed_ms} ms"
+          rm -f .e1-marker
+          target/release/stoop run --key "e1-record-$GITHUB_RUN_ID" -- ./action/fixtures/e1-command.sh > "$RUNNER_TEMP/e1-record.log" 2>&1
+          test -f .e1-marker
+          E1_VERSION="$(target/release/stoop --version | awk '{print $2}')"
+          export E1_VERSION
+          node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; const {key,scope}=cacheKeys(process.env.E1_VERSION,process.env); console.log('key='+key+'\\nscope='+scope)" >> "$GITHUB_OUTPUT"
+          echo 'The record job ran a command; its action post step will attest and save the store'
+
+  e1_verify:
+    name: E1 attested restore and overhead
+    needs: [e1_build, e1_record]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - name: Restore the record job store
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/stoop/store
+          key: ${{ needs.e1_record.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Verify the attestation and reject one changed byte
+        env:
+          E1_SCOPE: ${{ needs.e1_record.outputs.scope }}
+        run: |
+          set -euo pipefail
+          trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-verify.log" "$RUNNER_TEMP/e1-tamper.log"' ERR
+          chmod +x target/release/stoop
+          store="$RUNNER_TEMP/stoop/store"
+          target/release/stoop store verify --store "$store" --scope "$E1_SCOPE" > "$RUNNER_TEMP/e1-verify.log" 2>&1
+          grep -Fq 'stoop: store verified:' "$RUNNER_TEMP/e1-verify.log"
+          proof=$(find "$store/proofs" -type f -name '*.json' -print -quit)
+          test -n "$proof"
+          python3 - "$proof" <<'PY'
+          import sys
+          with open(sys.argv[1], 'r+b') as file:
+              byte = file.read(1)
+              assert len(byte) == 1
+              file.seek(0)
+              file.write(bytes([byte[0] ^ 1]))
+          PY
+          status=0
+          target/release/stoop store verify --store "$store" --scope "$E1_SCOPE" > "$RUNNER_TEMP/e1-tamper.log" 2>&1 || status=$?
+          test "$status" -eq 1
+          grep -Fq 'store digest does not match attestation' "$RUNNER_TEMP/e1-tamper.log"
+          echo 'Attested store verified; changing one proof byte was rejected with exit 1'
+      - name: Log record post-step duration
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/e1-jobs.json"
+          jq -e -r '
+            [.jobs[] | select(.name == "E1 attested record") | .steps[] |
+             select(.name == "Post Set up stoop" and .conclusion == "success") |
+             ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601))] |
+            if length == 1 then "E1 post (summary, prune, attest and save): \(.[0]) s" else error("record post step missing") end
+          ' "$RUNNER_TEMP/e1-jobs.json"

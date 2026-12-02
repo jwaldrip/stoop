@@ -325,6 +325,7 @@ var values = /* @__PURE__ */ new Set([
   "--store",
   "--restore",
   "--outputs-store",
+  "--grace",
   "--env",
   "--ignore",
   "--ignore-env",
@@ -453,7 +454,7 @@ function runShim(argv, env = process.env) {
     return 2;
   }
   const args = argv.slice(i);
-  if (shell) args.unshift(findBash(env), "--noprofile", "--norc", "-eo", "pipefail");
+  if (shell) args.unshift(findBash(env), "--noprofile", "--norc", "-eo", "pipefail", "--");
   const command = args.shift();
   const resolved = process.platform === "win32" ? resolveWindows(command, env) : command;
   let status2;
