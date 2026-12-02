@@ -4,7 +4,7 @@ import path from 'node:path';
 import {spawnSync as spawnBatchSync} from 'cross-spawn';
 import {safe} from './log.js';
 
-const values = new Set(['--key', '--root', '--store', '--restore', '--outputs-store', '--env',
+const values = new Set(['--key', '--root', '--store', '--restore', '--outputs-store', '--grace', '--env',
   '--ignore', '--ignore-env', '--max-age', '--probe', '--sync', '--status-fd']);
 const noRun = new Set(['summary', 'prune', 'pull', 'push', 'forget', 'status', 'ls', 'plan',
   'mcp', 'report', 'help', 'version', '-h', '--help', '-V', '--version']);
@@ -105,7 +105,7 @@ export function runShim(argv, env = process.env) {
     return 2;
   }
   const args = argv.slice(i);
-  if (shell) args.unshift(findBash(env), '--noprofile', '--norc', '-eo', 'pipefail');
+  if (shell) args.unshift(findBash(env), '--noprofile', '--norc', '-eo', 'pipefail', '--');
   const command = args.shift();
   const resolved = process.platform === 'win32' ? resolveWindows(command, env) : command;
   let status;

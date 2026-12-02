@@ -49,7 +49,7 @@ for (const [name, execute] of shims) {
   });
 
   test(`${name}: all value options and unknown double-dash options are skipped`, () => {
-    const names = ['--key', '--root', '--store', '--restore', '--outputs-store', '--env',
+    const names = ['--key', '--root', '--store', '--restore', '--outputs-store', '--grace', '--env',
       '--ignore', '--ignore-env', '--max-age', '--probe', '--sync', '--status-fd'];
     const options = names.flatMap((option) => [option, 'ignored value']);
     const result = run(execute, ['run', ...options, '--allow-network', '--future-option', '--',
@@ -64,6 +64,19 @@ for (const [name, execute] of shims) {
     const result = run(execute, ['sh', '--key', 'example', '--', script, 'a b']);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'a b\n');
+  });
+
+  test(`${name}: sh treats option-shaped script names as operands`, async () => {
+    for (const script of ['-x', '-c']) {
+      await writeFile(path.join(root, script), '#!/bin/sh\nprintf \"<%s>\\\\n\" \"$@\"\n');
+      const result = execute(['sh', script, 'one', 'two words'], {
+        cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+        env: {...process.env, STOOP_NO_RECORD: '1', STOOP_OFF: ''},
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '<one>\n<two words>\n');
+    }
   });
 
   test(`${name}: command exit and marker honor recording switches`, async () => {
