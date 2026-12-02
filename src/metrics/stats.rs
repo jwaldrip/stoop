@@ -327,6 +327,26 @@ fn signed_duration(value: i128) -> String {
     }
 }
 
+pub(crate) fn last_30_days(store: &Path) -> io::Result<Counters> {
+    let path = store
+        .join(super::exclusion::directory())
+        .join("v1/days.json");
+    let data = load(&path).map_err(|error| match error {
+        LoadError::Io(error) => error,
+        LoadError::Corrupt => io::Error::new(io::ErrorKind::InvalidData, "corrupt metrics file"),
+        LoadError::Newer => io::Error::new(io::ErrorKind::InvalidData, "newer metrics format"),
+    })?;
+    Ok(window_30(&data, today()))
+}
+
+fn window_30(data: &Days, day: i64) -> Counters {
+    let mut total = Counters::default();
+    for (_, counters) in data.days.range(date(day.saturating_sub(29))..=date(day)) {
+        total.add(*counters);
+    }
+    total
+}
+
 pub(crate) fn print(store: &Path, json: bool) {
     let data = match load(
         &store
@@ -486,6 +506,31 @@ mod tests {
         assert_eq!(windows[0].skip_rate_pct, Some(100));
         let empty = super::windows(&Days::empty(), day);
         assert_eq!(empty[0].skip_rate_pct, None);
+    }
+
+    #[test]
+    fn badge_window_includes_thirty_days_and_rejects_corrupt_data() {
+        let store = std::env::temp_dir().join(format!("stoop-badge-window-{}", std::process::id()));
+        let dir = store.join("metrics/v1");
+        fs::create_dir_all(&dir).unwrap();
+        let day = 20_000;
+        let mut data = Days::empty();
+        for (offset, count) in [(30, 100), (29, 2), (0, 3), (-1, 100)] {
+            data.days.insert(
+                date(day - offset),
+                Counters {
+                    checks: count,
+                    saved_ms: count * 100,
+                    ..Counters::default()
+                },
+            );
+        }
+        let total = window_30(&data, day);
+        assert_eq!(total.checks, 5);
+        assert_eq!(total.saved_ms, 500);
+        fs::write(dir.join("days.json"), b"bad json").unwrap();
+        assert!(last_30_days(&store).is_err());
+        fs::remove_dir_all(store).unwrap();
     }
 
     #[test]
