@@ -30,7 +30,8 @@ impl Repo {
             ".github/workflows/check.yml",
             "package.json",
         ] {
-            fs::copy(Path::new(FIXTURE).join(path), root.join(path)).unwrap();
+            let text = fs::read_to_string(Path::new(FIXTURE).join(path)).unwrap();
+            fs::write(root.join(path), text.replace("\r\n", "\n")).unwrap();
         }
         fs::write(
             root.join("event.json"),
@@ -561,4 +562,16 @@ fn shell_assignments_cannot_bypass_stoop_environment_policy() {
         let (_, report) = repo.json();
         assert!(ids(&report).contains(&"G5"), "{command}: {report}");
     }
+}
+
+#[test]
+fn crlf_workflows_are_accepted() {
+    let repo = Repo::new();
+    let path = ".github/workflows/check.yml";
+    let text = fs::read_to_string(repo.0.join(path))
+        .unwrap()
+        .replace('\n', "\r\n");
+    repo.write(path, &text);
+    let (status, report) = repo.json();
+    assert_eq!(status, 0, "{report}");
 }
