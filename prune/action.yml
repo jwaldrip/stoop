@@ -5,8 +5,12 @@ inputs:
     description: Number of default-branch caches to retain per version, runner and scope
     required: false
     default: '2'
+  keep-refs:
+    description: Number of caches to retain per version, runner, scope and other ref
+    required: false
+    default: '1'
   token:
-    description: GitHub token with actions write permission
+    description: GitHub token with actions write, contents read, and pull requests read
     required: false
     default: ${{ github.token }}
   dry-run:
