@@ -629,6 +629,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn check_role_override_in_plan_job_blocks_planning() {
+        for layer in [
+            "    env: {STOOP_NO_RECORD: '0'}\n    steps: []\n",
+            "    steps:\n      - run: echo x\n        env: {STOOP_NO_RECORD: '0'}\n",
+        ] {
+            let text =
+                format!("name: fixture\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n{layer}");
+            let workflow = gha::workflow::parse("ci.yml", &text).unwrap();
+            assert_eq!(
+                plan_override(&workflow, "stoop-plan").unwrap_err(),
+                "plan job overrides STOOP_NO_RECORD",
+                "planner accepted a check-role override"
+            );
+        }
+    }
     #[test]
     fn injected_planner_proves_an_attested_record() {
         if let Some(root) = std::env::var_os("STOOP_TEST_PLAN_CHILD") {

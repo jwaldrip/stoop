@@ -313,6 +313,32 @@ fn timed_out_failure_marks_refusal_when_key_lock_is_busy() {
 }
 
 #[test]
+fn recorded_proof_reports_when_foreign_refusal_remains() {
+    let work = Work::new("foreign-refusal");
+    recorded(&work.invoke(&[], SCRIPT, None));
+    let refusal = work.store.join("proofs/deadline.refused");
+    fs::create_dir(&refusal).unwrap();
+    fs::write(refusal.join("foreign"), b"keep").unwrap();
+    let out = work.invoke(&[], SCRIPT, Some("0"));
+    assert!(out.status.success(), "{}", err(&out));
+    assert!(
+        err(&out).contains("stoop: proof recorded for deadline, but the key is still refused; run stoop forget deadline to clear it"),
+        "save did not report the remaining refusal: {}",
+        err(&out)
+    );
+    assert!(
+        !err(&out).contains("stoop: recorded "),
+        "save printed the ordinary recorded line"
+    );
+    assert!(
+        refusal.join("foreign").exists(),
+        "save removed the foreign entry"
+    );
+    let next = work.invoke(&["--no-record"], SCRIPT, Some("0"));
+    assert_eq!(next.stdout, b"ran", "a remaining refusal allowed a skip");
+}
+
+#[test]
 fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
     let work = Work::new("forced-timeout");
     let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";

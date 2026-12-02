@@ -10,8 +10,9 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str = "cat input >/dev/null; printf x > marker; [ \"$CONTROL\" != fail ] || exit 17";
@@ -637,6 +638,181 @@ fn drop_warning_requires_sync_and_does_not_contact_a_remote() {
         );
         assert!(!contacted.exists(), "proof invalidation contacted git");
     }
+}
+
+#[test]
+fn successful_refusal_reports_local_and_sync_caveat() {
+    for sync in [false, true] {
+        let work = Workspace::new();
+        fs::create_dir_all(work.proof_path().parent().unwrap()).unwrap();
+        let target = work.base.join("external-proof");
+        fs::write(&target, b"do not follow").unwrap();
+        symlink(&target, work.proof_path()).unwrap();
+        let opts: &[&str] = if sync { &["--sync", "git"] } else { &[] };
+        let failed = work.run(
+            opts,
+            SCRIPT,
+            &[("STOOP_DROP_ON_FAILURE", "1"), ("CONTROL", "fail")],
+        );
+        let err = stderr(&failed);
+        assert_eq!(failed.status.code(), Some(17), "{err}");
+        assert!(
+            err.contains("stoop: future lookups for role are refused until a proof is recorded or stoop forget role"),
+            "successful refusal did not report the local marker: {err}"
+        );
+        assert_eq!(
+            err.contains(
+                "copies on the sync remote, if any, are not invalidated and may be used again"
+            ),
+            sync,
+            "incorrect refusal sync caveat: {err}"
+        );
+        assert!(work.store.join("proofs/role.refused").exists());
+        assert!(fs::symlink_metadata(work.proof_path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(target).unwrap(), b"do not follow");
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
+    let work = Workspace::new();
+    let remote = work.base.join("remote.git");
+    assert!(Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(&work.root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&work.root)
+        .args(["remote", "add", "origin"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+
+    let bin = work.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    let fetched = work.base.join("fetch-called");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' fetch '*) : > '{}';; esac\nexec /usr/bin/git \"$@\"\n",
+            fetched.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let probe = "if test -f \"$HOME/probe-block\"; then : > \"$HOME/probe-ready\"; while ! test -f \"$HOME/probe-release\"; do sleep 0.05; done; fi; printf ok";
+    let initial = work.run(
+        &["--sync", "git", "--sync-write", "--probe", probe],
+        SCRIPT,
+        &[("PATH", &path)],
+    );
+    assert!(initial.status.success(), "{}", stderr(&initial));
+    assert!(
+        stderr(&initial).contains("published role"),
+        "remote proof was not published: {}",
+        stderr(&initial)
+    );
+    let before = fs::read(work.proof_path()).unwrap();
+    fs::remove_file(work.root.join("marker")).unwrap();
+    let _ = fs::remove_file(&fetched);
+    let refusal = work.store.join("proofs/role.refused");
+    fs::create_dir(&refusal).unwrap();
+    fs::write(refusal.join("mark-test"), b"").unwrap();
+    let blocked = work.run(
+        &["--no-record", "--sync", "git", "--probe", probe],
+        SCRIPT,
+        &[("PATH", &path), ("CONTROL", "fail")],
+    );
+    assert_eq!(
+        blocked.status.code(),
+        Some(17),
+        "refused remote proof was used: {}",
+        stderr(&blocked)
+    );
+    assert!(
+        stderr(&blocked).contains("proof refused after failed command"),
+        "{}",
+        stderr(&blocked)
+    );
+    assert!(
+        !fetched.exists(),
+        "worker fetched a remote proof for a refused key"
+    );
+    assert_eq!(
+        fs::read(work.proof_path()).unwrap(),
+        before,
+        "refused remote proof was imported"
+    );
+    fs::remove_dir_all(&refusal).unwrap();
+    fs::remove_file(work.root.join("marker")).unwrap();
+
+    fs::write(work.root.join("probe-block"), b"").unwrap();
+    let mut child = work
+        .command(
+            "run",
+            &["--no-record", "--sync", "git", "--probe", probe],
+            SCRIPT,
+        )
+        .env("PATH", &path)
+        .env("CONTROL", "fail")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !work.root.join("probe-ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !work.root.join("probe-ready").exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("lookup never reached the probe");
+    }
+    fs::create_dir(&refusal).unwrap();
+    fs::write(refusal.join("mark-test"), b"").unwrap();
+    fs::write(work.root.join("probe-release"), b"").unwrap();
+    let finish_by = Instant::now() + Duration::from_secs(8);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= finish_by {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("lookup did not finish after the probe was released");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(17),
+        "late refusal did not stop a selected hit: {}",
+        stderr(&result)
+    );
+    assert!(
+        stderr(&result).contains("proof refused after failed command"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(
+        work.root.join("marker").exists(),
+        "the command did not run after the late refusal"
+    );
+    assert!(!fetched.exists(), "late refusal imported a remote proof");
 }
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]

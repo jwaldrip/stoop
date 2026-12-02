@@ -1650,12 +1650,23 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("stoop: could not drop proofs for {}: {error}", outcome.key);
-                    if let Err(marker_error) = store.mark_refused(&outcome.key) {
-                        eprintln!(
-                            "stoop: could not refuse future proofs for {} ({}); an existing proof may still be used",
-                            outcome.key,
-                            safe(&marker_error.to_string())
-                        );
+                    match store.mark_refused(&outcome.key) {
+                        Ok(()) => {
+                            eprintln!(
+                                "stoop: future lookups for {} are refused until a proof is recorded or stoop forget {}",
+                                outcome.key, outcome.key
+                            );
+                            if sync_configured {
+                                eprintln!("stoop: copies on the sync remote, if any, are not invalidated and may be used again");
+                            }
+                        }
+                        Err(marker_error) => {
+                            eprintln!(
+                                "stoop: could not refuse future proofs for {} ({}); an existing proof may still be used",
+                                outcome.key,
+                                safe(&marker_error.to_string())
+                            );
+                        }
                     }
                 }
             }
@@ -3769,7 +3780,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     if let Err(e) = store.save_stats(&key, &previous) {
                         eprintln!("stoop: could not save local cache witnesses: {e}");
                     }
-                    if !o.quiet {
+                    if store.is_refused(&key).unwrap_or(true) {
+                        eprintln!(
+                            "stoop: proof recorded for {key}, but the key is still refused; run stoop forget {key} to clear it"
+                        );
+                    } else if !o.quiet {
                         eprintln!("stoop: recorded {n} inputs for {key}");
                         if let Some(captured) = &captured {
                             eprintln!(

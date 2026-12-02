@@ -135,7 +135,10 @@ fn env(v: Option<&Value>) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
-fn stoop_settings(layers: &[Option<&Value>]) -> Result<Option<u64>, String> {
+fn stoop_settings(
+    layers: &[Option<&Value>],
+    enforce_no_record: bool,
+) -> Result<Option<u64>, String> {
     let mut effective = Map::new();
     for layer in layers {
         for (k, v) in object(*layer, "env")? {
@@ -153,7 +156,7 @@ fn stoop_settings(layers: &[Option<&Value>]) -> Result<Option<u64>, String> {
         }
     }
     for name in ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW", "STOOP_NO_RECORD"] {
-        if name == "STOOP_NO_RECORD" && layers.len() == 1 {
+        if name == "STOOP_NO_RECORD" && !enforce_no_record {
             continue;
         }
         if let Some(v) = effective.get(name) {
@@ -903,9 +906,13 @@ fn build(
                 }
             }
         }
-        stoop_settings(&[Some(&workflow_settings)])?;
+        // Check role applies after container and job overrides, not to the workflow alone.
+        stoop_settings(&[Some(&workflow_settings)], false)?;
         let container_env = j.get("container").and_then(|c| c.get("env"));
-        stoop_settings(&[Some(&workflow_settings), container_env, j.get("env")])?;
+        stoop_settings(
+            &[Some(&workflow_settings), container_env, j.get("env")],
+            true,
+        )?;
         spec.images = images_of(j)?;
         if j.contains_key("uses") {
             return Err("reusable uses is not supported".into());
@@ -1070,7 +1077,7 @@ fn step_key(
     let marker = raw_env.get("STOOP_PLAN") == Some(&Value::String("neutral".into()));
     let mut layers = env_layers.to_vec();
     layers.push(s.get("env"));
-    let env_age = stoop_settings(&layers)?;
+    let env_age = stoop_settings(&layers, true)?;
     let run = string(s.get("run"), "run")?;
     let uses = string(s.get("uses"), "uses")?;
     if run.is_some() == uses.is_some() {
@@ -1232,6 +1239,23 @@ mod tests {
             plan_job_override(&workflow, "stoop-plan").unwrap(),
             Some("plan job overrides STOOP_SHADOW".into())
         );
+    }
+
+    #[test]
+    fn check_role_in_plan_job_is_an_override() {
+        for layer in [
+            "    env: {STOOP_NO_RECORD: '0'}\n    steps: []\n",
+            "    steps:\n      - run: echo x\n        env: {STOOP_NO_RECORD: '0'}\n",
+        ] {
+            let text =
+                format!("name: fixture\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n{layer}");
+            let workflow = parse("ci.yml", &text).unwrap();
+            assert_eq!(
+                plan_job_override(&workflow, "stoop-plan").unwrap(),
+                Some("plan job overrides STOOP_NO_RECORD".into()),
+                "workflow planner accepted a check-role override"
+            );
+        }
     }
 
     #[test]

@@ -356,12 +356,12 @@ impl Store {
         Err(io::Error::other("could not create refusal marker"))
     }
 
-    fn refusal_marks(&self, key: &str) -> io::Result<Vec<PathBuf>> {
+    fn refusal_marks(&self, key: &str) -> io::Result<Option<Vec<PathBuf>>> {
         let dir = self.refusal(key);
         match fs::symlink_metadata(&dir) {
             Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return Ok(Vec::new()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
             Err(error) => return Err(error),
         }
         fs::read_dir(dir)?
@@ -372,18 +372,29 @@ impl Store {
                 Ok(_) => None,
                 Err(error) => Some(Err(error)),
             })
-            .collect()
+            .collect::<io::Result<Vec<_>>>()
+            .map(Some)
     }
 
     fn clear_refusal_marks(&self, key: &str, marks: Vec<PathBuf>) -> io::Result<()> {
         for mark in marks {
+            match fs::symlink_metadata(&mark) {
+                Ok(metadata) if !metadata.file_type().is_file() => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
             match fs::remove_file(mark) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        match fs::remove_dir(self.refusal(key)) {
+        let dir = self.refusal(key);
+        if fs::symlink_metadata(&dir).is_ok_and(|metadata| !metadata.file_type().is_dir()) {
+            return Ok(());
+        }
+        match fs::remove_dir(dir) {
             Ok(()) => Ok(()),
             Err(error)
                 if matches!(
@@ -517,12 +528,25 @@ impl Store {
 
     /// The caller must hold this key's lock across the full witness transaction.
     pub(crate) fn save_locked(&self, key: &str, proof: Proof) -> io::Result<()> {
+        self.save_locked_with(key, proof, || {})
+    }
+
+    fn save_locked_with(
+        &self,
+        key: &str,
+        proof: Proof,
+        after_snapshot: impl FnOnce(),
+    ) -> io::Result<()> {
         let marks = self.refusal_marks(key)?;
+        after_snapshot();
         let mut proofs = self.load_checked(key)?;
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
         self.write_proofs(key, proofs)?;
-        self.clear_refusal_marks(key, marks)
+        if let Some(marks) = marks {
+            self.clear_refusal_marks(key, marks)?;
+        }
+        Ok(())
     }
 
     fn write_proofs(&self, key: &str, mut proofs: Vec<Proof>) -> io::Result<()> {
@@ -595,7 +619,20 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(removed)
+        let refusal = self.refusal(key);
+        let cleared = match fs::symlink_metadata(&refusal) {
+            Ok(metadata) => {
+                if metadata.file_type().is_dir() {
+                    fs::remove_dir_all(refusal)?;
+                } else {
+                    fs::remove_file(refusal)?;
+                }
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        Ok(removed || cleared)
     }
 
     /// Remove a validated proof even when its optional stats sidecar is unsafe.
@@ -810,7 +847,7 @@ mod tests {
         let store = store("refusal-generation");
         store.save("k", proof("f:old")).unwrap();
         store.mark_refused("k").unwrap();
-        let observed = store.refusal_marks("k").unwrap();
+        let observed = store.refusal_marks("k").unwrap().unwrap();
         store.mark_refused("k").unwrap();
         store.clear_refusal_marks("k", observed).unwrap();
         assert!(
@@ -820,6 +857,116 @@ mod tests {
         assert!(store.load("k").is_empty());
         store.save("k", proof("f:new")).unwrap();
         assert!(!store.is_refused("k").unwrap());
+    }
+
+    #[test]
+    fn explicit_forget_clears_refusal_with_foreign_entries() {
+        let store = store("forget-refusal");
+        store.save("k", proof("f:old")).unwrap();
+        store.mark_refused("k").unwrap();
+        let refusal = store.refusal("k");
+        fs::write(refusal.join("foreign"), b"foreign").unwrap();
+        assert!(store.forget("k").unwrap());
+        assert!(
+            !refusal.exists(),
+            "explicit forget retained the refusal and foreign entry"
+        );
+        assert!(!store.file("k").exists());
+        store.mark_refused("k").unwrap();
+        assert!(
+            store.forget("k").unwrap(),
+            "forget failed to report a refusal-only repair"
+        );
+        assert!(!store.is_refused("k").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_refusal_survives_save_and_forget_does_not_follow_it() {
+        use std::os::unix::fs::symlink;
+
+        let store = store("refusal-link");
+        store.save("k", proof("f:old")).unwrap();
+        let target = store.dir.join("outside");
+        fs::write(&target, b"keep").unwrap();
+        symlink(&target, store.refusal("k")).unwrap();
+        store
+            .save("k", proof("f:new"))
+            .expect("linked refusal made the save fail");
+        assert!(store.is_refused("k").unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(store.forget("k").unwrap());
+        assert!(!store.is_refused("k").unwrap());
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn save_keeps_a_non_directory_refusal_without_error() {
+        let store = store("refusal-file");
+        store.save("k", proof("f:old")).unwrap();
+        fs::write(store.refusal("k"), b"foreign").unwrap();
+        store
+            .save("k", proof("f:new"))
+            .expect("save failed after rewriting the proof");
+        assert!(store.is_refused("k").unwrap());
+        let file = ProofFile::decode(&fs::read(store.file("k")).unwrap()).unwrap();
+        assert_eq!(file.proofs[0].inputs[0].id, "f:new");
+        assert!(store.forget("k").unwrap());
+        assert!(!store.is_refused("k").unwrap());
+    }
+
+    #[test]
+    fn a_mark_created_during_save_survives_its_snapshot() {
+        let store = store("save-mark-order");
+        store.save("k", proof("f:old")).unwrap();
+        store.mark_refused("k").unwrap();
+        let _guard = store.lock_key("k").unwrap();
+        store
+            .save_locked_with("k", proof("f:new"), || store.mark_refused("k").unwrap())
+            .unwrap();
+        assert!(
+            store.is_refused("k").unwrap(),
+            "save cleared a mark created after its snapshot"
+        );
+        let file = ProofFile::decode(&fs::read(store.file("k")).unwrap()).unwrap();
+        assert_eq!(file.proofs[0].inputs[0].id, "f:new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_key_lock_refuses_symlinks_and_non_regular_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, FileTypeExt};
+
+        let store = store("unsafe-bounded-lock");
+        fs::create_dir_all(store.dir.join("locks")).unwrap();
+        let path = store.dir.join("locks/k.lock");
+        let target = store.dir.join("outside");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(
+            store
+                .lock_key_until("k", Instant::now() + Duration::from_secs(1))
+                .is_err(),
+            "symlink lock was accepted"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+        fs::remove_file(&path).unwrap();
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = Instant::now();
+        assert!(
+            store
+                .lock_key_until("k", start + Duration::from_secs(1))
+                .is_err(),
+            "FIFO lock was accepted"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO lock blocked"
+        );
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_fifo());
     }
 
     #[test]
