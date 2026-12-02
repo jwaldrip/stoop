@@ -7,7 +7,7 @@ import {archiveFor} from '../fixtures/cache-plant/index.mjs';
 import {unpack} from '../src/lib/unpack.js';
 
 for (const [kind, reason] of [
-  ['absolute', 'a member is outside the store'],
+  ['absolute', process.platform === 'win32' ? 'a member path has a forbidden character' : 'a member is outside the store'],
   ['parent', 'a member path escapes the store'],
   ['link', 'an unsupported member type'],
   ['oversize', 'the archive is too large when unpacked'],
