@@ -179,6 +179,8 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     let store = fixture.0.join("store");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("input"), "input").unwrap();
+    // This fixture has no repository, so Git's discovery of .git cannot affect the result.
+    fs::write(root.join(".stoopignore"), ".git\n").unwrap();
     let command = |stale: &str, caller_value: &str, check: bool| {
         let mut cmd = support::stoop();
         cmd.env_clear()
