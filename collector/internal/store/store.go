@@ -64,8 +64,10 @@ type Day struct {
 type Tx interface {
 	Job(id string) (Job, bool, error)
 	Project(pkey string) (Project, bool, error)
+	Launch() (string, string, error)
 	PutJob(Job) error
 	PutProject(Project) error
+	PutLaunch(ci, developer string) error
 }
 
 type Store interface {

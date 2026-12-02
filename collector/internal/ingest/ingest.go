@@ -19,19 +19,18 @@ type realClock struct{}
 func (realClock) Now() time.Time { return time.Now() }
 
 type Service struct {
-	Store    store.Store
-	Key      []byte
-	Clock    Clock
-	mu       sync.Mutex
-	capped   map[string]struct{}
-	launched map[store.Source]bool
+	Store  store.Store
+	Key    []byte
+	Clock  Clock
+	mu     sync.Mutex
+	capped map[string]struct{}
 }
 
 func New(s store.Store, key []byte, clock Clock) *Service {
 	if clock == nil {
 		clock = realClock{}
 	}
-	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock, capped: map[string]struct{}{}, launched: map[store.Source]bool{}}
+	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock, capped: map[string]struct{}{}}
 }
 
 func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
@@ -45,10 +44,10 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 	now := s.Clock.Now().UTC()
 	day := now.Format("2006-01-02")
 	source := store.Source(r.Source)
-	var absent, accepted, changed bool
+	var absent, changed bool
 	update := func(admitted bool) error {
 		return s.Store.Update(ctx, func(tx store.Tx) error {
-			absent, accepted, changed = false, false, false
+			absent, changed = false, false
 			job, exists, err := tx.Job(r.Report)
 			if err != nil {
 				return err
@@ -57,7 +56,6 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 				if job.Source != source || job.PKey != pkey {
 					return nil
 				}
-				accepted = true
 				if source != store.CI || !now.Before(job.AcceptedAt.Add(48*time.Hour)) || r.Seq <= job.Seq || !r.Counters.Monotone(job.Counters) {
 					return nil
 				}
@@ -77,19 +75,43 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 			if !found {
 				project = store.Project{ID: pkey}
 			}
+			ciLaunch, devLaunch, err := tx.Launch()
+			if err != nil {
+				return err
+			}
+			launchChanged := false
+			if source == store.CI && (ciLaunch == "" || day < ciLaunch) {
+				ciLaunch, launchChanged = day, true
+			}
+			if source == store.Developer && (devLaunch == "" || day < devLaunch) {
+				devLaunch, launchChanged = day, true
+			}
 			var last, prev *string
 			if source == store.CI {
 				last, prev = &project.LastDay, &project.PrevDay
 			} else {
 				last, prev = &project.DevLastDay, &project.DevPrevDay
 			}
-			markerChanged := *last != day
-			if markerChanged {
-				*prev = *last
+			oldLast, oldPrev := *last, *prev
+			prior := ""
+			switch {
+			case oldLast == "":
 				*last = day
+			case day > oldLast:
+				prior, *prev, *last = oldLast, oldLast, day
+			case day == oldLast:
+				prior = oldPrev
+			default:
+				if oldPrev != "" && oldPrev < day {
+					prior = oldPrev
+				}
+				if day > oldPrev {
+					*prev = day
+				}
 			}
+			markerChanged := *last != oldLast || *prev != oldPrev
 			cutoff := now.AddDate(0, 0, -29).Format("2006-01-02")
-			established := *prev != "" && *prev >= cutoff && *prev < day
+			established := prior != "" && prior >= cutoff && prior < day
 			midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 			latest := project.LastDay
 			if project.DevLastDay > latest {
@@ -101,12 +123,17 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 			}
 			project.ExpireAt = expiry.AddDate(0, 0, 35)
 			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, ExpireAt: midnight.AddDate(0, 0, 35)}
-			accepted, changed = true, true
+			changed = true
 			if err := tx.PutJob(job); err != nil {
 				return err
 			}
 			if markerChanged {
-				return tx.PutProject(project)
+				if err := tx.PutProject(project); err != nil {
+					return err
+				}
+			}
+			if launchChanged {
+				return tx.PutLaunch(ciLaunch, devLaunch)
 			}
 			return nil
 		})
@@ -143,20 +170,6 @@ func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
 		if err := update(true); err != nil {
 			return false, err
 		}
-	}
-	if !accepted {
-		return false, nil
-	}
-	s.mu.Lock()
-	launched := s.launched[source]
-	s.mu.Unlock()
-	if !launched {
-		if err := s.Store.MarkLaunch(ctx, source, day); err != nil {
-			return false, err
-		}
-		s.mu.Lock()
-		s.launched[source] = true
-		s.mu.Unlock()
 	}
 	return changed, nil
 }

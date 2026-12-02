@@ -22,10 +22,12 @@ func New() *Store {
 }
 
 type tx struct {
-	parent   *Store
-	wrote    bool
-	jobs     map[string]store.Job
-	projects map[string]store.Project
+	parent              *Store
+	wrote               bool
+	jobs                map[string]store.Job
+	projects            map[string]store.Project
+	ciLaunch, devLaunch string
+	launchSet           bool
 }
 
 func (t *tx) Job(id string) (store.Job, bool, error) {
@@ -41,6 +43,17 @@ func (t *tx) Project(id string) (store.Project, bool, error) {
 	}
 	v, ok := t.parent.projects[id]
 	return v, ok, nil
+}
+func (t *tx) Launch() (string, string, error) {
+	if t.wrote {
+		return "", "", store.ErrReadAfterWrite
+	}
+	return t.parent.ciLaunch, t.parent.devLaunch, nil
+}
+func (t *tx) PutLaunch(ci, developer string) error {
+	t.wrote = true
+	t.ciLaunch, t.devLaunch, t.launchSet = ci, developer, true
+	return nil
 }
 func (t *tx) PutJob(j store.Job) error         { t.wrote = true; t.jobs[j.ID] = j; return nil }
 func (t *tx) PutProject(p store.Project) error { t.wrote = true; t.projects[p.ID] = p; return nil }
@@ -62,6 +75,9 @@ func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
 	}
 	for id, p := range t.projects {
 		s.projects[id] = p
+	}
+	if t.launchSet {
+		s.ciLaunch, s.devLaunch = t.ciLaunch, t.devLaunch
 	}
 	return nil
 }

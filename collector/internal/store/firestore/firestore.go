@@ -13,9 +13,14 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/store"
 )
 
-type Store struct{ client *firestore.Client }
+type Store struct {
+	client *firestore.Client
+	gate   chan struct{}
+}
 
-func New(client *firestore.Client) *Store { return &Store{client: client} }
+func New(client *firestore.Client) *Store {
+	return &Store{client: client, gate: make(chan struct{}, 1)}
+}
 func class(err error) error {
 	if err == nil {
 		return nil
@@ -157,7 +162,7 @@ func (t *tx) Job(id string) (store.Job, bool, error) {
 		return store.Job{}, false, nil
 	}
 	if err != nil {
-		return store.Job{}, false, class(err)
+		return store.Job{}, false, err
 	}
 	j, err := readJob(id, snap.Data())
 	return j, err == nil, err
@@ -171,20 +176,57 @@ func (t *tx) Project(id string) (store.Project, bool, error) {
 		return store.Project{}, false, nil
 	}
 	if err != nil {
-		return store.Project{}, false, class(err)
+		return store.Project{}, false, err
 	}
 	p, err := readProject(id, snap.Data())
 	return p, err == nil, err
 }
 func (t *tx) PutJob(j store.Job) error {
 	t.wrote = true
-	return class(t.transaction.Set(t.parent.client.Collection("jobs").Doc(j.ID), jobMap(j)))
+	return t.transaction.Set(t.parent.client.Collection("jobs").Doc(j.ID), jobMap(j))
 }
 func (t *tx) PutProject(p store.Project) error {
 	t.wrote = true
-	return class(t.transaction.Set(t.parent.client.Collection("projects").Doc(p.ID), projectMap(p)))
+	return t.transaction.Set(t.parent.client.Collection("projects").Doc(p.ID), projectMap(p))
+}
+func (t *tx) Launch() (string, string, error) {
+	if t.wrote {
+		return "", "", store.ErrReadAfterWrite
+	}
+	snap, err := t.transaction.Get(t.parent.client.Collection("meta").Doc("launch"))
+	if status.Code(err) == codes.NotFound {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	m := snap.Data()
+	if !fields(m, "first_day", "developer_first_day") {
+		return "", "", store.ErrBadDoc
+	}
+	ci, ok := stringField(m, "first_day")
+	if !ok {
+		return "", "", store.ErrBadDoc
+	}
+	dev, ok := stringField(m, "developer_first_day")
+	if !ok {
+		return "", "", store.ErrBadDoc
+	}
+	return ci, dev, nil
+}
+func (t *tx) PutLaunch(ci, developer string) error {
+	t.wrote = true
+	return t.transaction.Set(t.parent.client.Collection("meta").Doc("launch"), map[string]interface{}{"first_day": ci, "developer_first_day": developer})
 }
 func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
+	// Serialize local transactions to avoid emulator lock-upgrade deadlocks.
+	// Other instances still rely on Firestore's transaction conflict handling.
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return store.ErrUnavailable
+	}
 	return class(s.client.RunTransaction(ctx, func(_ context.Context, t *firestore.Transaction) error { return fn(&tx{parent: s, transaction: t}) }))
 }
 
@@ -213,6 +255,22 @@ func agg(ctx context.Context, q firestore.Query, names []string) (map[string]int
 	return r.Data(), nil
 }
 func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
+	if len(f.Days) > 30 {
+		return 0, store.ErrBadDoc
+	}
+	if len(f.Days) > 15 {
+		left, right := f, f
+		left.Days, right.Days = f.Days[:15], f.Days[15:]
+		a, err := s.Count(ctx, left)
+		if err != nil {
+			return 0, err
+		}
+		b, err := s.Count(ctx, right)
+		if err != nil {
+			return 0, err
+		}
+		return addCount(a, b)
+	}
 	q, err := s.query(f)
 	if err != nil {
 		return 0, err
@@ -241,7 +299,45 @@ func maximum(ctx context.Context, q firestore.Query, name string) (int64, error)
 	}
 	return v, nil
 }
+func addCount(a, b int64) (int64, error) {
+	const max = int64(^uint64(0) >> 1)
+	if a < 0 || b < 0 || a > max-b {
+		return 0, store.ErrBadDoc
+	}
+	return a + b, nil
+}
+
 func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
+	if len(f.Days) > 30 {
+		return store.Agg{}, store.ErrBadDoc
+	}
+	if len(f.Days) > 15 {
+		left, right := f, f
+		left.Days, right.Days = f.Days[:15], f.Days[15:]
+		a, err := s.Aggregate(ctx, left)
+		if err != nil {
+			return store.Agg{}, err
+		}
+		b, err := s.Aggregate(ctx, right)
+		if err != nil {
+			return store.Agg{}, err
+		}
+		av := []*int64{&a.Jobs, &a.JobsSkipping, &a.Counters.Checks, &a.Counters.Skipped, &a.Counters.SkippedUnknown, &a.Counters.SavedMS, &a.Counters.OverheadMS, &a.Counters.InputsChecked}
+		bv := []int64{b.Jobs, b.JobsSkipping, b.Counters.Checks, b.Counters.Skipped, b.Counters.SkippedUnknown, b.Counters.SavedMS, b.Counters.OverheadMS, b.Counters.InputsChecked}
+		for i := range av {
+			*av[i], err = addCount(*av[i], bv[i])
+			if err != nil {
+				return store.Agg{}, err
+			}
+		}
+		if b.Counters.LargestSavedMS > a.Counters.LargestSavedMS {
+			a.Counters.LargestSavedMS = b.Counters.LargestSavedMS
+		}
+		if b.Counters.LongestUnchangedS > a.Counters.LongestUnchangedS {
+			a.Counters.LongestUnchangedS = b.Counters.LongestUnchangedS
+		}
+		return a, nil
+	}
 	q, err := s.query(f)
 	if err != nil {
 		return store.Agg{}, err
@@ -389,7 +485,7 @@ func (s *Store) MarkLaunch(ctx context.Context, source store.Source, day string)
 				return store.ErrBadDoc
 			}
 		} else if status.Code(err) != codes.NotFound {
-			return class(err)
+			return err
 		}
 		name := "first_day"
 		if source == store.Developer {

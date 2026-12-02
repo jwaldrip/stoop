@@ -65,6 +65,11 @@ func readConfig() (config, error) {
 	return c, nil
 }
 
+func newServer(addr string, handler http.Handler) *http.Server {
+	// Requests rejected by net/http's parser precede the handler and its response headers.
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
+}
+
 func run() error {
 	cfg, err := readConfig()
 	if err != nil {
@@ -79,7 +84,7 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	handler := &httpapi.Handler{Ingest: ingest.New(firestorestore.New(client), cfg.key, nil), Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer}
-	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024, ErrorLog: log.New(io.Discard, "", 0)}
+	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	go func() {

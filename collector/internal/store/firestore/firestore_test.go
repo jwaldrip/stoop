@@ -123,6 +123,19 @@ func TestEmulatorContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	days := make([]string, 30)
+	for i := range days {
+		days[i] = now.AddDate(0, 0, i-29).Format("2006-01-02")
+	}
+	filter := store.Filter{PKey: "proof", Source: store.CI, Days: days}
+	aggregate, err := db.Aggregate(ctx, filter)
+	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {
+		t.Fatalf("30-day aggregate=%+v err=%v", aggregate, err)
+	}
+	count, err := db.Count(ctx, filter)
+	if err != nil || count != 1 {
+		t.Fatalf("30-day count=%d err=%v", count, err)
+	}
 	b, err := os.ReadFile("../../../schema/metrics-report-v1.json")
 	if err != nil {
 		t.Fatal(err)
