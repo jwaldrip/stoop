@@ -56,19 +56,22 @@ Proofs are specific to their operating system, architecture, tracer and tracer v
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
-## Two lines in GitHub Actions
+Failed recording runs normally retain prior proofs. A forced run with a matching proof that fails attempts to drop that key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs. The action sets it in the record role. Copies on a sync remote can remain.
 
-Put this at the top of a workflow and every `run:` step goes through stoop:
+## One step in GitHub Actions
+
+After checkout, add the action once, then wrap the commands you want it to check:
 
 ```yaml
-defaults:
-  run:
-    shell: stoop sh {0}
+steps:
+  - uses: actions/checkout@v4
+  - uses: jwaldrip/stoop@<40-hex-release-commit>
+  - run: stoop run -- cargo test
 ```
 
-Each step is keyed by its script, arguments, workflow, job and working directory. Steps that use an action run as usual; the step that installs stoop sets `shell: bash` for itself. Share proofs between runs through your own git remote (`--sync git`, no server to host) or by caching `.stoop/` with the CI's own cache. Configure pull requests to read and only the default branch to write.
+The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. To wrap every shell step instead, set `defaults.run.shell: stoop sh {0}` at the job level.
 
-Full workflows for GitHub Actions, GitLab CI, CircleCI and Buildkite are in the [CI recipes](https://stoop.build/docs/ci.html).
+The action and these CI commands are not in a release yet. To try `main`, build a binary and pass its path as the action's `binary` input. See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 
 ## Experimental job planning
 
@@ -83,6 +86,8 @@ When publishing, stoop warns if a token reports an unprotected or non-branch ref
 Use single-use recording runners with clean state and no untrusted caches or other imported state, or a persistent pool kept apart from untrusted jobs. Keep the pool's workspaces, runner home, tools, caches, `.stoop`, git config, and startup environment separate too. A clean planner cannot repair a record made on a compromised runner, and its platform checks do not authenticate which machine ran the job. See [runner trust limits](https://stoop.build/docs/blind-spots.html#actions).
 
 The plan job must be in the top-level workflow. Set `STOOP_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}` on the plan step; the planner refuses a missing or mismatched value in Actions. Container image `ENV` must not set `STOOP_*` controls, and neutral setup must not change them through `GITHUB_ENV`. These are assumptions, not checks. Jobs with nonempty `container.options` are unplannable.
+
+Jobs using the stoop action are unplannable, even if listed in `STOOP_ALLOW_USES`. Its cache-backed step proofs and the planner's git-synced job records are separate paths.
 
 Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-separated list of exact `owner/repo` or `owner/repo@ref` actions. This asserts that each listed action is side-effect free; the workflow author is responsible for that assertion. Refs are still resolved and checked, and `STOOP_STRICT_ACTIONS` still applies. The `--allow-uses` flag is for local dry runs only. Supply `STOOP_ENV_SALT` to the plan job and recorded jobs alike when using salted proofs.
 
