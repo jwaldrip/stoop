@@ -23,7 +23,7 @@ fn action_shim_value_options_match_cli_parser() {
         .split_once("fn parse(args: ")
         .expect("find the CLI parser")
         .1
-        .split_once("\n}\n")
+        .split_once("\n}")
         .expect("find the end of the CLI parser")
         .0;
     let candidates = quoted_options(parser, '"');
