@@ -103,6 +103,11 @@ mod tests {
 
     #[test]
     fn ordered_environment_classification() {
+        let home = if cfg!(windows) {
+            r"C:\Users\x"
+        } else {
+            "/home/x"
+        };
         type Case<'a> = (&'a [(&'a str, &'a str)], bool, Place);
         let cases: &[Case<'_>] = &[
             (
@@ -135,13 +140,13 @@ mod tests {
             ),
             (&[("CI", "")], true, Place::OtherCi("CI")),
             (
-                &[("SUDO_USER", "x"), ("HOME", "/home/x")],
+                &[("SUDO_USER", "x"), ("HOME", home)],
                 true,
                 Place::Elevated("SUDO_USER"),
             ),
             (&[("HOME", "relative")], true, Place::Elevated("HOME")),
-            (&[("HOME", "/home/x")], false, Place::Elevated("HOME")),
-            (&[("HOME", "/home/x")], true, Place::Developer),
+            (&[("HOME", home)], false, Place::Elevated("HOME")),
+            (&[("HOME", home)], true, Place::Developer),
             (&[], true, Place::Elevated("HOME")),
         ];
         for (values, owned, expected) in cases {
