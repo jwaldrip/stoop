@@ -67,6 +67,47 @@ async function capture(f) {
   return lines;
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return {promise, resolve};
+}
+
+function controlledRestoreDeadline(t) {
+  const timeoutMs = 1234567;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const handle = {};
+  let callback;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== timeoutMs) return realSetTimeout(fn, ms, ...args);
+    assert.equal(callback, undefined, 'one restore deadline is scheduled');
+    callback = () => fn(...args);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer) => {
+    if (timer === handle) callback = undefined;
+    else realClearTimeout(timer);
+  });
+  return {
+    timeoutMs,
+    get pending() { return callback !== undefined; },
+    expire() {
+      assert.equal(typeof callback, 'function', 'restore deadline is pending');
+      const fire = callback;
+      callback = undefined;
+      fire();
+    },
+  };
+}
+
+async function reachedBeforeSetup(stage, setupPromise, label) {
+  await Promise.race([
+    stage,
+    setupPromise.then(() => { throw new Error(`${label} was not reached before setup completed`); }),
+  ]);
+}
+
 test.before(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'stoop-action-tests-'));
   launcher = path.join(root, process.platform === 'win32' ? 'stub.cmd' : 'stub');
@@ -545,75 +586,114 @@ test('unsafe cache archives are refused without changing outside sentinels', asy
   }
 });
 
-test('cache lookup errors leave a cold store', async () => {
+test('cache lookup errors leave a cold store', async (t) => {
+  const deadline = controlledRestoreDeadline(t);
   const ctx = await context();
-  ctx.limits = {timeoutMs: 1000};
+  ctx.limits = {timeoutMs: deadline.timeoutMs};
   ctx.cacheApi = cacheFixture(async () => { throw new Error('lookup failed'); });
   const state = await setup(ctx);
   assert.equal(state.storeState, 'cold');
   assert.ok(ctx.coreApi.warnings.some((line) => line.includes('cache restore failed')));
   await assert.rejects(access(state.store));
+  assert.equal(deadline.pending, false);
 });
 
-test('stalled cache downloads fail open within their deadline', async () => {
+test('stalled cache downloads fail open within their deadline', {timeout: 30000}, async (t) => {
+  const deadline = controlledRestoreDeadline(t);
   const ctx = await context();
-  ctx.limits = {timeoutMs: 20};
+  ctx.limits = {timeoutMs: deadline.timeoutMs};
   const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
-  const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
-  const archive = tarArchive([{name: `${prefix}/proof`, data: 'cached'}]);
-  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async (file) => {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    await writeFile(file, archive);
+  const started = deferred();
+  const release = deferred();
+  const finished = deferred();
+  ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async () => {
+    started.resolve();
+    await release.promise;
+    finished.resolve();
   }}));
   let state;
-  const lines = await capture(async () => { state = await setup(ctx); });
+  const lines = await capture(async () => {
+    const pending = setup(ctx);
+    try {
+      await reachedBeforeSetup(started.promise, pending, 'download');
+      deadline.expire();
+      state = await pending;
+    } finally {
+      release.resolve();
+    }
+    await finished.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+  });
   assert.equal(state.storeState, 'cold');
   assert.ok(lines.includes('stoop: store restore timed out after 120 s; running without a store'));
-  await assert.rejects(access(state.store));
+  await assert.rejects(access(store));
 });
 
-test('a cache lookup resolving after its deadline cannot start a download', async () => {
+test('a cache lookup resolving after its deadline cannot start a download', {timeout: 30000}, async (t) => {
+  const deadline = controlledRestoreDeadline(t);
   const ctx = await context();
-  ctx.limits = {timeoutMs: 20};
-  let releaseLookup;
+  ctx.limits = {timeoutMs: deadline.timeoutMs};
+  const started = deferred();
+  const result = deferred();
   let downloads = 0;
-  ctx.cacheApi.resolve = () => new Promise((resolve) => { releaseLookup = resolve; });
+  ctx.cacheApi.resolve = () => { started.resolve(); return result.promise; };
   ctx.cacheApi.download = async () => { downloads++; };
-  const state = await setup(ctx);
+  const pending = setup(ctx);
+  let state;
+  try {
+    await reachedBeforeSetup(started.promise, pending, 'lookup');
+    deadline.expire();
+    state = await pending;
+  } finally {
+    result.resolve({key: 'late', location: 'unused'});
+  }
   assert.equal(state.storeState, 'cold');
-  releaseLookup({key: 'late', location: 'unused'});
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(downloads, 0);
 });
 
-test('publication and deadline are ordered at the final rename', async () => {
+test('publication and deadline are ordered at the final rename', {timeout: 30000}, async (t) => {
+  const deadline = controlledRestoreDeadline(t);
   for (const timeoutFirst of [true, false]) {
     const ctx = await context();
-    ctx.limits = {timeoutMs: timeoutFirst ? 30 : 1000};
+    ctx.limits = {timeoutMs: deadline.timeoutMs};
     const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
     const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
     ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
-    let release;
-    let releaseCompleted;
-    const released = new Promise((resolve) => { releaseCompleted = resolve; });
+    const reached = deferred();
+    const release = deferred();
+    const finished = deferred();
     ctx.beforePublish = async (stage) => {
-      if (timeoutFirst) await new Promise((resolve) => { release = resolve; });
-      await new Promise((resolve) => setImmediate(resolve));
+      reached.resolve();
+      await release.promise;
       if (timeoutFirst) {
         await mkdir(stage, {recursive: true});
         await writeFile(path.join(stage, 'proof'), 'late');
-        releaseCompleted();
+        finished.resolve();
       }
     };
     let state;
     const lines = await capture(async () => {
-      state = await setup(ctx);
+      const pending = setup(ctx);
+      try {
+        await reachedBeforeSetup(reached.promise, pending, 'publication barrier');
+        assert.equal(deadline.pending, true);
+        if (timeoutFirst) {
+          deadline.expire();
+          state = await pending;
+        } else {
+          release.resolve();
+          state = await pending;
+        }
+      } finally {
+        release.resolve();
+      }
       if (timeoutFirst) {
-        assert.equal(typeof release, 'function', 'publication barrier reached');
-        release();
-        await released;
+        await finished.promise;
+        await new Promise((resolve) => setImmediate(resolve));
       }
     });
+    assert.equal(deadline.pending, false);
     if (timeoutFirst) {
       assert.equal(state.storeState, 'cold');
       assert.ok(lines.includes('stoop: store restore timed out after 120 s; running without a store'));
@@ -626,30 +706,31 @@ test('publication and deadline are ordered at the final rename', async () => {
   }
 });
 
-test('the restore deadline aborts an unpack already in progress', async () => {
+test('the restore deadline aborts an unpack already in progress', {timeout: 30000}, async (t) => {
+  const deadline = controlledRestoreDeadline(t);
   const ctx = await context();
-  ctx.limits = {timeoutMs: 25};
-  let started = false;
+  ctx.limits = {timeoutMs: deadline.timeoutMs};
+  const started = deferred();
+  const finished = deferred();
   let aborted = false;
   ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: async () => {}}));
   ctx.unpackArchive = async (_archive, stage, _store, _workspace, {signal}) => {
-    started = true;
-    const finished = new Promise((resolve) => {
-      const fallback = setTimeout(resolve, 250);
-      signal.addEventListener('abort', () => {
-        aborted = true;
-        clearTimeout(fallback);
-        resolve();
-      }, {once: true});
-    });
+    signal.addEventListener('abort', () => {
+      aborted = true;
+      finished.resolve();
+    }, {once: true});
     await mkdir(stage);
-    if (signal.aborted) return;
     await writeFile(path.join(stage, 'proof'), 'cached');
-    await finished;
+    started.resolve();
+    await finished.promise;
   };
   let state;
-  const lines = await capture(async () => { state = await setup(ctx); });
-  assert.equal(started, true, 'the deadline must fire after unpack starts');
+  const lines = await capture(async () => {
+    const pending = setup(ctx);
+    await reachedBeforeSetup(started.promise, pending, 'unpack');
+    deadline.expire();
+    state = await pending;
+  });
   assert.equal(aborted, true, 'unpack must receive the abort signal');
   assert.equal(state.storeState, 'cold');
   assert.ok(lines.includes('stoop: store restore timed out after 120 s; running without a store'));

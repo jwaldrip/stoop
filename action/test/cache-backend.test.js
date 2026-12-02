@@ -17,6 +17,10 @@ let base;
 let uploaded;
 let reservation;
 
+function preventDownloadTimeout(t) {
+  t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+}
+
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -94,7 +98,8 @@ for (const format of ['gzip', 'zstd']) {
   const skip = windows
     ? 'the real toolkit round trip is proven on Linux and macOS only'
     : format === 'zstd' && !hasZstd() && 'zstd and zstdmt are required';
-  test(`a toolkit ${format} archive unpacks to the same bytes, times and private modes`, {skip}, async () => {
+  test(`a toolkit ${format} archive unpacks to the same bytes, times and private modes`, {skip}, async (t) => {
+    preventDownloadTimeout(t);
     const work = await mkdtemp(path.join(root, `${format}-`));
     const workspace = path.join(work, 'workspace', 'repo');
     const runnerTemp = path.join(work, 'temp');
@@ -138,7 +143,8 @@ for (const format of ['gzip', 'zstd']) {
   });
 }
 
-test('download enforces the compressed limit for declared and streamed lengths', async () => {
+test('download enforces the compressed limit for declared and streamed lengths', async (t) => {
+  preventDownloadTimeout(t);
   const backend = cacheBackend();
   uploaded = Buffer.from('1234567890');
   for (const [name, route] of [['declared', 'download'], ['streamed', 'chunked']]) {
