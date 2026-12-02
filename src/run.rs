@@ -6,6 +6,7 @@ pub(crate) use units::hook::safe;
 
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
+use crate::metrics::measure::Measure;
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 #[cfg(test)]
 use crate::proof::MAX_PROOFS;
@@ -46,6 +47,8 @@ pub struct Opts {
     pub transient: Vec<String>,
     pub no_record: bool,
     pub quiet: bool,
+    /// Count an explain decision as a check when the caller will skip on success.
+    pub caller_skips: bool,
     pub literal: bool,
     /// Environment variables exempted from the whole-environment input.
     pub ignore_env: Vec<String>,
@@ -889,6 +892,7 @@ pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
         }
     };
     command_finished(started, status);
+    RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(milliseconds(started)));
     status
 }
 
@@ -920,6 +924,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
     Some(Outcome {
         status: diagnostic.trace.status,
         key: key.to_owned(),
+        measure: Default::default(),
         report: Report::default(),
         how: diagnostic_how(diagnostic.trace.status),
     })
@@ -995,6 +1000,8 @@ struct Runtime {
     lookup_timed_out: bool,
     matched_proof: bool,
     matched: Option<u64>,
+    compared: bool,
+    command_duration_ms: Option<u64>,
 }
 
 struct LaunchCell {
@@ -1171,6 +1178,7 @@ pub struct Outcome {
     pub key: String,
     pub how: How,
     pub(crate) report: Report,
+    pub(crate) measure: crate::metrics::measure::Measure,
 }
 
 /// How a diagnostic run is journaled. It is never a proof: a command that failed is a failed step,
@@ -1185,8 +1193,8 @@ pub(crate) fn diagnostic_how(status: i32) -> How {
     }
 }
 
-pub fn run(o: Opts, explain: bool) -> i32 {
-    run_internal(o, explain, true).status
+pub fn run(o: Opts, explain: bool) -> Outcome {
+    run_internal(o, explain, true)
 }
 
 pub fn run_outcome(o: Opts, explain: bool) -> Outcome {
@@ -1579,6 +1587,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
     let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
+    let measure_allowed = !env_switch("STOOP_OFF", true) && o.pass_env.is_empty();
+    let caller_skips = o.caller_skips;
     initialize_runtime(&o, record, shadow, full);
     let mut outcome = run_core(o, explain, observe_runners);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
@@ -1709,6 +1719,24 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
+    if measure_allowed && runtime.compared {
+        outcome.measure = if explain && !caller_skips {
+            Measure::Overhead
+        } else {
+            match &outcome.how {
+                How::Skipped { .. } => outcome.measure,
+                How::UnitsSkipped => Measure::UnitSkip,
+                _ if explain => Measure::ExplainRun,
+                How::Units => Measure::Units,
+                _ if runtime.launched => Measure::Ran {
+                    command_ms: runtime
+                        .command_duration_ms
+                        .unwrap_or(runtime.report.command_ms),
+                },
+                _ => Measure::None,
+            }
+        };
+    }
     outcome.report = runtime.report;
     outcome
 }
@@ -1721,6 +1749,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: 2,
             key: initial_key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -1746,6 +1775,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    measure: Default::default(),
                     report: Report::default(),
                     how: How::Untraced,
                 };
@@ -1774,6 +1804,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                     return Outcome {
                         status: 2,
                         key: initial_key,
+                        measure: Default::default(),
                         report: Report::default(),
                         how: How::Untraced,
                     };
@@ -1795,6 +1826,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    measure: Default::default(),
                     report: Report::default(),
                     how: How::Untraced,
                 };
@@ -1819,6 +1851,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 2,
                 key: initial_key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -1830,6 +1863,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key: initial_key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Unrecorded("OIDC request credentials passed".into()),
             };
@@ -1840,6 +1874,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &o.pass_env),
             key: initial_key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Unrecorded("OIDC request credentials passed".into()),
         };
@@ -1862,6 +1897,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 2,
                 key: initial_key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -1893,6 +1929,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return Outcome {
                     status: 2,
                     key: initial_key,
+                    measure: Default::default(),
                     report: Report::default(),
                     how: How::Untraced,
                 };
@@ -1977,6 +2014,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 2,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -1986,6 +2024,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: if o.no_record {
                 How::Untraced
@@ -2022,6 +2061,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -2050,6 +2090,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                         return Outcome {
                             status: plain(&o.argv, &[]),
                             key,
+                            measure: Default::default(),
                             report: Report::default(),
                             how: How::Unrecorded("hook records unavailable".into()),
                         };
@@ -2072,6 +2113,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &[]),
             key: initial_key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -2133,6 +2175,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -2159,6 +2202,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &[]),
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -2295,6 +2339,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -2318,6 +2363,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: if o.no_record {
                 How::Untraced
@@ -2347,6 +2393,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: if o.no_record {
                 How::Untraced
@@ -2357,6 +2404,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
+        runtime.compared = true;
         runtime.report.lookup_ms = milliseconds(lookup.t0);
         runtime.report.reason.clone_from(&lookup.why);
         runtime.report.reason_code = lookup.reason_code;
@@ -2435,6 +2483,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             return Outcome {
                 status: 1,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
@@ -2506,6 +2555,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         return Outcome {
             status: 0,
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::UnitsSkipped,
         };
@@ -3328,6 +3378,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 return Outcome {
                     status: 0,
                     key,
+                    measure: Measure::Skip {
+                        duration_ms: p.duration_ms,
+                        age_s: now().saturating_sub(p.created),
+                        inputs: u64::try_from(p.inputs.len()).unwrap_or(u64::MAX),
+                    },
                     report: Report::default(),
                     how: How::Skipped {
                         proof: p.digest(),
@@ -3360,6 +3415,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status: 1,
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -3382,6 +3438,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status: plain(&o.argv, &[]),
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Untraced,
         };
@@ -3397,6 +3454,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status: plain(&o.argv, &[]),
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Unrecorded(".stoopignore changed or unreadable".into()),
             };
@@ -3413,6 +3471,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status: plain(&o.argv, &[]),
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Unrecorded("probe timed out".into()),
             };
@@ -3433,6 +3492,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status: plain(&o.argv, &[]),
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Unrecorded("unsafe stats file".into()),
             };
@@ -3474,6 +3534,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status: 2,
                         key,
+                        measure: Default::default(),
                         report: Report::default(),
                         how: How::Untraced,
                     };
@@ -3499,12 +3560,14 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status: plain(&o.argv, &[]),
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Untraced,
             };
         }
     };
     let duration_ms = u64::try_from(command_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(duration_ms));
     if let Some(line) = trace.execs.as_deref().and_then(units::diagnostic) {
         eprintln!("{line}");
     }
@@ -3513,6 +3576,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status,
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Failed,
         };
@@ -3526,6 +3590,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: How::Unrecorded("probe failed".into()),
             };
@@ -3549,6 +3614,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         return Outcome {
                             status,
                             key,
+                            measure: Default::default(),
                             report: Report::default(),
                             how: How::Unrecorded("probe changed".into()),
                         };
@@ -3569,6 +3635,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return Outcome {
             status,
             key,
+            measure: Default::default(),
             report: Report::default(),
             how: How::Unrecorded(".stoopignore changed during the run".into()),
         };
@@ -3666,6 +3733,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status,
                         key,
+                        measure: Default::default(),
                         report: Report::default(),
                         how: How::Unrecorded("could not lock proof".into()),
                     };
@@ -3683,6 +3751,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status,
                         key,
+                        measure: Default::default(),
                         report: Report::default(),
                         how: How::Unrecorded("unsafe proof store".into()),
                     };
@@ -3700,6 +3769,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     return Outcome {
                         status,
                         key,
+                        measure: Default::default(),
                         report: Report::default(),
                         how: How::Unrecorded("unsafe proof store".into()),
                     };
@@ -3736,6 +3806,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 return Outcome {
                     status,
                     key,
+                    measure: Default::default(),
                     report: Report::default(),
                     how: How::Unrecorded(
                         "a cache keyed on a file's size and modification time may be stale".into(),
@@ -3826,6 +3897,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             return Outcome {
                 status,
                 key,
+                measure: Default::default(),
                 report: Report::default(),
                 how: if saved {
                     How::Recorded { proof: digest }
@@ -3843,6 +3915,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     Outcome {
         status,
         key,
+        measure: Default::default(),
         report: Report::default(),
         how: How::Unrecorded("inputs could not be recorded".into()),
     }

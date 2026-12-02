@@ -41,8 +41,8 @@ fn flags(text: &str) -> BTreeSet<String> {
 
 /// The `stoop <command>` words the guide names, for the words that are commands.
 fn commands(text: &str) -> BTreeSet<String> {
-    const COMMANDS: [&str; 9] = [
-        "run", "explain", "sh", "ls", "forget", "pull", "prune", "plan", "mcp",
+    const COMMANDS: [&str; 10] = [
+        "run", "explain", "sh", "ls", "stats", "forget", "pull", "prune", "plan", "mcp",
     ];
     let mut found = BTreeSet::new();
     for (index, _) in text.match_indices("stoop ") {

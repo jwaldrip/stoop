@@ -1658,6 +1658,7 @@ mod security_tests {
         let outcome = Outcome {
             status: 0,
             key: "step-key".into(),
+            measure: Default::default(),
             report: Default::default(),
             how: How::Skipped {
                 proof: "proof".into(),
@@ -1694,6 +1695,7 @@ mod security_tests {
         let outcome = Outcome {
             status: 7,
             key: "step-key".into(),
+            measure: Default::default(),
             report: Default::default(),
             how: How::Skipped {
                 proof: "proof".into(),
@@ -1725,6 +1727,7 @@ mod security_tests {
         let failure = Outcome {
             status: 17,
             key: "step-key".into(),
+            measure: Default::default(),
             report: Default::default(),
             how: How::Failed,
         };
@@ -1736,6 +1739,7 @@ mod security_tests {
         let success = Outcome {
             status: 0,
             key: "step-key".into(),
+            measure: Default::default(),
             report: Default::default(),
             how: How::Skipped {
                 proof: "proof".into(),
@@ -1757,6 +1761,7 @@ mod security_tests {
         let outcome = Outcome {
             status: 0,
             key: crate::stepkey::scoped("step-key", Some("shared-store")),
+            measure: Default::default(),
             report: Default::default(),
             how: How::Skipped {
                 proof: "proof".into(),

@@ -7,6 +7,7 @@
     <tr><td><code>stoop run [options] -- &lt;command&gt; [args...]</code></td><td>Skip the command if a proof matches; otherwise run it traced and record a proof if it passes. The default, so <code>stoop -- make test</code> works too.</td></tr>
     <tr><td><code>stoop explain [options] -- &lt;command&gt; [args...]</code></td><td>Say what would happen and why, without launching the command. Checks local proofs only and prints what differed; configured probes can run.</td></tr>
     <tr><td><code>stoop sh &lt;script&gt; [args...]</code></td><td>Shell mode for CI. Runs the script with <code>bash --noprofile --norc -eo pipefail</code>, keyed by the script's contents and arguments, <code>GITHUB_WORKFLOW</code>, <code>GITHUB_JOB</code> and the working directory. Made for <code>shell: stoop sh {0}</code>.</td></tr>
+    <tr><td><code>stoop stats [--json] [--store DIR]</code></td><td>Show local checks, skips, saved time and overhead for the last 1, 7 and 30 UTC days and all retained days. Use <code>--json</code> for versioned machine-readable output.</td></tr>
     <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, recorded platforms, proof count, inputs in the newest proof, when it was created (Unix seconds), and its recorded run time as <code>took D</code>. Older proofs without a duration show <code>took ?</code>; those without platform information are shown as unknown. Each proof also lists the environment variables it leaves out as <code>ignores</code>, and learned exclusions are listed as <code>volatile</code> lines. A newest proof with captured outputs adds <code>restore N outputs B bytes</code>. One outputs store line shows its directory, manifest count, object count, and the total bytes in objects. Readable suite lines show the suite ID, working directory, status, platform, unit count and proven count.</td></tr>
     <tr><td><code>stoop forget [--store DIR] &lt;key&gt;</code></td><td>Drop the key's local proofs and clear its refusal state.</td></tr>
     <tr><td><code>stoop forget --volatile [--store DIR] &lt;key&gt;</code></td><td>Forget what was learned about environment variables for a key. They count again until they are learned once more. See <a href="blind-spots.html#volatile">variables that change on every run</a>.</td></tr>
@@ -25,6 +26,7 @@
     <tr><td><code>stoop --help</code>, <code>stoop --version</code></td><td>Help text and version.</td></tr>
   </tbody>
 </table>
+<p>Local statistics live in <code>&lt;store&gt;/metrics/v1/days.json</code>. A skip saves the recorded command duration less the skipping invocation's time, floored at zero; a skip without a recorded duration has unknown savings. Net savings subtract all measured overhead and can be negative. Run durations include tracer overhead. Days older than 400 are removed on a write. Runs with <code>STOOP_OFF</code> and runs on platforms without a tracer add nothing. Local statistics are not sent.</p>
 <p>When an explicitly selected proof store does not exist yet and the outputs store is elsewhere, capture does not create <code>proofs/</code> before the first proof save. An interrupted first capture can leave outputs that prune refuses to remove until a later save creates the directory and the proof store passes its safety checks.</p>
 <p>The store root, including an implicit <code>.stoop</code> directory, and every directory on its path are trusted and must not be replaced while stoop runs. On Unix, suite files under <code>units/v1</code> are opened relative to the store root and never follow a link below it. On Windows, stoop checks some suite paths for links and reparse points, but the checks are path-based and not atomic: a directory replaced by a junction after a check is still followed.</p>
 
@@ -143,6 +145,8 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dd>Paths whose reads don't count. Same syntax as <a href="stoopignore.html"><code>.stoopignore</code></a>. Repeatable. The effective ignore rules, including defaults, <code>.stoopignore</code> and these options, must match the saved proof.</dd>
   <dt id="opt-no-record">--no-record</dt>
   <dd>Check and skip as usual, but run a miss without tracing or writing a proof. For jobs you don't trust.</dd>
+  <dt id="opt-caller-skips">--caller-skips</dt>
+  <dd>For <code>stoop explain</code> only. Count the decision as a check when the caller will skip the command if explain exits 0. Without this flag, explain adds its own overhead but does not count a check.</dd>
   <dt id="opt-allow-id-token">--allow-id-token</dt>
   <dd>Permit the OIDC request variable names listed in <code>STOOP_PASS_ENV</code> to reach this command. Such a command runs untraced, without running probes or using or writing proofs; in shell mode it blocks job attestation.</dd>
   <dt id="opt-literal">--literal</dt>

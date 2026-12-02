@@ -20,6 +20,7 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Does not launch CMD; configured probes can run. |
 | `stoop sh SCRIPT [ARGS]` | Shell mode for CI: run a workflow's `run:` step through stoop. |
 | `stoop ls` | List recorded proofs and stores. The newest proof's recorded run time appears as `took D`, or `took ?` when unknown. |
+| `stoop stats [--json] [--store DIR]` | Show local checks, skips, savings and overhead for 1, 7 and 30 UTC days and all retained days. |
 | `stoop forget KEY` | Drop the key's local proofs and clear its refusal state. |
 | `stoop plan [options]` | Show which jobs of a GitHub Actions workflow would skip, and why. Experimental. |
 | `stoop pull` | Fetch the published proofs from the git remote once. |
@@ -39,6 +40,7 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--max-age DUR` makes a proof stop counting after DUR. The default is `7d`.
 - `--ignore PATTERN` and `.stoopignore` list paths whose reads do not count.
 - `--no-record` checks and runs as usual, but never writes a proof.
+- `--caller-skips` is for `stoop explain` when the caller skips the command on exit 0. It counts that decision as a check.
 - `--quiet` prints nothing about the decision.
 
 For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, underscores or hyphens, and the same at attest and verify time. See https://stoop.build/docs/cli.html#ci-ledger for exit codes and trust limits.
