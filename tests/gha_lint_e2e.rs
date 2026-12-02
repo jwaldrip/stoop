@@ -545,3 +545,20 @@ fn callers_with_non_utf8_bytes_are_scanned() {
     assert_eq!(ids(&report), ["G10"], "{report}");
     assert_eq!(report["findings"][0]["line"], 2);
 }
+
+#[test]
+fn shell_assignments_cannot_bypass_stoop_environment_policy() {
+    for command in [
+        "      - run: STOOP_OFF=1 stoop run -- cargo check",
+        "      - run: |\n          export STOOP_OFF=1\n          stoop run -- cargo check",
+    ] {
+        let repo = Repo::new();
+        repo.replace(
+            ".github/workflows/check.yml",
+            "      - run: stoop run -- cargo check",
+            command,
+        );
+        let (_, report) = repo.json();
+        assert!(ids(&report).contains(&"G5"), "{command}: {report}");
+    }
+}

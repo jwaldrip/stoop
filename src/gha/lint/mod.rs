@@ -1322,6 +1322,19 @@ fn inspect_script(
             }
             continue;
         }
+        static ASSIGNMENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?:^|[\s;])(?:STOOP_[A-Za-z0-9_]*=|export\s+STOOP_[A-Za-z0-9_]*(?:=|\b))")
+                .unwrap()
+        });
+        if ASSIGNMENT.is_match(line) {
+            add(
+                out,
+                w,
+                *line_number,
+                "G5",
+                "scripts cannot assign or export STOOP_* variables",
+            );
+        }
         let mut adjacent = Vec::new();
         let mut before = i;
         while before > 0 && annotation(source[before - 1].1).is_some() {
