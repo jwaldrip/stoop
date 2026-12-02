@@ -1,0 +1,105 @@
+package schema
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func validReport() Report {
+	return Report{V: 1, Source: GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: strings.Repeat("b", 64), Counters: Counters{Checks: 2, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}
+}
+
+func TestSchemaParity(t *testing.T) {
+	bytes, err := os.ReadFile("../../schema/metrics-report-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Fields []struct {
+			Name string `json:"name"`
+		} `json:"fields"`
+	}
+	if err = json.Unmarshal(bytes, &spec); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var fields func(reflect.Type)
+	fields = func(typ reflect.Type) {
+		for i := range typ.NumField() {
+			f := typ.Field(i)
+			if f.Anonymous {
+				fields(f.Type)
+			} else {
+				got = append(got, strings.Split(f.Tag.Get("json"), ",")[0])
+			}
+		}
+	}
+	fields(reflect.TypeOf(Report{}))
+	if len(got) != len(spec.Fields) {
+		t.Fatalf("field count %d != %d", len(got), len(spec.Fields))
+	}
+	for i, name := range got {
+		if name != spec.Fields[i].Name {
+			t.Fatalf("field %d: %s != %s", i, name, spec.Fields[i].Name)
+		}
+	}
+}
+
+func TestBoundsAndRules(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Report)
+	}{
+		{"version", func(r *Report) { r.V = 2 }}, {"source", func(r *Report) { r.Source = "other" }},
+		{"report", func(r *Report) { r.Report = strings.Repeat("A", 32) }}, {"project", func(r *Report) { r.Project = "abc" }},
+		{"seq-low", func(r *Report) { r.Seq = 0 }}, {"seq-high", func(r *Report) { r.Seq = 1_000_001 }},
+		{"dev-seq", func(r *Report) { r.Source = Developer; r.Seq = 2 }},
+		{"checks-low", func(r *Report) { r.Checks = 0 }}, {"checks-high", func(r *Report) { r.Checks = 1_000_001 }},
+		{"skip-low", func(r *Report) { r.Skipped = -1 }}, {"skip-high", func(r *Report) { r.Skipped = 3 }},
+		{"unknown-low", func(r *Report) { r.SkippedUnknown = -1 }}, {"unknown-high", func(r *Report) { r.SkippedUnknown = 2 }},
+		{"saved-low", func(r *Report) { r.SavedMS = -1 }}, {"saved-high", func(r *Report) { r.SavedMS = 604_800_001 }},
+		{"overhead-low", func(r *Report) { r.OverheadMS = -1 }}, {"overhead-high", func(r *Report) { r.OverheadMS = 604_800_001 }},
+		{"largest-low", func(r *Report) { r.LargestSavedMS = -1 }}, {"largest-high", func(r *Report) { r.SavedMS = 604_800_000; r.LargestSavedMS = 432_000_001 }},
+		{"largest-over-sum", func(r *Report) { r.LargestSavedMS = 11 }},
+		{"age-low", func(r *Report) { r.LongestUnchangedS = -1 }}, {"age-high", func(r *Report) { r.LongestUnchangedS = 31_536_001 }},
+		{"inputs-low", func(r *Report) { r.InputsChecked = -1 }}, {"inputs-high", func(r *Report) { r.InputsChecked = 10_000_000_001 }},
+		{"saved-unknown", func(r *Report) { r.SkippedUnknown = 1 }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := validReport()
+			tc.mutate(&r)
+			b, _ := json.Marshal(r)
+			if _, err := Decode(b); err == nil {
+				t.Fatal("invalid report accepted")
+			}
+		})
+	}
+	good := validReport()
+	b, _ := json.Marshal(good)
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanonicalWire(t *testing.T) {
+	r := validReport()
+	b, _ := json.Marshal(r)
+	s := string(b)
+	variants := []string{
+		" " + s, s + " ", strings.Replace(s, `"v":1`, `"V":1`, 1),
+		strings.Replace(s, `"v":1`, `"v":1,"v":1`, 1),
+		strings.Replace(s, `"v":1`, `"v":1,"extra":0`, 1),
+		strings.Replace(s, `"v":1`, `"v":1.0`, 1),
+		strings.Replace(s, `"seq":1`, `"seq":-0`, 1),
+		strings.Replace(s, `"v":1,"source":"github-actions"`, `"source":"github-actions","v":1`, 1),
+	}
+	for _, v := range variants {
+		if _, err := Decode([]byte(v)); err == nil {
+			t.Fatalf("accepted noncanonical %s", v)
+		}
+	}
+}

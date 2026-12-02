@@ -1,0 +1,105 @@
+package httpapi
+
+import (
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+
+	"github.com/jwaldrip/stoop/collector/internal/ingest"
+	"github.com/jwaldrip/stoop/collector/internal/limits"
+	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/schema"
+)
+
+type Handler struct {
+	Ingest                   *ingest.Service
+	Limits                   *limits.Limiter
+	Logs                     *logx.Counters
+	ReportsAccepted          bool
+	DeveloperReportsAccepted bool
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	defer func() {
+		if recover() != nil {
+			h.Logs.Inc(logx.Panicked)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}()
+	if r.URL.Path != "/v1/reports" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.ReportsAccepted {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if !h.Limits.Report() {
+		h.Logs.Inc(logx.Limited)
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	for name := range r.Header {
+		if strings.EqualFold(name, "Content-Encoding") {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+	}
+	if r.ContentLength > schema.MaxBytes {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	if r.Body == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, schema.MaxBytes+1))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if len(body) > schema.MaxBytes {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	report, err := schema.Decode(body)
+	if err != nil {
+		h.Logs.Inc(logx.Invalid)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if report.Source == schema.Developer && !h.DeveloperReportsAccepted {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	err = h.Ingest.Accept(r.Context(), report)
+	switch {
+	case errors.Is(err, ingest.ErrCap):
+		h.Logs.Inc(logx.Limited)
+		w.WriteHeader(http.StatusTooManyRequests)
+	case err != nil:
+		h.Logs.Inc(logx.Unavailable)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	default:
+		if report.Source == schema.Developer {
+			h.Logs.Inc(logx.AcceptedDeveloper)
+		} else {
+			h.Logs.Inc(logx.AcceptedCI)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
