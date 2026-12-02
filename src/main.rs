@@ -9,6 +9,7 @@ mod gha;
 mod gitprobe;
 #[allow(dead_code)]
 mod gittree;
+mod http;
 mod ignore;
 mod input;
 #[allow(dead_code)]
@@ -82,6 +83,7 @@ USAGE
   stoop sh <script> [args...]                   shell mode for CI (see below)
   stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
   stoop stats [--json] [--store DIR]             show local savings and overhead
+  stoop report [--dry-run] [--quiet]             report job totals when enabled
   stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
   stoop plan [options]                          plan experimental job skips
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -152,6 +154,14 @@ ENVIRONMENT
   STOOP_RESTORE     output paths to capture and restore, one per line
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
+  STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
+                    reporting is off by default; off disables it for the job
+  STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
+  DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
+
+  The reported project ID is an unsalted hash of the repository host, owner,
+  and name. Anyone who can guess that identity can compute the same hash.
+  It gives a job and its matching remote the same project ID.
 
 GITHUB ACTIONS
   Put this at the top of a workflow and every `run:` step is wrapped:
@@ -199,6 +209,7 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
+    metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {
         print!("{HELP}");
         return 0;
@@ -214,7 +225,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats"),
+            | "summary" | "store" | "stats" | "report"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -224,6 +235,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     };
     if cmd == "stats" {
         return stats_command(&args);
+    }
+    if cmd == "report" {
+        return metrics::report_command(&args);
     }
     if cmd == "store" {
         return store_command(&args);
@@ -474,7 +488,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                         0
                     }
                 };
-                metrics::stats::note(
+                metrics::note(
                     &metrics::stats::store_path(&o),
                     metrics::measure::Measure::Overhead,
                     started,
@@ -550,7 +564,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                     let no_metrics = o.no_metrics;
                     let outcome = run::run(o, true);
                     if !no_metrics {
-                        metrics::stats::note(&store, outcome.measure, started);
+                        metrics::note(&store, outcome.measure, started);
                     }
                     outcome.status
                 }
@@ -670,7 +684,7 @@ fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -
     #[cfg(feature = "fault-injection")]
     inject_after();
     ledger::append(&outcome, &argv, &root, &cwd);
-    metrics::stats::note(&store, outcome.measure, started);
+    metrics::note(&store, outcome.measure, started);
     outcome.status
 }
 
@@ -1313,7 +1327,7 @@ fn shell_publishing(
     if let Err(error) = finished {
         warn_job_record(&error);
     }
-    metrics::stats::note(&metric_store, outcome.measure, started);
+    metrics::note(&metric_store, outcome.measure, started);
     outcome.status
 }
 
@@ -1401,7 +1415,7 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         status["restored"] = serde_json::json!(restored);
     }
     emit_decision(fd, status);
-    metrics::stats::note(&metric_store, outcome.measure, started);
+    metrics::note(&metric_store, outcome.measure, started);
     outcome.status
 }
 

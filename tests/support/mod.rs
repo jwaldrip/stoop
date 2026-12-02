@@ -40,5 +40,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub fn stoop() -> Command {
-    command(env!("CARGO_BIN_EXE_stoop"))
+    let mut result = command(env!("CARGO_BIN_EXE_stoop"));
+    result.env("STOOP_REPORT", "off");
+    result
 }

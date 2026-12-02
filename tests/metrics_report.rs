@@ -1,0 +1,607 @@
+#![cfg(unix)]
+
+mod support;
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    root: PathBuf,
+    temp: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-private-marker-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = root.join("runner");
+        fs::create_dir_all(root.join("work/.git")).unwrap();
+        fs::create_dir(&temp).unwrap();
+        Self { root, temp }
+    }
+    fn command(&self, url: &str) -> Command {
+        let mut command = support::stoop();
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .current_dir(self.root.join("work"))
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &self.temp)
+            .env("GITHUB_SERVER_URL", "https://planted-host.example")
+            .env("GITHUB_REPOSITORY", "planted-owner/planted-repo")
+            .env("STOOP_REPORT_URL", url)
+            .env("PLANTED_ENV_NAME", "planted-env-value");
+        command
+    }
+    fn state(&self) -> PathBuf {
+        self.temp.join("stoop/metrics-job-v1.json")
+    }
+    fn seed(&self) {
+        let directory = self.temp.join("stoop");
+        fs::create_dir_all(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = json!({"v":1,"report":"0123456789abcdef0123456789abcdef","project":"d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1","seq":2,"acked":0,"off":false,"attempts":0,"failures":0,"last_attempt":0,"counters":{"checks":2,"skipped":1,"skipped_unknown":0,"saved_ms":200,"overhead_ms":5,"largest_saved_ms":200,"longest_unchanged_s":3,"inputs_checked":4}});
+        fs::write(self.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::set_permissions(self.state(), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fn cli(&self, server: &Capture, args: &[&str]) -> Output {
+        self.command(&server.url)
+            .env("STOOP_REPORT", "end")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Capture {
+    url: String,
+    bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+    status: Arc<AtomicU16>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Capture {
+    fn new(status: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/v1/reports", listener.local_addr().unwrap());
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let code = Arc::new(AtomicU16::new(status));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (saved, status, done) = (bytes.clone(), code.clone(), stop.clone());
+        let thread = thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut buf = [0; 4096];
+                        loop {
+                            match socket.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => request.extend_from_slice(&buf[..n]),
+                            }
+                            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&request[..end]);
+                                let length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.split_once(':').and_then(|(key, value)| {
+                                            key.eq_ignore_ascii_case("content-length")
+                                                .then(|| value.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                    })
+                                    .unwrap_or(0);
+                                if request.len() >= end + 4 + length {
+                                    break;
+                                }
+                            }
+                        }
+                        saved.lock().unwrap().push(request);
+                        let code = status.load(Ordering::Relaxed);
+                        if code == 0 {
+                            thread::sleep(Duration::from_millis(2200));
+                        } else {
+                            let body = if code == 201 {
+                                vec![b'x'; 9000]
+                            } else {
+                                Vec::new()
+                            };
+                            let reply = format!("HTTP/1.1 {code} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = socket.write_all(reply.as_bytes());
+                            let _ = socket.write_all(&body);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            bytes,
+            status: code,
+            stop,
+            thread: Some(thread),
+        }
+    }
+    fn requests(&self) -> Vec<Vec<u8>> {
+        self.bytes.lock().unwrap().clone()
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+fn body(request: &[u8]) -> &str {
+    let start = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("incomplete request: {:?}", String::from_utf8_lossy(request)))
+        + 4;
+    std::str::from_utf8(&request[start..]).unwrap()
+}
+fn success(output: &Output) {
+    assert!(output.status.success(), "{}", stderr(output));
+}
+
+#[test]
+fn end_sends_once_with_exact_body_and_no_private_data() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    fs::write(fixture.root.join("work/.git/config"), b"[remote \"origin\"]\nurl = https://planted-user:planted-tok3n@github.com/example/repo.git\n").unwrap();
+    let dry = fixture.cli(&server, &["report", "--dry-run"]);
+    success(&dry);
+    assert!(server.requests().is_empty());
+    let sent = fixture.cli(&server, &["report"]);
+    success(&sent);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let payload = body(&requests[0]);
+    assert!(stderr(&dry).contains(payload));
+    assert!(stderr(&sent).contains(payload));
+    let schema: Value =
+        serde_json::from_str(include_str!("../collector/schema/metrics-report-v1.json")).unwrap();
+    let mut last = 0;
+    for field in schema["fields"].as_array().unwrap() {
+        let needle = format!("\"{}\":", field["name"].as_str().unwrap());
+        let next = payload.find(&needle).unwrap();
+        assert!(next >= last, "{payload}");
+        last = next + needle.len();
+    }
+    let decoded: Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(decoded.as_object().unwrap().len(), 13);
+    assert_eq!(decoded["source"], "github-actions");
+    assert_eq!(decoded["checks"], 2);
+    for marker in [
+        "stoop-private-marker",
+        "planted-env-value",
+        "PLANTED_ENV_NAME",
+        "planted-host.example",
+        "planted-owner",
+        "planted-repo",
+        "planted-user",
+        "planted-tok3n",
+    ] {
+        assert!(!String::from_utf8_lossy(&requests[0]).contains(marker));
+        assert!(!stderr(&dry).contains(marker));
+        assert!(!stderr(&sent).contains(marker));
+    }
+    let second = fixture.cli(&server, &["report"]);
+    success(&second);
+    assert!(stderr(&second).contains("nothing to send"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn defaults_opt_out_and_non_actions_do_not_connect() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let default = fixture
+        .command(&server.url)
+        .args(["report"])
+        .output()
+        .unwrap();
+    success(&default);
+    assert!(server.requests().is_empty());
+    let blocked = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "on")
+        .env("ACT", "true")
+        .args(["report"])
+        .output()
+        .unwrap();
+    success(&blocked);
+    assert!(stderr(&blocked).contains("ACT is set"));
+    assert!(server.requests().is_empty());
+    let off = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .args(["report"])
+        .output()
+        .unwrap();
+    success(&off);
+    let later = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "on")
+        .args(["report"])
+        .output()
+        .unwrap();
+    success(&later);
+    assert!(server.requests().is_empty());
+    let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    assert_eq!(state["off"], true);
+}
+
+#[test]
+fn do_not_track_sticks_and_untrusted_state_is_not_followed() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    success(
+        &fixture
+            .command(&server.url)
+            .env("STOOP_REPORT", "on")
+            .env("DO_NOT_TRACK", "1")
+            .args(["report"])
+            .output()
+            .unwrap(),
+    );
+    success(&fixture.cli(&server, &["report"]));
+    assert!(server.requests().is_empty());
+    fs::remove_file(fixture.state()).unwrap();
+    let outside = fixture.root.join("outside");
+    fs::write(&outside, b"untouched").unwrap();
+    symlink(&outside, fixture.state()).unwrap();
+    success(&fixture.cli(&server, &["report"]));
+    assert_eq!(fs::read(outside).unwrap(), b"untouched");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn collector_refusal_sticks_and_invalid_transport_is_not_used() {
+    let server = Capture::new(410);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let first = fixture.cli(&server, &["report"]);
+    success(&first);
+    assert!(stderr(&first).contains("collector is not accepting reports"));
+    server.status.store(204, Ordering::Relaxed);
+    success(&fixture.cli(&server, &["report"]));
+    assert_eq!(server.requests().len(), 1);
+    let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    assert_eq!(state["off"], true);
+
+    let other = Fixture::new();
+    other.seed();
+    let invalid = other
+        .command("http://127.0.0.1.example/v1/reports")
+        .env("STOOP_REPORT", "end")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&invalid);
+    assert!(stderr(&invalid).contains("invalid reporting URL"));
+    let no_curl = other
+        .command(&server.url)
+        .env("PATH", "/nonexistent")
+        .env("STOOP_REPORT", "end")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&no_curl);
+    assert!(stderr(&no_curl).contains("curl not found"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn report_rejects_bad_arguments() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    for args in [
+        &["report", "--other"][..],
+        &["report", "--dry-run", "--dry-run"][..],
+    ] {
+        assert_eq!(fixture.cli(&server, args).status.code(), Some(2));
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+mod traced {
+    use super::*;
+
+    #[test]
+    fn on_reports_record_and_skip_with_project_hash() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        for _ in 0..2 {
+            let output = fixture
+                .command(&server.url)
+                .env("STOOP_REPORT", "on")
+                .args(["run", "--key", "slow", "--", "sh", "-c", "sleep 0.3"])
+                .output()
+                .unwrap();
+            success(&output);
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let decoded: Value = serde_json::from_str(body(&requests[1])).unwrap();
+        assert_eq!(decoded["checks"], 2);
+        assert_eq!(decoded["skipped"], 1);
+        assert!(decoded["saved_ms"].as_u64().unwrap() > 0);
+        assert_eq!(decoded["source"], "github-actions");
+        assert_eq!(
+            decoded["project"],
+            "b46b8d69f8f376eb66670afcc027bf109c76edd9a273991210476c21f064d10d"
+        );
+        for request in requests {
+            let wire = String::from_utf8_lossy(&request);
+            for marker in [
+                "planted-host.example",
+                "planted-owner",
+                "planted-repo",
+                "planted-env-value",
+                "stoop-private-marker",
+                "sleep 0.3",
+            ] {
+                assert!(!wire.contains(marker), "{marker}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_and_off_keep_local_counts_but_only_end_sends() {
+        let server = Capture::new(204);
+        let end = Fixture::new();
+        for _ in 0..2 {
+            let output = end
+                .command(&server.url)
+                .env("STOOP_REPORT", "end")
+                .args(["run", "--key", "slow", "--", "sh", "-c", "sleep 0.3"])
+                .output()
+                .unwrap();
+            success(&output);
+        }
+        assert!(server.requests().is_empty());
+        success(&end.cli(&server, &["report"]));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let report: Value = serde_json::from_str(body(&requests[0])).unwrap();
+        assert_eq!(report["checks"], 2);
+        assert_eq!(report["skipped"], 1);
+        success(&end.cli(&server, &["report"]));
+        assert_eq!(server.requests().len(), 1);
+
+        let off = Fixture::new();
+        for _ in 0..2 {
+            let output = off
+                .command(&server.url)
+                .env("STOOP_REPORT", "off")
+                .args(["run", "--key", "slow", "--", "sh", "-c", "sleep 0.3"])
+                .output()
+                .unwrap();
+            success(&output);
+        }
+        let output = off
+            .command(&server.url)
+            .env("STOOP_REPORT", "off")
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        success(&output);
+        let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stats["windows"][0]["checks"], 2);
+        assert_eq!(stats["windows"][0]["skipped"], 1);
+        success(
+            &off.command(&server.url)
+                .env("STOOP_REPORT", "on")
+                .arg("report")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_checks_publish_the_latest_total() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        let mut children = Vec::new();
+        for index in 0..16 {
+            children.push(
+                fixture
+                    .command(&server.url)
+                    .env("STOOP_REPORT", "on")
+                    .args([
+                        "run",
+                        "--no-record",
+                        "--key",
+                        &format!("check-{index}"),
+                        "--",
+                        "true",
+                    ])
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let requests = server.requests();
+        let highest = requests
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(body(r)).unwrap())
+            .max_by_key(|v| v["seq"].as_u64().unwrap())
+            .unwrap();
+        assert_eq!(highest["checks"], 16);
+    }
+}
+
+#[test]
+fn timeout_retries_once_then_stops_for_the_job() {
+    let server = Capture::new(0);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let started = std::time::Instant::now();
+    let first = fixture.cli(&server, &["report"]);
+    success(&first);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(stderr(&first).contains("no more attempts in this job"));
+    assert_eq!(server.requests().len(), 2);
+    let second = fixture.cli(&server, &["report"]);
+    success(&second);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn opt_out_sticks_even_if_the_state_lock_is_busy() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let path = fixture.temp.join("stoop/metrics-job-v1.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    file.try_lock().unwrap();
+    let off = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&off);
+    drop(file);
+    let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    assert_eq!(state["off"], false);
+    success(
+        &fixture
+            .command(&server.url)
+            .env("STOOP_REPORT", "on")
+            .arg("report")
+            .output()
+            .unwrap(),
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn curl_output_held_open_cannot_hold_the_report_open() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let bin = fixture.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        b"#!/bin/sh\n/bin/cat >/dev/null\n/bin/sleep 30 &\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let started = std::time::Instant::now();
+    let output = fixture
+        .command(&server.url)
+        .env("PATH", &bin)
+        .env("STOOP_REPORT", "end")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&output);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(stderr(&output).contains("timed out after 2s"));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn opt_out_applies_to_other_commands_but_read_only_explain_stays_read_only() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let version = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .arg("--version")
+        .output()
+        .unwrap();
+    success(&version);
+    let later = fixture
+        .command(&server.url)
+        .env("STOOP_REPORT", "on")
+        .arg("report")
+        .output()
+        .unwrap();
+    success(&later);
+    assert!(server.requests().is_empty());
+
+    let read_only = Fixture::new();
+    let _ = read_only
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .args(["explain", "--no-metrics", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!read_only.temp.join("stoop").exists());
+    let _ = read_only
+        .command(&server.url)
+        .env("STOOP_REPORT", "off")
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(!read_only.temp.join("stoop").exists());
+}
+
+#[test]
+fn oversized_collector_response_is_rejected() {
+    let server = Capture::new(201);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let output = fixture.cli(&server, &["report"]);
+    success(&output);
+    assert!(
+        stderr(&output).contains("curl failed (exit 63)"),
+        "{}",
+        stderr(&output)
+    );
+    let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    assert_eq!(state["failures"], 1);
+    assert_eq!(state["acked"], 0);
+}

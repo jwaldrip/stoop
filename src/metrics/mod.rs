@@ -1,4 +1,337 @@
 pub(crate) mod exclusion;
 pub(crate) mod format;
+#[cfg(any(unix, test))]
+pub(crate) mod identity;
+#[cfg(unix)]
+mod job;
 pub(crate) mod measure;
+pub(crate) mod place;
+#[cfg(unix)]
+mod send;
 pub(crate) mod stats;
+
+use measure::Measure;
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Disabled,
+    Off,
+    On,
+    End,
+}
+
+const DEFAULT_MODE: Mode = Mode::Disabled;
+
+fn mode(warn: bool) -> Mode {
+    if crate::run::env_switch("DO_NOT_TRACK", true) {
+        return Mode::Off;
+    }
+    let Some(value) = std::env::var_os("STOOP_REPORT") else {
+        return DEFAULT_MODE;
+    };
+    let Some(value) = value.to_str() else {
+        if warn {
+            eprintln!("stoop: metrics: unrecognized STOOP_REPORT; reporting is off");
+        }
+        return Mode::Off;
+    };
+    let value = value.trim();
+    if ["", "0", "false", "no", "off"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+    {
+        Mode::Off
+    } else if ["1", "true", "yes", "on"]
+        .iter()
+        .any(|on| value.eq_ignore_ascii_case(on))
+    {
+        Mode::On
+    } else if value.eq_ignore_ascii_case("end") {
+        Mode::End
+    } else {
+        if warn {
+            eprintln!("stoop: metrics: unrecognized STOOP_REPORT; reporting is off");
+        }
+        Mode::Off
+    }
+}
+
+fn eligible(mode: Mode) -> bool {
+    match place::place() {
+        place::Place::GitHubActions => true,
+        place::Place::OtherCi(name) if matches!(mode, Mode::On | Mode::End) => {
+            eprintln!("stoop: metrics: not sent: {name} is set");
+            false
+        }
+        place::Place::Elevated(name) if matches!(mode, Mode::On | Mode::End) => {
+            eprintln!("stoop: metrics: not sent: stoop is running for another user ({name})");
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn observe_opt_out(args: &[OsString]) {
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "explain")
+        && args
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--no-metrics")
+    {
+        return;
+    }
+    if mode(false) == Mode::Off && eligible(Mode::Off) {
+        set_off();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn observe_opt_out(_: &[OsString]) {}
+
+pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
+    stats::note(store, measure, started);
+    let mode = mode(true);
+    #[cfg(unix)]
+    {
+        if mode == Mode::Disabled || !eligible(mode) {
+            return;
+        }
+        if mode == Mode::Off {
+            return;
+        }
+        if !crate::trace::supported() || crate::run::env_switch("STOOP_OFF", true) {
+            return;
+        }
+        let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let Some(contribution) = measure.contribution(elapsed) else {
+            return;
+        };
+        let result = update(contribution);
+        if result.is_err() && crate::run::env_flag("STOOP_DEBUG") {
+            eprintln!("stoop: metrics: job state unavailable");
+        }
+        if result.is_ok() && mode == Mode::On {
+            transmit(false);
+        }
+    }
+    #[cfg(not(unix))]
+    if mode != Mode::Disabled {
+        eligible(mode);
+    }
+}
+
+pub(crate) fn report_command(args: &[OsString]) -> i32 {
+    let mut dry = false;
+    let mut quiet = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--dry-run") if !dry => dry = true,
+            Some("--quiet") if !quiet => quiet = true,
+            _ => {
+                eprintln!("stoop: report accepts --dry-run and --quiet");
+                return 2;
+            }
+        }
+    }
+    let mode = mode(true);
+    if mode == Mode::Disabled || !eligible(mode) {
+        if !quiet {
+            eprintln!("stoop: metrics: nothing to send for this job");
+        }
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        if mode == Mode::Off {
+            if !quiet {
+                eprintln!("stoop: metrics: nothing to send for this job");
+            }
+        } else if dry {
+            preview(quiet);
+        } else {
+            transmit(true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dry;
+        if !quiet {
+            eprintln!("stoop: metrics: nothing to send for this job");
+        }
+    }
+    0
+}
+
+#[cfg(unix)]
+fn set_off() {
+    let result = (|| {
+        let directory = job::Directory::open(true)?.ok_or("missing metrics directory")?;
+        directory.mark_off()?;
+        let _lock = directory.lock()?;
+        let mut state = match directory.read()? {
+            Some(state) => state,
+            None => job::State::new(identity::actions_project())?,
+        };
+        state.off = true;
+        directory.write(&state)
+    })();
+    if result.is_err() && crate::run::env_flag("STOOP_DEBUG") {
+        eprintln!("stoop: metrics: could not store opt-out");
+    }
+}
+
+#[cfg(unix)]
+fn update(contribution: measure::Counters) -> Result<(), &'static str> {
+    let directory = job::Directory::open(true)?.ok_or("missing metrics directory")?;
+    let _lock = directory.lock()?;
+    if directory.is_off()? {
+        return Ok(());
+    }
+    let project = identity::actions_project();
+    let mut state = match directory.read()? {
+        Some(state) => state,
+        None => job::State::new(project.clone())?,
+    };
+    if state.off {
+        return Ok(());
+    }
+    if let Some(project) = project {
+        if state.project.is_empty() {
+            state.project = project;
+        } else if state.project != project {
+            state.off = true;
+            return directory.write(&state);
+        }
+    }
+    let before = state.counters;
+    state.counters.add(contribution);
+    if state.counters != before {
+        state.seq = state.seq.saturating_add(1);
+    }
+    directory.write(&state)
+}
+
+#[cfg(unix)]
+fn preview(quiet: bool) {
+    let body = (|| {
+        let directory = job::Directory::open(false)?.ok_or("no metrics")?;
+        let _lock = directory.lock()?;
+        if directory.is_off()? {
+            return Err("metrics are off");
+        }
+        let state = directory.read()?.ok_or("no metrics")?;
+        if state.off || state.seq <= state.acked {
+            return Err("no pending metrics");
+        }
+        state.body().ok_or("invalid metrics")
+    })();
+    match (body, send::url()) {
+        (Ok(body), Some((url, _))) => eprintln!("stoop: metrics: would send to {url}: {body}"),
+        (Ok(_), None) => eprintln!("stoop: metrics: not sent: invalid reporting URL"),
+        (Err(_), _) if !quiet => eprintln!("stoop: metrics: nothing to send for this job"),
+        _ => {}
+    }
+}
+
+#[cfg(unix)]
+fn transmit(explicit: bool) {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let Some((url, loopback)) = send::url() else {
+        eprintln!("stoop: metrics: not sent: invalid reporting URL");
+        return;
+    };
+    let result = (|| {
+        let directory = job::Directory::open(false)?.ok_or("no metrics")?;
+        let deadline = Instant::now() + Duration::from_millis(if explicit { 5000 } else { 2500 });
+        let _send_lock = directory.send_lock()?;
+        let mut retried = false;
+        let mut sent = false;
+        loop {
+            let (body, seq) = {
+                let _lock = directory.lock()?;
+                if directory.is_off()? {
+                    break;
+                }
+                let mut state = directory.read()?.ok_or("no metrics")?;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if state.off
+                    || state.failures >= 2
+                    || state.seq <= state.acked
+                    || (!explicit
+                        && state.attempts >= 10
+                        && now.saturating_sub(state.last_attempt) < 30)
+                {
+                    break;
+                }
+                let Some(body) = state.body() else {
+                    break;
+                };
+                let seq = state.seq;
+                state.attempts = state.attempts.saturating_add(1);
+                state.last_attempt = now;
+                directory.write(&state)?;
+                (body, seq)
+            };
+            if directory.is_off()? || Instant::now() >= deadline {
+                break;
+            }
+            sent = true;
+            let started = Instant::now();
+            let attempt_deadline = deadline.min(started + Duration::from_millis(2500));
+            let response = send::post(&url, loopback, &body, attempt_deadline);
+            if matches!(response, send::Response::Http(400 | 410 | 413)) {
+                directory.mark_off()?;
+            }
+            let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let (off, failures) = {
+                let _lock = directory.lock()?;
+                let mut state = directory.read()?.ok_or("no metrics")?;
+                state.counters.overhead_ms = state.counters.overhead_ms.saturating_add(elapsed);
+                match response {
+                    send::Response::Http(200..=299) => {
+                        state.acked = state.acked.max(seq);
+                        state.failures = 0;
+                    }
+                    send::Response::Http(400 | 410 | 413) => state.off = true,
+                    _ => state.failures = state.failures.saturating_add(1),
+                }
+                let values = (state.off, state.failures);
+                directory.write(&state)?;
+                values
+            };
+            const HINT: &str = "STOOP_REPORT=off or DO_NOT_TRACK=1 stops this (https://stoop.build/docs/privacy.html)";
+            match response {
+                send::Response::Http(200..=299) => eprintln!("stoop: metrics: sent to {url}: {body}; {HINT}"),
+                send::Response::Http(410) => eprintln!("stoop: metrics: not sent: the collector is not accepting reports; no more attempts in this job"),
+                _ => {
+                    let suffix = if off || failures >= 2 { "; no more attempts in this job" } else { "" };
+                    eprintln!("stoop: metrics: not sent ({}): {body}; {HINT}{suffix}", response.reason());
+                }
+            }
+            if off || failures >= 2 || Instant::now() >= deadline {
+                break;
+            }
+            if !matches!(response, send::Response::Http(200..=299)) {
+                if !explicit || retried || !response.retryable() {
+                    break;
+                }
+                retried = true;
+            }
+        }
+        Ok::<bool, &'static str>(sent)
+    })();
+    if explicit && !matches!(result, Ok(true)) {
+        eprintln!("stoop: metrics: nothing to send for this job");
+    }
+}
