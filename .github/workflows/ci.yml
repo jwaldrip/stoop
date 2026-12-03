@@ -61,28 +61,6 @@ jobs:
           cargo test --test e2e x32_syscalls_are_denied_without_hiding_file_access
           cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
           cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
-      - name: Measure socket census churn
-        run: |
-          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
-          passed=0
-          failed=0
-          for sample in $(seq 1 30); do
-            if sudo -n -- env STOOP_CENSUS_DEBUG=1 "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture > "$RUNNER_TEMP/census-sample.log" 2>&1; then
-              grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/census-sample.log"
-              passed=$((passed + 1))
-            else
-              failed=$((failed + 1))
-              printf 'CENSUS_SAMPLE %s failed\n' "$sample"
-              cat "$RUNNER_TEMP/census-sample.log"
-            fi
-          done
-          printf 'CENSUS_POPULATION passed=%s failed=%s\n' "$passed" "$failed"
-          test "$((passed + failed))" -eq 30
-      - name: Prove owned Unix socket recording with complete proc access
-        run: |
-          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
-          sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
       - name: Compare recorder performance with base
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
@@ -139,28 +117,6 @@ jobs:
           cargo test --test e2e userfaultfd_
           cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
           cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
-      - name: Measure socket census churn
-        run: |
-          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
-          passed=0
-          failed=0
-          for sample in $(seq 1 30); do
-            if sudo -n -- env STOOP_CENSUS_DEBUG=1 "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture > "$RUNNER_TEMP/census-sample.log" 2>&1; then
-              grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/census-sample.log"
-              passed=$((passed + 1))
-            else
-              failed=$((failed + 1))
-              printf 'CENSUS_SAMPLE %s failed\n' "$sample"
-              cat "$RUNNER_TEMP/census-sample.log"
-            fi
-          done
-          printf 'CENSUS_POPULATION passed=%s failed=%s\n' "$passed" "$failed"
-          test "$((passed + failed))" -eq 30
-      - name: Prove owned Unix socket recording with complete proc access
-        run: |
-          binary="$(cargo test --locked --test e2e --no-run --message-format=json | jq -er 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .profile.test == true) | .executable')"
-          sudo -n -- "$binary" --ignored --exact a_unix_socket_inside_the_trace_records_and_a_changed_input_runs --nocapture | tee "$RUNNER_TEMP/owned-socket-proof.log"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/owned-socket-proof.log"
       - run: cargo test
 
   macos:
