@@ -26,9 +26,9 @@
 <h2 id="off">Turning it off</h2>
 <ul>
   <li>Leave <code>STOOP_REPORT</code> unset, or set it to <code>off</code>, <code>0</code>, <code>false</code> or <code>no</code>. A value stoop does not recognize also keeps reporting off, with a warning.</li>
-  <li><code>DO_NOT_TRACK=1</code> turns reporting off whatever <code>STOOP_REPORT</code> says. Setting or clearing it changes the environment stoop compares, so each wrapped command runs and records once more.</li>
+  <li><code>DO_NOT_TRACK=1</code> turns reporting off whatever <code>STOOP_REPORT</code> says. Setting or clearing it changes the environment stoop compares, so proofs that matched no longer do and the command can run. A new proof is recorded only where recording is allowed and succeeds.</li>
   <li>In a GitHub Actions job, the first stoop command that sees either opt-out turns reporting off for the rest of that job, even if a later step turns it on.</li>
-  <li>When the collector rejects a report or is not accepting them, the job stops sending.</li>
+  <li>A job stops sending when the collector answers 400, 410 or 413. After any other failure, such as a timeout or a busy collector, later sends in the job try again, and it stops once two in a row have failed.</li>
 </ul>
 
 <h2 id="kept">What the collector keeps</h2>
@@ -41,7 +41,7 @@
     <tr><td>Site-wide</td><td>The day reports began, a sum for each day, and a running total. None of them has a project key.</td><td>Kept for the since-launch totals.</td></tr>
   </tbody>
 </table>
-<p>The database deletes job and project records once they expire. The collector's code never reads the address a request comes from, and the only request information it logs is a periodic count of accepted, ignored, rejected and failed requests. Cloud Run's request logs for the collector, which record addresses, are excluded from the project's default log storage.</p>
+<p>The database deletes expired job and project records through its time-to-live policy, which runs some time after the expiry date rather than at it. The collector's code never reads the address a request comes from, and the only request information it logs is a periodic count of accepted, ignored, rejected and failed requests. Cloud Run's request logs for the collector, which record addresses, are excluded from the project's default log storage.</p>
 
 <h2 id="badges">Badges</h2>
 <p>The totals on <a href="../index.html#totals">the home page</a> are sums across projects. One project's numbers are readable only with its badge ID, though when few projects report, the sums come close to one project's own.</p>
