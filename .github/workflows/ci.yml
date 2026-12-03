@@ -19,6 +19,9 @@ jobs:
   linux:
     name: fmt, clippy, tests (Linux)
     runs-on: ubuntu-latest
+    env:
+      # Only default-branch jobs opt in, and only after the collector is active.
+      STOOP_REPORT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,8 +30,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the shells the hook tests run under
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - name: Fetch crates
+        # stoop: unwrapped -- fills the Cargo registry cache
+        run: cargo fetch --locked
+      - name: Set up stoop
+        id: stoop_setup
+        uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963 # v0.5.0
+        with:
+          scope: linux-lint
+      - run: stoop run -- cargo fmt --check
+      - run: stoop run -- cargo clippy --all-targets -- -D warnings
+      - name: Report job metrics
+        if: ${{ always() && !cancelled() && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
+        # stoop: unwrapped -- sending a report is a side effect
+        run: stoop report
       - name: Probe x32 and userfaultfd controls
         run: |
           cargo test --test e2e userfaultfd_
