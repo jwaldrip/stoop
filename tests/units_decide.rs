@@ -305,13 +305,13 @@ fn t6_a_change_every_unit_reads_takes_the_full_form() {
     );
 }
 
-/// T7 (D7): a new environment variable changes every unit's environment. The full form runs, and the reason says so.
+/// T7 (D7): an allowlisted environment variable changes every unit's environment.
 #[test]
-fn t7_a_new_environment_variable_takes_the_full_form() {
+fn t7_a_new_relevant_environment_variable_takes_the_full_form() {
     let s = Suite::new();
     success(&passed(&s, &[], &[SPLIT]));
     s.clear_log();
-    let out = split(&s, &[("FOO", "1")]);
+    let out = split(&s, &[("NODE_ENV", "test")]);
     success(&out);
     assert_eq!(decision(&out), "full", "{}", stderr(&out));
     assert!(
@@ -324,6 +324,41 @@ fn t7_a_new_environment_variable_takes_the_full_form() {
         4,
         "the full form launches once, then completion relaunches the three units"
     );
+}
+
+#[test]
+fn unrelated_environment_changes_skip_whole_commands_but_run_hooks_in_full() {
+    for switch in [false, true] {
+        let s = Suite::new();
+        let words = ["sh", "-c", "cat src/c.src >/dev/null"];
+        let first = s.run(&s.root, &[], &words, &[("UNRELATED_ENV", "first")]);
+        success(&first);
+        let second = s.run(&s.root, &[], &words, &[("UNRELATED_ENV", "second")]);
+        success(&second);
+        assert!(
+            stderr(&second).contains("stoop: skip"),
+            "{}",
+            stderr(&second)
+        );
+
+        let switches = if switch { vec![SPLIT] } else { vec![] };
+        let first = s.hook(&with(&[("UNRELATED_ENV", "first")], &switches));
+        success(&first);
+        s.clear_log();
+        let second = s.hook(&with(&[("UNRELATED_ENV", "second")], &switches));
+        success(&second);
+        assert!(
+            stderr(&second).contains("env `UNRELATED_ENV` changed")
+                && !stderr(&second).contains("stoop: skip"),
+            "{}",
+            stderr(&second)
+        );
+        let launches = s.launches();
+        assert!(
+            !launches.is_empty() && launches[0].args.is_empty(),
+            "{launches:?}"
+        );
+    }
 }
 
 /// T8 (D8): a unit's own output that a later run deletes is not kept, so the next run is not a skip.

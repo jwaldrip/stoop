@@ -77,6 +77,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         env_excluded: Vec::new(),
         restore: None,
         env_learned: None,
+        env_relevance: None,
     }
 }
 

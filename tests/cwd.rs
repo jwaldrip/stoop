@@ -95,6 +95,12 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
             "version": tracer_version::TRACER_VERSION
         },
         "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
+        "env_relevance": {
+            "reasons": {"PATH": "allowlisted"},
+            "ignored": [],
+            "complete": true,
+            "mention_hash": blake3::hash(b"cat ./data.txt ").to_hex().to_string()
+        },
         "inputs": [],
         "outputs": [],
         "ignore": ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/run",
@@ -107,7 +113,10 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
     }
     fs::write(
         dir.join(format!("{key}.json")),
-        serde_json::to_vec(&serde_json::json!({"v": 4, "key": key, "proofs": [proof]})).unwrap(),
+        serde_json::to_vec(
+            &serde_json::json!({"v": tracer_version::PROOF_VERSION, "key": key, "proofs": [proof]}),
+        )
+        .unwrap(),
     )
     .unwrap();
 }

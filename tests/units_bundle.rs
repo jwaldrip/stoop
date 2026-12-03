@@ -178,12 +178,23 @@ struct SavedProvenance {
     version: u32,
 }
 
+#[derive(Deserialize, Serialize)]
+struct SavedEnvRelevance {
+    reasons: BTreeMap<String, String>,
+    ignored: Vec<String>,
+    complete: bool,
+    mention_hash: String,
+    #[serde(default)]
+    full_environment: bool,
+}
+
 #[derive(Deserialize)]
 struct SavedProof {
     inputs: Vec<SavedInput>,
     outputs: Vec<SavedInput>,
     removed: Vec<String>,
     env: BTreeMap<String, String>,
+    env_relevance: Option<SavedEnvRelevance>,
     probes: BTreeMap<String, String>,
     env_excluded: Vec<String>,
     #[serde(default)]
@@ -227,6 +238,12 @@ fn digest_saved_proof(path: &Path) -> String {
         proof.provenance,
     ))
     .unwrap();
+    if let Some(relevance) = &proof.env_relevance {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"env_relevance\":");
+        serde_json::to_writer(&mut bytes, relevance).unwrap();
+        bytes.extend_from_slice(b"}]");
+    }
     if let Some(learned) = &proof.env_learned {
         assert_eq!(bytes.pop(), Some(b']'));
         bytes.extend_from_slice(b",{\"env_learned\":");

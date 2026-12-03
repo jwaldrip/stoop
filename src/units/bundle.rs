@@ -4143,6 +4143,7 @@ mod pass_tests {
             env_excluded: excluded.iter().map(|name| (*name).to_owned()).collect(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         // record() is best effort. A busy suite lock makes it return without writing, which happens while another
         // test thread's child still holds a copy of this suite's lock descriptor (see start_after_release). So it is
@@ -4191,6 +4192,7 @@ mod pass_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 
@@ -5135,6 +5137,7 @@ mod settle_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         let digest = proof.digest();
         let mut a = version(0);
@@ -6217,6 +6220,7 @@ mod keep_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 

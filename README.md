@@ -163,11 +163,15 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 |---|---|
 | Files read, executed, looked up or listed | Traced; every byte hashed, inside the repository and out |
 | A file that was absent and appears | Recorded as absent inside the repository |
-| The environment | Every variable, minus runner bookkeeping, a curated list of per-run and per-commit variables, and any variable learned to change on every run while it holds an identifier; `--ignore-env NAME` exempts one, `--env NAME` counts one back |
+| The environment | Names in the command text or a traced text input, plus implicit runtime variables. `--env NAME` forces a name to count; `--ignore-env NAME` exempts it |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
+
+Environment relevance is a heuristic. Variables read implicitly by a library, named only in a binary, or assembled dynamically can be missed unless they are on the implicit allowlist. Use `--env NAME` for those dependencies. A text input larger than 4 MiB, unreadable, or changed during scanning makes the scan count all candidate variables. Newly appearing names are checked against the recorded input files.
+
+Changed-unit hooks keep the full-environment guard. A changed environment runs the full command instead of a unit subset; unchanged environments retain the existing unit behavior.
 
 The script can change after the post-admission witness and before Bash opens it, including while lookup and probes run. Ledger and summary trust the configured `RUNNER_TEMP` route supplied by the runner. If `stoop/` already existed, marker survival across a machine crash is not guaranteed; a crashed runner ends the job. A test-only injected panic can occur before the restore veto; no stock-release trigger for that interval is known. Fault-injection exclusion applies to the stock release profile and published binaries; a custom release build with debug assertions can enable it.
 

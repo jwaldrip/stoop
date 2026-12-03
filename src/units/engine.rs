@@ -2768,6 +2768,7 @@ mod tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 
@@ -3445,6 +3446,7 @@ mod tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         view.whole = proof.digest();
         let proofs = [proof];

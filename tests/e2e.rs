@@ -662,12 +662,133 @@ fn run_with_foo(w: &Ws, v: &str, extra: &[&str]) -> String {
 }
 
 #[test]
-fn the_whole_environment_is_an_input() {
+fn an_unmentioned_environment_change_skips() {
     let w = Ws::new("env");
-    run_with_foo(&w, "a", &[]);
-    assert!(skipped(&run_with_foo(&w, "a", &[])));
-    let e = run_with_foo(&w, "b", &[]);
-    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
+    assert!(run_with_foo(&w, "a", &[]).contains("recorded"));
+    let output = run_with_foo(&w, "b", &[]);
+    assert!(skipped(&output), "{output}");
+}
+
+fn env_case(w: &Ws, name: &str, value: &str, extra: &[&str], subcommand: &str) -> String {
+    let mut args = vec![subcommand, "--root", ".", "--key", "case"];
+    args.extend(extra);
+    args.extend(["--", "sh", "-c", "cat in.txt > /dev/null"]);
+    let out = support::stoop()
+        .args(args)
+        .current_dir(&w.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.with_extension("case-store"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .env(name, value)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn an_unmentioned_ci_environment_change_skips() {
+    let w = Ws::new("ci-env-irrelevant");
+    assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("recorded"));
+    let output = env_case(&w, "CI_VARIANT", "two", &[], "run");
+    assert!(skipped(&output), "{output}");
+}
+
+#[test]
+fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
+    let w = Ws::new("env-in-file");
+    w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");
+    assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("recorded"));
+    let output = env_case(&w, "CI_VARIANT", "two", &[], "explain");
+    assert!(
+        output.contains("env `CI_VARIANT` changed") && output.contains("named in file in.txt"),
+        "{output}"
+    );
+    let output = env_case(&w, "CI_VARIANT", "two", &[], "run");
+    assert!(
+        !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_allowlisted_environment_change_runs() {
+    let w = Ws::new("env-allowlisted");
+    assert!(env_case(&w, "NODE_ENV", "one", &[], "run").contains("recorded"));
+    let output = env_case(&w, "NODE_ENV", "two", &[], "explain");
+    assert!(
+        output.contains("env `NODE_ENV` changed") && output.contains("allowlisted"),
+        "{output}"
+    );
+    let output = env_case(&w, "NODE_ENV", "two", &[], "run");
+    assert!(
+        !skipped(&output) && output.contains("env `NODE_ENV` changed"),
+        "{output}"
+    );
+}
+
+#[test]
+fn env_force_includes_an_unmentioned_variable() {
+    let w = Ws::new("env-forced");
+    assert!(run_with_foo(&w, "a", &["--env", "FOO"]).contains("recorded"));
+    let output = run_with_foo(&w, "b", &["--env", "FOO"]);
+    assert!(
+        !skipped(&output) && output.contains("env `FOO` changed"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_explicit_ignore_overrides_a_file_mention() {
+    let w = Ws::new("env-ignore-mentioned");
+    w.write("in.txt", "FOO\n");
+    assert!(run_with_foo(&w, "a", &["--ignore-env", "FOO"]).contains("recorded"));
+    let output = run_with_foo(&w, "b", &["--ignore-env", "FOO"]);
+    assert!(skipped(&output), "{output}");
+}
+
+#[test]
+fn force_include_wins_when_both_environment_options_name_the_same_variable() {
+    let w = Ws::new("env-both-options");
+    let options = ["--ignore-env", "FOO", "--env", "FOO"];
+    assert!(run_with_foo(&w, "a", &options).contains("recorded"));
+    let output = run_with_foo(&w, "b", &options);
+    assert!(
+        !skipped(&output) && output.contains("env `FOO` changed"),
+        "{output}"
+    );
+}
+
+#[test]
+fn old_format_proof_is_cold_even_with_tracer_version_fifteen() {
+    let w = Ws::new("env-old-format");
+    assert!(env_case(&w, "UNUSED_ENV", "one", &[], "run").contains("recorded"));
+    let path = w.root.with_extension("case-store").join("proofs/case.json");
+    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    proof["v"] = 4.into();
+    proof["proofs"][0]["provenance"]["version"] = 15.into();
+    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let output = env_case(&w, "UNUSED_ENV", "one", &[], "run");
+    assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+}
+
+#[test]
+fn a_new_format_proof_without_relevance_evidence_is_not_trusted() {
+    let w = Ws::new("env-missing-relevance");
+    assert!(env_case(&w, "UNUSED_ENV", "one", &[], "run").contains("recorded"));
+    let path = w.root.with_extension("case-store").join("proofs/case.json");
+    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    proof["proofs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("env_relevance");
+    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let output = env_case(&w, "UNUSED_ENV", "one", &[], "explain");
+    assert!(
+        output.contains("proof environment relevance missing or changed"),
+        "{output}"
+    );
 }
 
 fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
@@ -704,6 +825,7 @@ fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i
 #[test]
 fn environment_diagnostic_reports_a_changed_value() {
     let w = Ws::new("env-diagnostic-changed");
+    w.write("in.txt", "DIAG_FOO");
     let old = [("DIAG_FOO", "old-secret")];
     let new = [("DIAG_FOO", "new-secret")];
     let (code, first) = environment_diagnostic(&w, "run", &old);
@@ -725,6 +847,7 @@ fn environment_diagnostic_reports_a_changed_value() {
 #[test]
 fn environment_diagnostic_reports_an_added_variable() {
     let w = Ws::new("env-diagnostic-added");
+    w.write("in.txt", "DIAG_ADDED");
     assert!(environment_diagnostic(&w, "run", &[])
         .1
         .contains("recorded"));
@@ -740,6 +863,7 @@ fn environment_diagnostic_reports_an_added_variable() {
 #[test]
 fn environment_diagnostic_reports_a_removed_variable() {
     let w = Ws::new("env-diagnostic-removed");
+    w.write("in.txt", "DIAG_REMOVED");
     assert!(
         environment_diagnostic(&w, "run", &[("DIAG_REMOVED", "secret")])
             .1
@@ -757,6 +881,7 @@ fn environment_diagnostic_reports_a_removed_variable() {
 #[test]
 fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
     let w = Ws::new("env-diagnostic-explain");
+    w.write("in.txt", "DIAG_ALPHA DIAG_BETA DIAG_CHARLIE");
     let old = [
         ("DIAG_ALPHA", "old-secret"),
         ("DIAG_CHARLIE", "removed-secret"),
@@ -779,15 +904,22 @@ fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
     assert_eq!(
         lines,
         [
-            "  changed: env `DIAG_ALPHA`",
-            "  changed (added): env `DIAG_BETA`",
-            "  changed (removed): env `DIAG_CHARLIE`",
+            "  changed: env `DIAG_ALPHA` (named in file in.txt)",
+            "  changed (added): env `DIAG_BETA` (named in file in.txt)",
+            "  changed (removed): env `DIAG_CHARLIE` (named in file in.txt)",
         ],
         "{output}"
     );
     assert!(!output.contains("secret"), "{output}");
 
     let capped = Ws::new("env-diagnostic-explain-cap");
+    capped.write(
+        "in.txt",
+        &(0..25)
+            .map(|n| format!("DIAG_{n:02}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     assert!(environment_diagnostic(&capped, "run", &[])
         .1
         .contains("recorded"));
@@ -805,7 +937,7 @@ fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
         .collect();
     assert_eq!(lines.len(), 20, "{output}");
     assert!(
-        lines.contains(&"  changed (added): env `DIAG_19`"),
+        lines.contains(&"  changed (added): env `DIAG_19` (named in file in.txt)"),
         "{output}"
     );
     assert!(

@@ -380,37 +380,11 @@ fn hook_key(
     hook_key_with_config(hook, label, cwd, scope, None, false)
 }
 
-/// The environment counts as an input, because a variable read never shows up in
-/// a file trace. The runner's own per-run bookkeeping is exempt unless the command
-/// text names it, as are variables that differ on every start of the same machine.
-pub fn ambient_env(mention: &str, ignore: &[String]) -> Vec<String> {
-    const NOISY_PREFIX: &[&str] = &["GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STOOP_"];
-    const ALWAYS_SKIP: &[&str] = &[
-        "_",
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "TERM",
-        "HOSTNAME",
-        "INVOCATION_ID",
-        "JOURNAL_STREAM",
-        "SSH_AUTH_SOCK",
-        "XDG_RUNTIME_DIR",
-    ];
-    // A name that is not UTF-8 is fingerprinted by its exact bytes (see `env_key`), so a change to
-    // its value invalidates a proof like any other name. The ignore list and the skip list are
-    // text, so they match by key and by the name's bytes.
+/// Gather the candidate environment before deciding which names are relevant to a proof.
+pub fn ambient_env(_mention: &str, ignore: &[String]) -> Vec<String> {
     let mut names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| {
-            let key = env_key(&name);
-            let bytes = name.as_encoded_bytes();
-            if ALWAYS_SKIP.iter().any(|skip| bytes == skip.as_bytes()) || ignore.contains(&key) {
-                return None;
-            }
-            let noisy = NOISY_PREFIX.iter().any(|p| bytes.starts_with(p.as_bytes()));
-            // The command text is text, so a name that is not UTF-8 is matched in lossy form.
-            (!noisy || mention.contains(name.to_string_lossy().as_ref())).then_some(key)
-        })
+        .map(|(name, _)| env_key(&name))
+        .filter(|key| !ignore.contains(key))
         .collect();
     names.sort();
     names
@@ -701,11 +675,26 @@ pub fn env_hash_bytes(name: &str, value: &[u8], salt: Option<&[u8]>) -> String {
 fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String> {
     names
         .iter()
-        .map(|n| {
-            let value = std::env::var_os(env_name(n)).unwrap_or_default();
-            (n.clone(), env_hash_bytes(n, value.as_encoded_bytes(), salt))
+        .filter_map(|name| {
+            let value = std::env::var_os(env_name(name))?;
+            Some((
+                name.clone(),
+                env_hash_bytes(name, value.as_encoded_bytes(), salt),
+            ))
         })
         .collect()
+}
+fn environment_label(name: &str) -> String {
+    if name.starts_with('\0') {
+        let escaped = format!("{:?}", env_name(name));
+        let display = escaped
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&escaped);
+        format!("env `{display}`")
+    } else {
+        format!("env `{name}`")
+    }
 }
 
 fn environment_differences(
@@ -741,17 +730,7 @@ fn environment_differences(
         if differences.len() == limit {
             continue;
         }
-        let label = if name.starts_with('\0') {
-            let escaped = format!("{:?}", env_name(name));
-            let display = escaped
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(&escaped);
-            format!("env `{display}`")
-        } else {
-            format!("env `{name}`")
-        };
-        differences.push((label, reason));
+        differences.push((environment_label(name), reason));
     }
     (differences, count)
 }
@@ -765,6 +744,42 @@ mod env_diagnostics_tests {
             .iter()
             .map(|(name, hash)| ((*name).into(), (*hash).into()))
             .collect()
+    }
+
+    #[test]
+    fn an_environment_miss_for_a_hook_requires_the_full_command() {
+        assert!(conservative_hook_environment(true, false, "environment"));
+        assert!(!conservative_hook_environment(false, false, "environment"));
+        assert!(!conservative_hook_environment(true, true, "environment"));
+        assert!(!conservative_hook_environment(true, false, "input"));
+    }
+
+    #[test]
+    fn shell_mentions_ignore_transient_script_path_but_keep_the_body_and_arguments() {
+        let mut opts = Opts {
+            shell_key: true,
+            mention: "echo $BODY_NAME".into(),
+            argv: [
+                "bash",
+                "--noprofile",
+                "--norc",
+                "-eo",
+                "pipefail",
+                "--",
+                "/tmp/one",
+                "ARG_NAME",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            ..Opts::default()
+        };
+        let first = command_mentions(&opts);
+        opts.argv[6] = "/tmp/two".into();
+        let second = command_mentions(&opts);
+        assert_eq!(first, second);
+        assert!(first.contains("BODY_NAME") && first.contains("ARG_NAME"));
+        assert!(!first.contains("/tmp/one"));
     }
 
     #[test]
@@ -2430,16 +2445,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 .and_then(|v| parse_age(&v).ok())
         })
         .unwrap_or(DEFAULT_MAX_AGE);
-    // The words are mentioned as lossy text: the names a command can mention are ASCII.
-    let mention = format!(
-        "{} {}",
-        o.argv
-            .iter()
-            .map(|word| word.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" "),
-        o.mention
-    );
+    let mention = command_mentions(&o);
     let maintenance = maintenance_count();
     let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
     let mut candidates = ambient_env(&mention, &o.ignore_env);
@@ -2456,7 +2462,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         std::borrow::Cow::Borrowed(o.env.as_slice())
     };
     let salt = env_salt();
-    let mut volatile = volatile::decide(&volatile::Request {
+    let volatile = volatile::decide(&volatile::Request {
         store: &volatile_store,
         key: &key,
         candidates: &candidates,
@@ -2465,38 +2471,28 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         ignore: &o.ignore_env,
         salt: salt.as_deref(),
         learn: learning_on(&o),
-        // A run that does not write its record, or only explains, observes in memory: it must not
-        // change what a trusted run has learned.
         persist: !explain && !o.no_record,
         now: now(),
     });
-    // Previously learned names can reenter the plan even when absent from candidates.
-    volatile.plan.counted.retain(|name| !injected(name));
-    volatile.plan.excluded.retain(|(name, _)| !injected(name));
-    volatile.plan.learned.retain(|name| !injected(name));
-    for line in &volatile.changes {
-        if !o.quiet {
-            eprintln!("stoop: {line}");
-        }
-    }
     if let Some(warning) = &volatile.warning {
         if !o.quiet {
-            eprintln!("{warning}");
+            eprintln!(
+                "{}",
+                warning.replace(
+                    "; counting every variable",
+                    "; environment relevance still applies"
+                )
+            );
         }
     }
-    if explain && !o.quiet {
-        for (name, why) in &volatile.plan.excluded {
-            eprintln!("stoop: ignoring env {}: {why}", volatile::safe(name));
-        }
-    }
-    let env_excluded: Vec<String> = volatile
-        .plan
-        .excluded
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
-    let env_now = env_hashes(&volatile.plan.counted, salt.as_deref());
-    let env_learned = volatile.plan.learned;
+    // Relevance supersedes volatility exclusions: a name in a read file must count
+    // even if it was previously learned as volatile.
+    candidates.extend(forced.iter().cloned());
+    candidates.sort();
+    candidates.dedup();
+    let env_now = env_hashes(&candidates, salt.as_deref());
+    let env_excluded = Vec::new();
+    let env_learned = Vec::new();
 
     let remote = o
         .sync
@@ -2624,6 +2620,24 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         runtime.report.reason_code = lookup.reason_code;
     });
     units::profile::record("run.lookup", started);
+    // A malformed or differently keyed proof cannot authorize a unit decision,
+    // even when another stored proof supplied the lookup's first miss reason.
+    if cx.hook.is_some() {
+        let mention_hash = blake3::hash(command_mentions(&o).as_bytes()).to_hex();
+        if lookup.proofs.iter().any(|proof| {
+            proof
+                .env_relevance
+                .as_ref()
+                .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
+        }) {
+            return finish_legacy(&cx, key, &mut lookup);
+        }
+    }
+    let hook_env_miss = conservative_hook_environment(
+        cx.hook.is_some(),
+        lookup.hit_idx.is_some(),
+        lookup.reason_code,
+    );
     let started = units::profile::start();
     // The roster is taken before the command launches. Only a run that launches takes it: a
     // whole-command hit that is skipped never walks the tree. This is the skip legacy_finish applies.
@@ -2637,7 +2651,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let started = units::profile::start();
     // With `STOOP_SPLIT` on, the decision engine judges the run before any attribution pass (spec 3.10). Explain judges
     // the suite it names, because it takes no roster. A run judges the roster it took.
-    let named = (explain && split)
+    let named = (explain && split && !hook_env_miss)
         .then(|| {
             let refusal = units_refusal(&cx, config_invalid, independent_false);
             unit_suite(&cx, &config, refusal)
@@ -2648,7 +2662,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     } else {
         pending.as_ref()
     };
-    let verdict = split
+    let verdict = (split && !hook_env_miss)
         .then(|| {
             roster.map(|pending| {
                 units::engine::decide(
@@ -2805,7 +2819,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // The one call that dispatches an attribution pass (spec 3.1). Removing this statement returns every hooked run
     // to the legacy path. A full decision of the engine skips it. Under the switch no attribution pass decides a
     // verdict: the full command does (spec 3.10, issue #84), so the call is skipped there too.
-    if !engine_full && !split {
+    if !engine_full && !split && !hook_env_miss {
         if let Some(outcome) = pending.as_ref().and_then(|pending| {
             units::attribution::pass(
                 &cx,
@@ -2904,6 +2918,74 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     outcome
+}
+
+fn conservative_hook_environment(hook: bool, hit: bool, reason: &str) -> bool {
+    hook && !hit && reason == "environment"
+}
+
+fn command_mentions(o: &Opts) -> String {
+    format!(
+        "{} {}",
+        o.argv
+            .iter()
+            .enumerate()
+            // shell_mode's seventh argv is the per-run script path, not command identity.
+            .filter(|(index, _)| !o.shell_key || *index != 6)
+            .map(|(_, word)| word.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" "),
+        o.mention
+    )
+}
+
+pub(crate) struct EnvComparison {
+    pub(crate) saved: BTreeMap<String, String>,
+    pub(crate) current: BTreeMap<String, String>,
+    pub(crate) reasons: BTreeMap<String, String>,
+}
+
+/// Compare only names the recorded command could read. Explicit exclusions win
+/// unless the same name was forced with --env, matching the existing CLI policy.
+pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvComparison> {
+    let relevance = proof.env_relevance.as_ref()?;
+    let o = cx.o;
+    let included = |name: &String| !o.ignore_env.contains(name) || o.env.contains(name);
+    let candidates: Vec<String> = cx
+        .env_now
+        .keys()
+        .chain(relevance.reasons.keys())
+        .chain(o.env.iter())
+        .filter(|name| included(name))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let reasons = crate::env_relevance::current(
+        cx.root,
+        &proof.inputs,
+        relevance,
+        &candidates,
+        &command_mentions(o),
+        &o.env,
+    )?;
+    let saved = proof
+        .env
+        .iter()
+        .filter(|(name, _)| included(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let current = cx
+        .env_now
+        .iter()
+        .filter(|(name, _)| reasons.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    Some(EnvComparison {
+        saved,
+        current,
+        reasons,
+    })
 }
 
 fn exclusions_match(
@@ -3179,7 +3261,6 @@ fn lookup_worker(
     let bypass = cx.bypass || refused;
     let explain = cx.explain;
     let no_record = o.no_record;
-    let env_now = &cx.env_now;
     let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
     let excluded_now: BTreeSet<&String> = env_excluded.iter().collect();
@@ -3257,6 +3338,7 @@ fn lookup_worker(
             let mut candidate = None;
             let mut omitted_environment_differences = 0;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
+            let environment = relevant_environment(cx, p);
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
@@ -3268,11 +3350,21 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
-            } else if &p.env != env_now {
+            } else if environment.is_none() {
                 candidate_reason = "environment";
+                vec![(
+                    "proof environment relevance".to_string(),
+                    "missing or changed",
+                )]
+            } else if environment
+                .as_ref()
+                .is_some_and(|env| env.saved != env.current)
+            {
+                candidate_reason = "environment";
+                let env = environment.as_ref().unwrap();
                 let (diffs, count) = environment_differences(
-                    &p.env,
-                    env_now,
+                    &env.saved,
+                    &env.current,
                     if explain && !o.quiet { 20 } else { 1 },
                 );
                 omitted_environment_differences = count - diffs.len();
@@ -3395,10 +3487,16 @@ fn lookup_worker(
                         );
                     }
                     for (path, w) in diffs.iter().take(20) {
+                        let reason = environment.as_ref().and_then(|env| {
+                            env.reasons
+                                .iter()
+                                .find(|(name, _)| environment_label(name) == *path)
+                                .map(|(_, why)| format!(" ({})", shown_text(why)))
+                        });
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
                         } else {
-                            eprintln!("  {w}: {}", shown_text(path));
+                            eprintln!("  {w}: {}{}", shown_text(path), reason.unwrap_or_default());
                         }
                     }
                     // Restore details are printed by the caller after it builds the plan.
@@ -3878,6 +3976,22 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 stat.consumed &= candidates.contains(&stat.key);
             }
             let n = inputs.len();
+            let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
+            env_candidates.extend(o.env.iter().cloned());
+            env_candidates.sort();
+            env_candidates.dedup();
+            let mention = command_mentions(o);
+            let relevance = if hook.is_some() {
+                crate::env_relevance::record_all(&env_candidates, &mention)
+            } else {
+                crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
+            };
+            let env = cx
+                .env_now
+                .iter()
+                .filter(|(name, _)| relevance.reasons.contains_key(*name))
+                .map(|(name, hash)| (name.clone(), hash.clone()))
+                .collect();
             let mut proof = Proof {
                 created: now(),
                 duration_ms: Some(duration_ms),
@@ -3889,7 +4003,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 cwd: Some(rel_cwd.clone()),
                 scope: scope.clone(),
                 provenance: Some(trace::Provenance::current()),
-                env: cx.env_now.clone(),
+                env,
+                env_relevance: Some(relevance),
                 env_excluded: cx.env_excluded.clone(),
                 env_learned: Some(cx.env_learned.clone()),
                 inputs,
@@ -5948,6 +6063,7 @@ mod lookup_seen_tests {
             env_excluded,
             restore: None,
             env_learned: Some(Vec::new()),
+            env_relevance: None,
         };
         store.save("with-marker", proof.clone()).unwrap();
         let (env, env_excluded) = snapshot(&empty, "first-instance-123");
@@ -6039,6 +6155,7 @@ mod lookup_seen_tests {
             env_excluded: vec![],
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         let mut miss1 = hit.clone();
         miss1.inputs = vec![a.clone(), missing("missing1")];

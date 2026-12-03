@@ -25,6 +25,16 @@ struct RecordedProvenance {
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
+struct RecordedEnvRelevance {
+    reasons: std::collections::BTreeMap<String, String>,
+    ignored: Vec<String>,
+    complete: bool,
+    mention_hash: String,
+    #[serde(default)]
+    full_environment: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
 struct RecordedOidBasis {
     text: String,
     eol: String,
@@ -937,6 +947,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         outputs: Vec<Input>,
         removed: Vec<String>,
         env: BTreeMap<String, String>,
+        env_relevance: Option<RecordedEnvRelevance>,
         probes: BTreeMap<String, String>,
         #[serde(default)]
         env_excluded: Vec<String>,
@@ -997,6 +1008,12 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 &p.provenance,
             ))
             .unwrap();
+            if let Some(relevance) = &p.env_relevance {
+                assert_eq!(bytes.pop(), Some(b']'));
+                bytes.extend_from_slice(b",{\"env_relevance\":");
+                serde_json::to_writer(&mut bytes, relevance).unwrap();
+                bytes.extend_from_slice(b"}]");
+            }
             if let Some(learned) = &p.env_learned {
                 assert_eq!(bytes.pop(), Some(b']'));
                 bytes.extend_from_slice(b",{\"env_learned\":");
@@ -1076,6 +1093,7 @@ fn concurrent_proof_race(proof_only: bool) {
         outputs: Vec<Input>,
         removed: Vec<String>,
         env: std::collections::BTreeMap<String, String>,
+        env_relevance: Option<RecordedEnvRelevance>,
         probes: std::collections::BTreeMap<String, String>,
         #[serde(default)]
         env_excluded: Vec<String>,
@@ -1164,6 +1182,12 @@ fn concurrent_proof_race(proof_only: bool) {
             &p.provenance,
         ))
         .unwrap();
+        if let Some(relevance) = &p.env_relevance {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.extend_from_slice(b",{\"env_relevance\":");
+            serde_json::to_writer(&mut bytes, relevance).unwrap();
+            bytes.extend_from_slice(b"}]");
+        }
         if let Some(learned) = &p.env_learned {
             assert_eq!(bytes.pop(), Some(b']'));
             bytes.extend_from_slice(b",{\"env_learned\":");
