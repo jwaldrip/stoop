@@ -92,7 +92,7 @@
   <div class="lines-body">
     <h2>One step in GitHub Actions.</h2>
     <p>Add the action after checkout, then wrap the commands you want it to check.</p>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963
 - <span class="k">run</span>: stoop run -- cargo test</code></pre>
     <p class="aside">The action installs stoop and manages its job cache. Grant <code>id-token: write</code> to the recording job so pull requests can verify its store. Or set <code>shell: stoop sh {0}</code> to wrap whole shell steps. See the recipe for the trust limits.</p>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
