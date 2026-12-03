@@ -8,6 +8,7 @@ fi
 root=$1
 collector/scripts/validate-ci-context.sh
 umask 077
+for key in "${!TF_LOG@}"; do unset "$key"; done
 dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stoop-plan.XXXXXXXX")
 trap 'rm -rf -- "$dir"' EXIT
 mkdir -p "$dir/collector/terraform" "$dir/collector/internal/store/firestore"

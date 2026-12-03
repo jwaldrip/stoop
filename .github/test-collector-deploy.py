@@ -192,6 +192,7 @@ fi
         self.assertIn("backend \"local\" {}", plan_script)
         self.assertIn("default.tfstate?alt=media", plan_script)
         self.assertIn("-lock=false", plan_script)
+        self.assertIn('for key in "${!TF_LOG@}"; do unset "$key"; done', plan_script)
         self.assertIn("404) rm -f \"$state\"", plan_script)
         self.assertIn("*) echo", plan_script)
         self.assertIn("sentinel image digest", plan_script)
