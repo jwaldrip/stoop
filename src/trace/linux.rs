@@ -3676,9 +3676,7 @@ impl Tracer<'_> {
     fn finish_accept(&mut self, result: Option<i64>) {
         match result {
             Some(fd) if fd < 0 => {}
-            Some(_) => self.flag(
-                "it accepted a connection whose peer a file trace cannot see; pass --allow-network to record it anyway",
-            ),
+            Some(_) => {}
             None => self.flag("it accepted a connection whose peer could not be inspected"),
         }
     }
@@ -3688,7 +3686,6 @@ impl Tracer<'_> {
             return;
         };
         if result == Some(0) {
-            self.refuse_local_connect(&pending.what);
             return;
         }
         if result != Some(-(libc::ENOENT as i64)) {
