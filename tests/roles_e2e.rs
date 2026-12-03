@@ -585,23 +585,30 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
         "{}",
         stderr(&first)
     );
-    let shadow = |ordinary: &str| {
+    let shadow = |stoop: &str, runner: &str, job: &str, ordinary: &str| {
         work.command("run", &["--no-record"], SCRIPT)
             .args(["stoop-shell", "{changed}"])
-            .env("STOOP_SHADOW", "2")
-            .env("RUNNER_EPHEMERAL", "new")
-            .env("CI_JOB_ID", "101")
+            .env("STOOP_SHADOW", stoop)
+            .env("RUNNER_EPHEMERAL", runner)
+            .env("CI_JOB_ID", job)
             .env("ORDINARY_INPUT", ordinary)
             .output()
             .unwrap()
     };
-    let unchanged = shadow("stable");
-    assert!(
-        stderr(&unchanged).contains("stoop: would skip"),
-        "{}",
-        stderr(&unchanged)
-    );
-    let changed = shadow("changed");
+    let mut decisions = Vec::new();
+    let mut details = String::new();
+    for (stoop, runner, job) in [
+        ("2", "old", "100"),
+        ("1", "new", "100"),
+        ("1", "old", "101"),
+    ] {
+        let unchanged = shadow(stoop, runner, job, "stable");
+        let text = stderr(&unchanged);
+        decisions.push(text.contains("stoop: would skip"));
+        details.push_str(&text);
+    }
+    assert_eq!(decisions, [true, true, true], "{details}");
+    let changed = shadow("1", "old", "100", "changed");
     assert!(
         !stderr(&changed).contains("stoop: would skip"),
         "{}",
@@ -617,6 +624,7 @@ fn hook_force_includes_a_noisy_environment_name() {
     let first = work
         .command("run", &["--env", "RUNNER_EPHEMERAL"], SCRIPT)
         .args(["stoop-shell", "{changed}"])
+        .env("STOOP_SHADOW", "1")
         .env("RUNNER_EPHEMERAL", "old")
         .output()
         .unwrap();
@@ -625,13 +633,21 @@ fn hook_force_includes_a_noisy_environment_name() {
         "{}",
         stderr(&first)
     );
-    let changed = work
-        .command("run", &["--no-record", "--env", "RUNNER_EPHEMERAL"], SCRIPT)
-        .args(["stoop-shell", "{changed}"])
-        .env("STOOP_SHADOW", "1")
-        .env("RUNNER_EPHEMERAL", "new")
-        .output()
-        .unwrap();
+    let shadow = |value: &str| {
+        work.command("run", &["--no-record", "--env", "RUNNER_EPHEMERAL"], SCRIPT)
+            .args(["stoop-shell", "{changed}"])
+            .env("STOOP_SHADOW", "1")
+            .env("RUNNER_EPHEMERAL", value)
+            .output()
+            .unwrap()
+    };
+    let unchanged = shadow("old");
+    assert!(
+        stderr(&unchanged).contains("stoop: would skip"),
+        "{}",
+        stderr(&unchanged)
+    );
+    let changed = shadow("new");
     assert!(
         !stderr(&changed).contains("stoop: would skip"),
         "{}",
