@@ -247,6 +247,66 @@ fn explain_names_why_a_ci_variable_counts() {
 }
 
 #[test]
+fn explain_a_removed_marker_gated_name_keeps_its_saved_reason() {
+    let w = Ws::new("explain-marker-removed");
+    let id = opaque(0);
+    assert!(w.run(&[("NSC_VM_ID", &id)]).contains("recorded"));
+    let (code, stderr) = w.stoop(
+        &[],
+        &[
+            "explain", "--root", ".", "--key", "v", "--", "sh", "-c", SCRIPT,
+        ],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("env `NSC_VM_ID` changed (removed)")
+            && stderr
+                .contains("curated for a provider whose marker is absent; counted until learned"),
+        "{stderr}"
+    );
+    let run = w.run(&[]);
+    assert!(
+        !skipped(&run) && run.contains("env `NSC_VM_ID` changed (removed)"),
+        "{run}"
+    );
+}
+
+#[test]
+fn explaining_a_learned_marker_gated_name_does_not_change_decisions() {
+    let control = Ws::new("explain-marker-control");
+    let explained = Ws::new("explain-marker-learned");
+    for w in [&control, &explained] {
+        for i in 0..3 {
+            let stderr = w.run(&[("NSC_VM_ID", &opaque(i))]);
+            assert!(!skipped(&stderr) && stderr.contains("recorded"), "{stderr}");
+        }
+    }
+    let next = opaque(3);
+    let (code, stderr) = explained.stoop(
+        &[("NSC_VM_ID", &next)],
+        &[
+            "explain", "--root", ".", "--key", "v", "--", "sh", "-c", SCRIPT,
+        ],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("env `NSC_VM_ID` changed (removed)")
+            && stderr
+                .contains("curated for a provider whose marker is absent; counted until learned"),
+        "{stderr}"
+    );
+    for w in [&control, &explained] {
+        let run = w.run(&[("NSC_VM_ID", &next)]);
+        assert!(
+            !skipped(&run) && run.contains("env `NSC_VM_ID` changed (removed)"),
+            "{run}"
+        );
+        let skip = w.run(&[("NSC_VM_ID", &opaque(4))]);
+        assert!(skipped(&skip), "{skip}");
+    }
+}
+
+#[test]
 fn learning_does_not_delay_skips_for_an_irrelevant_name() {
     let w = Ws::new("learn");
     for i in 0..5 {

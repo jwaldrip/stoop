@@ -3612,7 +3612,20 @@ fn lookup_worker(
                             env.reasons
                                 .iter()
                                 .find(|(name, _)| environment_label(name) == *path)
-                                .map(|(_, why)| format!(" ({})", shown_text(why)))
+                                .map(|(_, why)| why.as_str())
+                                .or_else(|| {
+                                    let saved = p.env_relevance.as_ref()?;
+                                    saved
+                                        .ignored
+                                        .iter()
+                                        .find(|name| {
+                                            p.env.contains_key(*name)
+                                                && volatile::marker_gated(name)
+                                                && environment_label(name) == *path
+                                        })
+                                        .map(|_| volatile::UNVOUCHED)
+                                })
+                                .map(|why| format!(" ({})", shown_text(why)))
                         });
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
