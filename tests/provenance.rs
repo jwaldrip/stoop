@@ -157,6 +157,13 @@ fn a_different_tracer_or_version_cannot_use_the_proof() {
 }
 
 #[test]
+fn version_14_unix_peer_proofs_are_cold() {
+    let mut p = current();
+    p["version"] = 14.into();
+    assert_cold(Some(p), "provenance changed");
+}
+
+#[test]
 fn legacy_proofs_without_provenance_are_cold() {
     assert_cold(None, "no proof yet");
 }

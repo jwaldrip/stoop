@@ -52,7 +52,7 @@ By default, the proof key includes the command and its working directory relativ
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
-Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 13 makes v0.3.1 treat current proofs as cold; the planner also requires tracer version 13 or later. Proof format 4 is unchanged, so older versions can still parse the file; every reader of a shared store needs the new option checks before relying on network permission and ignore-rule matching. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown. A skip also reports the recorded run time when available; that time includes tracing overhead. macOS runs commands without tracing and never skips.
+Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. Proof format 4 is unchanged, so older versions can still parse the file; every reader of a shared store needs the new option checks before relying on network permission and ignore-rule matching. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown. A skip also reports the recorded run time when available; that time includes tracing overhead. macOS runs commands without tracing and never skips.
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
@@ -65,7 +65,7 @@ After checkout, add the action once, then wrap the commands you want it to check
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
+  - uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963
   - run: stoop run -- cargo test
 ```
 
