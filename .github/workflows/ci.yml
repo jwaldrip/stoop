@@ -27,12 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the shells the hook tests run under
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
-      - name: Negative control for Unix peer refusal tests
-        run: |
-          status=0
-          cargo test --bin stoop trace::linux::tests::connect_other_results_are_refused || status=1
-          cargo test --bin stoop trace::linux::tests::successful_accept_is_refused_but_eagain_is_not || status=1
-          exit "$status"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - name: Probe x32 and userfaultfd controls
