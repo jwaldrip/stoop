@@ -19,6 +19,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      STOOP_REPORT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,8 +58,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - uses: jwaldrip/stoop@v0.4.0
+      - name: Prepare private job state
         if: steps.scope.outputs.run == 'true'
+        # stoop: unwrapped -- prepares the owner-only directory used for job metrics
+        run: install -d -m 0700 "$RUNNER_TEMP/stoop"
+      - name: Set up stoop
+        id: stoop_setup
+        if: steps.scope.outputs.run == 'true'
+        uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963 # v0.5.0
+        with:
+          scope: collector-test
       - name: Download Go modules
         if: steps.scope.outputs.run == 'true'
         working-directory: collector
@@ -96,6 +106,10 @@ jobs:
         working-directory: collector
         # The inner stoop traces children and cannot run beneath another tracer.
         run: go test -tags=e2e ./e2e
+      - name: Report job metrics
+        if: ${{ always() && !cancelled() && steps.scope.outputs.run == 'true' && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
+        # stoop: unwrapped -- sending a report is a side effect
+        run: stoop report
       - name: Stop local emulator
         if: always() && steps.scope.outputs.run == 'true'
         run: |
