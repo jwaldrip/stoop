@@ -148,23 +148,32 @@ test("small, negative and developer numbers keep their units and signs", async (
 
 test("a paused, failing or unreachable collector, or an answer of the wrong shape, shows no numbers", async () => {
   const populated = fixture("totals-populated.json");
-  const negative = JSON.parse(populated);
-  negative.last_30_days.jobs = -1;
+  const altered = (change) => {
+    const body = JSON.parse(populated);
+    change(body);
+    return json(JSON.stringify(body));
+  };
+  const unreadable = "The collector's answer could not be read, so the totals cannot be shown.";
   const cases = [
     ["paused", bare(410), "Reading is paused on the collector, so the totals cannot be shown."],
     ["unavailable", bare(429), "The collector is busy, so the totals cannot be shown. Try again in a minute."],
     ["unavailable", bare(503), "The collector answered HTTP 503, so the totals cannot be shown."],
     ["unavailable", null, "The collector could not be reached, so the totals cannot be shown."],
     ["unavailable", { status: 200, headers: { "content-type": "application/json" }, body: populated }, "The collector could not be reached, so the totals cannot be shown."],
-    ["unavailable", json("{"), "The collector's answer could not be read, so the totals cannot be shown."],
-    ["unavailable", json(JSON.stringify({ ...JSON.parse(populated), v: 2 })), "The collector's answer could not be read, so the totals cannot be shown."],
-    ["unavailable", json(JSON.stringify(negative)), "The collector's answer could not be read, so the totals cannot be shown."],
+    ["unavailable", json("{"), unreadable],
+    ["unavailable", altered((b) => { b.v = 2; }), unreadable],
+    ["unavailable", altered((b) => { b.last_30_days.jobs = -1; }), unreadable],
+    // Out-of-range dates: a month that does not exist, a day past the end of its month, and an as-of stamp that is not a time.
+    ["unavailable", altered((b) => { b.last_30_days.from = "2026-13-01"; }), unreadable],
+    ["unavailable", altered((b) => { b.since_launch.complete_from = "2026-02-30"; }), unreadable],
+    ["unavailable", altered((b) => { b.as_of = "2026-13-03T18:20:05Z"; }), unreadable],
   ];
   for (const [expected, reply, message] of cases) {
     const { cdp, problems, state } = await openHome(totalsAnswer(reply));
     assert.equal(state, expected, message);
     assert.equal(await textOf(cdp, '[data-live="totals"]'), message);
     assert.equal(await hasTable(cdp), false);
+    assert.equal(await cdp.evaluate(`document.querySelector('[data-live="totals"]').hasAttribute("aria-busy")`), false, "the region is no longer busy");
     assert.deepEqual(problems, []);
     cdp.close();
   }
@@ -225,15 +234,25 @@ test("an ID with no reports reads as none, and anything that is not an ID is ref
   cdp.close();
 });
 
-test("a paused or unreachable collector shows no badge", async () => {
+test("a paused or unreachable collector, or a badge answer with an impossible date, shows no badge", async () => {
+  const badgeWith = (change) => {
+    const body = JSON.parse(fixture("badge-populated.json"));
+    change(body);
+    return json(JSON.stringify(body));
+  };
+  const unreadable = "The collector's answer could not be read, so the badge cannot be shown.";
   for (const [reply, expected, message] of [
     [bare(410), "paused", "Reading is paused on the collector, so the badge cannot be shown."],
     [null, "unavailable", "The collector could not be reached, so the badge cannot be shown."],
+    [badgeWith((b) => { b.last_30_days.to = "2026-13-01"; }), "unavailable", unreadable],
+    [badgeWith((b) => { b.last_30_days.from = "2026-11-31"; }), "unavailable", unreadable],
+    [badgeWith((b) => { b.as_of = "2026-12-32T18:20:05Z"; }), "unavailable", unreadable],
   ]) {
-    const { cdp, problems } = await openHome(badgeAnswer(reply, ""));
-    assert.equal(await lookUp(cdp, BADGE), expected);
+    const { cdp, problems } = await openHome(badgeAnswer(reply, fixture("badge-populated.svg")));
+    assert.equal(await lookUp(cdp, BADGE), expected, message);
     assert.equal(await result(cdp), message);
     assert.equal(await cdp.evaluate(`document.querySelectorAll('form[data-live="badge"] img').length`), 0);
+    assert.equal(await cdp.evaluate(`document.querySelector('form[data-live="badge"] button').disabled`), false, "the button works again");
     assert.deepEqual(problems, []);
     cdp.close();
   }

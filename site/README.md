@@ -21,7 +21,7 @@ The browser tests use Node's built-in WebSocket client, which needs Node 22. The
 
 ## Pages
 
-Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs`, and give it a one-line summary in `SUMMARY` (the build fails without one). Give every `h2` an `id`: the docs layout lists them beside the page on wide screens.
+Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs` and to `DOCS` in `src/mcp/content.rs` in the same order (`tests/mcp_drift.rs` checks they agree), and give it a one-line summary in `SUMMARY` (the build fails without one). Give every `h2` an `id`: the docs layout lists them beside the page on wide screens.
 
 The build also prepares markup for reading: each table cell gets a `data-label` with its column name, so a table stacked on a narrow screen keeps its headings, and short flags or bracketed options in inline code (`[--store DIR]`) are kept from breaking across lines.
 

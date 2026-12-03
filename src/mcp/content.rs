@@ -10,7 +10,7 @@ use std::path::Path;
 pub const GUIDE: &str = include_str!("../../site/static/AGENTS.md");
 
 /// The human docs, in the order the site lists them (build.mjs DOCS). The drift test checks it.
-pub const DOCS: [(&str, &str); 9] = [
+pub const DOCS: [(&str, &str); 10] = [
     ("getting-started", "Getting started"),
     ("how-it-works", "How it works"),
     ("ci", "CI recipes"),
@@ -20,6 +20,7 @@ pub const DOCS: [(&str, &str); 9] = [
     ("blind-spots", "Blind spots"),
     ("faq", "FAQ"),
     ("roadmap", "Roadmap"),
+    ("privacy", "Privacy"),
 ];
 
 pub struct Section {

@@ -34,7 +34,12 @@
   // ---- Checking: a response is shown only when it has the shape the collector sends.
   const whole = (v) => Number.isSafeInteger(v) && v >= 0;
   const isObject = (v) => v !== null && typeof v === "object";
-  const isDay = (v) => typeof v === "string" && DAY.test(v) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+  // A real calendar day: an impossible one such as 2026-13-01 makes an invalid Date, which has no ISO form.
+  const isDay = (v) => {
+    if (typeof v !== "string" || !DAY.test(v)) return false;
+    const day = new Date(`${v}T00:00:00Z`);
+    return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === v;
+  };
   const counters = (m) => isObject(m) && COUNTERS.every((k) => whole(m[k])) && Number.isSafeInteger(m.net_saved_ms)
     && m.skipped <= m.checks && m.skipped_unknown <= m.skipped;
   const period = (w, projects) => isObject(w) && counters(w) && counters(w.developer)
@@ -45,6 +50,14 @@
     && typeof b.since_launch.complete === "boolean" && isDay(b.since_launch.complete_from)
     && whole(b.since_launch.unverified_days) && whole(b.since_launch.pending_days);
   const badgeShape = (b) => stamped(b) && period(b.last_30_days, false);
+  // A check that throws on a malformed value counts as a failed check, so the page still settles.
+  const fits = (shape, body) => {
+    try {
+      return shape(body) === true;
+    } catch {
+      return false;
+    }
+  };
 
   // ---- Formatting. A duration is rounded down to the precision it is shown at, so none is overstated.
   function duration(ms) {
@@ -141,7 +154,7 @@
     region.replaceChildren(state("Reading the totals from the collector."));
     const answer = await read("/v1/totals");
     const body = answer.body;
-    if (answer.state === "ok" && totalsShape(body)) {
+    if (answer.state === "ok" && fits(totalsShape, body)) {
       const last = body.last_30_days;
       const since = body.since_launch;
       if (quiet(last) && quiet(since)) {
@@ -206,7 +219,7 @@
       const answer = await read(`/b/${id}.json`);
       reading = false;
       button.disabled = false;
-      if (answer.state === "ok" && badgeShape(answer.body)) showBadge(form, result, id, answer.body);
+      if (answer.state === "ok" && fits(badgeShape, answer.body)) showBadge(form, result, id, answer.body);
       else say(answer.state === "paused" ? "paused" : "unavailable", trouble(answer.state === "ok" ? { state: "unreadable" } : answer, "the badge"));
     });
     form.dataset.state = "idle";
