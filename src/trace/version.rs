@@ -8,7 +8,7 @@ pub const TRACER_VERSION: u32 = 15;
 /// A version bump must revisit which older proofs prune treats as unreferenced.
 // Integration tests include this file by path and do not read every constant.
 #[allow(dead_code)]
-pub const PROOF_VERSION: u32 = 4;
+pub const PROOF_VERSION: u32 = 5;
 /// Recorder semantics older than this floor may produce unsound plan proofs.
 /// Raise it together with `TRACER_VERSION` when recorder changes make earlier proofs unsound.
 #[allow(dead_code)]

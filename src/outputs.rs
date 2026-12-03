@@ -4514,7 +4514,12 @@ mod unix {
             let outputs = proof_store.join("outputs");
             fs::write(
                 proof_store.join("proofs/bad.json"),
-                br#"{"v":4,"key":"bad","proofs":[{"created":1,"argv":[],"inputs":[]}]}"#,
+                serde_json::to_vec(&serde_json::json!({
+                    "v": crate::trace::version::PROOF_VERSION,
+                    "key": "bad",
+                    "proofs": [{"created": 1, "argv": [], "inputs": []}]
+                }))
+                .unwrap(),
             )
             .unwrap();
             assert!(prune(&fixture.0, &proof_store, &outputs, false, 0).is_err());

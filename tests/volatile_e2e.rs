@@ -6,6 +6,7 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 const SCRIPT: &str = "cat in.txt > /dev/null";
 
@@ -19,6 +20,28 @@ impl Ws {
             std::env::temp_dir().join(format!("stoop-volatile-e2e-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("repo/.git")).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "feature"],
+            vec![
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let output = Command::new("git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &root)
+                .current_dir(root.join("repo"))
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         fs::write(root.join("repo/in.txt"), "one").unwrap();
         Ws { root }
     }
@@ -35,6 +58,9 @@ impl Ws {
     fn stoop(&self, env: &[(&str, &str)], args: &[&str]) -> (i32, String) {
         let mut command = support::stoop();
         command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.repo())
             .args(args)
             .current_dir(self.repo())
             .env("STOOP_STORE", self.store())
@@ -65,6 +91,10 @@ impl Ws {
         for (name, value) in env {
             command.env(name, value);
         }
+        // Hooks keep the volatility policy; whole-command proofs use relevance instead.
+        if args.first() == Some(&"run") || args.first() == Some(&"explain") {
+            command.args(["stoop-shell", "{changed}"]);
+        }
         let out = command.output().unwrap();
         (
             out.status.code().unwrap_or(-1),
@@ -81,9 +111,29 @@ impl Ws {
         .1
     }
 
+    fn proof_path(&self) -> PathBuf {
+        fs::read_dir(self.store().join("proofs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap()
+    }
+
+    fn proof_key(&self) -> String {
+        self.proof_path()
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
     /// The `env_excluded` names of the newest proof stored under key `v`.
     fn stored_excluded(&self) -> Vec<String> {
-        let bytes = fs::read(self.store().join("proofs/v.json")).unwrap();
+        let bytes = fs::read(self.proof_path()).unwrap();
         let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         file["proofs"][0]["env_excluded"]
             .as_array()
@@ -142,12 +192,12 @@ fn learned_overlap_rerecords_after_a_marker_curated_proof() {
         assert!(!skipped(&output), "{output}");
     }
     // Keep the learned state, but make the marker-curated proof the only candidate.
-    fs::remove_file(w.store().join("proofs/v.json")).unwrap();
+    fs::remove_file(w.proof_path()).unwrap();
 
     let marker = run(4, true, true);
     assert!(marker.contains("recorded"), "{marker}");
     let read_proof = || {
-        let bytes = fs::read(w.store().join("proofs/v.json")).unwrap();
+        let bytes = fs::read(w.proof_path()).unwrap();
         let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         file["proofs"][0].clone()
     };
@@ -367,7 +417,8 @@ fn forget_volatile_resets_what_was_learned() {
     for i in 0..5 {
         w.run(&[("SESSION_MARK_LEARN", &opaque(i))]);
     }
-    let (code, stderr) = w.stoop(&[], &["forget", "--volatile", "--root", ".", "v"]);
+    let key = w.proof_key();
+    let (code, stderr) = w.stoop(&[], &["forget", "--volatile", "--root", ".", &key]);
     assert_eq!(code, 0, "{stderr}");
     let after = w.run(&[("SESSION_MARK_LEARN", &opaque(5))]);
     assert!(!skipped(&after), "{after}");
@@ -427,7 +478,8 @@ fn forgetting_the_learning_stops_an_old_exclusion_from_matching() {
     for i in 0..4 {
         w.run(&[("SESSION_MARK_LEARN", &opaque(i))]);
     }
-    let (code, stderr) = w.stoop(&[], &["forget", "--volatile", "--root", ".", "v"]);
+    let key = w.proof_key();
+    let (code, stderr) = w.stoop(&[], &["forget", "--volatile", "--root", ".", &key]);
     assert_eq!(code, 0, "{stderr}");
     let after = w.run(&[]);
     assert!(!skipped(&after), "{after}");

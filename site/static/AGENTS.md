@@ -39,6 +39,8 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--allow-network` records a run that used the network. You are vouching that the network cannot change the result.
 - `--max-age DUR` makes a proof stop counting after DUR. The default is `7d`.
 - `--ignore PATTERN` and `.stoopignore` list paths whose reads do not count.
+- `--env NAME` forces an environment name to count, including one named by `--ignore-env`.
+- `--ignore-env NAME` excludes a name unless `--env NAME` also forces it.
 - `--no-record` checks and runs as usual, but never writes a proof.
 - `--caller-skips` is for `stoop explain` when the caller skips the command on exit 0. It counts that decision as a check.
 - `--quiet` prints nothing about the decision.
@@ -97,7 +99,11 @@ A matching suite may set `unit_env` to a table of string overrides for unit laun
 
 ## What a skip means
 
-A skip is a claim that the files the command read last time it passed, the environment it saw and any probe output are all unchanged. Network permission and the effective ignore rules must also match the proof.
+A whole-command skip means the recorded file inputs, counted environment values and probe outputs match. Network permission and the effective ignore rules must also match the proof. Whole-command proofs count allowlisted names, names forced by `--env`, and names in command text or recorded text inputs, including mentioned `CI_` and other runner names. Present names found irrelevant are remembered without their values; names absent from the proof are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes names count conservatively.
+
+Scanning bounded-size text can miss names constructed dynamically or found only in binaries. Use `--env NAME` for those dependencies. Changed-unit hooks retain the full-environment guard and its curated and learned volatility exclusions.
+
+Experimental job planning compares a fixed set of GitHub variables and `CI` with the plan job, and `GITHUB_JOB` with the target job ID. It assumes other counted environment values, even when `--env` forced them. Planning can be the job's only gate: if it skips the job, no later `stoop run` checks that runner's environment. A run that checks a proof compares counted values with its own actual environment. See https://stoop.build/docs/ci.html#experimental-planning for the verified set.
 
 `STOOP_LOOKUP_TIMEOUT` defaults to 300 seconds; 0 disables it. A timed-out lookup or pre-run probe runs the command plainly without recording, and a timed-out post-run probe keeps the command's status without recording. Some locks, restore planning, ordinary file reads and the post-run sync fetch are outside the deadline. See https://stoop.build/docs/cli.html#environment for the limits.
 

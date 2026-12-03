@@ -127,8 +127,13 @@ impl Fixture {
             .join("proof.json");
         let proof_key = if case == "sed-exec" { "sed-exec" } else { "t" };
         let store = Store::new(root.join("store"));
+        // Promote only the envelope in memory so the recorded input shapes remain usable.
+        // The checked-in recording and its original recorder provenance stay unchanged.
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&fs::read(proof_file).unwrap()).unwrap();
+        envelope["v"] = crate::trace::version::PROOF_VERSION.into();
         store
-            .import(proof_key, &fs::read(proof_file).unwrap())
+            .import(proof_key, &serde_json::to_vec(&envelope).unwrap())
             .unwrap();
         let mut proof = store.load(proof_key).remove(0);
         if current_semantics {

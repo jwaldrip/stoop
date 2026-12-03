@@ -734,12 +734,331 @@ fn run_with_foo(w: &Ws, v: &str, extra: &[&str]) -> String {
 }
 
 #[test]
-fn the_whole_environment_is_an_input() {
+fn an_unmentioned_environment_change_skips() {
     let w = Ws::new("env");
-    run_with_foo(&w, "a", &[]);
+    assert!(run_with_foo(&w, "a", &[]).contains("recorded"));
     assert!(skipped(&run_with_foo(&w, "a", &[])));
     let e = run_with_foo(&w, "b", &[]);
-    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
+    assert!(skipped(&e), "{e}");
+}
+
+fn relevance_case(
+    w: &Ws,
+    action: &str,
+    vars: &[(&str, &str)],
+    options: &[&str],
+    script: &str,
+) -> (i32, String) {
+    let mut command = support::stoop();
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.with_extension("relevance-store"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .current_dir(&w.root)
+        .args([action, "--root", ".", "--key", "relevance"])
+        .args(options)
+        .args(["--", "sh", "-c", script]);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    assert!(output.stdout.is_empty());
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn relevance_proof(w: &Ws) -> serde_json::Value {
+    let path = w
+        .root
+        .with_extension("relevance-store")
+        .join("proofs/relevance.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+const RELEVANCE_SCRIPT: &str = "cat in.txt > /dev/null";
+
+#[test]
+fn irrelevant_environment_changes_additions_and_removals_skip() {
+    let w = Ws::new("relevance-irrelevant");
+    let first_vars = [
+        ("UNUSED_VALUE", "one"),
+        ("CI_JOB_ID", "101"),
+        ("GITHUB_RUN_ID", "201"),
+    ];
+    let (code, first) = relevance_case(&w, "run", &first_vars, &[], RELEVANCE_SCRIPT);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("recorded"), "{first}");
+    let proof = relevance_proof(&w);
+    assert_eq!(proof["v"], 5);
+    for (name, _) in first_vars {
+        assert_eq!(proof["proofs"][0]["env"][name], "-", "{name}: {proof}");
+    }
+
+    for vars in [
+        vec![
+            ("UNUSED_VALUE", "two"),
+            ("CI_JOB_ID", "102"),
+            ("GITHUB_RUN_ID", "202"),
+        ],
+        vec![],
+        vec![("NEW_UNUSED_VALUE", "three"), ("CI_NEW_INPUT", "new")],
+    ] {
+        let (code, explanation) = relevance_case(&w, "explain", &vars, &[], RELEVANCE_SCRIPT);
+        assert_eq!(code, 0, "{explanation}");
+        assert!(skipped(&explanation), "{explanation}");
+        let (code, output) = relevance_case(&w, "run", &vars, &[], RELEVANCE_SCRIPT);
+        assert_eq!(code, 0, "{output}");
+        assert!(skipped(&output), "{output}");
+    }
+}
+
+#[test]
+fn file_mentioned_names_count_even_when_they_are_ci_or_github_names() {
+    for name in ["FILE_FLAG", "CI_JOB_ID", "GITHUB_RUN_ID"] {
+        for (kind, before, after, suffix) in [
+            ("changed", Some("before-value"), Some("after-value"), ""),
+            ("added", None, Some("after-value"), " (added)"),
+            ("removed", Some("before-value"), None, " (removed)"),
+            ("added-empty", None, Some(""), " (added)"),
+            ("removed-empty", Some(""), None, " (removed)"),
+        ] {
+            let w = Ws::new(&format!("relevance-file-{name}-{kind}"));
+            w.write("in.txt", &format!("Configuration references {name}.\n"));
+            let initial: Vec<_> = before.map(|value| (name, value)).into_iter().collect();
+            let current: Vec<_> = after.map(|value| (name, value)).into_iter().collect();
+            let (code, first) = relevance_case(&w, "run", &initial, &[], RELEVANCE_SCRIPT);
+            assert_eq!(code, 0, "{first}");
+            assert!(first.contains("recorded"), "{first}");
+            let proof = relevance_proof(&w);
+            let saved = proof["proofs"][0]["env"].get(name);
+            if before.is_some() {
+                assert!(
+                    saved.is_some_and(|value| value != "-" && value != "!"),
+                    "{name}: {proof}"
+                );
+            }
+            let (_, unchanged) = relevance_case(&w, "run", &initial, &[], RELEVANCE_SCRIPT);
+            assert!(skipped(&unchanged), "{unchanged}");
+            let (code, explanation) =
+                relevance_case(&w, "explain", &current, &[], RELEVANCE_SCRIPT);
+            assert_eq!(code, 1, "{explanation}");
+            assert!(
+                explanation.contains(&format!("env `{name}` changed{suffix}"))
+                    && explanation.contains("named in file in.txt"),
+                "{explanation}"
+            );
+            assert!(
+                !explanation.contains("before-value") && !explanation.contains("after-value"),
+                "{explanation}"
+            );
+            let (code, output) = relevance_case(&w, "run", &current, &[], RELEVANCE_SCRIPT);
+            assert_eq!(code, 0, "{output}");
+            assert!(
+                !skipped(&output)
+                    && output.contains(&format!("env `{name}` changed{suffix}"))
+                    && output.contains("recorded"),
+                "{output}"
+            );
+            assert!(
+                !output.contains("before-value") && !output.contains("after-value"),
+                "{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn implicitly_allowlisted_names_count_without_file_mentions() {
+    for name in ["NODE_ENV", "SOURCE_DATE_EPOCH"] {
+        let w = Ws::new(&format!("relevance-allowlisted-{name}"));
+        let (_, first) = relevance_case(&w, "run", &[(name, "one")], &[], RELEVANCE_SCRIPT);
+        assert!(first.contains("recorded"), "{first}");
+        let (code, explanation) =
+            relevance_case(&w, "explain", &[(name, "two")], &[], RELEVANCE_SCRIPT);
+        assert_eq!(code, 1, "{explanation}");
+        assert!(
+            explanation.contains(&format!("env `{name}` changed"))
+                && explanation.contains("allowlisted"),
+            "{explanation}"
+        );
+        let (_, output) = relevance_case(&w, "run", &[(name, "two")], &[], RELEVANCE_SCRIPT);
+        assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    }
+}
+
+#[test]
+fn explicit_ignore_overrides_a_file_mention() {
+    let w = Ws::new("relevance-ignore");
+    w.write("in.txt", "FOO\n");
+    let options = ["--ignore-env", "FOO"];
+    assert!(run_with_foo(&w, "a", &options).contains("recorded"));
+    let output = run_with_foo(&w, "b", &options);
+    assert!(skipped(&output), "{output}");
+}
+
+#[test]
+fn explicit_ignore_overrides_an_allowlisted_command_mention() {
+    let w = Ws::new("relevance-ignore-command");
+    let options = ["--ignore-env", "NODE_ENV"];
+    let script = "cat in.txt > /dev/null; printf %s \"$NODE_ENV\" > /dev/null";
+    let (_, first) = relevance_case(&w, "run", &[("NODE_ENV", "one")], &options, script);
+    assert!(first.contains("recorded"), "{first}");
+    let (_, output) = relevance_case(&w, "run", &[("NODE_ENV", "two")], &options, script);
+    assert!(skipped(&output), "{output}");
+}
+
+#[test]
+fn explicit_env_counts_and_wins_over_ignore_in_either_order() {
+    for (case, options) in [
+        ("forced", vec!["--env", "FOO"]),
+        ("ignore-first", vec!["--ignore-env", "FOO", "--env", "FOO"]),
+        ("force-first", vec!["--env", "FOO", "--ignore-env", "FOO"]),
+    ] {
+        let w = Ws::new(&format!("relevance-{case}"));
+        let (_, first) = relevance_case(&w, "run", &[("FOO", "one")], &options, RELEVANCE_SCRIPT);
+        assert!(first.contains("recorded"), "{first}");
+        assert_ne!(relevance_proof(&w)["proofs"][0]["env"]["FOO"], "-");
+        let (code, explanation) =
+            relevance_case(&w, "explain", &[("FOO", "two")], &options, RELEVANCE_SCRIPT);
+        assert_eq!(code, 1, "{explanation}");
+        assert!(
+            explanation.contains("env `FOO` changed") && explanation.contains("forced by --env"),
+            "{explanation}"
+        );
+        let (_, output) = relevance_case(&w, "run", &[("FOO", "two")], &options, RELEVANCE_SCRIPT);
+        assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    }
+}
+
+#[test]
+fn forced_empty_and_absent_values_are_distinct() {
+    for (case, before, after, suffix) in [
+        ("added", None, Some(""), " (added)"),
+        ("removed", Some(""), None, " (removed)"),
+    ] {
+        let w = Ws::new(&format!("relevance-forced-empty-{case}"));
+        let options = ["--env", "FORCED_INPUT"];
+        let initial: Vec<_> = before
+            .map(|value| ("FORCED_INPUT", value))
+            .into_iter()
+            .collect();
+        let current: Vec<_> = after
+            .map(|value| ("FORCED_INPUT", value))
+            .into_iter()
+            .collect();
+        let (_, first) = relevance_case(&w, "run", &initial, &options, RELEVANCE_SCRIPT);
+        assert!(first.contains("recorded"), "{first}");
+        let (_, unchanged) = relevance_case(&w, "run", &initial, &options, RELEVANCE_SCRIPT);
+        assert!(skipped(&unchanged), "{unchanged}");
+        let (code, explanation) =
+            relevance_case(&w, "explain", &current, &options, RELEVANCE_SCRIPT);
+        assert_eq!(code, 1, "{explanation}");
+        assert!(
+            explanation.contains(&format!("env `FORCED_INPUT` changed{suffix}"))
+                && explanation.contains("forced by --env"),
+            "{explanation}"
+        );
+        let (_, output) = relevance_case(&w, "run", &current, &options, RELEVANCE_SCRIPT);
+        assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    }
+}
+
+#[test]
+fn command_text_mentions_count_and_are_explained() {
+    let w = Ws::new("relevance-command");
+    let script = "cat in.txt > /dev/null; printf %s \"$COMMAND_INPUT\" > /dev/null";
+    let (_, first) = relevance_case(&w, "run", &[("COMMAND_INPUT", "one")], &[], script);
+    assert!(first.contains("recorded"), "{first}");
+    let (code, explanation) =
+        relevance_case(&w, "explain", &[("COMMAND_INPUT", "two")], &[], script);
+    assert_eq!(code, 1, "{explanation}");
+    assert!(
+        explanation.contains("env `COMMAND_INPUT` changed")
+            && explanation.contains("named in command"),
+        "{explanation}"
+    );
+    let (_, output) = relevance_case(&w, "run", &[("COMMAND_INPUT", "two")], &[], script);
+    assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+}
+
+#[test]
+fn a_generated_format_four_proof_is_cold() {
+    let w = Ws::new("relevance-format-four");
+    let (_, first) = relevance_case(&w, "run", &[("UNUSED_VALUE", "one")], &[], RELEVANCE_SCRIPT);
+    assert!(first.contains("recorded"), "{first}");
+    let (_, hit) = relevance_case(&w, "run", &[("UNUSED_VALUE", "one")], &[], RELEVANCE_SCRIPT);
+    assert!(skipped(&hit), "{hit}");
+    let mut proof = relevance_proof(&w);
+    assert_eq!(proof["v"], 5);
+    proof["v"] = 4.into();
+    let path = w
+        .root
+        .with_extension("relevance-store")
+        .join("proofs/relevance.json");
+    fs::write(path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let (code, explanation) = relevance_case(
+        &w,
+        "explain",
+        &[("UNUSED_VALUE", "one")],
+        &[],
+        RELEVANCE_SCRIPT,
+    );
+    assert_eq!(code, 1, "{explanation}");
+    assert!(explanation.contains("no proof yet"), "{explanation}");
+    let (_, output) = relevance_case(&w, "run", &[("UNUSED_VALUE", "one")], &[], RELEVANCE_SCRIPT);
+    assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    assert_eq!(relevance_proof(&w)["v"], 5);
+}
+
+#[test]
+fn an_incomplete_input_scan_counts_an_unmentioned_name() {
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let w = Ws::new("relevance-incomplete-scan");
+    let _root = RemoveDir(w.root.clone());
+    let _store = RemoveDir(w.root.with_extension("relevance-store"));
+    fs::write(w.root.join("in.txt"), vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+    let (_, first) = relevance_case(
+        &w,
+        "run",
+        &[("SCANNER_UNCERTAIN", "before-value")],
+        &[],
+        RELEVANCE_SCRIPT,
+    );
+    assert!(first.contains("recorded"), "{first}");
+    let proof = relevance_proof(&w);
+    assert_ne!(proof["proofs"][0]["env"]["SCANNER_UNCERTAIN"], "-");
+    let (code, explanation) = relevance_case(
+        &w,
+        "explain",
+        &[("SCANNER_UNCERTAIN", "after-value")],
+        &[],
+        RELEVANCE_SCRIPT,
+    );
+    assert_eq!(code, 1, "{explanation}");
+    assert!(
+        explanation.contains("env `SCANNER_UNCERTAIN` changed")
+            && !explanation.contains("before-value")
+            && !explanation.contains("after-value"),
+        "{explanation}"
+    );
+    let (_, output) = relevance_case(
+        &w,
+        "run",
+        &[("SCANNER_UNCERTAIN", "after-value")],
+        &[],
+        RELEVANCE_SCRIPT,
+    );
+    assert!(!skipped(&output) && output.contains("recorded"), "{output}");
 }
 
 fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
@@ -776,6 +1095,7 @@ fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i
 #[test]
 fn environment_diagnostic_reports_a_changed_value() {
     let w = Ws::new("env-diagnostic-changed");
+    w.write("in.txt", "DIAG_FOO");
     let old = [("DIAG_FOO", "old-secret")];
     let new = [("DIAG_FOO", "new-secret")];
     let (code, first) = environment_diagnostic(&w, "run", &old);
@@ -797,6 +1117,7 @@ fn environment_diagnostic_reports_a_changed_value() {
 #[test]
 fn environment_diagnostic_reports_an_added_variable() {
     let w = Ws::new("env-diagnostic-added");
+    w.write("in.txt", "DIAG_ADDED");
     assert!(environment_diagnostic(&w, "run", &[])
         .1
         .contains("recorded"));
@@ -812,6 +1133,7 @@ fn environment_diagnostic_reports_an_added_variable() {
 #[test]
 fn environment_diagnostic_reports_a_removed_variable() {
     let w = Ws::new("env-diagnostic-removed");
+    w.write("in.txt", "DIAG_REMOVED");
     assert!(
         environment_diagnostic(&w, "run", &[("DIAG_REMOVED", "secret")])
             .1
@@ -829,6 +1151,7 @@ fn environment_diagnostic_reports_a_removed_variable() {
 #[test]
 fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
     let w = Ws::new("env-diagnostic-explain");
+    w.write("in.txt", "DIAG_ALPHA DIAG_BETA DIAG_CHARLIE");
     let old = [
         ("DIAG_ALPHA", "old-secret"),
         ("DIAG_CHARLIE", "removed-secret"),
@@ -851,15 +1174,22 @@ fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
     assert_eq!(
         lines,
         [
-            "  changed: env `DIAG_ALPHA`",
-            "  changed (added): env `DIAG_BETA`",
-            "  changed (removed): env `DIAG_CHARLIE`",
+            "  changed: env `DIAG_ALPHA` (named in file in.txt)",
+            "  changed (added): env `DIAG_BETA` (named in file in.txt)",
+            "  changed (removed): env `DIAG_CHARLIE` (named in file in.txt)",
         ],
         "{output}"
     );
     assert!(!output.contains("secret"), "{output}");
 
     let capped = Ws::new("env-diagnostic-explain-cap");
+    capped.write(
+        "in.txt",
+        &(0..25)
+            .map(|n| format!("DIAG_{n:02}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     assert!(environment_diagnostic(&capped, "run", &[])
         .1
         .contains("recorded"));
@@ -877,7 +1207,7 @@ fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
         .collect();
     assert_eq!(lines.len(), 20, "{output}");
     assert!(
-        lines.contains(&"  changed (added): env `DIAG_19`"),
+        lines.contains(&"  changed (added): env `DIAG_19` (named in file in.txt)"),
         "{output}"
     );
     assert!(
@@ -1040,7 +1370,15 @@ fn explain_reports_without_running() {
     fs::remove_file(w.root.join("ran")).ok();
     w.write("in.txt", "new");
     let (c, e) = w.stoop(&[
-        "explain", "--root", ".", "--key", "t", "--", "sh", "-c", "x",
+        "explain",
+        "--root",
+        ".",
+        "--key",
+        "t",
+        "--",
+        "sh",
+        "-c",
+        "cat in.txt > /dev/null; touch ran",
     ]);
     assert_eq!(c, 1, "{e}");
     assert!(e.contains("in.txt"), "{e}");
@@ -1344,7 +1682,7 @@ fn an_empty_off_variable_does_not_disable_stoop() {
 
 /// Run with the given variables; returns stderr. `FOO` is a low-entropy "secret".
 fn run_salted(w: &Ws, vars: &[(&str, &str)], extra: &[&str]) -> String {
-    let mut args = vec!["run", "--root", ".", "--key", "salt"];
+    let mut args = vec!["run", "--root", ".", "--key", "salt", "--env", "FOO"];
     args.extend(extra);
     args.extend(["--", "sh", "-c", SCRIPT]);
     let mut c = support::stoop();

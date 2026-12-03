@@ -77,12 +77,12 @@
   </figure>
   <div class="watch-body">
     <h2>It watches the command, not a list.</h2>
-    <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
+    <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, or a toolchain updates, and the cache key never hears about it. stoop traces file inputs and checks relevant environment names.</p>
     <ol class="beats">
       <li><strong>Watch.</strong> The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</li>
-      <li><strong>Record.</strong> When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.</li>
-      <li><strong>Compare.</strong> Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped.</li>
-      <li><strong>When unsure, run.</strong> No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</li>
+      <li><strong>Record.</strong> When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, relevant environment names, and what the run wrote inside the repository.</li>
+      <li><strong>Compare.</strong> Next time it hashes the same paths. If inputs and counted environment values match and outputs are in place or eligible for restore, the command is skipped.</li>
+      <li><strong>When unsure, run.</strong> No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Some environment dependencies need an explicit <code>--env</code>; see the blind spots.</li>
     </ol>
     <p><a href="docs/how-it-works.html">How it works, in full</a></p>
   </div>
@@ -109,7 +109,7 @@
       <tbody>
         <tr><th scope="row">Files read, executed, looked up or listed</th><td>Traced. Every byte hashed, inside the repository and out, so a changed compiler or lockfile counts.</td></tr>
         <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
-        <tr><th scope="row">The environment</th><td>Every variable, minus the runner's per-run bookkeeping. <code>--ignore-env NAME</code> exempts one that changes without mattering.</td></tr>
+        <tr><th scope="row">The environment</th><td>Whole-command proofs count names in command text or recorded text inputs, allowlisted names and names forced by <code>--env</code>. <code>--ignore-env</code> excludes a name unless <code>--env</code> also forces it. Changed-unit hooks keep their existing environment guard and volatility policy.</td></tr>
         <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>

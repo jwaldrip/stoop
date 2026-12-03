@@ -34,7 +34,9 @@ pub struct Proof {
     /// The operating system, architecture and tracer that made the observation.
     #[serde(default)]
     pub provenance: Option<Provenance>,
-    /// Hashes of the effective environment captured for the run.
+    /// Hashes of the effective environment captured for the run. The reserved value `-`
+    /// records a present name proven irrelevant, `~` an irrelevant name the planner still
+    /// assumes, and `!` a relevant name that was absent.
     pub env: BTreeMap<String, String>,
     pub inputs: Vec<Input>,
     /// Files the run produced inside the repository. A skip needs them still in
@@ -1637,7 +1639,7 @@ mod tests {
         assert_eq!(a.load("k").len(), 3);
         let bytes = a.export("k").unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(wire["v"], 4);
+        assert_eq!(wire["v"], PROOF_VERSION);
         assert_eq!(b.import("k", &bytes).unwrap(), 3);
         assert_eq!(b.import("k", &bytes).unwrap(), 0);
         let platforms = &b.list()[0].platforms;
@@ -1650,11 +1652,12 @@ mod tests {
     #[test]
     fn legacy_proof_resaves_byte_for_byte_without_duration() {
         let store = store("legacy-duration-bytes");
-        let before = br#"{"v":4,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
-        let old = ProofFile::decode(before).unwrap();
+        let before = format!(r#"{{"v":{PROOF_VERSION},"#)
+            + r#""key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
+        let old = ProofFile::decode(before.as_bytes()).unwrap();
         assert_eq!(old.proofs[0].duration_ms, None);
         store.save("k", old.proofs[0].clone()).unwrap();
-        assert_eq!(store.export("k").unwrap(), before);
+        assert_eq!(store.export("k").unwrap(), before.into_bytes());
     }
 
     #[test]
@@ -1731,8 +1734,40 @@ mod tests {
             assert_eq!(saved[0].inputs[0].id, "f:new");
             let wire: serde_json::Value =
                 serde_json::from_slice(&old_store.export("k").unwrap()).unwrap();
-            assert_eq!(wire["v"], 4);
+            assert_eq!(wire["v"], PROOF_VERSION);
         }
+    }
+
+    #[test]
+    fn version_4_proof_with_tracer_15_is_cold_on_load_and_import() {
+        let source = store("v4-tracer-15-source");
+        let target = store("v4-tracer-15-target");
+        let mut recorded = proof("f:1");
+        recorded.provenance = Some(Provenance {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            tracer: "ptrace-seccomp".into(),
+            version: 15,
+        });
+        let mut file = ProofFile {
+            v: 4,
+            key: "k".into(),
+            proofs: vec![recorded],
+        };
+        let old = serde_json::to_vec(&file).unwrap();
+        fs::create_dir_all(source.file("k").parent().unwrap()).unwrap();
+        fs::write(source.file("k"), &old).unwrap();
+        assert!(source.load("k").is_empty());
+        assert!(source.load_checked("k").unwrap().is_empty());
+        assert_eq!(target.import("k", &old).unwrap(), 0);
+        assert!(target.load("k").is_empty());
+
+        file.v = PROOF_VERSION;
+        let current = serde_json::to_vec(&file).unwrap();
+        fs::write(source.file("k"), &current).unwrap();
+        assert_eq!(source.load("k").len(), 1);
+        assert_eq!(target.import("k", &current).unwrap(), 1);
+        assert_eq!(target.load("k").len(), 1);
     }
 
     #[test]

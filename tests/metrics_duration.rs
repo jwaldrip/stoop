@@ -2,10 +2,6 @@
 #![cfg(unix)]
 
 mod support;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[path = "../src/trace/version.rs"]
 mod tracer_version;
 
@@ -149,7 +145,7 @@ fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
     let path = workspace.proof_file("manual");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let proof = json!({
-        "v": 4,
+        "v": tracer_version::PROOF_VERSION,
         "key": "manual",
         "proofs": [{
             "created": 4_000_000_000u64,
@@ -198,7 +194,7 @@ fn listing_formats_recorded_and_unknown_durations() {
         if let Some(duration) = duration {
             proof["duration_ms"] = duration.into();
         }
-        let file = json!({"v": 4, "key": key, "proofs": [proof]});
+        let file = json!({"v": tracer_version::PROOF_VERSION, "key": key, "proofs": [proof]});
         fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     }
     let listing = workspace.cli(&["ls"]);

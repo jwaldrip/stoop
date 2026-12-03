@@ -42,7 +42,11 @@ impl Workspace {
             "allow_network": false,
             "probes": {}
         });
-        let version = if provenance.is_some() { 4 } else { 1 };
+        let version = if provenance.is_some() {
+            tracer_version::PROOF_VERSION
+        } else {
+            1
+        };
         if let Some(provenance) = provenance {
             proof["provenance"] = provenance;
         }

@@ -230,7 +230,7 @@ fn pull_and_ls_survive_an_unrelated_non_utf8_variable() {
 #[test]
 fn a_changed_non_utf8_variable_invalidates_a_proof() {
     let dir = Dir::new("run-changed");
-    repo(dir.path(), &[("in.txt", "one\n")]);
+    repo(dir.path(), &[("in.txt", "NONUTF8_TEST\n")]);
     let first = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
         .env("NONUTF8_TEST", raw(b"\xfe"))
         .output()
@@ -254,7 +254,7 @@ fn a_changed_non_utf8_variable_invalidates_a_proof() {
 #[test]
 fn explain_reports_a_changed_non_utf8_variable_as_a_run() {
     let dir = Dir::new("explain-changed");
-    repo(dir.path(), &[("in.txt", "one\n")]);
+    repo(dir.path(), &[("in.txt", "NONUTF8_TEST\n")]);
     let first = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
         .env("NONUTF8_TEST", raw(b"a-\xfe"))
         .output()
@@ -266,6 +266,31 @@ fn explain_reports_a_changed_non_utf8_variable_as_a_run() {
         .unwrap();
     assert_no_panic(&explain);
     assert_eq!(explain.status.code(), Some(1), "{}", text(&explain));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unrelated_non_utf8_value_can_change_without_invalidating_a_proof() {
+    let dir = Dir::new("run-unrelated");
+    repo(dir.path(), &[("in.txt", "one\n")]);
+    let first = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
+        .env("NONUTF8_UNRELATED", raw(b"\xfe"))
+        .output()
+        .unwrap();
+    assert_no_panic(&first);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    let second = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
+        .env("NONUTF8_UNRELATED", raw(b"\xff"))
+        .output()
+        .unwrap();
+    assert_no_panic(&second);
+    assert!(second.status.success(), "{}", text(&second));
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("stoop: skip"),
+        "{}",
+        text(&second)
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -510,10 +535,11 @@ fn a_changed_non_utf8_variable_name_invalidates_a_proof() {
 #[test]
 fn a_non_utf8_salt_keys_every_recorded_environment_hash() {
     let dir = Dir::new("salt");
-    repo(dir.path(), &[("in.txt", "one\n")]);
+    repo(dir.path(), &[("in.txt", "NONUTF8_TEST\n")]);
     let output = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
         .env("STOOP_ENV_SALT", raw(b"\xff"))
         .env("NONUTF8_TEST", "one")
+        .env("IRRELEVANT_TEST", "unused")
         .output()
         .unwrap();
     assert_no_panic(&output);
@@ -525,12 +551,15 @@ fn a_non_utf8_salt_keys_every_recorded_environment_hash() {
         .unwrap();
     let file: serde_json::Value = serde_json::from_slice(&fs::read(proof.path()).unwrap()).unwrap();
     let env = file["proofs"][0]["env"].as_object().unwrap();
-    assert!(!env.is_empty(), "{file}");
+    assert!(env["NONUTF8_TEST"].as_str().unwrap().starts_with("s:"));
+    assert_eq!(env["IRRELEVANT_TEST"], "-");
     for (name, hash) in env {
-        assert!(
-            hash.as_str().unwrap().starts_with("s:"),
-            "{name} was recorded unsalted: {hash}"
-        );
+        if hash != "-" && hash != "!" {
+            assert!(
+                hash.as_str().unwrap().starts_with("s:"),
+                "{name} was recorded unsalted: {hash}"
+            );
+        }
     }
 }
 

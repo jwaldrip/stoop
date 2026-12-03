@@ -44,15 +44,15 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 ## How it works
 
 1. **Watch.** The command runs under a tracer (ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls). Every path the process tree opens, executes, looks up or lists is noted.
-2. **Record.** When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
-3. **Compare.** Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
+2. **Record.** When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, relevant environment names, and what the run wrote inside the repository.
+3. **Compare.** Next time it checks the recorded inputs, counted environment values, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
 4. **When unsure, run.** No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
-Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. Proof format 4 is unchanged, so older versions can still parse the file; every reader of a shared store needs the new option checks before relying on network permission and ignore-rule matching. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown. A skip also reports the recorded run time when available; that time includes tracing overhead. macOS runs commands without tracing and never skips.
+Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. Proof format 5 records environment relevance. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown. A skip also reports the recorded run time when available; that time includes tracing overhead. macOS runs commands without tracing and never skips.
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
@@ -95,9 +95,11 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 |---|---|
 | Repository inputs | Compared against the selected git tree and earlier recorded step outputs |
 | State before a recorded write | Compared before applying its outputs; unknown prior state makes the job run |
-| Files outside the repository and most runner environment | Assumed under the job definition and maximum age, not checked on the plan runner |
-| GitHub event payload and known GitHub variables | Compared with the plan job's values |
+| Files outside the repository and other counted environment values | Assumed under the job definition and maximum age, not checked on the planned runner |
+| GitHub event payload and the planner's verified environment set | Compared with the plan job's values; `GITHUB_JOB` is compared with the target job ID |
 | Probe or unknown setup | The job runs |
+
+The planner compares only its [fixed verified set](https://stoop.build/docs/ci.html#experimental-planning) of GitHub variables and `CI`, plus the target `GITHUB_JOB`. Other counted environment values are assumed, including names forced with `--env`. Planning can be the job's only gate: if it skips the job, no later `stoop run` checks that runner's actual environment. When a `stoop run` checks a proof, it compares counted values with its own environment.
 
 The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step recorded with `--restore` is unplannable.
 
@@ -163,9 +165,11 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 |---|---|
 | Files read, executed, looked up or listed | Traced; every byte hashed, inside the repository and out |
 | A file that was absent and appears | Recorded as absent inside the repository |
-| The environment | Every variable, minus runner bookkeeping, a curated list of per-run and per-commit variables, and any variable learned to change on every run while it holds an identifier; `--ignore-env NAME` exempts one, `--env NAME` counts one back |
+| The environment | Whole-command proofs count names in command text or recorded text inputs, allowlisted names and names forced with `--env`. `--ignore-env` excludes a name unless `--env` also forces it. Changed-unit hooks keep their full-environment guard and volatility policy |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
+
+Whole-command proofs remember present names found irrelevant without storing their values. New names are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes names count conservatively. Text scanning can miss a name constructed at runtime or found only in a binary; use `--env NAME` for such dependencies. Mentioned runner names, including `CI_` names, count too.
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 

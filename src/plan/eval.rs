@@ -406,7 +406,7 @@ impl Answer {
 }
 
 fn known_github(name: &str) -> bool {
-    name == "GITHUB_JOB" || crate::gha::context::VERIFIED_VARS.contains(&name)
+    crate::env_relevance::planner_verifies(name)
 }
 
 use crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
@@ -997,13 +997,31 @@ fn evaluate(
             }
         }
         for (name, hash) in &proof.env {
+            if hash == crate::env_relevance::IRRELEVANT {
+                continue;
+            }
+            if hash == crate::env_relevance::ASSUMED_IRRELEVANT {
+                if known_github(name) {
+                    stop!(decision(
+                        Code::Unplannable,
+                        format!("step {index}: invalid assumed environment evidence for {name}"),
+                    ));
+                }
+                assumed_env.insert(name.clone());
+                continue;
+            }
             if known_github(name) {
                 let value = if name == "GITHUB_JOB" {
-                    spec.job.as_str()
+                    Some(spec.job.as_str())
                 } else {
-                    ctx.github_vars.get(name).map(String::as_str).unwrap_or("")
+                    ctx.github_vars.get(name).map(String::as_str)
                 };
-                if &crate::run::env_hash(name, value, ctx.salt.as_deref()) != hash {
+                let changed = if hash == crate::env_relevance::ABSENT {
+                    value.is_some()
+                } else {
+                    &crate::run::env_hash(name, value.unwrap_or(""), ctx.salt.as_deref()) != hash
+                };
+                if changed {
                     stop!(decision(
                         Code::EnvChanged,
                         format!("step {index}: {name} changed or unavailable"),
@@ -2813,6 +2831,108 @@ mod tests {
             !assumed.contains(&"CI_COMMIT_SHA".to_string()),
             "{assumed:?}"
         );
+    }
+
+    #[test]
+    fn irrelevant_recorded_names_do_not_invalidate_or_become_assumptions() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env
+            .insert("GITHUB_SHA".into(), crate::env_relevance::IRRELEVANT.into());
+        p.env
+            .insert("CI_JOB_ID".into(), crate::env_relevance::IRRELEVANT.into());
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::from([("GITHUB_SHA".into(), "different".into())]));
+        assert_eq!(decision.code, Code::Proved, "{}", decision.detail);
+        assert!(!decision
+            .evidence
+            .unwrap()
+            .assumed_env
+            .contains(&"CI_JOB_ID".into()));
+    }
+
+    #[test]
+    fn irrelevant_evidence_preserves_mains_assumed_names() {
+        let mut baseline = Fixture::new();
+        let mut old = proof(vec![]);
+        old.env.insert("PATH".into(), "hash".into());
+        old.env.insert("ORDINARY".into(), "hash".into());
+        old.env_excluded = vec!["CI_JOB_ID".into(), "NSC_VM_ID".into()];
+        baseline.install(vec![old]);
+        let before = baseline.decide(BTreeMap::new());
+        assert_eq!(before.code, Code::Proved, "{}", before.detail);
+        let assumed_before = before.evidence.unwrap().assumed_env;
+
+        let mut replacement = Fixture::new();
+        let mut new = proof(vec![]);
+        new.env.insert("PATH".into(), "hash".into());
+        new.env.insert(
+            "ORDINARY".into(),
+            crate::env_relevance::ASSUMED_IRRELEVANT.into(),
+        );
+        new.env.insert(
+            "NSC_VM_ID".into(),
+            crate::env_relevance::ASSUMED_IRRELEVANT.into(),
+        );
+        new.env
+            .insert("CI_JOB_ID".into(), crate::env_relevance::IRRELEVANT.into());
+        replacement.install(vec![new]);
+        let after = replacement.decide(BTreeMap::new());
+        assert_eq!(after.code, Code::Proved, "{}", after.detail);
+        assert_eq!(after.evidence.unwrap().assumed_env, assumed_before);
+    }
+
+    #[test]
+    fn a_new_unverifiable_relevant_name_refuses_planning() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env.insert("CI_JOB_ID".into(), "hash".into());
+        p.unplannable
+            .push("environment CI_JOB_ID is relevant but cannot be verified by the planner".into());
+        f.install(vec![p]);
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::Unplannable, "{}", result.detail);
+        assert!(result.detail.contains("CI_JOB_ID"), "{}", result.detail);
+    }
+
+    #[test]
+    fn file_mentioned_github_name_is_checked_by_the_planner() {
+        let mut f = Fixture::new();
+        let contents = b"GITHUB_SHA\n";
+        fs::write(f.root.join("env-input"), contents).unwrap();
+        commit_paths(&mut f, &["env-input"]);
+        let observed = input("env-input", &file_id(contents));
+        let reasons = crate::env_relevance::classify(
+            &f.root,
+            std::slice::from_ref(&observed),
+            &["GITHUB_SHA".into()],
+            "run",
+            &[],
+        );
+        assert_eq!(reasons["GITHUB_SHA"], "named in file env-input");
+        let mut p = proof(vec![observed]);
+        p.env.insert(
+            "GITHUB_SHA".into(),
+            crate::run::env_hash("GITHUB_SHA", "old", None),
+        );
+        f.install(vec![p]);
+        let unchanged = f.decide(BTreeMap::from([("GITHUB_SHA".into(), "old".into())]));
+        assert_eq!(unchanged.code, Code::Proved, "{}", unchanged.detail);
+        let changed = f.decide(BTreeMap::from([("GITHUB_SHA".into(), "new".into())]));
+        assert_eq!(changed.code, Code::EnvChanged, "{}", changed.detail);
+    }
+
+    #[test]
+    fn planner_rejects_a_verified_name_that_was_absent_when_recorded() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env
+            .insert("GITHUB_SHA".into(), crate::env_relevance::ABSENT.into());
+        f.install(vec![p]);
+        let absent = f.decide(BTreeMap::new());
+        assert_eq!(absent.code, Code::Proved, "{}", absent.detail);
+        let present = f.decide(BTreeMap::from([("GITHUB_SHA".into(), String::new())]));
+        assert_eq!(present.code, Code::EnvChanged, "{}", present.detail);
     }
     #[test]
     fn planner_assumes_namespace_marker_gated_exclusion() {

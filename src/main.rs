@@ -2,6 +2,7 @@
 compile_error!("fault-injection is not available in release builds");
 
 mod attest;
+mod env_relevance;
 mod gc;
 #[allow(dead_code)]
 mod gha;
@@ -110,9 +111,9 @@ OPTIONS
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
-  --env NAME        also require this variable (the whole environment already counts)
-  --ignore-env NAME exempt a variable that changes without mattering
-  --no-learn-volatile  do not learn variables that change on every run (see BLIND SPOTS)
+  --env NAME        force this variable to count, even with --ignore-env
+  --ignore-env NAME exempt a variable unless --env also forces it
+  --no-learn-volatile  do not learn volatile variables for changed-unit hooks
   --allow-network   record runs that used the network (see BLIND SPOTS)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
@@ -174,6 +175,13 @@ GITHUB ACTIONS
   Windows shells run normally without publishing job records.
   Ledger rows are trusted only as much as other steps in the same job.
 
+  Experimental stoop plan may be the job's only gate. It compares a fixed set
+  of GitHub variables and CI with the plan job, and GITHUB_JOB with the target
+  job ID. Other counted environment values are assumed. A stoop run that checks
+  a proof compares counted values with its own actual environment; a job skipped
+  by the planner never does that check. See:
+  https://stoop.build/docs/ci.html#experimental-planning
+
 SHARING PROOFS
   --sync git[:REMOTE]  fetch proofs from the repository's git remote on a miss
                        (refs/stoop/<key>); no server to host. Or set STOOP_SYNC.
@@ -190,14 +198,19 @@ BLIND SPOTS
   which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
-  Variables that change on every run (a timestamp, a per-job id) are learned after four
-  runs and ignored while they hold an id, unless the command text names them. A curated
-  list covers the common CI and terminal ones; a provider's names are ignored only where its
-  marker variable is set. The command text is the argv words and the `stoop sh` step body,
-  not the files a command runs, so a curated name read from a file is still ignored: pass
-  `--env NAME` to count it. A variable that really changes what a command does, and
-  takes a new value on every run, would be ignored too. `stoop forget --volatile KEY`
-  resets what was learned for a key; `--env NAME` counts a name again.
+  Whole-command proofs count names forced with --env, allowlisted names, and
+  names in command text (argv and the `stoop sh` body) or recorded, bounded-size
+  text inputs. CI_ and other runner names count when mentioned. A present name
+  found irrelevant is remembered without its value. New names are checked
+  against recorded inputs. If a scan fails or an input is oversized, unreadable,
+  or changed, names count conservatively. Text scanning can miss names built at
+  runtime or found only in binaries: use --env NAME for those. --ignore-env
+  excludes a name unless --env NAME also forces it.
+  Changed-unit hooks keep their full-environment guard and volatility policy.
+  Variables that change on every run can be learned and ignored while they hold
+  an id; a provider's names are ignored only where its marker variable is set.
+  Hook exclusions can miss a dependency named only in a file. Pass --env NAME
+  to count it; `stoop forget --volatile KEY` resets learned exclusions.
 ";
 
 fn main() {
@@ -1533,13 +1546,21 @@ mod help_tests {
     use super::HELP;
 
     #[test]
-    fn the_help_says_a_providers_names_are_ignored_only_where_its_marker_is_set() {
+    fn help_describes_relevance_and_the_hook_volatility_boundary() {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "a provider's names are ignored only where its marker variable is set.",
+            "Changed-unit hooks keep their full-environment guard and volatility policy.",
+            "names count conservatively.",
+            "a job skipped by the planner never does that check.",
+            "unless --env NAME also forces it.",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
         assert!(
-            text.contains("a provider's names are ignored only where its marker variable is set."),
+            !text.contains("the whole environment already counts"),
             "{text}"
         );
-        assert!(!text.contains("count only where"), "{text}");
     }
 }
 

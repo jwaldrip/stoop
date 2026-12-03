@@ -708,6 +708,19 @@ fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String>
         .collect()
 }
 
+fn environment_label(name: &str) -> String {
+    if name.starts_with('\0') {
+        let escaped = format!("{:?}", env_name(name));
+        let display = escaped
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&escaped);
+        format!("env `{display}`")
+    } else {
+        format!("env `{name}`")
+    }
+}
+
 fn environment_differences(
     saved: &BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
@@ -741,19 +754,186 @@ fn environment_differences(
         if differences.len() == limit {
             continue;
         }
-        let label = if name.starts_with('\0') {
-            let escaped = format!("{:?}", env_name(name));
-            let display = escaped
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(&escaped);
-            format!("env `{display}`")
-        } else {
-            format!("env `{name}`")
-        };
-        differences.push((label, reason));
+        differences.push((environment_label(name), reason));
     }
     (differences, count)
+}
+
+fn whole_environment_names(o: &Opts) -> Vec<String> {
+    let maintenance = maintenance_count();
+    let mut names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| env_key(&name))
+        .filter(|name| {
+            (!o.ignore_env.contains(name) || o.env.contains(name))
+                && !maintenance.is_some_and(|count| maintenance_override(name, count))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn whole_command_text(o: &Opts) -> String {
+    format!(
+        "{} {}",
+        o.argv
+            .iter()
+            .map(|word| word.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" "),
+        o.mention
+    )
+}
+
+fn main_would_assume(cx: &RunCx<'_>, name: &str, markers: &BTreeSet<String>) -> bool {
+    if crate::env_relevance::planner_verifies(name) {
+        return false;
+    }
+    cx.env_now.contains_key(name)
+        || (cx.env_excluded.iter().any(|item| item == name)
+            && !cx.env_learned.iter().any(|item| item == name)
+            && volatile::curated_reason(name, &BTreeSet::new()).is_none()
+            && volatile::curated_reason(name, markers).is_some())
+}
+
+fn whole_environment_record(
+    cx: &RunCx<'_>,
+    inputs: &[Input],
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut names = whole_environment_names(cx.o);
+    let maintenance = maintenance_count();
+    names.extend(
+        crate::gha::context::VERIFIED_VARS
+            .iter()
+            .copied()
+            .chain(std::iter::once("GITHUB_JOB"))
+            .map(str::to_owned)
+            .chain(cx.o.env.iter().cloned())
+            .filter(|name| {
+                (!cx.o.ignore_env.contains(name) || cx.o.env.contains(name))
+                    && !maintenance.is_some_and(|count| maintenance_override(name, count))
+            }),
+    );
+    names.sort();
+    names.dedup();
+    let mention = whole_command_text(cx.o);
+    let relevant = crate::env_relevance::classify(cx.root, inputs, &names, &mention, &cx.o.env);
+    let markers = volatile::all_markers();
+    let mut env = BTreeMap::new();
+    let mut unplannable = Vec::new();
+    for name in names {
+        let value = std::env::var_os(env_name(&name));
+        let counts = relevant.contains_key(&name);
+        if value.is_none() && !counts {
+            continue;
+        }
+        let assumed = main_would_assume(cx, &name, &markers);
+        if counts && !assumed && !crate::env_relevance::planner_verifies(&name) {
+            unplannable.push(format!(
+                "environment {} is relevant but cannot be verified by the planner",
+                safe(&name)
+            ));
+        }
+        let encoded = match (value, counts, assumed) {
+            (Some(value), true, _) => {
+                env_hash_bytes(&name, value.as_encoded_bytes(), cx.salt.as_deref())
+            }
+            (Some(_), false, true) => crate::env_relevance::ASSUMED_IRRELEVANT.to_owned(),
+            (Some(_), false, false) => crate::env_relevance::IRRELEVANT.to_owned(),
+            (None, true, _) => crate::env_relevance::ABSENT.to_owned(),
+            (None, false, _) => unreachable!(),
+        };
+        env.insert(name, encoded);
+    }
+    (env, unplannable)
+}
+
+type WholeEnvironmentDiff = (Vec<(String, &'static str)>, usize, BTreeMap<String, String>);
+
+fn whole_environment_differences(
+    cx: &RunCx<'_>,
+    proof: &Proof,
+    names: &[String],
+    detailed: bool,
+) -> WholeEnvironmentDiff {
+    let mention = whole_command_text(cx.o);
+    let mut changes = BTreeMap::new();
+    for (name, old) in &proof.env {
+        if cx.o.ignore_env.contains(name) && !cx.o.env.contains(name) {
+            continue;
+        }
+        let present = names.binary_search(name).is_ok();
+        if old == crate::env_relevance::IRRELEVANT
+            || old == crate::env_relevance::ASSUMED_IRRELEVANT
+        {
+            if crate::env_relevance::direct_reason(name, &mention, &cx.o.env).is_some() {
+                changes.insert(
+                    name.clone(),
+                    if present {
+                        "changed"
+                    } else {
+                        "changed (removed)"
+                    },
+                );
+            }
+        } else if old == crate::env_relevance::ABSENT {
+            if present {
+                changes.insert(name.clone(), "changed (added)");
+            }
+        } else if !present {
+            changes.insert(name.clone(), "changed (removed)");
+        } else {
+            match std::env::var_os(env_name(name)) {
+                Some(value)
+                    if env_hash_bytes(name, value.as_encoded_bytes(), cx.salt.as_deref())
+                        != *old =>
+                {
+                    changes.insert(name.clone(), "changed");
+                }
+                None => {
+                    changes.insert(name.clone(), "changed (removed)");
+                }
+                _ => {}
+            }
+        }
+    }
+    let added: Vec<String> = names
+        .iter()
+        .filter(|name| !proof.env.contains_key(*name))
+        .cloned()
+        .collect();
+    let added_reasons =
+        crate::env_relevance::classify(cx.root, &proof.inputs, &added, &mention, &cx.o.env);
+    for name in added_reasons.keys() {
+        changes.insert(name.clone(), "changed (added)");
+    }
+    let mut reasons = BTreeMap::new();
+    if detailed && !changes.is_empty() {
+        let changed_names: Vec<String> = changes.keys().cloned().collect();
+        let current_reasons = crate::env_relevance::classify(
+            cx.root,
+            &proof.inputs,
+            &changed_names,
+            &mention,
+            &cx.o.env,
+        );
+        for name in changes.keys() {
+            reasons.insert(
+                environment_label(name),
+                current_reasons
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "counted when recorded".into()),
+            );
+        }
+    }
+    let count = changes.len();
+    let limit = if detailed { 20 } else { 1 };
+    let diffs = changes
+        .into_iter()
+        .take(limit)
+        .map(|(name, why)| (environment_label(&name), why))
+        .collect();
+    (diffs, count, reasons)
 }
 
 #[cfg(test)]
@@ -2474,19 +2654,27 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     volatile.plan.counted.retain(|name| !injected(name));
     volatile.plan.excluded.retain(|(name, _)| !injected(name));
     volatile.plan.learned.retain(|name| !injected(name));
-    for line in &volatile.changes {
-        if !o.quiet {
-            eprintln!("stoop: {line}");
-        }
-    }
-    if let Some(warning) = &volatile.warning {
-        if !o.quiet {
-            eprintln!("{warning}");
-        }
-    }
-    if explain && !o.quiet {
-        for (name, why) in &volatile.plan.excluded {
-            eprintln!("stoop: ignoring env {}: {why}", volatile::safe(name));
+    if !o.quiet {
+        if hook.is_some() {
+            for line in &volatile.changes {
+                eprintln!("stoop: {line}");
+            }
+            if let Some(warning) = &volatile.warning {
+                eprintln!("{warning}");
+            }
+            if explain {
+                for (name, why) in &volatile.plan.excluded {
+                    eprintln!("stoop: ignoring env {}: {why}", volatile::safe(name));
+                }
+            }
+        } else if let Some(warning) = &volatile.warning {
+            eprintln!(
+                "{}",
+                warning.replace(
+                    "; counting every variable",
+                    "; environment relevance still applies"
+                )
+            );
         }
     }
     let env_excluded: Vec<String> = volatile
@@ -3183,6 +3371,7 @@ fn lookup_worker(
     let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
     let excluded_now: BTreeSet<&String> = env_excluded.iter().collect();
+    let whole_names = cx.hook.is_none().then(|| whole_environment_names(o));
     let t0 = Instant::now();
     let patterns = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) => ignore.patterns(),
@@ -3257,6 +3446,21 @@ fn lookup_worker(
             let mut candidate = None;
             let mut omitted_environment_differences = 0;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
+            let mut env_reasons = BTreeMap::new();
+            let whole_diff = if !expired
+                && p.provenance.as_ref().is_some_and(|p| p.is_current())
+                && p.cwd.as_deref() == Some(rel_cwd.as_str())
+                && &p.scope == scope
+            {
+                whole_names.as_ref().map(|names| {
+                    let (diffs, count, reasons) =
+                        whole_environment_differences(cx, p, names, explain && !o.quiet);
+                    env_reasons = reasons;
+                    (diffs, count)
+                })
+            } else {
+                None
+            };
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
@@ -3268,7 +3472,11 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
-            } else if &p.env != env_now {
+            } else if let Some((diffs, count)) = whole_diff.filter(|(diffs, _)| !diffs.is_empty()) {
+                candidate_reason = "environment";
+                omitted_environment_differences = count - diffs.len();
+                diffs
+            } else if cx.hook.is_some() && &p.env != env_now {
                 candidate_reason = "environment";
                 let (diffs, count) = environment_differences(
                     &p.env,
@@ -3277,7 +3485,7 @@ fn lookup_worker(
                 );
                 omitted_environment_differences = count - diffs.len();
                 diffs
-            } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
+            } else if cx.hook.is_some() && !exclusions_match(p, &excluded_now, &cx.env_learned) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
             } else if p.allow_network != Some(o.allow_network)
@@ -3397,6 +3605,8 @@ fn lookup_worker(
                     for (path, w) in diffs.iter().take(20) {
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
+                        } else if let Some(reason) = env_reasons.get(path) {
+                            eprintln!("  {w}: {} ({})", shown_text(path), shown_text(reason));
                         } else {
                             eprintln!("  {w}: {}", shown_text(path));
                         }
@@ -3878,6 +4088,17 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 stat.consumed &= candidates.contains(&stat.key);
             }
             let n = inputs.len();
+            let (env, env_excluded, env_learned, extra_unplannable) = if hook.is_some() {
+                (
+                    cx.env_now.clone(),
+                    cx.env_excluded.clone(),
+                    Some(cx.env_learned.clone()),
+                    Vec::new(),
+                )
+            } else {
+                let (env, unplannable) = whole_environment_record(cx, &inputs);
+                (env, Vec::new(), Some(Vec::new()), unplannable)
+            };
             let mut proof = Proof {
                 created: now(),
                 duration_ms: Some(duration_ms),
@@ -3889,9 +4110,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 cwd: Some(rel_cwd.clone()),
                 scope: scope.clone(),
                 provenance: Some(trace::Provenance::current()),
-                env: cx.env_now.clone(),
-                env_excluded: cx.env_excluded.clone(),
-                env_learned: Some(cx.env_learned.clone()),
+                env,
+                env_excluded,
+                env_learned,
                 inputs,
                 outputs,
                 probes,
@@ -3901,7 +4122,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 priors: Some(priors),
                 unplannable: merge_reasons(
                     &trace.unplannable,
-                    read_reasons.into_iter().chain(write_reasons).collect(),
+                    read_reasons
+                        .into_iter()
+                        .chain(write_reasons)
+                        .chain(extra_unplannable)
+                        .collect(),
                 ),
                 restore: None,
             };
