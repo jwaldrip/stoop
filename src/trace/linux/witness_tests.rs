@@ -304,8 +304,6 @@ fn connect_address_and_working_directory_must_stay_identical() {
         what: "a".into(),
         address: 0,
         bytes: vec![1, 2, 3],
-        fd: -1,
-        socket_id: None,
         cwd: Some("/tmp".into()),
     };
     assert!(connect_address_unchanged(
