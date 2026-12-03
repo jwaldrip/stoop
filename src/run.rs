@@ -390,6 +390,36 @@ pub fn ambient_env(_mention: &str, ignore: &[String]) -> Vec<String> {
     names
 }
 
+// Hooks retain the pre-relevance ambient environment guard.
+fn hook_ambient_env(mention: &str, ignore: &[String]) -> Vec<String> {
+    const NOISY_PREFIX: &[&str] = &["GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STOOP_"];
+    const ALWAYS_SKIP: &[&str] = &[
+        "_",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "TERM",
+        "HOSTNAME",
+        "INVOCATION_ID",
+        "JOURNAL_STREAM",
+        "SSH_AUTH_SOCK",
+        "XDG_RUNTIME_DIR",
+    ];
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| {
+            let key = env_key(&name);
+            let bytes = name.as_encoded_bytes();
+            if ALWAYS_SKIP.iter().any(|skip| bytes == skip.as_bytes()) || ignore.contains(&key) {
+                return None;
+            }
+            let noisy = NOISY_PREFIX.iter().any(|p| bytes.starts_with(p.as_bytes()));
+            (!noisy || mention.contains(name.to_string_lossy().as_ref())).then_some(key)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 /// The fingerprint key of an environment name. A UTF-8 name is its own key. A name that is not
 /// UTF-8 is a NUL followed by its bytes in hex. An environment name cannot hold NUL, so no UTF-8
 /// name collides with such a key, and `env_name` reverses it exactly.
@@ -2492,7 +2522,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let mention = command_mentions(&o);
     let maintenance = maintenance_count();
     let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
-    let mut candidates = ambient_env(&mention, &o.ignore_env);
+    let mut candidates = if hook.is_some() {
+        hook_ambient_env(&mention, &o.ignore_env)
+    } else {
+        ambient_env(&mention, &o.ignore_env)
+    };
     candidates.retain(|name| !injected(name));
     let forced = if o.env.iter().any(|name| injected(name)) {
         std::borrow::Cow::Owned(
@@ -2529,23 +2563,37 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             );
         }
     }
-    // Relevance supersedes volatility exclusions: a name in a read file must count
-    // even if it was previously learned as volatile.
-    candidates.extend(forced.iter().cloned());
-    candidates.sort();
-    candidates.dedup();
-    let env_now = env_hashes(&candidates, salt.as_deref());
-    let env_learned: Vec<String> = if hook.is_some() {
-        Vec::new()
+    let (env_now, env_excluded, env_learned) = if hook.is_some() {
+        let mut counted = volatile.plan.counted;
+        counted.retain(|name| !injected(name));
+        let excluded = volatile
+            .plan
+            .excluded
+            .into_iter()
+            .filter_map(|(name, _)| (!injected(&name)).then_some(name))
+            .collect();
+        let learned = volatile
+            .plan
+            .learned
+            .into_iter()
+            .filter(|name| !injected(name))
+            .collect();
+        (env_hashes(&counted, salt.as_deref()), excluded, learned)
     } else {
-        volatile
+        // Relevance supersedes volatility exclusions: a name in a read file must count
+        // even if it was previously learned as volatile.
+        candidates.extend(forced.iter().cloned());
+        candidates.sort();
+        candidates.dedup();
+        let env_now = env_hashes(&candidates, salt.as_deref());
+        let learned: Vec<String> = volatile
             .plan
             .learned
             .into_iter()
             .filter(|name| !injected(name) && volatile::marker_gated(name))
-            .collect()
+            .collect();
+        (env_now, learned.clone(), learned)
     };
-    let env_excluded = env_learned.clone();
 
     let remote = o
         .sync
