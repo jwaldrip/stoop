@@ -773,6 +773,20 @@ fn whole_environment_names(o: &Opts) -> Vec<String> {
     names
 }
 
+#[cfg(test)]
+fn fixture_whole_environment() -> BTreeMap<String, String> {
+    whole_environment_names(&Opts::default())
+        .into_iter()
+        .filter_map(|name| {
+            let value = std::env::var_os(env_name(&name))?;
+            Some((
+                name.clone(),
+                env_hash_bytes(&name, value.as_encoded_bytes(), None),
+            ))
+        })
+        .collect()
+}
+
 fn whole_command_text(o: &Opts) -> String {
     format!(
         "{} {}",
@@ -6193,7 +6207,15 @@ mod lookup_seen_tests {
         let o = Opts::default();
         let rel_cwd = String::new();
         let scope = None;
-        let hook = None;
+        let hook = Some(units::hook::Hook {
+            original: Vec::new(),
+            argv: Vec::new(),
+            removed: Vec::new(),
+            spans: Vec::new(),
+            placeholders: Vec::new(),
+            shell_env_code: false,
+            placeholder: String::new(),
+        });
         let full_reason = None;
         let salt = None;
         let (env_now, env_excluded) = snapshot(&markers, "second-instance-456");
@@ -6256,7 +6278,7 @@ mod lookup_seen_tests {
             cwd: Some(String::new()),
             scope: None,
             provenance: Some(trace::Provenance::current()),
-            env: BTreeMap::new(),
+            env: fixture_whole_environment(),
             inputs: vec![a.clone(), b.clone()],
             outputs: vec![a.clone()],
             removed: vec![],
@@ -6575,6 +6597,7 @@ mod reason_override_tests {
                 "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
             }))
             .unwrap();
+            proof.env = fixture_whole_environment();
             proof.provenance = Some(trace::Provenance::current());
             proof.allow_network = Some(false);
             proof.ignore = Some(
