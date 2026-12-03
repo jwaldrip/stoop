@@ -667,7 +667,151 @@ fn the_whole_environment_is_an_input() {
     run_with_foo(&w, "a", &[]);
     assert!(skipped(&run_with_foo(&w, "a", &[])));
     let e = run_with_foo(&w, "b", &[]);
-    assert!(!skipped(&e) && e.contains("env changed"), "{e}");
+    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
+}
+
+fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
+    let mut command = support::stoop();
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.join(".stoop"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .current_dir(&w.root)
+        .args([
+            subcommand,
+            "--root",
+            ".",
+            "--key",
+            "env-diagnostic",
+            "--",
+            "sh",
+            "-c",
+            "cat in.txt > /dev/null",
+        ]);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    let out = command.output().unwrap();
+    assert!(out.stdout.is_empty());
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn environment_diagnostic_reports_a_changed_value() {
+    let w = Ws::new("env-diagnostic-changed");
+    let old = [("DIAG_FOO", "old-secret")];
+    let new = [("DIAG_FOO", "new-secret")];
+    let (code, first) = environment_diagnostic(&w, "run", &old);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("recorded"), "{first}");
+    assert!(skipped(&environment_diagnostic(&w, "run", &old).1));
+    let (code, output) = environment_diagnostic(&w, "run", &new);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_FOO` changed"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("old-secret") && !output.contains("new-secret"),
+        "{output}"
+    );
+}
+
+#[test]
+fn environment_diagnostic_reports_an_added_variable() {
+    let w = Ws::new("env-diagnostic-added");
+    assert!(environment_diagnostic(&w, "run", &[])
+        .1
+        .contains("recorded"));
+    let (code, output) = environment_diagnostic(&w, "run", &[("DIAG_ADDED", "secret")]);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_ADDED` changed (added)"),
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+}
+
+#[test]
+fn environment_diagnostic_reports_a_removed_variable() {
+    let w = Ws::new("env-diagnostic-removed");
+    assert!(
+        environment_diagnostic(&w, "run", &[("DIAG_REMOVED", "secret")])
+            .1
+            .contains("recorded")
+    );
+    let (code, output) = environment_diagnostic(&w, "run", &[]);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_REMOVED` changed (removed)"),
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+}
+
+#[test]
+fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
+    let w = Ws::new("env-diagnostic-explain");
+    let old = [
+        ("DIAG_ALPHA", "old-secret"),
+        ("DIAG_CHARLIE", "removed-secret"),
+    ];
+    let new = [("DIAG_ALPHA", "new-secret"), ("DIAG_BETA", "added-secret")];
+    assert!(environment_diagnostic(&w, "run", &old)
+        .1
+        .contains("recorded"));
+    let (code, output) = environment_diagnostic(&w, "explain", &new);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("proof 1 ("), "{output}");
+    assert!(
+        output.contains("env `DIAG_ALPHA` changed (+2 more)"),
+        "{output}"
+    );
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("  changed") && line.contains("env `"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  changed: env `DIAG_ALPHA`",
+            "  changed (added): env `DIAG_BETA`",
+            "  changed (removed): env `DIAG_CHARLIE`",
+        ],
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+
+    let capped = Ws::new("env-diagnostic-explain-cap");
+    assert!(environment_diagnostic(&capped, "run", &[])
+        .1
+        .contains("recorded"));
+    let names: Vec<_> = (0..25).map(|n| format!("DIAG_{n:02}")).collect();
+    let vars: Vec<_> = names.iter().map(|name| (name.as_str(), "secret")).collect();
+    let (code, output) = environment_diagnostic(&capped, "explain", &vars);
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("env `DIAG_00` changed (added) (+24 more)"),
+        "{output}"
+    );
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("  changed") && line.contains("env `"))
+        .collect();
+    assert_eq!(lines.len(), 20, "{output}");
+    assert!(
+        lines.contains(&"  changed (added): env `DIAG_19`"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("DIAG_20") && !output.contains("secret"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -1199,7 +1343,10 @@ fn the_same_salt_skips_and_a_different_or_missing_salt_runs() {
     assert!(skipped(&run_salted(&w, &[("STOOP_ENV_SALT", "one")], &[])));
     let e = run_salted(&w, &[("STOOP_ENV_SALT", "two")], &[]);
     assert!(
-        !skipped(&e) && e.contains("env changed"),
+        !skipped(&e)
+            && regex::Regex::new(r"env `[^`]+` changed")
+                .unwrap()
+                .is_match(&e),
         "another salt cannot match: {e}"
     );
     // A run without the secret (a fork pull request) cannot verify, so it runs.
@@ -1213,7 +1360,7 @@ fn a_changed_variable_still_runs_with_a_salt() {
     let w = Ws::new("salt-changed");
     run_salted(&w, &[("STOOP_ENV_SALT", "one")], &[]);
     let e = run_salted(&w, &[("STOOP_ENV_SALT", "one"), ("FOO", "other")], &[]);
-    assert!(!skipped(&e) && e.contains("env changed"), "{e}");
+    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
 }
 
 #[test]

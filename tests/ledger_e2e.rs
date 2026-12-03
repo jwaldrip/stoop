@@ -270,7 +270,7 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     success(&changed_caller);
     assert_eq!(changed_caller.stdout, b"false\n0\nchanged\n");
     assert!(
-        text(&changed_caller).contains("env changed"),
+        text(&changed_caller).contains("env `GIT_CONFIG_VALUE_0` changed"),
         "{}",
         text(&changed_caller)
     );
@@ -282,7 +282,7 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     let negative = command("stale-second", "preserved", true);
     success(&negative);
     assert!(
-        text(&negative).contains("env changed"),
+        text(&negative).contains("env `GIT_CONFIG_KEY_1` changed (removed)"),
         "{}",
         text(&negative)
     );
