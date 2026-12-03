@@ -1848,6 +1848,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn version_14_unix_peer_proofs_are_not_plannable() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.provenance.as_mut().unwrap().version = 14;
+        f.install(vec![p]);
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::ProofPlatform, "{}", result.detail);
+        assert!(result.detail.contains("recorder too old: re-record"));
+    }
 
     #[test]
     fn older_recorder_is_blocked_on_custom_runner_host_fallback() {

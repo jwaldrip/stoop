@@ -307,8 +307,7 @@ t.join()
 }
 
 #[test]
-#[ignore = "requires permission to inspect every task descriptor in the initial PID namespace"]
-fn a_unix_socket_inside_the_trace_records_and_a_changed_input_runs() {
+fn traced_unix_listener_and_client_are_not_recorded() {
     let w = Ws::new("owned-unix-socket");
     w.write(
         "owned.py",
@@ -337,19 +336,92 @@ assert os.waitpid(child, 0)[1] == 0
 os.unlink("owned.sock")
 "#,
     );
-    let (code, first) = w.sh("python3 owned.py");
+    let (code, output) = w.sh("python3 owned.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+
+    let (code, allowed) = w.stoop(&[
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "allowed-unix",
+        "--allow-network",
+        "--",
+        "python3",
+        "owned.py",
+    ]);
+    assert_eq!(code, 0, "{allowed}");
+    assert!(allowed.contains("stoop: recorded"), "{allowed}");
+}
+
+#[test]
+fn internal_socketpair_exchange_records_and_tracks_inputs() {
+    let w = Ws::new("internal-socketpair");
+    w.write(
+        "pair.py",
+        r#"import os, socket
+parent, child = socket.socketpair()
+parent.settimeout(4)
+child.settimeout(4)
+pid = os.fork()
+if pid == 0:
+    parent.close()
+    child.sendall(b"x")
+    assert child.recv(1) == b"y"
+    child.close()
+    os._exit(0)
+child.close()
+assert parent.recv(1) == b"x"
+assert open("in.txt", "rb").read()
+parent.sendall(b"y")
+parent.close()
+assert os.waitpid(pid, 0)[1] == 0
+"#,
+    );
+    let (code, first) = w.sh("python3 pair.py");
     assert_eq!(code, 0, "{first}");
     assert!(first.contains("stoop: recorded"), "{first}");
-    let (code, second) = w.sh("python3 owned.py");
+    let (code, second) = w.sh("python3 pair.py");
     assert_eq!(code, 0, "{second}");
     assert!(skipped(&second), "{second}");
     w.write("in.txt", "changed");
-    let (code, changed) = w.sh("python3 owned.py");
+    let (code, changed) = w.sh("python3 pair.py");
     assert_eq!(code, 0, "{changed}");
     assert!(
         !skipped(&changed) && changed.contains("in.txt changed"),
         "{changed}"
     );
+}
+
+#[test]
+fn nonblocking_accept_without_a_client_records() {
+    let w = Ws::new("nonblocking-accept");
+    w.write(
+        "accept.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.bind("empty.sock")
+server.listen()
+server.setblocking(False)
+try:
+    server.accept()
+    raise AssertionError("accepted without a client")
+except BlockingIOError:
+    pass
+server.close()
+os.unlink("empty.sock")
+"#,
+    );
+    let (code, first) = w.sh("python3 accept.py");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh("python3 accept.py");
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
 }
 
 #[test]

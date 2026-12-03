@@ -60,10 +60,6 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
         pending_accept: HashSet::new(),
-        owned_connects: HashMap::new(),
-        owned_accepts: HashMap::new(),
-        internal_socket_seen: false,
-        descriptor_exchange_seen: false,
         consumption_fds: HashMap::new(),
         observe_consumption: false,
         consumption_candidates: None,
@@ -308,8 +304,6 @@ fn connect_address_and_working_directory_must_stay_identical() {
         what: "a".into(),
         address: 0,
         bytes: vec![1, 2, 3],
-        fd: -1,
-        socket_id: None,
         cwd: Some("/tmp".into()),
     };
     assert!(connect_address_unchanged(

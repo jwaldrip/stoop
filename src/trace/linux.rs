@@ -24,8 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod socket_peer;
-
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
@@ -179,8 +177,6 @@ enum Op {
     Connect,
     /// Observe accepted sockets so outside peers cannot feed a recorded run.
     Accept,
-    /// A descriptor may have crossed the process-tree boundary.
-    DescriptorExchange,
     UnitSendTo,
     UnitSendMsg,
     UnitSendMmsg,
@@ -312,18 +308,9 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             ],
         ),
         (s(libc::SYS_truncate), vec![Truncate { path: 0 }]),
-        (
-            s(libc::SYS_recvmsg),
-            vec![UncertainOidState, DescriptorExchange],
-        ),
-        (
-            s(libc::SYS_recvmmsg),
-            vec![UncertainOidState, DescriptorExchange],
-        ),
-        (
-            s(libc::SYS_pidfd_getfd),
-            vec![UncertainOidState, DescriptorExchange],
-        ),
+        (s(libc::SYS_recvmsg), vec![UncertainOidState]),
+        (s(libc::SYS_recvmmsg), vec![UncertainOidState]),
+        (s(libc::SYS_pidfd_getfd), vec![UncertainOidState]),
         (
             s(libc::SYS_process_vm_writev),
             vec![Unsound("it wrote another process's memory")],
@@ -424,8 +411,6 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             }],
         ),
         (s(libc::SYS_fchmod), vec![Fchmod { fd: 0 }]),
-        (s(libc::SYS_sendmsg), vec![DescriptorExchange]),
-        (s(libc::SYS_sendmmsg), vec![DescriptorExchange]),
     ];
     if observe_reads {
         t.extend([
@@ -433,14 +418,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             (s(libc::SYS_lseek), vec![SeekFd]),
             (s(libc::SYS_dup3), vec![ReplaceFd]),
             (s(libc::SYS_close_range), vec![ForgetDescriptors]),
+            (s(libc::SYS_sendmsg), vec![ForgetDescriptors]),
+            (s(libc::SYS_sendmmsg), vec![ForgetDescriptors]),
             (s(libc::SYS_ioctl), vec![SeekFd]),
         ]);
         for (nr, ops) in &mut t {
             if *nr == s(libc::SYS_recvmsg)
                 || *nr == s(libc::SYS_recvmmsg)
                 || *nr == s(libc::SYS_pidfd_getfd)
-                || *nr == s(libc::SYS_sendmsg)
-                || *nr == s(libc::SYS_sendmmsg)
             {
                 ops.push(ForgetDescriptors);
             }
@@ -737,8 +722,6 @@ struct PendingConnect {
     what: String,
     address: u64,
     bytes: Vec<u8>,
-    fd: i32,
-    socket_id: Option<socket_peer::SocketId>,
     cwd: Option<PathBuf>,
 }
 
@@ -778,10 +761,6 @@ struct Tracer<'a> {
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
     pending_accept: HashSet<i32>,
-    owned_connects: HashMap<u64, (String, socket_peer::Peer)>,
-    owned_accepts: HashMap<u64, socket_peer::Peer>,
-    internal_socket_seen: bool,
-    descriptor_exchange_seen: bool,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
     consumption_candidates: Option<&'a HashSet<String>>,
@@ -872,10 +851,6 @@ pub fn run<'a>(
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
         pending_accept: HashSet::new(),
-        owned_connects: HashMap::new(),
-        owned_accepts: HashMap::new(),
-        internal_socket_seen: false,
-        descriptor_exchange_seen: false,
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
         consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
@@ -1015,7 +990,7 @@ pub fn run<'a>(
             tr.finish_connect(p, result);
         }
         if tr.pending_accept.remove(&p) {
-            tr.finish_accept(p, syscall_exit_result_if_stopped(p, st));
+            tr.finish_accept(syscall_exit_result_if_stopped(p, st));
         }
         // Topology syscalls resume with PTRACE_SYSCALL, so their next syscall
         // stop occurs after the kernel has applied or rejected the mutation.
@@ -3683,24 +3658,10 @@ impl Tracer<'_> {
         ));
     }
 
-    fn refuse_local_connect_detail(&mut self, what: &str, reason: &str) {
-        self.flag(&format!(
-            "it connected to a local service ({what}), whose behavior a file trace cannot see; pass --allow-network to record it anyway; {reason}"
-        ));
-    }
-
     fn finish(mut self) -> Trace {
         self.drain_pending_connect();
         if !self.pending_accept.is_empty() {
             self.flag("it accepted a connection whose peer could not be inspected");
-        }
-        if !self.owned_connects.is_empty() {
-            for (_, (what, _)) in std::mem::take(&mut self.owned_connects) {
-                self.refuse_local_connect_detail(&what, "peer ownership could not be established");
-            }
-        }
-        if !self.owned_accepts.is_empty() {
-            self.flag("it accepted a connection whose peer ownership could not be established");
         }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t
@@ -3712,59 +3673,13 @@ impl Tracer<'_> {
         }
     }
 
-    fn internal_socket(&mut self) {
-        self.internal_socket_seen = true;
-        if self.descriptor_exchange_seen {
-            self.flag("it may have exchanged a descriptor outside the traced process tree");
-        }
-    }
-
-    fn descriptor_exchange(&mut self) {
-        self.descriptor_exchange_seen = true;
-        if self.internal_socket_seen {
-            self.flag("it may have exchanged a descriptor outside the traced process tree");
-        }
-    }
-
-    fn reconcile_owned_socket(&mut self, client_inode: u64) {
-        if !self.owned_connects.contains_key(&client_inode)
-            || !self.owned_accepts.contains_key(&client_inode)
-        {
-            return;
-        }
-        let (what, client) = self.owned_connects.remove(&client_inode).unwrap();
-        let server = self.owned_accepts.remove(&client_inode).unwrap();
-        match socket_peer::pair_is_owned(&client, &server, &self.live_tasks) {
-            Ok(()) => self.internal_socket(),
-            Err(reason) => self.refuse_local_connect_detail(&what, reason),
-        }
-    }
-
-    fn finish_accept(&mut self, tid: i32, result: Option<i64>) {
+    fn finish_accept(&mut self, result: Option<i64>) {
         match result {
             Some(fd) if fd < 0 => {}
-            Some(fd) if self.owned_accepts.len() < MAX_EXEC_TASKS => {
-                let peer = i32::try_from(fd)
-                    .map_err(|_| "accepted descriptor is invalid")
-                    .and_then(|fd| socket_peer::inspect(tid, fd, None, self.shared_fds));
-                match peer {
-                    Ok(peer) => {
-                        if let Some(client_inode) = socket_peer::peer_inode(&peer) {
-                            if self.owned_accepts.insert(client_inode, peer).is_some() {
-                                self.flag("it accepted ambiguous Unix socket peers");
-                            } else {
-                                self.reconcile_owned_socket(client_inode);
-                            }
-                        } else {
-                            self.flag("it accepted a connection whose peer could not be inspected: socket diagnostics unavailable");
-                        }
-                    }
-                    Err(reason) => self.flag(&format!(
-                        "it accepted a connection whose peer could not be inspected: {reason}"
-                    )),
-                }
-            }
-            _ => self.flag("it accepted a connection whose peer could not be inspected"),
+            Some(_) => self.flag(
+                "it accepted a connection whose peer a file trace cannot see; pass --allow-network to record it anyway",
+            ),
+            None => self.flag("it accepted a connection whose peer could not be inspected"),
         }
     }
 
@@ -3773,31 +3688,7 @@ impl Tracer<'_> {
             return;
         };
         if result == Some(0) {
-            if self.owned_connects.len() >= MAX_EXEC_TASKS {
-                self.refuse_local_connect(&pending.what);
-                return;
-            }
-            let peer = pending
-                .socket_id
-                .ok_or("socket descriptor was unavailable at syscall entry")
-                .and_then(|identity| {
-                    socket_peer::inspect(tid, pending.fd, Some(identity), self.shared_fds)
-                });
-            match peer {
-                Ok(peer) => {
-                    let inode = peer.socket;
-                    if self
-                        .owned_connects
-                        .insert(inode, (pending.what, peer))
-                        .is_some()
-                    {
-                        self.flag("it connected through an ambiguous Unix socket");
-                    } else {
-                        self.reconcile_owned_socket(inode);
-                    }
-                }
-                Err(reason) => self.refuse_local_connect_detail(&pending.what, reason),
-            }
+            self.refuse_local_connect(&pending.what);
             return;
         }
         if result != Some(-(libc::ENOENT as i64)) {
@@ -3879,8 +3770,6 @@ impl Tracer<'_> {
                     PendingConnect {
                         path,
                         what,
-                        fd: args[0] as i32,
-                        socket_id: socket_peer::socket_id(pid, args[0] as i32),
                         address: args[1],
                         bytes: sa,
                         cwd,
@@ -4775,11 +4664,6 @@ impl Tracer<'_> {
                         self.pending_accept.insert(pid);
                     }
                 }
-                Op::DescriptorExchange => {
-                    if !self.allow_network {
-                        self.descriptor_exchange();
-                    }
-                }
                 Op::UnitSendTo => {
                     if args[4] != 0 && args[5] != 0 {
                         self.unit_address(pid, args[4], args[5], false);
@@ -4917,25 +4801,10 @@ mod tests {
                 ]
                 .contains(nr)
             });
-            for (nr, ops) in &mut baseline {
-                if [libc::SYS_recvmsg, libc::SYS_recvmmsg, libc::SYS_pidfd_getfd].contains(nr) {
-                    assert!(ops.contains(&Op::DescriptorExchange));
-                    ops.retain(|op| *op != Op::DescriptorExchange);
-                }
-            }
             for (_, ops) in &mut baseline {
                 ops.retain(|op| *op != Op::UserfaultfdIoctl);
             }
             baseline.retain(|(_, ops)| !ops.is_empty());
-            baseline.retain(|(nr, _)| ![libc::SYS_sendmsg, libc::SYS_sendmmsg].contains(nr));
-            if observe_reads {
-                let ioctl = baseline
-                    .iter()
-                    .position(|(nr, _)| *nr == libc::SYS_ioctl)
-                    .unwrap();
-                baseline.insert(ioctl, (libc::SYS_sendmsg, vec![Op::ForgetDescriptors]));
-                baseline.insert(ioctl + 1, (libc::SYS_sendmmsg, vec![Op::ForgetDescriptors]));
-            }
             let baseline_nrs: Vec<_> = baseline.iter().map(|(nr, _)| *nr).collect();
             let mut expected = legacy_nrs.clone();
             expected.extend(additional.into_iter().filter(|nr| !legacy_nrs.contains(nr)));
@@ -5722,10 +5591,6 @@ for path in sys.argv[1:]:
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
             pending_accept: HashSet::new(),
-            owned_connects: HashMap::new(),
-            owned_accepts: HashMap::new(),
-            internal_socket_seen: false,
-            descriptor_exchange_seen: false,
             consumption_fds: HashMap::new(),
             observe_consumption: false,
             consumption_candidates: None,
@@ -5745,17 +5610,24 @@ for path in sys.argv[1:]:
     }
 
     #[test]
-    fn descriptor_exchange_and_internal_sockets_refuse_in_either_order() {
-        let mut before = empty_tracer();
-        before.descriptor_exchange();
-        before.internal_socket();
-        let mut after = empty_tracer();
-        after.internal_socket();
-        after.descriptor_exchange();
-        assert_eq!(before.t.unsound, after.t.unsound);
+    fn successful_accept_is_refused_but_eagain_is_not() {
+        let mut tracer = empty_tracer();
+        tracer.finish_accept(Some(-(libc::EAGAIN as i64)));
+        assert!(tracer.t.unsound.is_empty());
+        tracer.finish_accept(Some(3));
         assert_eq!(
-            before.t.unsound,
-            ["it may have exchanged a descriptor outside the traced process tree"]
+            tracer.t.unsound,
+            ["it accepted a connection whose peer a file trace cannot see; pass --allow-network to record it anyway"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_accept_result_is_refused() {
+        let mut tracer = empty_tracer();
+        tracer.finish_accept(None);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it accepted a connection whose peer could not be inspected"]
         );
     }
 
@@ -5859,14 +5731,9 @@ for path in sys.argv[1:]:
                 ],
             );
             tracer.finish_connect(tid, Some(result));
-            let expected = if result == 0 {
-                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway; socket descriptor was unavailable at syscall entry"
-            } else {
-                "it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"
-            };
             assert_eq!(
                 tracer.t.unsound,
-                [expected],
+                ["it connected to a local service (/stoop-test-missing.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway"],
                 "connect result {result} must be refused"
             );
         }
