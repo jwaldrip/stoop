@@ -24,10 +24,13 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
+const proofToken = "c2VjcmV0.bWFya2Vy.AA"
+const wrongAudienceToken = "d3Jvbmc.YXVkaWVuY2U.AA"
+
 type proofVerifier struct{}
 
 func (proofVerifier) Verify(_ context.Context, token string) (string, error) {
-	if token == "secret-marker" {
+	if token == proofToken {
 		return "Example/Repo", nil
 	}
 	return "", oidc.ErrInvalid
@@ -106,9 +109,9 @@ func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accep
 	client := &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	p := runner{client: client, origin: base, audience: "https://metrics.stoop.build", accepted: accepted, readsAccepted: readsAccepted, out: output, token: func(_ context.Context, audience string) (string, error) {
 		if audience == "https://metrics.stoop.build" {
-			return "secret-marker", nil
+			return proofToken, nil
 		}
-		return "wrong-audience", nil
+		return wrongAudienceToken, nil
 	}}
 	return p.run(context.Background(), claim)
 }
@@ -121,7 +124,7 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reports=%t reads=%t: %v", accepted, readsAccepted, err)
 			}
-			if strings.Contains(out.String(), "secret-marker") {
+			if strings.Contains(out.String(), proofToken) {
 				t.Fatal("token leaked")
 			}
 			skipped := strings.Contains(out.String(), "ok claimed badge read skipped")
