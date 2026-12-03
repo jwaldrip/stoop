@@ -21,7 +21,7 @@ bootstrap_apply=stoop-metrics-bootstrap-apply@$project.iam.gserviceaccount.com
 deploy_apply=stoop-metrics-deploy-apply@$project.iam.gserviceaccount.com
 plan=stoop-metrics-plan@$project.iam.gserviceaccount.com
 runtime=stoop-metrics-run@$project.iam.gserviceaccount.com
-proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.getMetadata,datastore.indexes.get,datastore.indexes.list,datastore.schemas.get,datastore.schemas.list,firebase.projects.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,orgpolicy.policies.get,orgpolicy.policies.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
+proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.getMetadata,datastore.indexes.get,datastore.indexes.list,datastore.schemas.get,datastore.schemas.list,firebase.projects.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,orgpolicy.policies.get,orgpolicy.policies.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy,storage.hmacKeys.list,storage.managedFolders.getIamPolicy,storage.managedFolders.list'
 trust=$script_dir/../scripts/verify-cloud-trust.sh
 umask 077
 tmp=${TMPDIR:-/tmp}/stoop-metrics-owner-$$
@@ -50,7 +50,7 @@ notice() { printf '# %s\n' "$*"; }
 
 if [[ $mode == print ]]; then
   notice 'REVIEW ONLY: operations below include conditional create branches.'
-  notice 'After review, copy only this one invocation (without the leading comment) to perform the idempotent setup:'
+  notice 'After review, copy only this one invocation (without the leading comment) to perform the reviewed setup:'
   show "$script_dir/owner-setup.sh" apply "$project" "$number" "$bucket"
   notice 'Do not execute the remaining operations as a batch.'
 fi
@@ -103,21 +103,38 @@ PY
 check_variables() {
   capture "$tmp/variables.json" gh api "$api/actions/variables?per_page=100"
   if [[ $mode == print ]]; then
-    notice 'Refuse METRICS_DEPLOYER and any conflicting value, including the configured owner digest, before every write.'
+    notice 'Refuse METRICS_DEPLOYER, a legacy owner variable, and any conflicting repository variable before every write.'
     return
   fi
-  jq -e --arg p "$project" --arg n "$number" --arg w "$provider_resource" --arg b "$bucket" --arg o "$owner_sha256" --arg mode "${1:-$mode}" '
+  jq -e --arg p "$project" --arg n "$number" --arg w "$provider_resource" --arg b "$bucket" --arg mode "${1:-$mode}" '
     . as $doc |
-    ({"METRICS_GCP_PROJECT":$p,"METRICS_GCP_PROJECT_NUMBER":$n,"METRICS_WIF_PROVIDER":$w,"METRICS_TF_STATE_BUCKET":$b,"METRICS_OWNER_PRINCIPAL_SHA256":$o}) as $expected |
+    ({"METRICS_GCP_PROJECT":$p,"METRICS_GCP_PROJECT_NUMBER":$n,"METRICS_WIF_PROVIDER":$w,"METRICS_TF_STATE_BUCKET":$b}) as $expected |
     .total_count == (.variables | length) and
     all(.variables[]; (.name | type) == "string" and (.value | type) == "string") and
     ([.variables[].name] | length == (unique | length)) and
-    all(.variables[]; .name != "METRICS_DEPLOYER") and
+    all(.variables[]; .name != "METRICS_DEPLOYER" and .name != "METRICS_OWNER_PRINCIPAL_SHA256") and
     all($expected | to_entries[];
       . as $entry | [$doc.variables[] | select(.name == $entry.key)] as $found |
       ($found | length) <= 1 and all($found[]; .value == $entry.value) and
       ($mode != "verify" or ($found | length) == 1))
-  ' "$tmp/variables.json" >/dev/null || { echo 'Repository variables are missing, obsolete, or conflict with the current owner.' >&2; return 1; }
+  ' "$tmp/variables.json" >/dev/null || { echo 'Repository variables are missing, obsolete, or conflict with the setup.' >&2; return 1; }
+}
+
+check_owner_secret() {
+  local requirement=$1
+  capture "$tmp/actions-secrets.json" gh secret list --repo "$repo" --json name
+  if [[ $mode == print ]]; then
+    notice "Require the owner secret to be $requirement; its value cannot be read back."
+    return
+  fi
+  jq -e --arg requirement "$requirement" '
+    type == "array" and all(.[]; (.name | type) == "string") and
+    ([.[].name] | length == (unique | length)) and
+    ([.[] | select(.name == "METRICS_OWNER_PRINCIPAL_SHA256")] | length) ==
+      (if $requirement == "present" then 1 else 0 end)
+  ' "$tmp/actions-secrets.json" >/dev/null || {
+    echo 'Owner secret presence differs; replacing an existing secret requires separate authorization.' >&2; return 1;
+  }
 }
 
 inspect_environments() {
@@ -141,14 +158,19 @@ inspect_environments() {
 check_cloud_trust() {
   local phase=$1
   if [[ $mode == print ]]; then
-    printf '# %q %q %q %q %q "$owner_sha256"\n' "$trust" "$phase" "$project" "$number" "$bucket"
+    printf '# %q %q %q %q %q "$owner_sha256" --owner-report\n' "$trust" "$phase" "$project" "$number" "$bucket"
   else
-    "$trust" "$phase" "$project" "$number" "$bucket" "$owner_sha256"
+    "$trust" "$phase" "$project" "$number" "$bucket" "$owner_sha256" --owner-report
   fi
 }
 
 owner_identity
 check_variables
+if [[ $mode == apply || $mode == print ]]; then
+  check_owner_secret absent
+else
+  check_owner_secret present
+fi
 inspect_environments
 
 capture "$tmp/project.json" gcloud projects describe "$project" --format=json
@@ -156,7 +178,7 @@ run jq -e --arg p "$project" --arg n "$number" '.projectId == $p and (.projectNu
 capture "$tmp/oidc.json" gh api "$api/actions/oidc/customization/sub"
 run jq -e '.use_default == true and .use_immutable_subject == true and .sub_claim_prefix == "repo:jwaldrip@43164/stoop@1461965814"' "$tmp/oidc.json"
 capture "$tmp/bucket.json" gcloud storage buckets describe "gs://$bucket" --raw --format=json
-run jq -e '.iamConfiguration.uniformBucketLevelAccess.enabled == true and .iamConfiguration.publicAccessPrevention == "enforced" and .versioning.enabled == true' "$tmp/bucket.json"
+run python3 "$checker" bucket --project-number "$number" --bucket "$bucket" "$tmp/bucket.json"
 
 # Every discovery is a list with a checked exit status and a validated array.
 # An inaccessible API or malformed response is never interpreted as not found.
@@ -363,21 +385,25 @@ setup_cloud() {
 }
 
 set_variables() {
+  # GitHub has no create-only secret operation. An exclusive owner session is
+  # required; this last read does not make the subsequent set atomic.
+  check_owner_secret absent
+  if [[ $mode == print ]]; then
+    echo '# printf %s "$owner_sha256" | gh secret set METRICS_OWNER_PRINCIPAL_SHA256 --repo jwaldrip/stoop'
+  else
+    printf '%s' "$owner_sha256" | gh secret set METRICS_OWNER_PRINCIPAL_SHA256 --repo "$repo"
+  fi
   run gh variable set METRICS_GCP_PROJECT --repo "$repo" --body "$project"
   run gh variable set METRICS_GCP_PROJECT_NUMBER --repo "$repo" --body "$number"
   run gh variable set METRICS_WIF_PROVIDER --repo "$repo" --body "$provider_resource"
   run gh variable set METRICS_TF_STATE_BUCKET --repo "$repo" --body "$bucket"
-  if [[ $mode == print ]]; then
-    echo '# printf %s "$owner_sha256" | gh variable set METRICS_OWNER_PRINCIPAL_SHA256 --repo jwaldrip/stoop'
-  else
-    printf '%s' "$owner_sha256" | gh variable set METRICS_OWNER_PRINCIPAL_SHA256 --repo "$repo"
-  fi
 }
 
 verify_all() {
   environment_readback production-bootstrap
   environment_readback production
   check_variables verify
+  check_owner_secret present
   capture "$tmp/services.json" gcloud services list --enabled --project="$project" --format=json
   run jq -e '[.[].config.name] as $s | ["artifactregistry.googleapis.com","cloudresourcemanager.googleapis.com","cloudscheduler.googleapis.com","firebase.googleapis.com","firebasehosting.googleapis.com","firebaserules.googleapis.com","firestore.googleapis.com","iam.googleapis.com","iamcredentials.googleapis.com","logging.googleapis.com","orgpolicy.googleapis.com","run.googleapis.com","secretmanager.googleapis.com","serviceusage.googleapis.com","sts.googleapis.com"] | all(.[]; . as $x | $s | index($x) != null)' "$tmp/services.json"
   firebase_get
@@ -399,4 +425,7 @@ if [[ $mode == apply || $mode == print ]]; then
   set_variables
 fi
 verify_all
-if [[ $mode != print ]]; then echo 'Owner setup verification completed; collector workflow activation remains a separate approval.'; fi
+if [[ $mode != print ]]; then
+  echo 'The owner secret exists, but its value cannot be read back or compared with the active account.'
+  echo 'Owner setup checks completed; collector workflow activation remains a separate approval.'
+fi

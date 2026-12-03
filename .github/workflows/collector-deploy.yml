@@ -5,6 +5,9 @@ name: Collector deploy
 # WIF also binds the caller and reusable workflow references.
 on:
   workflow_call:
+    secrets:
+      METRICS_OWNER_PRINCIPAL_SHA256:
+        required: true
     outputs:
       deployed:
         description: Whether this revision was deployed rather than superseded
@@ -103,15 +106,14 @@ jobs:
       - name: Verify cloud identity boundaries
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}
         # stoop: unwrapped -- reads IAM and WIF policies
         run: |
           set +x
           set -euo pipefail
-          owner_sha256="$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/METRICS_OWNER_PRINCIPAL_SHA256" --jq '.value' 2>/dev/null)" || { echo 'Cannot read the pinned owner token.' >&2; exit 1; }
-          [[ "$owner_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid pinned owner token.' >&2; exit 1; }
-          collector/scripts/verify-cloud-trust.sh gcp "$METRICS_GCP_PROJECT" "$METRICS_GCP_PROJECT_NUMBER" "$METRICS_TF_STATE_BUCKET" "$owner_sha256"
-          unset owner_sha256
+          [[ "${METRICS_OWNER_PRINCIPAL_SHA256:-}" =~ ^[0123456789abcdef]{64}$ ]] || { echo 'Invalid pinned owner token.' >&2; exit 1; }
+          collector/scripts/verify-cloud-trust.sh gcp "$METRICS_GCP_PROJECT" "$METRICS_GCP_PROJECT_NUMBER" "$METRICS_TF_STATE_BUCKET" "$METRICS_OWNER_PRINCIPAL_SHA256"
+          unset METRICS_OWNER_PRINCIPAL_SHA256
       - name: Compare serving revision with requested revision
         id: preflight
         shell: bash

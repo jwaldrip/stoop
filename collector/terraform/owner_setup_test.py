@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from urllib.parse import unquote
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -53,21 +54,75 @@ if name == "curl":
         else:
             result = {"policies": policies}
         output.write_text(json.dumps(result))
-    elif "--request" in args and args[args.index("--request") + 1] == "POST":
+    elif url in (f"https://storage.googleapis.com/storage/v1/b/{data['bucket']}/managedFolders",
+                 f"https://storage.googleapis.com/storage/v1/projects/{data['project']}/hmacKeys"):
+        kind = "managed_folders" if url.endswith("/managedFolders") else "hmac_keys"
+        if os.environ.get("FAKE_STORAGE_LIST_ERROR") in ("all", kind):
+            sys.exit(22)
+        page = next((x for x in args if x.startswith("pageToken=")), "pageToken=").split("=", 1)[1]
+        if page not in ("", "second-page"):
+            sys.exit(22)
+        items = data[kind]
+        if os.environ.get("FAKE_PAGINATION") == "1" and items and not page:
+            result = {"items": [], "nextPageToken": "second-page"}
+        else:
+            result = {"items": items} if items else {}
+        if os.environ.get("FAKE_STORAGE_MALFORMED") == "items":
+            result["items"] = None
+        elif os.environ.get("FAKE_STORAGE_MALFORMED") == "token":
+            result["nextPageToken"] = None
+        elif os.environ.get("FAKE_STORAGE_MALFORMED") == "repeated-token":
+            result["nextPageToken"] = "second-page"
+        output.write_text(json.dumps(result))
+    elif (url.startswith(f"https://storage.googleapis.com/storage/v1/b/{data['bucket']}/managedFolders/")
+          and url.endswith("/iam")):
+        if os.environ.get("FAKE_FOLDER_IAM_ERROR") == "1":
+            sys.exit(22)
+        folder = unquote(url.split("/managedFolders/", 1)[1].removesuffix("/iam"))
+        policies = data.get("folder_policies", {})
+        if folder not in policies:
+            sys.exit(22)
+        if os.environ.get("FAKE_FOLDER_IAM_ERROR") == "malformed":
+            output.write_text('{"bindings": null}')
+        else:
+            policy = dict(policies[folder])
+            policy.update(kind="storage#policy", resourceId=f"projects/_/buckets/{data['bucket']}/managedFolders/{folder}",
+                          version=3, etag="fake-etag")
+            output.write_text(json.dumps(policy))
+    elif url == f"https://firebase.googleapis.com/v1beta1/projects/{data['project']}:addFirebase" and "--request" in args and args[args.index("--request") + 1] == "POST":
         (dir / "firebase-initialized").touch()
         output.write_text(json.dumps({"name": "operations/fake"}))
         print("200", end="")
-    elif "/operations/" in url:
+    elif url == "https://firebase.googleapis.com/v1beta1/operations/fake":
         output.write_text(json.dumps({"done": True, "response": {}}))
         print("200", end="")
-    elif os.environ.get("FAKE_FIREBASE_404") == "1" and not (dir / "firebase-initialized").exists():
-        output.write_text("{}")
-        print("404", end="")
+    elif url == f"https://firebase.googleapis.com/v1beta1/projects/{data['project']}":
+        if os.environ.get("FAKE_FIREBASE_404") == "1" and not (dir / "firebase-initialized").exists():
+            output.write_text("{}")
+            print("404", end="")
+        else:
+            output.write_text(json.dumps({"projectId": data["project"]}))
+            print("200", end="")
     else:
-        output.write_text(json.dumps({"projectId": data["project"]}))
-        print("200", end="")
+        sys.exit(22)
     sys.exit(0)
 if name == "gh":
+    if args[:2] == ["secret", "list"]:
+        if os.environ.get("FAKE_SECRET_LIST_ERROR") == "1":
+            sys.exit(1)
+        path = dir / "secrets.json"
+        calls = dir / "secret-list-count"
+        count = int(calls.read_text()) if calls.exists() else 0
+        calls.write_text(str(count + 1))
+        if os.environ.get("FAKE_SECRET_RACE") == "1" and count >= 1:
+            path.write_text(json.dumps([{"name": "METRICS_OWNER_PRINCIPAL_SHA256"}]))
+        emit(json.loads(path.read_text()))
+        sys.exit(0)
+    if args[:2] == ["secret", "set"]:
+        if args[2] != "METRICS_OWNER_PRINCIPAL_SHA256" or sys.stdin.read() != data["owner_sha256"]:
+            sys.exit(1)
+        (dir / "secrets.json").write_text(json.dumps([{"name": args[2]}]))
+        sys.exit(0)
     if args[:2] == ["variable", "set"]:
         var = args[2]
         val = args[args.index("--body") + 1] if "--body" in args else sys.stdin.read()
@@ -124,7 +179,7 @@ elif args[:2] == ["projects", "get-ancestors-iam-policy"]:
 elif args[:2] == ["org-policies", "describe"]:
     emit(data["key_creation_policy"] if args[2].endswith("KeyCreation") else data["key_upload_policy"])
 elif args[:3] == ["storage", "buckets", "describe"]:
-    emit({"iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}, "publicAccessPrevention": "enforced"}, "versioning": {"enabled": True}})
+    emit(data["bucket_metadata"])
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
     emit(data["bucket_policy"])
 elif args[:3] == ["iam", "service-accounts", "list"]:
@@ -187,6 +242,7 @@ class FakeRail:
         self.data["environment"], self.data["branches"] = fixtures.environment()
         self.save()
         (self.directory / "variables.json").write_text("[]")
+        (self.directory / "secrets.json").write_text("[]")
         for name in ("gcloud", "gh", "curl"):
             fake = self.directory / name
             fake.write_text(FAKE)
@@ -221,7 +277,8 @@ class FakeRail:
 def writes(calls):
     verbs = {"add-iam-policy-binding", "remove-iam-policy-binding", "create", "create-oidc", "update", "update-oidc", "set-policy", "delete"}
     return [c for c in calls if c[0] == "gcloud" and (any(arg in verbs for arg in c[1:]) or c[1:3] == ["services", "enable"]) or
-            c[:3] == ["gh", "variable", "set"] or (c[:2] == ["gh", "api"] and "--method" in c) or
+            c[:3] == ["gh", "variable", "set"] or c[:3] == ["gh", "secret", "set"] or
+            (c[:2] == ["gh", "api"] and "--method" in c) or
             (c[0] == "curl" and "--request" in c and c[c.index("--request") + 1] == "POST")]
 
 
@@ -412,7 +469,8 @@ class OwnerSetupTest(unittest.TestCase):
         self.assertLess(provider_reads[1], grants[0])
         self.assertEqual(len(wif), 3)
         self.assertGreater(min(wif), max(i for i in grants if i not in wif))
-        self.assertEqual(len(variables), 5)
+        self.assertEqual(len(variables), 4)
+        self.assertEqual(sum(c[:3] == ["gh", "secret", "set"] for c in calls), 1)
         self.assertGreater(min(variables), max(wif))
         self.assertFalse(any("update-oidc" in c or c[:4] == ["gcloud", "iam", "roles", "update"] for c in calls))
         self.assert_no_owner_disclosure(result)
@@ -444,6 +502,147 @@ class OwnerSetupTest(unittest.TestCase):
         self.assertEqual({grant(c) for c in secret_grants}, entries(self.rail.data["secret_policy"]))
         for email, policy in self.rail.data["account_policies"].items():
             self.assertEqual({grant(c) for c in account_grants if c[4] == email}, entries(policy))
+
+    def test_owner_secret_is_create_only_by_policy(self):
+        (self.rail.directory / "secrets.json").write_text(json.dumps([
+            {"name": "METRICS_OWNER_PRINCIPAL_SHA256"},
+        ]))
+        result = self.rail.run()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+        self.assertIn("separate authorization", result.stderr)
+        self.assert_no_owner_disclosure(result)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.rail = FakeRail(directory)
+            result = self.rail.run(FAKE_SECRET_LIST_ERROR="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(writes(self.rail.calls()), [])
+        with tempfile.TemporaryDirectory() as directory:
+            self.rail = FakeRail(directory)
+            result = self.rail.run(FAKE_SECRET_RACE="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(c[:3] == ["gh", "secret", "set"] for c in self.rail.calls()))
+            self.assertFalse(any(c[:3] == ["gh", "variable", "set"] for c in self.rail.calls()))
+
+    def test_standalone_verify_checks_secret_presence_not_value(self):
+        result = self.rail.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        previous_writes = writes(self.rail.calls())
+        verify = self.rail.run("verify")
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        self.assertIn("cannot be read back or compared", verify.stdout)
+        self.assertEqual(writes(self.rail.calls()), previous_writes)
+        self.assert_no_owner_disclosure(verify)
+        (self.rail.directory / "secrets.json").write_text("[]")
+        self.assertNotEqual(self.rail.run("verify").returncode, 0)
+
+    def test_foreign_or_unknown_bucket_stops_before_writes(self):
+        for number in ("999999999999", None, True):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as directory:
+                self.rail = FakeRail(directory)
+                self.rail.data["bucket_metadata"]["projectNumber"] = number
+                self.rail.save()
+                result = self.rail.run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(writes(self.rail.calls()), [])
+                for mode in ("gcp", "preflight"):
+                    self.assertNotEqual(self.rail.trust(mode).returncode, 0)
+                self.assert_no_owner_disclosure(result)
+
+    def test_storage_inventories_require_all_pages(self):
+        for field, item in (("managed_folders", {"name": "collector/"}),
+                            ("hmac_keys", {"accessId": "GOOG1X", "state": "INACTIVE",
+                                           "serviceAccountEmail": "keyholder@example.invalid"})):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                self.rail = FakeRail(directory)
+                self.rail.data[field] = [item]
+                if field == "managed_folders":
+                    self.rail.data["folder_policies"] = {"collector/": {"bindings": []}}
+                self.rail.save()
+                result = self.rail.trust(FAKE_PAGINATION="1")
+                self.assertNotEqual(result.returncode, 0)
+                suffix = "managedFolders" if field == "managed_folders" else "hmacKeys"
+                requests = [c for c in self.rail.calls() if c[0] == "curl" and any(x.endswith("/" + suffix) for x in c)]
+                self.assertEqual(len(requests), 2)
+                self.assertTrue(any("pageToken=second-page" in c for c in requests))
+                self.assertFalse(any("pageToken=" in x for x in requests[0]))
+            with tempfile.TemporaryDirectory() as directory:
+                self.rail = FakeRail(directory)
+                self.assertNotEqual(self.rail.trust(FAKE_STORAGE_LIST_ERROR=field).returncode, 0)
+        for malformed in ("items", "token", "repeated-token"):
+            with self.subTest(malformed=malformed), tempfile.TemporaryDirectory() as directory:
+                self.rail = FakeRail(directory)
+                self.assertNotEqual(self.rail.trust(FAKE_STORAGE_MALFORMED=malformed).returncode, 0)
+
+    def test_owner_report_names_unauthorized_state_writers_ci_does_not(self):
+        member = "group:state-writers@example.invalid"
+        self.rail.data["bucket_policy"]["bindings"].append({
+            "role": "roles/storage.legacyBucketOwner", "members": [member],
+        })
+        self.rail.save()
+        ci = self.rail.trust()
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertNotIn(member, ci.stdout + ci.stderr)
+        owner = self.rail.run()
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertIn(member, owner.stdout + owner.stderr)
+        self.assertIn(f'principal: "{member}"', owner.stderr)
+        self.assertIn("<pinned owner>", owner.stdout)
+        self.assertTrue(all(c[:3] == ["gcloud", "services", "enable"] for c in writes(self.rail.calls())))
+        self.assert_no_owner_disclosure(owner)
+
+    def test_bucket_and_planned_roles_are_described(self):
+        result = self.rail.trust()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        described = {c[4] for c in self.rail.calls() if c[:4] == ["gcloud", "iam", "roles", "describe"]}
+        self.assertIn("roles/storage.objectUser", described)
+        self.assertIn("roles/storage.legacyBucketOwner", described)
+
+    def test_managed_folder_policy_report_and_missing_evidence(self):
+        member = "group:folder-writers@example.invalid"
+        data = self.rail.data
+        data["managed_folders"] = [{"name": "collector/runtime/"}]
+        data["folder_policies"] = {"collector/runtime/": {"bindings": [{
+            "role": "roles/storage.legacyObjectOwner", "members": [member],
+        }]}}
+        self.rail.save()
+        ci = self.rail.trust()
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertNotIn(member, ci.stdout + ci.stderr)
+        owner = self.rail.run()
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertIn(member, owner.stdout)
+        self.assertIn(f'principal: "{member}"', owner.stderr)
+        self.assertIn('"may_apply_to_state_prefix": true', owner.stdout)
+        self.assert_no_owner_disclosure(owner)
+        requests = [c for c in self.rail.calls() if c[0] == "curl" and any(x.endswith("/iam") for x in c)]
+        self.assertTrue(requests)
+        self.assertTrue(all("optionsRequestedPolicyVersion=3" in c for c in requests))
+        self.assertTrue(any("collector%2Fruntime%2F/iam" in arg for c in requests for arg in c))
+        for problem in ("1", "malformed"):
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as directory:
+                self.rail = FakeRail(directory)
+                self.rail.data["managed_folders"] = data["managed_folders"]
+                self.rail.data["folder_policies"] = data["folder_policies"]
+                self.rail.save()
+                result = self.rail.run(FAKE_FOLDER_IAM_ERROR=problem)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("inventory is incomplete", (result.stdout + result.stderr).lower())
+                self.assertNotIn("State authority inventory", result.stdout)
+
+    def test_owner_report_names_hmac_key_principal(self):
+        self.rail.data["hmac_keys"] = [{"accessId": "GOOG1X", "state": "INACTIVE",
+                                        "serviceAccountEmail": "keyholder@example.invalid"}]
+        self.rail.save()
+        ci = self.rail.trust()
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertNotIn("keyholder@example.invalid", ci.stdout + ci.stderr)
+        owner = self.rail.run()
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertIn("serviceAccount:keyholder@example.invalid", owner.stdout)
+        self.assertIn('principal: "serviceAccount:keyholder@example.invalid"', owner.stderr)
+        self.assert_no_owner_disclosure(owner)
 
 
 if __name__ == "__main__":

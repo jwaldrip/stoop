@@ -392,6 +392,72 @@ esac
             with self.subTest(variables=variables):
                 self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
 
+    def test_owner_secret_is_explicitly_wired(self):
+        declaration = re.search(r"(?ms)^  workflow_call:\n(.*?)(?=^[^ ]|\Z)", TEXT)
+        self.assertIsNotNone(declaration)
+        self.assertRegex(
+            declaration.group(1),
+            r"(?m)^    secrets:\n      METRICS_OWNER_PRINCIPAL_SHA256:\n        required: true$",
+        )
+        caller = (WORKFLOW.parent / "collector.yml").read_text()
+        release = re.search(r"(?ms)^  release:\n(.*?)(?=^  [a-z_]+:\n|\Z)", caller)
+        self.assertIsNotNone(release)
+        self.assertIn("uses: ./.github/workflows/collector-deploy.yml", release.group(1))
+        self.assertIn(
+            "    secrets:\n      METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}",
+            release.group(1),
+        )
+        self.assertNotIn("secrets: inherit", release.group(1))
+        self.assertNotIn("vars.METRICS_OWNER_PRINCIPAL_SHA256", TEXT + caller)
+        self.assertNotRegex(
+            TEXT + caller,
+            r"(?m)^\s*METRICS_OWNER_PRINCIPAL_SHA256:\s*['\"]?[0-9a-f]{64}['\"]?\s*$",
+        )
+        step = re.search(
+            r"(?ms)^      - name: Verify cloud identity boundaries\n(.*?)(?=^      - |\Z)",
+            TEXT,
+        )
+        self.assertIsNotNone(step)
+        self.assertIn(
+            "METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}",
+            step.group(1),
+        )
+        self.assertNotIn("gh api", step_script("Verify cloud identity boundaries"))
+        self.assertNotIn("actions/variables", step.group(1))
+        script = step_script("Verify cloud identity boundaries")
+        self.assertIn('"${METRICS_OWNER_PRINCIPAL_SHA256:-}"', script)
+        self.assertIn('"$METRICS_OWNER_PRINCIPAL_SHA256"', script)
+        self.assertNotRegex(script, r"(?<![a-z0-9])[0-9a-f]{64}(?![a-z0-9])")
+
+    def test_owner_secret_validation_refuses_missing_and_malformed(self):
+        spec = importlib.util.spec_from_file_location(
+            "owner_setup_fixtures", ROOT / "collector/terraform/owner_setup_test.py"
+        )
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        rail = helpers.FakeRail(self.directory)
+        self.env.pop("METRICS_OWNER_PRINCIPAL_SHA256", None)
+        variables = dict(rail.env)
+        variables.pop("METRICS_OWNER_PRINCIPAL_SHA256", None)
+        variables.update(METRICS_GCP_PROJECT=rail.data["project"],
+                         METRICS_GCP_PROJECT_NUMBER=rail.data["number"],
+                         METRICS_TF_STATE_BUCKET=rail.data["bucket"])
+        marker = self.directory / "injected"
+        invalid = (None, "", "a" * 63, "a" * 65, "A" * 64, "g" * 64,
+                   "a" * 63 + "é", "١" * 64, "a" * 64 + "\n", f"$(touch {marker})")
+        for value in invalid:
+            with self.subTest(value=value):
+                supplied = variables.copy()
+                if value is not None:
+                    supplied["METRICS_OWNER_PRINCIPAL_SHA256"] = value
+                result = self.run_step("Verify cloud identity boundaries", **supplied)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid pinned owner token.", result.stderr)
+                if value:
+                    self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertFalse(rail.calls(), "invalid input must fail before any cloud or GitHub lookup")
+        self.assertFalse(marker.exists())
+
     def test_cloud_trust_preflight_checks_every_account(self):
         spec = importlib.util.spec_from_file_location(
             "owner_setup_fixtures", ROOT / "collector/terraform/owner_setup_test.py"
@@ -400,11 +466,11 @@ esac
         spec.loader.exec_module(helpers)
         rail = helpers.FakeRail(self.directory)
         data = rail.data
-        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": data["owner_sha256"]}])
         variables = dict(rail.env)
         variables.update(METRICS_GCP_PROJECT=data["project"],
                          METRICS_GCP_PROJECT_NUMBER=data["number"],
-                         METRICS_TF_STATE_BUCKET=data["bucket"])
+                         METRICS_TF_STATE_BUCKET=data["bucket"],
+                         METRICS_OWNER_PRINCIPAL_SHA256=data["owner_sha256"])
         name = "Verify cloud identity boundaries"
         result = self.run_step(name, **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -413,15 +479,15 @@ esac
         self.assertEqual(len([c for c in calls if c[:4] == ["gcloud", "iam", "service-accounts", "get-iam-policy"]]), len(data["accounts"]))
         self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyCreation") for c in calls))
         self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyUpload") for c in calls))
+        self.assertFalse(any(c[0] == "gh" for c in calls))
+        self.assertFalse(any("actions/variables" in arg for call in calls for arg in call))
         self.assertNotIn(helpers.fixtures.OWNER.casefold(), (result.stdout + result.stderr).casefold())
         self.assertNotIn(data["owner_sha256"], result.stdout + result.stderr + json.dumps(calls))
-        rail.variables([])
-        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
-        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": "bad"}])
-        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
-        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": "0" * 64}])
-        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
-        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": data["owner_sha256"]}])
+        variables["METRICS_OWNER_PRINCIPAL_SHA256"] = "0" * 64
+        result = self.run_step(name, **variables)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("0" * 64, result.stdout + result.stderr + json.dumps(rail.calls()))
+        variables["METRICS_OWNER_PRINCIPAL_SHA256"] = data["owner_sha256"]
         data["keys"][data["accounts"][0]["email"]] = [{"name": "key"}]
         rail.save()
         self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
@@ -429,6 +495,45 @@ esac
         data["proof_role"]["includedPermissions"].append("datastore.entities.delete")
         rail.save()
         self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+
+    def test_log_inventory_precedes_first_deploy_with_negative_controls(self):
+        document = (ROOT / "collector/OPERATIONS.md").read_text()
+        heading = "#### STOOP-LOGS-01: prerequisite before first deploy"
+        activation = "### 7. Activate, verify deployment and read back DNS"
+        required = (
+            "Before removing the dormant `false` guard",
+            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all three switches false.",
+            'gcloud logging sinks list --project="$project"',
+            'gcloud logging sinks list --folder="$folder"',
+            'gcloud logging sinks list --organization="$org"',
+            'gcloud logging buckets list --project="$project"',
+            "`_Default` bucket retention",
+            'logName:"firebasehosting.googleapis.com%2Fwebrequests"',
+            "Cloud Logging integration",
+            "An empty request-log sample does not prove requests are unlogged.",
+            "If any scope, inventory, destination or retention cannot be verified, stop activation.",
+        )
+
+        def require_gate(text):
+            start = text.find(heading)
+            end = text.find(activation)
+            self.assertGreaterEqual(start, 0)
+            self.assertGreater(end, start)
+            section = text[start:end]
+            for marker in required:
+                self.assertIn(marker, section)
+            self.assertIn(
+                "Only after the public-route, budget, log inventory, trust and independent review gates pass",
+                text[end:],
+            )
+            return start, end, section
+
+        start, end, section = require_gate(document)
+        with self.assertRaises(AssertionError):
+            require_gate(document[:start] + document[end:] + section)
+        for marker in required:
+            with self.subTest(missing=marker), self.assertRaises(AssertionError):
+                require_gate(document[:start] + section.replace(marker, "", 1) + document[end:])
 
     def test_registry_protection_tag_is_read_back(self):
         marker = self.directory / "tag-added"

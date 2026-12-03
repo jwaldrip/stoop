@@ -6,6 +6,8 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+import io
+from contextlib import redirect_stdout
 
 
 HERE = pathlib.Path(__file__).parent
@@ -26,6 +28,12 @@ def policy(entries):
             binding["condition"] = {"title": condition[0], "expression": condition[1]}
         bindings.append(binding)
     return {"bindings": bindings}
+
+def folder_policy(name, entries):
+    result = policy(entries)
+    result.update(kind="storage#policy", resourceId=f"projects/_/buckets/{B}/managedFolders/{name}",
+                  version=3, etag="fake-etag")
+    return result
 
 
 def environment():
@@ -71,9 +79,20 @@ def fixture():
         "roles/iam.workloadIdentityUser": {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken"},
         "roles/iam.serviceAccountUser": {"iam.serviceAccounts.actAs"},
     }
-    role_names = {binding["role"] for binding in project_policy["bindings"]} | {
-        "roles/iam.workloadIdentityUser", "roles/iam.serviceAccountUser",
-    }
+    role_permissions.update({
+        "roles/storage.legacyBucketReader": {"storage.buckets.get", "storage.objects.list"},
+        "roles/storage.objectViewer": {"storage.objects.get", "storage.objects.list"},
+        "roles/storage.objectUser": {"storage.objects.get", "storage.objects.list", "storage.objects.create",
+                                     "storage.objects.delete", "storage.objects.update",
+                                     "storage.multipartUploads.create", "storage.multipartUploads.abort"},
+        "roles/storage.legacyBucketOwner": {"storage.buckets.get", "storage.buckets.update",
+                                            "storage.buckets.setIamPolicy", "storage.objects.create",
+                                            "storage.objects.delete"},
+        "roles/storage.legacyObjectOwner": {"storage.objects.get", "storage.objects.create",
+                                            "storage.objects.delete"},
+        "roles/storage.legacyObjectReader": {"storage.objects.get", "storage.objects.list"},
+    })
+    role_names = {binding["role"] for binding in project_policy["bindings"]} | set(role_permissions)
     definitions = [role(name, role_permissions.get(name, set())) for name in sorted(role_names)]
     proof_role = {"name": proof_name, "stage": "GA", "includedPermissions": sorted(trust.PROOF_PERMISSIONS)}
     return {"project": P, "number": N, "owner_sha256": OWNER_HASH,
@@ -85,7 +104,20 @@ def fixture():
             "key_creation_policy": key_policy("iam.disableServiceAccountKeyCreation"),
             "key_upload_policy": key_policy("iam.disableServiceAccountKeyUpload"),
             "key_policy_sources": [{"type": "project", "id": P, "policies": []}],
-            "bucket": B, "bucket_policy": policy(trust.expected_bucket_bindings(P, B))}
+            "bucket": B,
+            "bucket_metadata": {"kind": "storage#bucket", "name": B, "projectNumber": N,
+                                "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True},
+                                                     "publicAccessPrevention": "enforced"},
+                                "versioning": {"enabled": True}},
+            "managed_folders": [], "managed_folder_policies": [], "hmac_keys": [],
+            "bucket_policy": policy(trust.expected_bucket_bindings(P, B) | {
+                ("roles/storage.legacyBucketOwner", f"projectOwner:{P}", None),
+                ("roles/storage.legacyBucketOwner", f"projectEditor:{P}", None),
+                ("roles/storage.legacyBucketReader", f"projectViewer:{P}", None),
+                ("roles/storage.legacyObjectOwner", f"projectOwner:{P}", None),
+                ("roles/storage.legacyObjectOwner", f"projectEditor:{P}", None),
+                ("roles/storage.legacyObjectReader", f"projectViewer:{P}", None),
+            })}
 
 
 def preflight_fixture():
@@ -128,6 +160,14 @@ def add_ancestor_chain(data):
         {"type": "folder", "id": "11", "policies": []},
         {"type": "organization", "id": "22", "policies": []},
     ])
+
+def add_sdk_account(data):
+    email = f"firebase-adminsdk-abc@{P}.iam.gserviceaccount.com"
+    data["accounts"].append({"email": email})
+    data["keys"][email] = []
+    data["account_policies"][email] = policy(set())
+    add_project_binding(data, f"serviceAccount:{email}", trust.SDK_ROLE, trust.SDK_STORAGE_AUTHORITY)
+    return email
 
 
 class EnvironmentTest(unittest.TestCase):
@@ -203,6 +243,7 @@ class GcpTrustTest(unittest.TestCase):
             "resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy",
             "secretmanager.secrets.get", "secretmanager.secrets.getIamPolicy", "secretmanager.versions.get",
             "serviceusage.services.use", "storage.buckets.get", "storage.buckets.getIamPolicy",
+            "storage.hmacKeys.list", "storage.managedFolders.getIamPolicy", "storage.managedFolders.list",
         })
         self.assertEqual(trust.MAPPING_IDENTITY,
                          "assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production-bootstrap' && "
@@ -325,10 +366,14 @@ class GcpTrustTest(unittest.TestCase):
         allowed = (
             ("serverless-robot-prod", "roles/run.serviceAgent",
              {"iam.serviceAccounts.actAs", "iam.serviceAccounts.getAccessToken",
-              "iam.serviceAccounts.getOpenIdToken", "iam.serviceAccounts.signBlob"}),
+              "iam.serviceAccounts.getOpenIdToken", "iam.serviceAccounts.signBlob",
+              "storage.buckets.update", "storage.objects.create", "storage.objects.delete", "storage.objects.update"}),
             ("gcp-sa-cloudscheduler", "roles/cloudscheduler.serviceAgent",
              {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken"}),
-            ("gcp-sa-firebase", "roles/firebase.managementServiceAgent", {"resourcemanager.projects.setIamPolicy"}),
+            ("gcp-sa-firebase", "roles/firebase.managementServiceAgent",
+             {"resourcemanager.projects.setIamPolicy", "storage.buckets.setIamPolicy", "storage.buckets.update"}),
+            ("gcp-sa-firestore", "roles/firestore.serviceAgent",
+             {"storage.objects.create", "storage.objects.delete"}),
         )
         for domain, role_name, permissions in allowed:
             member = f"serviceAccount:service-{N}@{domain}.iam.gserviceaccount.com"
@@ -339,7 +384,7 @@ class GcpTrustTest(unittest.TestCase):
             for extra_role in ("roles/iam.serviceAccountTokenCreator", "roles/owner"):
                 data = fixture()
                 add_project_binding(data, member, extra_role)
-                with self.subTest(domain=domain, role=extra_role), self.assertRaisesRegex(trust.Invalid, "untrusted principal"):
+                with self.subTest(domain=domain, role=extra_role), self.assertRaises(trust.Invalid):
                     trust.check_gcp(**data)
             data = fixture()
             add_project_binding(data, member, role_name, permissions | {"iam.serviceAccounts.setIamPolicy"})
@@ -353,9 +398,12 @@ class GcpTrustTest(unittest.TestCase):
             with self.subTest(member=member), self.assertRaisesRegex(trust.Invalid, "untrusted principal"):
                 trust.check_gcp(**data)
         data = fixture()
-        add_project_binding(data, f"serviceAccount:firebase-adminsdk-abc@{P}.iam.gserviceaccount.com",
-                            trust.SDK_ROLE, ("firebase.projects.get",))
+        sdk = add_sdk_account(data)
         trust.check_gcp(**data)
+        other_role = copy.deepcopy(data)
+        add_project_binding(other_role, f"serviceAccount:{sdk}", "roles/viewer", ("storage.buckets.get",))
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**other_role)
         data["role_definitions"][-1]["includedPermissions"].append("iam.serviceAccounts.getAccessToken")
         with self.assertRaises(trust.Invalid):
             trust.check_gcp(**data)
@@ -377,7 +425,7 @@ class GcpTrustTest(unittest.TestCase):
             data["ancestors"][1]["policy"]["bindings"].extend(policy({
                 ("roles/iam.serviceAccountTokenCreator", member, None),
             })["bindings"])
-            with self.subTest(member=member), self.assertRaisesRegex(trust.Invalid, "untrusted principal"):
+            with self.subTest(member=member), self.assertRaises(trust.Invalid):
                 trust.check_gcp(**data)
         data = fixture()
         add_ancestor_chain(data)
@@ -733,8 +781,10 @@ class GcpTrustTest(unittest.TestCase):
                               ("proof-role", "proof_role"), ("project-policy", "project_policy"),
                               ("ancestors", "ancestors"), ("secret-policy", "secret_policy"),
                               ("service-accounts-list", "accounts"), ("bucket-policy", "bucket_policy"),
-                              ("key-creation-policy", "key_creation_policy"), ("key-upload-policy", "key_upload_policy"),
-                              ("key-policy-sources", "key_policy_sources")):
+                              ("bucket-metadata", "bucket_metadata"), ("managed-folders", "managed_folders"),
+                              ("managed-folder-policies", "managed_folder_policies"), ("hmac-keys", "hmac_keys"),
+                              ("key-creation-policy", "key_creation_policy"),
+                              ("key-upload-policy", "key_upload_policy"), ("key-policy-sources", "key_policy_sources")):
                 args.extend([f"--{flag}", write_file(key, data[key])])
             for index, definition in enumerate(data["role_definitions"]):
                 args.extend(["--role-definition", write_file(f"role-{index}", definition)])
@@ -746,6 +796,294 @@ class GcpTrustTest(unittest.TestCase):
             self.assertIn("fail:", result.stderr)
             self.assertNotIn(member, result.stdout + result.stderr)
             self.assertNotIn("unwanted-domain.invalid", result.stdout + result.stderr)
+
+    def test_storage_permission_classifier_is_fail_closed(self):
+        groups = {
+            "anywhereCaches": "create disable pause resume update",
+            "bucketOperations": "cancel",
+            "buckets": "createTagBinding delete deleteTagBinding enableObjectRetention exemptFromIpFilter relocate restore setIamPolicy setIpFilter update",
+            "featureConfigs": "create delete update",
+            "folders": "create delete rename",
+            "hmacKeys": "create delete update",
+            "intelligenceConfigs": "update",
+            "managedFolders": "create delete setIamPolicy update",
+            "managementHubs": "update",
+            "multipartUploads": "abort create",
+            "objects": "create createContext delete deleteContext move overrideUnlockedRetention restore setIamPolicy setRetention update updateContext",
+        }
+        authority = {f"storage.{resource}.{verb}" for resource, verbs in groups.items() for verb in verbs.split()}
+        self.assertEqual(trust.state_authority(authority), authority)
+        reads = {"storage.buckets.get", "storage.buckets.getIamPolicy", "storage.objects.get",
+                 "storage.objects.list", "storage.hmacKeys.list", "storage.managedFolders.list",
+                 "storage.anywhereCaches.get", "storage.multipartUploads.listParts", "storage.buckets.create"}
+        self.assertEqual(trust.state_authority(reads), set())
+        self.assertEqual(trust.state_authority({"storage.objects.futureMutation"}), {"storage.objects.futureMutation"})
+        for malformed in ("", "storage", "storage.objects", "storage..delete", None, [], 42):
+            with self.subTest(malformed=malformed), self.assertRaises(trust.Invalid):
+                trust.dangerous_permissions([malformed])
+
+    def test_bucket_metadata_and_inventories_in_both_modes(self):
+        mutations = {
+            "foreign project": lambda d: d["bucket_metadata"].update(projectNumber="999999999999"),
+            "missing project": lambda d: d["bucket_metadata"].pop("projectNumber"),
+            "boolean project": lambda d: d["bucket_metadata"].update(projectNumber=True),
+            "malformed project": lambda d: d["bucket_metadata"].update(projectNumber="not-a-number"),
+            "wrong bucket": lambda d: d["bucket_metadata"].update(name="another-bucket"),
+            "wrong kind": lambda d: d["bucket_metadata"].update(kind="wrong"),
+            "unknown metadata": lambda d: d.update(bucket_metadata=None),
+            "unknown uniform access": lambda d: d["bucket_metadata"]["iamConfiguration"].pop("uniformBucketLevelAccess"),
+            "disabled uniform access": lambda d: d["bucket_metadata"]["iamConfiguration"]["uniformBucketLevelAccess"].update(enabled=False),
+            "disabled public prevention": lambda d: d["bucket_metadata"]["iamConfiguration"].update(publicAccessPrevention="inherited"),
+            "disabled versioning": lambda d: d["bucket_metadata"]["versioning"].update(enabled=False),
+            "missing versioning": lambda d: d["bucket_metadata"].pop("versioning"),
+            "unknown managed folders": lambda d: d.update(managed_folders=None),
+            "malformed managed folder": lambda d: d.update(managed_folders=[{}]),
+            "missing managed folder policy": lambda d: d.update(managed_folders=[{"name": "collector/"}]),
+            "unknown managed folder policies": lambda d: d.update(managed_folder_policies=None),
+            "unlisted managed folder policy": lambda d: d.update(managed_folder_policies=[{"name": "other/", "policy": policy(set())}]),
+            "unknown keys": lambda d: d.update(hmac_keys=None),
+            "malformed key": lambda d: d.update(hmac_keys=[{"accessId": "GOOG1X"}]),
+            "inactive key exists": lambda d: d.update(hmac_keys=[{"accessId": "GOOG1X", "state": "INACTIVE", "serviceAccountEmail": "keys@example.invalid"}]),
+        }
+        for check, make in ((trust.check_gcp, fixture), (trust.check_preflight, preflight_fixture)):
+            check(**make())
+            numeric = make()
+            numeric["bucket_metadata"]["projectNumber"] = int(N)
+            check(**numeric)
+            for label, mutate in mutations.items():
+                data = make()
+                mutate(data)
+                with self.subTest(mode=check.__name__, issue=label), self.assertRaises(trust.Invalid):
+                    check(**data)
+
+    def test_state_writers_at_every_scope(self):
+        for check, make in ((trust.check_gcp, fixture), (trust.check_preflight, preflight_fixture)):
+            for member in ("user:other@example.invalid", "group:operators@example.invalid",
+                           "domain:example.invalid", "serviceAccount:outside@other.iam.gserviceaccount.com"):
+                data = make()
+                data["role_definitions"].append(role(f"projects/{P}/roles/stateWriter", {"storage.objects.create"}))
+                data["bucket_policy"]["bindings"].extend(policy({
+                    (f"projects/{P}/roles/stateWriter", member, None),
+                })["bindings"])
+                with self.subTest(mode=check.__name__, member=member), self.assertRaises(trust.Invalid):
+                    check(**data)
+            owner = make()
+            owner["bucket_policy"]["bindings"].extend(policy({
+                ("roles/storage.legacyBucketOwner", OWNER, None),
+                ("roles/storage.objectViewer", "group:readers@example.invalid", None),
+            })["bindings"])
+            check(**owner)
+            for permission in ("storage.objects.delete", "storage.buckets.setIamPolicy",
+                               "storage.managedFolders.setIamPolicy", "storage.hmacKeys.create"):
+                data = make()
+                add_project_binding(data, "group:operators@example.invalid", f"projects/{P}/roles/stateAdmin", (permission,))
+                with self.subTest(mode=check.__name__, permission=permission), self.assertRaises(trust.Invalid):
+                    check(**data)
+                data = make()
+                add_ancestor_chain(data)
+                data["role_definitions"].append(role("organizations/22/roles/stateAdmin", {permission}))
+                data["ancestors"][-1]["policy"]["bindings"].extend(policy({
+                    ("organizations/22/roles/stateAdmin", "user:other@example.invalid", None),
+                })["bindings"])
+                with self.subTest(mode=check.__name__, ancestor_permission=permission), self.assertRaises(trust.Invalid):
+                    check(**data)
+            data = make()
+            data["bucket_policy"]["bindings"].extend(policy({
+                ("roles/storage.legacyBucketOwner", OWNER, ("condition", "true")),
+            })["bindings"])
+            with self.assertRaises(trust.Invalid):
+                check(**data)
+            data = make()
+            for binding in data["bucket_policy"]["bindings"]:
+                if binding["role"] == "roles/storage.objectUser":
+                    binding["condition"]["expression"] = f"resource.name.startsWith('projects/_/buckets/{B}/objects/collector/')"
+                    break
+            with self.assertRaises(trust.Invalid):
+                check(**data)
+            for role_name, permission in (
+                ("roles/storage.legacyBucketReader", "storage.objects.delete"),
+                ("roles/storage.objectViewer", "storage.objects.create"),
+                ("roles/storage.objectUser", "storage.objects.setIamPolicy"),
+                ("roles/storage.objectUser", "storage.managedFolders.setIamPolicy"),
+                ("roles/storage.objectUser", "iam.serviceAccounts.signBlob"),
+            ):
+                data = make()
+                next(item for item in data["role_definitions"] if item["name"] == role_name)["includedPermissions"].append(permission)
+                with self.subTest(mode=check.__name__, role=role_name, permission=permission), self.assertRaises(trust.Invalid):
+                    check(**data)
+
+    def test_convenience_membership_requires_owner_at_each_scope(self):
+        for check, make in ((trust.check_gcp, fixture), (trust.check_preflight, preflight_fixture)):
+            check(**make())
+            for scope in ("project", "folder", "organization"):
+                for holder, cond in (("group:readers@example.invalid", None),
+                                     ("user:other@example.invalid", None),
+                                     (OWNER, ("condition", "true"))):
+                    data = make()
+                    data["role_definitions"].append(role("roles/viewer", {"storage.buckets.get"}))
+                    data["bucket_policy"]["bindings"].extend(policy({
+                        ("roles/storage.legacyBucketOwner", f"projectViewer:{P}", None),
+                    })["bindings"])
+                    binding = policy({("roles/viewer", holder, cond)})["bindings"]
+                    if scope == "project":
+                        data["project_policy"]["bindings"].extend(binding)
+                    else:
+                        add_ancestor_chain(data)
+                        data["ancestors"][1 if scope == "folder" else 2]["policy"]["bindings"].extend(binding)
+                    with self.subTest(mode=check.__name__, scope=scope, holder=holder, cond=cond), self.assertRaises(trust.Invalid):
+                        check(**data)
+            owner = make()
+            owner["role_definitions"].append(role("roles/viewer", {"storage.buckets.get"}))
+            add_project_binding(owner, OWNER, "roles/viewer", ("storage.buckets.get",))
+            owner["bucket_policy"]["bindings"].extend(policy({
+                ("roles/storage.legacyBucketOwner", f"projectViewer:{P}", None),
+            })["bindings"])
+            check(**owner)
+            for member, cond in ((f"projectOwner:{N}", None), (f"projectOwner:{P}", ("conditional", "true")),
+                                 (f"projectowner:{P}", None)):
+                data = make()
+                data["bucket_policy"]["bindings"].extend(policy({
+                    ("roles/storage.legacyBucketOwner", member, cond),
+                })["bindings"])
+                with self.subTest(mode=check.__name__, member=member), self.assertRaises(trust.Invalid):
+                    check(**data)
+
+    def test_sdk_and_google_service_agent_exceptions_are_exact(self):
+        for check, make in ((trust.check_gcp, fixture), (trust.check_preflight, preflight_fixture)):
+            data = make()
+            sdk = add_sdk_account(data)
+            check(**data)
+            for change in ("key", "account missing", "extra bucket grant", "extra inherited grant", "extra project grant"):
+                refused = copy.deepcopy(data)
+                if change == "key":
+                    refused["keys"][sdk].append({"name": "user-key"})
+                elif change == "account missing":
+                    refused["accounts"] = [item for item in refused["accounts"] if item["email"] != sdk]
+                    refused["keys"].pop(sdk)
+                    refused["account_policies"].pop(sdk)
+                elif change == "extra bucket grant":
+                    refused["bucket_policy"]["bindings"].extend(policy({
+                        ("roles/storage.objectViewer", f"serviceAccount:{sdk}", None),
+                    })["bindings"])
+                elif change == "extra inherited grant":
+                    add_ancestor_chain(refused)
+                    refused["role_definitions"].append(role("roles/viewer", {"storage.buckets.get"}))
+                    refused["ancestors"][1]["policy"]["bindings"].extend(policy({
+                        ("roles/viewer", f"serviceAccount:{sdk}", None),
+                    })["bindings"])
+                else:
+                    add_project_binding(refused, f"serviceAccount:{sdk}", "roles/viewer", ("storage.buckets.get",))
+                with self.subTest(mode=check.__name__, change=change), self.assertRaises(trust.Invalid):
+                    check(**refused)
+            for domain, (role_name, permissions) in trust.SERVICE_AGENT_ROLES.items():
+                data = make()
+                member = f"serviceAccount:service-{N}@{domain}.iam.gserviceaccount.com"
+                add_project_binding(data, member, role_name, permissions)
+                check(**data)
+                extra = copy.deepcopy(data)
+                add_project_binding(extra, member, "roles/viewer", ("storage.buckets.get",))
+                with self.subTest(mode=check.__name__, agent=domain), self.assertRaises(trust.Invalid):
+                    check(**extra)
+                extra = copy.deepcopy(data)
+                extra["bucket_policy"]["bindings"].extend(policy({
+                    ("roles/storage.objectViewer", member, None),
+                })["bindings"])
+                with self.subTest(mode=check.__name__, agent=domain, scope="bucket"), self.assertRaises(trust.Invalid):
+                    check(**extra)
+                extra = copy.deepcopy(data)
+                add_ancestor_chain(extra)
+                extra["role_definitions"].append(role("roles/viewer", {"storage.buckets.get"}))
+                extra["ancestors"][1]["policy"]["bindings"].extend(policy({
+                    ("roles/viewer", member, None),
+                })["bindings"])
+                with self.subTest(mode=check.__name__, agent=domain, scope="folder"), self.assertRaises(trust.Invalid):
+                    check(**extra)
+            data = make()
+            add_project_binding(data, f"serviceAccount:service-{N}@unlisted.iam.gserviceaccount.com",
+                                "roles/storage.admin", ("storage.objects.delete",))
+            with self.assertRaises(trust.Invalid):
+                check(**data)
+
+    def test_private_inventory_shows_writers_but_not_owner(self):
+        data = fixture()
+        add_ancestor_chain(data)
+        data["role_definitions"].append(role("organizations/22/roles/writer", {"storage.objects.delete"}))
+        data["ancestors"][-1]["policy"]["bindings"].extend(policy({
+            ("organizations/22/roles/writer", "group:untrusted@example.invalid", None),
+        })["bindings"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            trust.report_state_authorities(P, N, OWNER_HASH, data["project_policy"], data["ancestors"],
+                                           B, data["bucket_policy"], data["accounts"], data["account_policies"],
+                                           data["role_definitions"], data["managed_folders"],
+                                           data["managed_folder_policies"], data["hmac_keys"])
+        text = output.getvalue()
+        self.assertIn("group:untrusted@example.invalid", text)
+        self.assertIn("organization/22", text)
+        self.assertIn("bucket via project", text)
+        self.assertIn("<pinned owner>", text)
+        self.assertNotIn(OWNER.casefold(), text.casefold())
+        self.assertNotIn(OWNER_HASH, text)
+
+    def test_private_inventory_names_folder_writers_and_hmac_principals(self):
+        data = fixture()
+        add_project_binding(data, "group:via-viewer@example.invalid", "roles/viewer", ("storage.buckets.get",))
+        data["managed_folders"] = [{"name": "collector/runtime/"}, {"name": "unrelated/"}]
+        data["managed_folder_policies"] = [
+            {"name": "collector/runtime/", "policy": folder_policy("collector/runtime/", {
+                ("roles/storage.legacyObjectOwner", "group:folder-writers@example.invalid", None),
+                ("roles/storage.legacyObjectOwner", f"projectViewer:{P}", None),
+            })},
+            {"name": "unrelated/", "policy": folder_policy("unrelated/", {
+                ("roles/storage.legacyObjectOwner", "user:other@example.invalid", None),
+            })},
+        ]
+        data["hmac_keys"] = [{"accessId": "GOOG1X", "state": "ACTIVE",
+                              "serviceAccountEmail": "keyholder@example.invalid"}]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            trust.report_state_authorities(P, N, OWNER_HASH, data["project_policy"], data["ancestors"],
+                                           B, data["bucket_policy"], data["accounts"], data["account_policies"],
+                                           data["role_definitions"], data["managed_folders"],
+                                           data["managed_folder_policies"], data["hmac_keys"])
+        rows = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+        matching = next(row for row in rows if row["principal"] == "group:folder-writers@example.invalid")
+        unrelated = next(row for row in rows if row["principal"] == "user:other@example.invalid")
+        self.assertTrue(matching["may_apply_to_state_prefix"])
+        self.assertFalse(unrelated["may_apply_to_state_prefix"])
+        expanded = next(row for row in rows if row["principal"] == "group:via-viewer@example.invalid")
+        self.assertTrue(expanded["may_apply_to_state_prefix"])
+        self.assertIn("managed-folder/collector/runtime/ via project", expanded["scope"])
+        self.assertTrue(any(row["principal"] == "serviceAccount:keyholder@example.invalid" for row in rows))
+        for check, make in ((trust.check_gcp, fixture), (trust.check_preflight, preflight_fixture)):
+            refused = make()
+            refused.update(managed_folders=data["managed_folders"],
+                           managed_folder_policies=data["managed_folder_policies"])
+            with self.subTest(mode=check.__name__), self.assertRaisesRegex(trust.Invalid, "managed folders"):
+                check(**refused)
+
+    def test_folder_policy_identity_and_roles_must_be_complete(self):
+        name = "collector/runtime/"
+        valid = folder_policy(name, {("roles/storage.legacyObjectOwner", "group:other@example.invalid", None)})
+        for mutation in (
+            lambda p: p.pop("resourceId"),
+            lambda p: p.update(resourceId="projects/_/buckets/other/managedFolders/" + name),
+            lambda p: p.update(kind="wrong"),
+            lambda p: p.update(version=True),
+            lambda p: p.pop("etag"),
+            lambda p: p.update(bindings=None),
+        ):
+            bad = copy.deepcopy(valid)
+            mutation(bad)
+            with self.assertRaises(trust.Invalid):
+                trust.storage_evidence(B, [{"name": name}], [{"name": name, "policy": bad}], [])
+        data = fixture()
+        data["managed_folders"] = [{"name": name}]
+        data["managed_folder_policies"] = [{"name": name, "policy": folder_policy(name, {
+            ("projects/stoop-metrics/roles/missing", "group:other@example.invalid", None),
+        })}]
+        with self.assertRaisesRegex(trust.Invalid, "role definition unavailable"):
+            trust.check_gcp(**data)
 
 
 if __name__ == "__main__":

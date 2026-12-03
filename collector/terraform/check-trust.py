@@ -51,12 +51,17 @@ SERVICE_AGENT_ROLES = {
     "serverless-robot-prod": ("roles/run.serviceAgent", {
         "iam.serviceAccounts.actAs", "iam.serviceAccounts.getAccessToken",
         "iam.serviceAccounts.getOpenIdToken", "iam.serviceAccounts.signBlob",
+        "storage.buckets.update", "storage.objects.create", "storage.objects.delete",
+        "storage.objects.update",
     }),
     "gcp-sa-cloudscheduler": ("roles/cloudscheduler.serviceAgent", {
         "iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken",
     }),
     "gcp-sa-firebase": ("roles/firebase.managementServiceAgent", {
-        "resourcemanager.projects.setIamPolicy",
+        "resourcemanager.projects.setIamPolicy", "storage.buckets.setIamPolicy", "storage.buckets.update",
+    }),
+    "gcp-sa-firestore": ("roles/firestore.serviceAgent", {
+        "storage.objects.create", "storage.objects.delete",
     }),
 }
 ACCOUNT_ROLE_PERMISSIONS = {
@@ -72,8 +77,19 @@ PROOF_PERMISSIONS = {
     "resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy",
     "secretmanager.secrets.get", "secretmanager.secrets.getIamPolicy", "secretmanager.versions.get",
     "serviceusage.services.use", "storage.buckets.get", "storage.buckets.getIamPolicy",
+    "storage.hmacKeys.list", "storage.managedFolders.getIamPolicy", "storage.managedFolders.list",
 }
 SDK_ROLE = "roles/firebase.sdkAdminServiceAgent"
+SDK_STORAGE_AUTHORITY = {
+    "storage.buckets.delete", "storage.buckets.update",
+    "storage.folders.create", "storage.folders.delete", "storage.folders.rename",
+    "storage.managedFolders.create", "storage.managedFolders.delete", "storage.managedFolders.update",
+    "storage.multipartUploads.abort", "storage.multipartUploads.create",
+    "storage.objects.create", "storage.objects.createContext", "storage.objects.delete",
+    "storage.objects.deleteContext", "storage.objects.move", "storage.objects.overrideUnlockedRetention",
+    "storage.objects.restore", "storage.objects.setIamPolicy", "storage.objects.setRetention",
+    "storage.objects.update", "storage.objects.updateContext",
+}
 REPOSITORY = "jwaldrip/stoop"
 IMMUTABLE_REPO = "repo:jwaldrip@43164/stoop@1461965814"
 CALLER = f"{REPOSITORY}/.github/workflows/collector.yml@refs/heads/main"
@@ -99,6 +115,95 @@ class Invalid(ValueError):
 def require(ok, reason):
     if not ok:
         raise Invalid(reason)
+
+
+def require_principal(ok, reason, principal):
+    if not ok:
+        error = Invalid(reason)
+        error.principal = principal
+        raise error
+
+
+def state_authority(permissions):
+    result = set()
+    for permission in permissions:
+        require(isinstance(permission, str) and re.fullmatch(
+            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}", permission) is not None,
+            "invalid role permissions")
+        if (permission.startswith("storage.") and permission != "storage.buckets.create"
+                and not permission.rsplit(".", 1)[-1].startswith(("get", "list", "view"))):
+            result.add(permission)
+    return result
+
+
+def dangerous_permissions(permissions):
+    authority = state_authority(permissions)
+    return (set(permissions) & DANGEROUS_PERMISSIONS) | authority
+
+
+def check_bucket_metadata(number, bucket, metadata):
+    require(isinstance(number, str) and re.fullmatch(r"[0-9]+", number) is not None,
+            "invalid project number")
+    metadata = obj(metadata, "state bucket metadata")
+    project_number = metadata.get("projectNumber")
+    require((isinstance(project_number, str) and re.fullmatch(r"[0-9]+", project_number) is not None)
+            or (isinstance(project_number, int) and not isinstance(project_number, bool) and project_number >= 0),
+            "state bucket project is unknown")
+    require(str(project_number) == number, "state bucket belongs to a different project")
+    require(metadata.get("kind") == "storage#bucket" and metadata.get("name") == bucket,
+            "state bucket metadata differs")
+    iam = obj(metadata.get("iamConfiguration"), "state bucket IAM configuration")
+    ubla = obj(iam.get("uniformBucketLevelAccess"), "state bucket uniform access")
+    versioning = obj(metadata.get("versioning"), "state bucket versioning")
+    require(ubla.get("enabled") is True and iam.get("publicAccessPrevention") == "enforced"
+            and versioning.get("enabled") is True, "state bucket metadata differs")
+
+
+def storage_evidence(bucket, managed_folders, managed_folder_policies, hmac_keys):
+    names = []
+    for item in array(managed_folders, "managed folders"):
+        item = obj(item, "managed folder")
+        require(isinstance(item.get("name"), str) and bool(item["name"]), "invalid managed folder")
+        names.append(item["name"])
+    require(len(names) == len(set(names)), "duplicate managed folder")
+    policies = {}
+    for item in array(managed_folder_policies, "managed folder policies"):
+        item = obj(item, "managed folder policy inventory")
+        name = item.get("name")
+        require(isinstance(name, str) and name in names and name not in policies,
+                "managed folder policy inventory incomplete")
+        policy = obj(item.get("policy"), "managed folder policy")
+        version = policy.get("version")
+        require(policy.get("kind") == "storage#policy"
+                and policy.get("resourceId") == f"projects/_/buckets/{bucket}/managedFolders/{name}"
+                and isinstance(version, int) and not isinstance(version, bool) and version in (0, 1, 3)
+                and isinstance(policy.get("etag"), str) and bool(policy["etag"]),
+                "managed folder policy inventory incomplete")
+        policies[name] = binding_entries(policy, "managed folder policy")
+    require(set(policies) == set(names), "managed folder policy inventory incomplete")
+    keys = array(hmac_keys, "HMAC keys")
+    for item in keys:
+        item = obj(item, "HMAC key")
+        email = item.get("serviceAccountEmail")
+        require(isinstance(item.get("accessId"), str) and bool(item["accessId"])
+                and isinstance(item.get("state"), str) and item["state"] in {"ACTIVE", "INACTIVE"}
+                and isinstance(email, str) and re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+", email) is not None,
+                "HMAC key principal inventory incomplete")
+    return policies, keys
+
+
+def check_storage_inventories(bucket, managed_folders, managed_folder_policies, hmac_keys, roles):
+    policies, keys = storage_evidence(bucket, managed_folders, managed_folder_policies, hmac_keys)
+    for entries in policies.values():
+        for role, _, _ in entries:
+            require(role in roles, "managed folder role definition unavailable")
+    if policies:
+        principal = next((member for entries in policies.values() for role, member, _ in entries
+                          if dangerous_permissions(roles[role])), None)
+        require_principal(False, "state bucket has managed folders", principal)
+    if keys:
+        require_principal(False, "collector project has HMAC keys",
+                          "serviceAccount:" + keys[0]["serviceAccountEmail"])
 
 
 def load(path):
@@ -319,8 +424,10 @@ def role_index(definitions, project, number):
             "invalid role definition name")
         name = canonical_proof_role(name, project, number)
         permissions = array(definition.get("includedPermissions"), "role permissions")
-        require(all(isinstance(permission, str) and permission for permission in permissions)
-                and len(permissions) == len(set(permissions)), "invalid role permissions")
+        require(all(isinstance(permission, str) and re.fullmatch(
+            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}", permission) is not None
+                    for permission in permissions) and len(permissions) == len(set(permissions)),
+                "invalid role permissions")
         require(name not in result, "duplicate role definition")
         require(definition.get("deleted", False) is False and definition.get("stage") != "DELETED",
                 "role definition is deleted")
@@ -332,11 +439,22 @@ def check_planned_roles(roles):
     project_roles = set().union(*PROJECT_ROLES.values(), {"roles/datastore.user"})
     for role in project_roles:
         require(role in roles, "planned project role definition unavailable")
-        require(not roles[role] & DANGEROUS_PERMISSIONS, "collector role has dangerous planned project permissions")
+        require(not dangerous_permissions(roles[role]), "collector role has dangerous planned project permissions")
     for role, allowed_permissions in ACCOUNT_ROLE_PERMISSIONS.items():
         require(role in roles, "planned account role definition unavailable")
-        require((roles[role] & DANGEROUS_PERMISSIONS) <= allowed_permissions,
+        require(dangerous_permissions(roles[role]) <= allowed_permissions,
                 "planned account role has unexpected dangerous permissions")
+    for role in ("roles/storage.legacyBucketReader", "roles/storage.objectViewer", "roles/storage.objectUser"):
+        require(role in roles, "planned bucket role definition unavailable")
+        authority = dangerous_permissions(roles[role])
+        if role == "roles/storage.objectUser":
+            allowed_prefixes = ("storage.objects.", "storage.multipartUploads.",
+                                "storage.folders.", "storage.managedFolders.")
+            require(all(permission.startswith(allowed_prefixes) and permission not in {
+                "storage.objects.setIamPolicy", "storage.managedFolders.setIamPolicy",
+            } for permission in authority), "collector bucket role exceeds its reviewed scope")
+        else:
+            require(not authority, "collector bucket role exceeds its reviewed scope")
 
 
 def check_owner_hash(owner_sha256):
@@ -357,15 +475,25 @@ def is_pool_principal(member):
     return "workloadidentitypools/stoop-github" in member.casefold()
 
 
+
+def is_sdk_member(member, project):
+    return re.fullmatch(r"serviceaccount:firebase-adminsdk-[a-z0-9_-]+@"
+                        + re.escape(project.casefold()) + r"\.iam\.gserviceaccount\.com",
+                        member.casefold()) is not None
+
+
+def is_owner(member, owner_sha256):
+    return member.startswith("user:") and hmac.compare_digest(owner_digest(member), owner_sha256)
+
 def is_service_agent_binding(member, number, role, permissions):
     for domain, (allowed_role, allowed_permissions) in SERVICE_AGENT_ROLES.items():
         expected = f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com"
         if member.casefold() == expected and role == allowed_role:
-            return permissions & DANGEROUS_PERMISSIONS <= allowed_permissions
+            return dangerous_permissions(permissions) <= allowed_permissions
     return False
 
 
-def check_scope(entries, scope, project, number, roles, owner_sha256):
+def check_scope(entries, scope, project, number, roles, owner_sha256, sdk_account=None):
     collectors = {f"serviceaccount:{account(project, ident)}".casefold() for ident in IDENTITIES}
     retired = {f"serviceaccount:{account(project, ident)}".casefold() for ident in RETIRED_IDENTITIES}
     plan = f"serviceaccount:{account(project, 'plan')}".casefold()
@@ -375,21 +503,30 @@ def check_scope(entries, scope, project, number, roles, owner_sha256):
         require(role in roles, f"{scope} role definition unavailable")
         permissions = roles[role]
         canonical = member.casefold()
-        require(canonical not in {"allusers", "allauthenticatedusers"}, f"public {scope} IAM binding")
-        require(not is_pool_principal(member), f"pool principal has {scope} IAM binding")
-        require(canonical not in retired, f"retired identity has {scope} IAM binding")
+        require_principal(canonical not in {"allusers", "allauthenticatedusers"},
+                          f"public {scope} IAM binding", member)
+        require_principal(not is_pool_principal(member), f"pool principal has {scope} IAM binding", member)
+        require_principal(canonical not in retired, f"retired identity has {scope} IAM binding", member)
+        for domain, (agent_role, _) in SERVICE_AGENT_ROLES.items():
+            if canonical == f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com":
+                require_principal(scope == "project" and role == agent_role and cond is None,
+                                  "Google service agent grant differs", member)
         if scope != "project" and canonical in collectors:
-            require(canonical == plan and permissions <= ANCESTOR_READ_PERMISSIONS,
-                    "collector identity has an unsafe inherited IAM binding")
-            require(cond is None, "conditional ancestor reader binding")
+            require_principal(canonical == plan and permissions <= ANCESTOR_READ_PERMISSIONS,
+                              "collector identity has an unsafe inherited IAM binding", member)
+            require_principal(cond is None, "conditional ancestor reader binding", member)
             read_permissions.update(permissions)
-        if permissions & DANGEROUS_PERMISSIONS:
-            require(cond is None, f"conditional dangerous {scope} IAM binding")
-            require(canonical not in collectors, f"collector role has dangerous {scope} permissions")
+        if dangerous_permissions(permissions):
+            require_principal(cond is None, f"conditional dangerous {scope} IAM binding", member)
+            require_principal(canonical not in collectors, f"collector role has dangerous {scope} permissions", member)
             if scope == "project" and is_service_agent_binding(member, number, role, permissions):
                 continue
-            require(member.startswith("user:") and hmac.compare_digest(owner_digest(member), owner_sha256),
-                    f"untrusted principal has dangerous {scope} permissions")
+            if (scope == "project" and sdk_account is not None
+                    and canonical == f"serviceaccount:{sdk_account}".casefold()
+                    and role == SDK_ROLE and dangerous_permissions(permissions) <= SDK_STORAGE_AUTHORITY):
+                continue
+            require_principal(is_owner(member, owner_sha256),
+                              f"untrusted principal has dangerous {scope} permissions", member)
     return read_permissions
 
 
@@ -398,6 +535,7 @@ def check_ancestors(project, number, policies, project_entries, roles, owner_sha
     require(bool(policies), "ancestor inventory is empty")
     seen = set()
     scopes = []
+    ancestor_entries = set()
     for index, item in enumerate(policies):
         item = obj(item, "ancestor")
         kind, ident = item.get("type"), item.get("id")
@@ -417,6 +555,7 @@ def check_ancestors(project, number, policies, project_entries, roles, owner_sha
             require(entries == project_entries, "project and ancestor policy inventories differ")
         else:
             scopes.append((kind, check_scope(entries, kind, project, number, roles, owner_sha256)))
+            ancestor_entries.update(entries)
     if complete:
         inherited = set()
         for kind, granted in reversed(scopes):
@@ -424,21 +563,25 @@ def check_ancestors(project, number, policies, project_entries, roles, owner_sha
             permission = f"resourcemanager.{kind}s.getIamPolicy"
             require(permission in inherited, f"plan cannot read {kind} IAM policy")
             require("orgpolicy.policies.list" in inherited, f"plan cannot list {kind} organization policies")
+    return ancestor_entries
 
 
 def check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
-              key_creation_policy, key_upload_policy, key_policy_sources, complete, provider_verified):
+              bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
+              key_policy_sources, complete, provider_verified):
     require(isinstance(project, str) and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project) is not None,
             "invalid project id")
     require(isinstance(number, str) and re.fullmatch(r"[0-9]+", number) is not None, "invalid project number")
     check_owner_hash(owner_sha256)
     require(isinstance(bucket, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", bucket)
             and ".." not in bucket, "invalid bucket")
+    check_bucket_metadata(number, bucket, bucket_metadata)
     check_key_policy(project, number, key_creation_policy, "iam.disableServiceAccountKeyCreation")
     check_key_policy(project, number, key_upload_policy, "iam.disableServiceAccountKeyUpload")
     roles = role_index(role_definitions, project, number)
     check_planned_roles(roles)
+    check_storage_inventories(bucket, managed_folders, managed_folder_policies, hmac_keys, roles)
 
     accounts = array(accounts, "service account list")
     emails = []
@@ -451,6 +594,9 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             require(item.get("disabled", False) is False, "required service account disabled")
         emails.append(email)
     require(len(emails) == len({email.casefold() for email in emails}), "duplicate service account")
+    sdk_accounts = [email for email in emails if is_sdk_member(f"serviceAccount:{email}", project)]
+    require(len(sdk_accounts) <= 1, "multiple Firebase Admin SDK accounts")
+    sdk_account = sdk_accounts[0] if sdk_accounts else None
     required = {account(project, ident).casefold() for ident in IDENTITIES}
     if complete:
         require(required <= {email.casefold() for email in emails}, "missing required service account")
@@ -460,8 +606,11 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             "key inventory must cover every service account")
     retired = {f"serviceaccount:{account(project, ident)}".casefold() for ident in RETIRED_IDENTITIES}
     for email in emails:
-        require(array(keys[email], "service account keys") == [], "user-managed service account key exists")
+        require_principal(array(keys[email], "service account keys") == [],
+                          "user-managed service account key exists", "serviceAccount:" + email)
         actual = binding_entries(account_policies[email], "service account policy")
+        require(not any(is_sdk_member(member, project) for _, member, _ in actual),
+                "Firebase Admin SDK account has an additional account grant")
         require(not any(member.casefold() in retired for _, member, _ in actual),
                 "retired identity has service account access")
         ident = next((name for name in IDENTITIES if email.casefold() == account(project, name).casefold()), None)
@@ -480,8 +629,10 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             check_scope(actual, "account", project, number, roles, owner_sha256)
 
     project_entries = canonical_entries(binding_entries(project_policy, "project policy"), project, number)
-    check_scope(project_entries, "project", project, number, roles, owner_sha256)
-    check_ancestors(project, number, ancestors, project_entries, roles, owner_sha256, complete)
+    check_scope(project_entries, "project", project, number, roles, owner_sha256, sdk_account)
+    ancestor_entries = check_ancestors(project, number, ancestors, project_entries, roles, owner_sha256, complete)
+    require(not any(is_sdk_member(member, project) for _, member, _ in ancestor_entries),
+            "Firebase Admin SDK account has an inherited grant")
     check_key_policy_sources(project, number, ancestors, key_policy_sources)
     expected = expected_project_bindings(project)
     found = set()
@@ -494,8 +645,10 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
                  email == f"{number}-compute@developer.gserviceaccount.com".casefold())
         if not local:
             continue
-        if email.startswith("firebase-adminsdk-") and email.endswith(f"@{project}.iam.gserviceaccount.com".casefold()):
-            require(role == SDK_ROLE and cond is None, "Firebase Admin SDK project grant differs")
+        if is_sdk_member(member, project):
+            require_principal(sdk_account is not None and email == sdk_account.casefold()
+                              and role == SDK_ROLE and cond is None,
+                              "Firebase Admin SDK project grant differs", member)
         else:
             found.add((role, member, cond))
     require(found == expected if complete else found <= expected, "project service account bindings differ")
@@ -512,14 +665,143 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
         require(not complete, "secret policy missing")
 
     bucket_entries = binding_entries(bucket_policy, "bucket policy")
+    for _, member, _ in bucket_entries:
+        require_principal(not is_sdk_member(member, project),
+                          "Firebase Admin SDK account has an additional bucket grant", member)
+        require_principal(not any(member.casefold() == f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com"
+                                  for domain in SERVICE_AGENT_ROLES),
+                          "Google service agent has an additional bucket grant", member)
     members = {f"serviceAccount:{account(project, ident)}".casefold() for ident in IDENTITIES}
     found = {entry for entry in bucket_entries if entry[1].casefold() in members}
     expected = expected_bucket_bindings(project, bucket)
     require(found == expected if complete else found <= expected, "bucket collector bindings differ")
-    require(not any(member.casefold() in retired for _, member, _ in bucket_entries),
-            "retired identity has bucket access")
-    require(not any(member.casefold() in {"allusers", "allauthenticatedusers"} or is_pool_principal(member)
-                    for _, member, _ in bucket_entries), "bucket has public or pool principal binding")
+    for _, member, _ in bucket_entries:
+        require_principal(member.casefold() not in retired, "retired identity has bucket access", member)
+        require_principal(member.casefold() not in {"allusers", "allauthenticatedusers"} and not is_pool_principal(member),
+                          "bucket has public or pool principal binding", member)
+    convenience_roles = {"projectOwner": "roles/owner", "projectEditor": "roles/editor",
+                         "projectViewer": "roles/viewer"}
+    for role, member, cond in bucket_entries:
+        require(role in roles, "bucket role definition unavailable")
+        if not dangerous_permissions(roles[role]) or (role, member, cond) in expected:
+            continue
+        require_principal(cond is None, "conditional dangerous bucket IAM binding", member)
+        prefix, separator, ident = member.partition(":")
+        if separator and prefix in convenience_roles:
+            require_principal(ident == project, "foreign convenience value can modify state", member)
+            basic_role = convenience_roles[prefix]
+            for inherited_role, holder, holder_condition in project_entries | ancestor_entries:
+                if inherited_role == basic_role:
+                    require_principal(holder_condition is None and is_owner(holder, owner_sha256),
+                                      "convenience value expands to an untrusted state writer", holder)
+        else:
+            require_principal(is_owner(member, owner_sha256),
+                              "untrusted principal can modify the state bucket", member)
+
+
+def report_state_authorities(project, number, owner_sha256, project_policy, ancestors,
+                             bucket, bucket_policy, accounts, account_policies, role_definitions,
+                             managed_folders, managed_folder_policies, hmac_keys):
+    """Print private owner evidence only after every relevant policy and role is readable."""
+    roles = role_index(role_definitions, project, number)
+    project_entries = canonical_entries(binding_entries(project_policy, "project policy"), project, number)
+    ancestor_scopes = array(ancestors, "ancestor policies")
+    require(bool(ancestor_scopes), "ancestor inventory is empty")
+    scopes = [("project", project_entries)]
+    seen = set()
+    for index, item in enumerate(ancestor_scopes):
+        item = obj(item, "ancestor")
+        kind, ident = item.get("type"), item.get("id")
+        require(kind in {"project", "folder", "organization"} and isinstance(ident, str) and ident,
+                "invalid ancestor inventory")
+        require((kind, ident) not in seen, "duplicate ancestor")
+        seen.add((kind, ident))
+        entries = canonical_entries(binding_entries(item.get("policy"), "ancestor policy"), project, number)
+        if index == 0:
+            require(kind == "project" and ident == project and entries == project_entries,
+                    "project and ancestor policy inventories differ")
+        else:
+            require(kind in {"folder", "organization"} and re.fullmatch(r"[0-9]+", ident) is not None,
+                    "invalid ancestor identity")
+            require(kind != "organization" or index == len(ancestor_scopes) - 1,
+                    "organization must be the outermost ancestor")
+            scopes.append((f"{kind}/{ident}", entries))
+    buckets = binding_entries(bucket_policy, "bucket policy")
+    require(isinstance(account_policies, dict), "account policy inventory missing")
+    account_list = array(accounts, "service account list")
+    require(all(isinstance(item, dict) and isinstance(item.get("email"), str) for item in account_list)
+            and set(account_policies) == {item["email"] for item in account_list},
+            "account policy inventory must cover every service account")
+    account_scopes = [(f"account/{email}", binding_entries(policy, "account policy"))
+                      for email, policy in account_policies.items()]
+    folder_policies, keys = storage_evidence(bucket, managed_folders, managed_folder_policies, hmac_keys)
+    rows = []
+
+    def visible(member):
+        return "<pinned owner>" if is_owner(member, owner_sha256) else member
+
+    def record(scope, entries, applies=None):
+        for role, member, cond in entries:
+            role = canonical_proof_role(role, project, number)
+            require(role in roles, "role definition unavailable for owner inventory")
+            tracked = (is_sdk_member(member, project)
+                       or member.casefold() in {f"serviceaccount:{account(project, ident)}".casefold()
+                                                for ident in (*IDENTITIES, *RETIRED_IDENTITIES)}
+                       or any(member.casefold() == f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com"
+                              for domain in SERVICE_AGENT_ROLES))
+            authority = bool(dangerous_permissions(roles[role]))
+            if authority or tracked:
+                row = {"scope": scope, "role": role, "principal": visible(member),
+                       "conditional": cond is not None, "possible_state_authority": authority}
+                if applies is not None:
+                    row["may_apply_to_state_prefix"] = applies
+                rows.append(row)
+
+    for scope, entries in scopes + account_scopes:
+        record(scope, entries)
+    record("bucket", buckets)
+    resource_scopes = [("bucket", buckets, None)]
+    for name, entries in folder_policies.items():
+        applies = any(name.startswith(prefix) or prefix.startswith(name)
+                      for prefix in ("collector/bootstrap/", "collector/runtime/"))
+        source = "managed-folder/" + name
+        record(source, entries, applies)
+        resource_scopes.append((source, entries, applies))
+    for key in keys:
+        rows.append({"scope": "HMAC key", "role": "storage HMAC credential",
+                     "principal": "serviceAccount:" + key["serviceAccountEmail"],
+                     "conditional": False, "possible_state_authority": True, "state": key["state"]})
+    basic_roles = {"projectOwner": "roles/owner", "projectEditor": "roles/editor",
+                   "projectViewer": "roles/viewer"}
+    unresolved_convenience = False
+    for source, resource_entries, applies in resource_scopes:
+        for role, member, cond in resource_entries:
+            require(role in roles, "role definition unavailable for owner inventory")
+            prefix, separator, ident = member.partition(":")
+            if not (separator and prefix in basic_roles and dangerous_permissions(roles[role])):
+                continue
+            if ident != project:
+                unresolved_convenience = True
+                continue
+            for scope, entries in scopes:
+                for inherited_role, holder, holder_condition in entries:
+                    if inherited_role == basic_roles[prefix]:
+                        row = {"scope": source + " via " + scope, "role": role,
+                               "principal": visible(holder),
+                               "conditional": cond is not None or holder_condition is not None,
+                               "possible_state_authority": True}
+                        if applies is not None:
+                            row["may_apply_to_state_prefix"] = applies
+                        rows.append(row)
+    print("State authority inventory (private owner report):")
+    for row in sorted(rows, key=lambda item: (item["scope"], item["role"], item["principal"], item["conditional"])):
+        print(json.dumps(row, sort_keys=True, ensure_ascii=True))
+    if unresolved_convenience:
+        print("Inventory incomplete: a foreign project convenience value cannot be expanded.")
+    if folder_policies or keys:
+        print("Managed folders or HMAC keys exist and are refused.")
+    else:
+        print("No managed folders or HMAC keys were found in the checked inventories.")
 
 
 def check_provider(number, pool, providers, provider):
@@ -543,7 +825,8 @@ def check_provider(number, pool, providers, provider):
 
 def check_gcp(project, number, owner_sha256, pool, providers, provider, proof_role,
               account_policies, project_policy, ancestors, role_definitions, secret_policy,
-              accounts, keys, bucket, bucket_policy, key_creation_policy, key_upload_policy, key_policy_sources):
+              accounts, keys, bucket, bucket_policy, bucket_metadata, managed_folders, managed_folder_policies, hmac_keys,
+              key_creation_policy, key_upload_policy, key_policy_sources):
     check_provider(number, pool, providers, provider)
     check_proof_role(project, proof_role, number)
     require(role_index(role_definitions, project, number).get(
@@ -551,7 +834,8 @@ def check_gcp(project, number, owner_sha256, pool, providers, provider, proof_ro
             "proof role definition differs")
     check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
-              key_creation_policy, key_upload_policy, key_policy_sources, complete=True, provider_verified=True)
+              bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
+              key_policy_sources, complete=True, provider_verified=True)
 
 
 def inventory_names(items, label):
@@ -566,9 +850,9 @@ def inventory_names(items, label):
 
 
 def check_preflight(project, number, owner_sha256, account_policies, project_policy, ancestors,
-                    role_definitions, accounts, keys, bucket, bucket_policy, roles_list, proof_role,
-                    secrets_list, secret_policy, pools, providers, provider,
-                    key_creation_policy, key_upload_policy, key_policy_sources):
+                    role_definitions, accounts, keys, bucket, bucket_policy, bucket_metadata,
+                    managed_folders, managed_folder_policies, hmac_keys, roles_list, proof_role, secrets_list, secret_policy,
+                    pools, providers, provider, key_creation_policy, key_upload_policy, key_policy_sources):
     role_names = inventory_names(roles_list, "custom roles")
     for name in role_names:
         parts = name.split("/")
@@ -628,7 +912,8 @@ def check_preflight(project, number, owner_sha256, account_policies, project_pol
 
     check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
-              key_creation_policy, key_upload_policy, key_policy_sources, complete=False, provider_verified=provider_verified)
+              bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
+              key_policy_sources, complete=False, provider_verified=provider_verified)
 
 
 def parse_pairs(values, label):
@@ -651,11 +936,17 @@ def main():
     proof_role.add_argument("--project-id", required=True)
     proof_role.add_argument("--project-number")
     proof_role.add_argument("role")
+    bucket = sub.add_parser("bucket")
+    bucket.add_argument("--project-number", required=True)
+    bucket.add_argument("--bucket", required=True)
+    bucket.add_argument("metadata")
     for name in ("preflight", "gcp"):
         command = sub.add_parser(name)
+        command.add_argument("--owner-report", action="store_true")
         for flag in ("project-id", "project-number", "owner-sha256", "service-accounts-list",
-                     "project-policy", "ancestors", "bucket", "bucket-policy",
-                     "key-creation-policy", "key-upload-policy", "key-policy-sources"):
+                     "project-policy", "ancestors", "bucket", "bucket-policy", "bucket-metadata",
+                     "managed-folders", "managed-folder-policies", "hmac-keys", "key-creation-policy", "key-upload-policy",
+                     "key-policy-sources"):
             command.add_argument(f"--{flag}", required=True)
         command.add_argument("--account-policy", action="append", default=[], metavar="EMAIL=FILE")
         command.add_argument("--keys", action="append", default=[], metavar="EMAIL=FILE")
@@ -675,6 +966,8 @@ def main():
             check_environment(load(args.environment), load(args.policies))
         elif args.command == "proof-role":
             check_proof_role(args.project_id, load(args.role), args.project_number)
+        elif args.command == "bucket":
+            check_bucket_metadata(args.project_number, args.bucket, load(args.metadata))
         else:
             kwargs = {
                 "project": args.project_id, "number": args.project_number,
@@ -684,6 +977,9 @@ def main():
                 "role_definitions": [load(path) for path in args.role_definition],
                 "accounts": load(args.service_accounts_list), "keys": parse_pairs(args.keys, "keys"),
                 "bucket": args.bucket, "bucket_policy": load(args.bucket_policy),
+                "bucket_metadata": load(args.bucket_metadata),
+                "managed_folders": load(args.managed_folders),
+                "managed_folder_policies": load(args.managed_folder_policies), "hmac_keys": load(args.hmac_keys),
                 "key_creation_policy": load(args.key_creation_policy),
                 "key_upload_policy": load(args.key_upload_policy),
                 "key_policy_sources": load(args.key_policy_sources),
@@ -692,13 +988,27 @@ def main():
                 "providers": load(args.providers) if args.providers else None,
                 "provider": load(args.provider) if args.provider else None,
             }
+            if args.owner_report:
+                report_state_authorities(args.project_id, args.project_number, args.owner_sha256,
+                                         kwargs["project_policy"], kwargs["ancestors"], kwargs["bucket"], kwargs["bucket_policy"],
+                                         kwargs["accounts"], kwargs["account_policies"], kwargs["role_definitions"],
+                                         kwargs["managed_folders"], kwargs["managed_folder_policies"], kwargs["hmac_keys"])
             if args.command == "preflight":
                 check_preflight(**kwargs, roles_list=load(args.roles_list),
                                 secrets_list=load(args.secrets_list), pools=load(args.pools))
             else:
                 check_gcp(**kwargs, pool=load(args.pool))
     except Invalid as exc:
-        print(f"fail: {exc}", file=sys.stderr)
+        principal = getattr(exc, "principal", None)
+        if principal is not None and getattr(args, "owner_report", False):
+            try:
+                if is_owner(principal, args.owner_sha256):
+                    principal = "<pinned owner>"
+            except Invalid:
+                pass
+            print(f"fail: {exc}; principal: {json.dumps(principal, ensure_ascii=True)}", file=sys.stderr)
+        else:
+            print(f"fail: {exc}", file=sys.stderr)
         return 1
     except (KeyError, TypeError, UnicodeError):
         print("fail: malformed trust evidence", file=sys.stderr)
