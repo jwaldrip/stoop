@@ -198,12 +198,12 @@ def check_storage_inventories(bucket, managed_folders, managed_folder_policies, 
         for role, _, _ in entries:
             require(role in roles, "managed folder role definition unavailable")
     if policies:
-        principal = next((member for entries in policies.values() for role, member, _ in entries
-                          if dangerous_permissions(roles[role])), None)
-        require_principal(False, "state bucket has managed folders", principal)
+        principals = sorted({member for entries in policies.values() for role, member, _ in entries
+                             if dangerous_permissions(roles[role])})
+        require_principal(False, "state bucket has managed folders", principals or None)
     if keys:
         require_principal(False, "collector project has HMAC keys",
-                          "serviceAccount:" + keys[0]["serviceAccountEmail"])
+                          sorted({"serviceAccount:" + key["serviceAccountEmail"] for key in keys}))
 
 
 def load(path):
@@ -1001,12 +1001,15 @@ def main():
     except Invalid as exc:
         principal = getattr(exc, "principal", None)
         if principal is not None and getattr(args, "owner_report", False):
-            try:
-                if is_owner(principal, args.owner_sha256):
-                    principal = "<pinned owner>"
-            except Invalid:
-                pass
-            print(f"fail: {exc}; principal: {json.dumps(principal, ensure_ascii=True)}", file=sys.stderr)
+            principals = principal if isinstance(principal, list) else [principal]
+            visible = []
+            for member in principals:
+                try:
+                    visible.append("<pinned owner>" if is_owner(member, args.owner_sha256) else member)
+                except Invalid:
+                    visible.append(member)
+            detail = visible[0] if len(visible) == 1 else visible
+            print(f"fail: {exc}; principal: {json.dumps(detail, ensure_ascii=True)}", file=sys.stderr)
         else:
             print(f"fail: {exc}", file=sys.stderr)
         return 1

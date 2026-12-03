@@ -592,6 +592,24 @@ class OwnerSetupTest(unittest.TestCase):
         self.assertTrue(all(c[:3] == ["gcloud", "services", "enable"] for c in writes(self.rail.calls())))
         self.assert_no_owner_disclosure(owner)
 
+    def test_owner_report_names_inherited_state_writer_ci_does_not(self):
+        member = "group:inherited-writers@example.invalid"
+        data = self.rail.data
+        fixtures.add_ancestor_chain(data)
+        role = "organizations/22/roles/stateWriter"
+        data["role_definitions"].append(fixtures.role(role, {"storage.objects.create"}))
+        data["ancestors"][-1]["policy"]["bindings"].extend(
+            fixtures.policy({(role, member, None)})["bindings"]
+        )
+        self.rail.save()
+        ci = self.rail.trust()
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertNotIn(member, ci.stdout + ci.stderr)
+        owner = self.rail.run()
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertIn(f'principal: "{member}"', owner.stderr)
+        self.assert_no_owner_disclosure(owner)
+
     def test_bucket_and_planned_roles_are_described(self):
         result = self.rail.trust()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -604,7 +622,7 @@ class OwnerSetupTest(unittest.TestCase):
         data = self.rail.data
         data["managed_folders"] = [{"name": "collector/runtime/"}]
         data["folder_policies"] = {"collector/runtime/": {"bindings": [{
-            "role": "roles/storage.legacyObjectOwner", "members": [member],
+            "role": "roles/storage.legacyObjectOwner", "members": [member, fixtures.OWNER],
         }]}}
         self.rail.save()
         ci = self.rail.trust()
@@ -613,7 +631,9 @@ class OwnerSetupTest(unittest.TestCase):
         owner = self.rail.run()
         self.assertNotEqual(owner.returncode, 0)
         self.assertIn(member, owner.stdout)
-        self.assertIn(f'principal: "{member}"', owner.stderr)
+        self.assertIn("principal:", owner.stderr)
+        self.assertIn(member, owner.stderr)
+        self.assertIn("<pinned owner>", owner.stderr)
         self.assertIn('"may_apply_to_state_prefix": true', owner.stdout)
         self.assert_no_owner_disclosure(owner)
         requests = [c for c in self.rail.calls() if c[0] == "curl" and any(x.endswith("/iam") for x in c)]
