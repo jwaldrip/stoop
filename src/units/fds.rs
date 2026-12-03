@@ -236,6 +236,27 @@ mod tests {
 
     #[test]
     fn anonymous_pipe_states() {
+        const CHILD: &str = "STOOP_TEST_ANONYMOUS_PIPE_STATES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::units::fds::tests::anonymous_pipe_states",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed;"),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (read, write) = pipe();
         assert_eq!(classify(read.as_raw_fd()), Some(Kind::Pipe));
         drop(write);
