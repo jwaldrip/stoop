@@ -65,7 +65,7 @@ After checkout, add the action once, then wrap the commands you want it to check
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: jwaldrip/stoop@dfe6919c596ace768364053b41f6bba931910e65
+  - uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963
   - run: stoop run -- cargo test
 ```
 
