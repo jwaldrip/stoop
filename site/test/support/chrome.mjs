@@ -65,7 +65,7 @@ export const freePort = () => new Promise((resolve, reject) => {
   });
 });
 
-export async function launchChrome(bin = findChrome()) {
+export async function launchChrome(bin = findChrome(), timeoutMs = 20000) {
   const port = await freePort();
   const profile = await mkdtemp(join(tmpdir(), "stoop-site-chrome-"));
   const args = [
@@ -77,30 +77,64 @@ export async function launchChrome(bin = findChrome()) {
   if (!bin.includes("chrome-headless-shell")) args.unshift("--headless=new");
   const proc = spawn(bin, args, { stdio: "ignore" });
   let exited = false;
-  proc.on("exit", () => { exited = true; });
-  const version = await waitFor(async () => {
-    if (exited) throw new Error(`${bin} exited before DevTools came up`);
-    return (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-  }, 20000);
-  return {
-    port,
-    version: version.Browser,
-    async close() {
-      if (!exited) proc.kill("SIGTERM");
-      await rm(profile, { recursive: true, force: true }).catch(() => {});
-    },
+  const stopped = new Promise((resolve) => {
+    proc.once("error", (error) => { exited = true; resolve(error); });
+    proc.once("exit", () => {
+      exited = true;
+      resolve(new Error(`${bin} exited before DevTools came up`));
+    });
+  });
+  const waitForExit = async () => {
+    let timer;
+    const done = await Promise.race([
+      stopped.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), 500); }),
+    ]);
+    clearTimeout(timer);
+    return done;
   };
+  const close = async () => {
+    if (!exited) {
+      proc.kill("SIGTERM");
+      if (!await waitForExit()) {
+        proc.kill("SIGKILL");
+        if (!await waitForExit()) proc.unref();
+      }
+    }
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+  };
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
+  try {
+    const version = await Promise.race([
+      waitFor(async () => {
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: abort.signal });
+        if (!response.ok) throw new Error(`DevTools returned HTTP ${response.status}`);
+        return response.json();
+      }, timeoutMs, abort.signal),
+      stopped.then((error) => { throw error; }),
+    ]);
+    return { port, version: version.Browser, close };
+  } catch (error) {
+    await close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+  }
 }
 
 // Polls fn until it returns a value (or times out). Used only for start-up of the
 // browser and its server, never for a CI result.
-export async function waitFor(fn, timeoutMs) {
+export async function waitFor(fn, timeoutMs, signal) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
+    if (signal?.aborted) throw signal.reason;
     try {
       return await fn();
     } catch (error) {
+      if (signal?.aborted) throw signal.reason;
       lastError = error;
       await new Promise((r) => setTimeout(r, 100));
     }
