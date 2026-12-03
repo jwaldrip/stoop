@@ -80,6 +80,8 @@ enum Op {
         path: usize,
         flags: Option<usize>,
     },
+    /// openat2 with a readable, ordinary open_how structure.
+    OpenAt2,
     /// stat, access, readlink, link source: a look at the name.
     Look {
         dirfd: Option<usize>,
@@ -94,6 +96,8 @@ enum Op {
     /// Descriptor operations used only by the whole-command cache guard.
     CloseFd,
     SeekFd,
+    /// Refuse userfaultfd ioctls even when the descriptor was inherited or opened through an alias.
+    UserfaultfdIoctl,
     ReplaceFd,
     ForgetDescriptors,
     Chdir {
@@ -171,6 +175,8 @@ enum Op {
     },
     /// A connection: what is on the other side is not a file.
     Connect,
+    /// Observe accepted sockets so outside peers cannot feed a recorded run.
+    Accept,
     UnitSendTo,
     UnitSendMsg,
     UnitSendMmsg,
@@ -192,10 +198,7 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
                 flags: Some(2),
             }],
         ),
-        (
-            s(libc::SYS_openat2),
-            vec![Unsound("it used openat2, which the tracer cannot follow")],
-        ),
+        (s(libc::SYS_openat2), vec![OpenAt2]),
         (
             s(libc::SYS_open_by_handle_at),
             vec![Unsound(
@@ -308,6 +311,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
         (s(libc::SYS_recvmsg), vec![UncertainOidState]),
         (s(libc::SYS_recvmmsg), vec![UncertainOidState]),
         (s(libc::SYS_pidfd_getfd), vec![UncertainOidState]),
+        (
+            s(libc::SYS_process_vm_writev),
+            vec![Unsound("it wrote another process's memory")],
+        ),
+        (
+            s(libc::SYS_ptrace),
+            vec![Unsound("it traced another process")],
+        ),
         (s(libc::SYS_fchown), vec![OwnerFd { fd: 0 }]),
         (
             s(libc::SYS_fchownat),
@@ -327,6 +338,8 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             }],
         ),
         (s(libc::SYS_connect), vec![Connect]),
+        (s(libc::SYS_accept), vec![Accept]),
+        (s(libc::SYS_accept4), vec![Accept]),
         (s(libc::SYS_clone), vec![Clone { modern: false }]),
         (s(libc::SYS_clone3), vec![Clone { modern: true }]),
         (
@@ -419,6 +432,11 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
         }
         #[cfg(target_arch = "x86_64")]
         t.push((s(libc::SYS_dup2), vec![ReplaceFd]));
+    }
+    if let Some((_, ops)) = t.iter_mut().find(|(nr, _)| *nr == s(libc::SYS_ioctl)) {
+        ops.push(UserfaultfdIoctl);
+    } else {
+        t.push((s(libc::SYS_ioctl), vec![UserfaultfdIoctl]));
     }
     #[cfg(target_arch = "x86_64")]
     t.extend([
@@ -610,13 +628,14 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
     t
 }
 
-/// Syscalls the kernel refuses with ENOSYS for traced processes. io_uring moves file
-/// operations out of reach of a syscall tracer; runtimes that use it (libuv, tokio)
-/// fall back to ordinary syscalls when it is unavailable, so denying it keeps every
-/// file access visible.
+/// Syscalls refused with ENOSYS for traced processes: io_uring can hide file operations, and
+/// userfaultfd can change syscall arguments after they have been inspected.
 #[allow(clippy::unnecessary_cast)] // c_long is i64 on the supported arches, but not everywhere
 fn denied() -> Vec<i64> {
-    vec![libc::SYS_io_uring_setup as i64]
+    vec![
+        libc::SYS_io_uring_setup as i64,
+        libc::SYS_userfaultfd as i64,
+    ]
 }
 
 fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
@@ -624,7 +643,8 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     const JEQ_K: u16 = 0x15;
     const RET_K: u16 = 0x06;
     let (n, d) = (nrs.len(), deny.len());
-    let l_allow = 3 + n + d;
+    let head = 8 + usize::from(cfg!(target_arch = "x86_64"));
+    let l_allow = head + n + d;
     let l_trace = l_allow + 1;
     let l_errno = l_allow + 2;
     let mut f = Vec::with_capacity(l_errno + 1);
@@ -633,13 +653,27 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     f.push(ins(LD_W_ABS, 0, 0, 4)); // arch
     f.push(ins(JEQ_K, 0, (l_trace - 2) as u8, AUDIT_ARCH));
     f.push(ins(LD_W_ABS, 0, 0, 0)); // syscall number
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x32 has the x86-64 audit architecture but a distinct syscall-number bit.
+        debug_assert!(u8::try_from(l_errno - 4).is_ok());
+        f.push(ins(0x45, (l_errno - 4) as u8, 0, 0x4000_0000)); // JSET
+    }
+    // Only userfaultfd ioctls need a stop when descriptor-consumption tracing is off.
+    f.push(ins(JEQ_K, 0, 4, libc::SYS_ioctl as u32));
+    f.push(ins(LD_W_ABS, 0, 0, 24)); // low word of argument 1
+    f.push(ins(0x54, 0, 0, 0xff00)); // AND
+    let ioctl_check = f.len();
+    debug_assert!(u8::try_from(l_trace - ioctl_check - 1).is_ok());
+    f.push(ins(JEQ_K, (l_trace - ioctl_check - 1) as u8, 0, 0xaa00));
+    f.push(ins(LD_W_ABS, 0, 0, 0)); // restore syscall number
     for (i, nr) in nrs.iter().enumerate() {
-        let idx = 3 + i;
+        let idx = head + i;
         debug_assert!(u8::try_from(l_trace - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_trace - idx - 1) as u8, 0, *nr as u32));
     }
     for (i, nr) in deny.iter().enumerate() {
-        let idx = 3 + n + i;
+        let idx = head + n + i;
         debug_assert!(u8::try_from(l_errno - idx - 1).is_ok());
         f.push(ins(JEQ_K, (l_errno - idx - 1) as u8, 0, *nr as u32));
     }
@@ -647,21 +681,6 @@ fn bpf_filter(nrs: &[i64], deny: &[i64]) -> Vec<libc::sock_filter> {
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_TRACE));
     f.push(ins(RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
     f
-}
-
-#[cfg(target_arch = "x86_64")]
-fn decode(r: &libc::user_regs_struct) -> (i64, [u64; 6]) {
-    (r.orig_rax as i64, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9])
-}
-
-#[cfg(target_arch = "aarch64")]
-fn decode(r: &libc::user_regs_struct) -> (i64, [u64; 6]) {
-    (
-        r.regs[8] as i64,
-        [
-            r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5],
-        ],
-    )
 }
 
 struct PriorBinding {
@@ -741,6 +760,7 @@ struct Tracer<'a> {
     pending_witness: HashMap<i32, PendingWitness>,
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
+    pending_accept: HashSet<i32>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
     consumption_candidates: Option<&'a HashSet<String>>,
@@ -748,6 +768,8 @@ struct Tracer<'a> {
     confirmed_reads: HashMap<PathBuf, Seen>,
     landing_inodes: HashMap<(u64, u64), String>,
     shared_context: bool,
+    shared_vm_tasks: HashSet<i32>,
+    pending_shared_clone: HashSet<i32>,
     live_tasks: HashSet<i32>,
     syscall: i64,
     allow_network: bool,
@@ -771,7 +793,11 @@ pub fn run<'a>(
     }
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
     let tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
-    let nrs: Vec<i64> = tbl.iter().map(|(n, _)| *n).collect();
+    let nrs: Vec<i64> = tbl
+        .iter()
+        .filter(|(_, ops)| ops.as_slice() != [Op::UserfaultfdIoctl])
+        .map(|(n, _)| *n)
+        .collect();
     let filter = bpf_filter(&nrs, &denied());
     let prog = libc::sock_fprog {
         len: filter.len() as u16,
@@ -824,6 +850,7 @@ pub fn run<'a>(
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
+        pending_accept: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
         consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
@@ -831,6 +858,8 @@ pub fn run<'a>(
         confirmed_reads: HashMap::new(),
         landing_inodes: HashMap::new(),
         shared_context: false,
+        shared_vm_tasks: HashSet::new(),
+        pending_shared_clone: HashSet::new(),
         live_tasks: HashSet::from([pid]),
         syscall: 0,
         execs: observe_execs.then(|| ExecObserver::new(pid)),
@@ -946,7 +975,11 @@ pub fn run<'a>(
         }
         if tr.rec.is_some() {
             if tr.live_tasks.len() < MAX_EXEC_TASKS {
-                tr.live_tasks.insert(p);
+                if tr.live_tasks.insert(p) {
+                    // A child's stop can arrive before its parent's fork event.
+                    // Its memory relationship is unknown until it executes a new image.
+                    tr.shared_vm_tasks.insert(p);
+                }
             } else if !tr.live_tasks.contains(&p) {
                 tr.t.footprint.unknown = true;
             }
@@ -955,6 +988,9 @@ pub fn run<'a>(
         if tr.pending_connect.contains_key(&p) {
             let result = syscall_exit_result_if_stopped(p, st);
             tr.finish_connect(p, result);
+        }
+        if tr.pending_accept.remove(&p) {
+            tr.finish_accept(syscall_exit_result_if_stopped(p, st));
         }
         // Topology syscalls resume with PTRACE_SYSCALL, so their next syscall
         // stop occurs after the kernel has applied or rejected the mutation.
@@ -972,6 +1008,8 @@ pub fn run<'a>(
         if libc::WIFEXITED(st) {
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
+            tr.shared_vm_tasks.remove(&p);
+            tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
                 tr.t.exec_failed = !root_execed;
@@ -986,6 +1024,8 @@ pub fn run<'a>(
         if libc::WIFSIGNALED(st) {
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
+            tr.shared_vm_tasks.remove(&p);
+            tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
                 root_finished = true;
@@ -1025,7 +1065,8 @@ pub fn run<'a>(
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
-                        || tr.pending_connect.contains_key(&p),
+                        || tr.pending_connect.contains_key(&p)
+                        || tr.pending_accept.contains(&p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
@@ -1036,7 +1077,8 @@ pub fn run<'a>(
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
-                        || tr.pending_connect.contains_key(&p),
+                        || tr.pending_connect.contains_key(&p)
+                        || tr.pending_accept.contains(&p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
@@ -1048,8 +1090,10 @@ pub fn run<'a>(
                 if event == libc::PTRACE_EVENT_VFORK {
                     tr.mark_shared_context();
                 }
+                let child = event_message(p);
+                tr.note_vm_fork(p, child, event == libc::PTRACE_EVENT_VFORK);
                 if tr.rec.is_some() {
-                    match event_message(p) {
+                    match child {
                         Some(child) if tr.live_tasks.len() < MAX_EXEC_TASKS => {
                             tr.live_tasks.insert(child);
                         }
@@ -1064,6 +1108,8 @@ pub fn run<'a>(
             e if e == libc::PTRACE_EVENT_EXEC => {
                 tr.consumption_fds.retain(|(owner, _), _| *owner != p);
                 tr.pending_consumption.remove(&p);
+                tr.shared_vm_tasks.remove(&p);
+                tr.pending_shared_clone.remove(&p);
                 if p == pid {
                     root_execed = true;
                 }
@@ -1132,6 +1178,96 @@ fn get_regs(pid: i32) -> Option<libc::user_regs_struct> {
         )
     };
     (r >= 0).then_some(regs)
+}
+
+/// Read the seccomp event's ABI, syscall number, and arguments from the kernel.
+fn syscall_entry_info(pid: i32) -> Option<(u32, i64, [u64; 6])> {
+    #[repr(C)]
+    struct SyscallInfo {
+        op: u8,
+        reserved: [u8; 3],
+        arch: u32,
+        ip: u64,
+        sp: u64,
+        payload: [u64; 8],
+    }
+    let mut info: SyscallInfo = unsafe { std::mem::zeroed() };
+    let count = unsafe {
+        libc::ptrace(
+            0x420e as _,
+            pid,
+            std::mem::size_of::<SyscallInfo>(),
+            &mut info as *mut _,
+        )
+    };
+    if count < 80 || info.op != 3 {
+        return None;
+    }
+    Some((
+        info.arch,
+        info.payload[0] as i64,
+        [
+            info.payload[1],
+            info.payload[2],
+            info.payload[3],
+            info.payload[4],
+            info.payload[5],
+            info.payload[6],
+        ],
+    ))
+}
+
+fn private_open_how(status: &str, maps: &str, address: u64, length: u64) -> bool {
+    if status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        != Some(1)
+    {
+        return false;
+    }
+    let Some(end) = address.checked_add(length).filter(|_| length != 0) else {
+        return false;
+    };
+    maps.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some((start, stop)) = fields.next().and_then(|range| range.split_once('-')) else {
+            return false;
+        };
+        let (Ok(start), Ok(stop)) = (
+            u64::from_str_radix(start, 16),
+            u64::from_str_radix(stop, 16),
+        ) else {
+            return false;
+        };
+        let Some(perms) = fields.next() else {
+            return false;
+        };
+        let (_offset, _device, inode) = (fields.next(), fields.next(), fields.next());
+        let name = fields.next();
+        address >= start
+            && end <= stop
+            && perms.as_bytes().first() == Some(&b'r')
+            && perms.as_bytes().get(3) == Some(&b'p')
+            && inode == Some("0")
+            && name.is_none_or(|name| {
+                name == "[heap]" || name == "[stack]" || name.starts_with("[anon:")
+            })
+    })
+}
+
+fn open_how_is_private(pid: i32, address: u64, length: u64) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    private_open_how(&status, &maps, address, length)
+}
+
+fn is_proc_memory_path(path: &Path) -> bool {
+    path.starts_with("/proc") && path.file_name() == Some(OsStr::new("mem"))
 }
 
 /// Read a paired exit result and reject truncated or mismatched ptrace payloads.
@@ -2448,6 +2584,16 @@ impl Tracer<'_> {
         self.landing_inodes.clear();
     }
 
+    fn note_vm_fork(&mut self, parent: i32, child: Option<i32>, vfork: bool) {
+        let shared = self.pending_shared_clone.remove(&parent);
+        if vfork || shared {
+            self.shared_vm_tasks.insert(parent);
+            if let Some(child) = child {
+                self.shared_vm_tasks.insert(child);
+            }
+        }
+    }
+
     /// The spelling a call names, joined onto its directory and not yet mapped through a proc
     /// magic link. `resolve` maps the same join, so a witness compares the two.
     fn lexical_path(
@@ -3514,6 +3660,9 @@ impl Tracer<'_> {
 
     fn finish(mut self) -> Trace {
         self.drain_pending_connect();
+        if !self.pending_accept.is_empty() {
+            self.flag("it accepted a connection whose peer could not be inspected");
+        }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t
     }
@@ -3524,10 +3673,24 @@ impl Tracer<'_> {
         }
     }
 
+    fn finish_accept(&mut self, result: Option<i64>) {
+        match result {
+            Some(fd) if fd < 0 => {}
+            Some(_) => self.flag(
+                "it accepted a connection whose peer a file trace cannot see; pass --allow-network to record it anyway",
+            ),
+            None => self.flag("it accepted a connection whose peer could not be inspected"),
+        }
+    }
+
     fn finish_connect(&mut self, tid: i32, result: Option<i64>) {
         let Some(pending) = self.pending_connect.remove(&tid) else {
             return;
         };
+        if result == Some(0) {
+            self.refuse_local_connect(&pending.what);
+            return;
+        }
         if result != Some(-(libc::ENOENT as i64)) {
             self.refuse_local_connect(&pending.what);
             return;
@@ -3723,6 +3886,37 @@ impl Tracer<'_> {
         }
     }
 
+    fn openat2(&mut self, pid: i32, args: &[u64; 6]) {
+        // Another thread could change open_how after the entry stop. Refuse
+        // while this task may still share its address space.
+        if self.shared_vm_tasks.contains(&pid) || !self.pending_shared_clone.is_empty() {
+            self.flag("it used openat2 with shared process memory");
+            return;
+        }
+        if args[3] != 24 {
+            self.flag("it used openat2 with an unsupported open_how size");
+            return;
+        }
+        let mut how = [0u8; 24];
+        if read_mem_into(pid, args[2], &mut how) != Some(how.len()) {
+            self.flag("it used openat2 with an unreadable open_how");
+            return;
+        }
+        if !open_how_is_private(pid, args[2], args[3]) {
+            self.flag("it used openat2 with unverified or shared argument memory");
+            return;
+        }
+        let flags = u64::from_ne_bytes(how[0..8].try_into().unwrap());
+        let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
+        if flags > u32::MAX as u64 || resolve != 0 {
+            self.flag("it used openat2 with unsupported flags or path resolution");
+            return;
+        }
+        let mut open_args = *args;
+        open_args[2] = flags;
+        self.open(pid, &open_args, Some(0), 1, Some(2));
+    }
+
     fn open(
         &mut self,
         pid: i32,
@@ -3748,6 +3942,18 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if p == Path::new("/dev/userfaultfd") {
+            self.flag("it opened /dev/userfaultfd, which can alter traced memory");
+        }
+        if writes
+            && (is_proc_memory_path(&p)
+                || ((p.file_name() == Some(OsStr::new("mem"))
+                    || fs::symlink_metadata(&p)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink()))
+                    && fs::canonicalize(&p).is_ok_and(|path| is_proc_memory_path(&path))))
+        {
+            self.flag("it opened a process memory file for writing");
+        }
         if nofollow
             && self.rec.as_ref().is_some_and(|rec| rec.unit_floor)
             && fs::symlink_metadata(&p).is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -4181,14 +4387,20 @@ impl Tracer<'_> {
     }
 
     fn on_syscall(&mut self, pid: i32) {
-        let Some(regs) = get_regs(pid) else {
-            self.flag("could not read registers");
+        let Some((arch, nr, args)) = syscall_entry_info(pid) else {
+            self.flag("could not inspect the syscall ABI and arguments");
             if let Some(execs) = &mut self.execs {
                 execs.invalidate();
             }
             return;
         };
-        let (nr, args) = decode(&regs);
+        if arch != AUDIT_ARCH {
+            self.flag("it ran code under a foreign syscall ABI");
+            if let Some(execs) = &mut self.execs {
+                execs.invalidate();
+            }
+            return;
+        }
         if matches!(nr, libc::SYS_execve | libc::SYS_execveat) {
             if let Some(execs) = &mut self.execs {
                 execs.enter(pid, nr, &args);
@@ -4204,8 +4416,15 @@ impl Tracer<'_> {
         for op in ops {
             match op {
                 Op::Open { dirfd, path, flags } => self.open(pid, &args, dirfd, path, flags),
+                Op::OpenAt2 => self.openat2(pid, &args),
                 Op::CloseFd => self.close_consumed(pid, args[0] as i32),
                 Op::SeekFd => self.invalidate_consumption_inode(pid, args[0] as i32),
+                Op::UserfaultfdIoctl => {
+                    // USERFAULTFD_IOC_NEW and UFFDIO_* share ioctl type 0xaa.
+                    if (args[1] >> 8) & 0xff == 0xaa {
+                        self.flag("it used a userfaultfd ioctl, which can alter traced memory");
+                    }
+                }
                 Op::ReplaceFd => {
                     self.consumption_fds.remove(&(pid, args[1] as i32));
                 }
@@ -4409,6 +4628,16 @@ impl Tracer<'_> {
                     } else {
                         Some(args[0])
                     };
+                    if flags.is_some_and(|f| f & libc::CLONE_UNTRACED as u64 != 0) {
+                        self.flag("it attempted to create an untraced child");
+                    }
+                    if self.shared_vm_tasks.contains(&pid)
+                        || flags.is_none_or(|f| f & libc::CLONE_VM as u64 != 0)
+                    {
+                        self.pending_shared_clone.insert(pid);
+                    } else {
+                        self.pending_shared_clone.remove(&pid);
+                    }
                     if flags.is_none_or(|f| f & libc::CLONE_FILES as u64 != 0) {
                         self.shared_fds = true;
                         self.pending_consumption.clear();
@@ -4428,6 +4657,11 @@ impl Tracer<'_> {
                 Op::Connect => {
                     if !self.allow_network {
                         self.check_connect(pid, &args);
+                    }
+                }
+                Op::Accept => {
+                    if !self.allow_network {
+                        self.pending_accept.insert(pid);
                     }
                 }
                 Op::UnitSendTo => {
@@ -4461,6 +4695,42 @@ mod witness_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execute_filter(program: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
+        execute_filter_with_arg(program, arch, nr, 0)
+    }
+
+    fn execute_filter_with_arg(
+        program: &[libc::sock_filter],
+        arch: u32,
+        nr: u32,
+        arg1: u32,
+    ) -> u32 {
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let op = program[pc];
+            match op.code {
+                0x20 => {
+                    acc = match op.k {
+                        0 => nr,
+                        4 => arch,
+                        24 => arg1,
+                        other => panic!("unexpected load {other}"),
+                    };
+                    pc += 1;
+                }
+                0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
+                0x45 => pc += 1 + usize::from(if acc & op.k != 0 { op.jt } else { op.jf }),
+                0x54 => {
+                    acc &= op.k;
+                    pc += 1;
+                }
+                0x06 => return op.k,
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    }
 
     fn floor_test_child(name: &str, marker: &str) -> bool {
         if std::env::var_os(marker).is_some() {
@@ -4506,6 +4776,36 @@ mod tests {
             ];
             let legacy_nrs: Vec<_> = legacy.iter().map(|(nr, _)| *nr).collect();
             let floor_nrs: Vec<_> = floor.iter().map(|(nr, _)| *nr).collect();
+            // Keep the historical snapshot for every unchanged syscall.
+            let mut baseline = legacy.clone();
+            let openat2 = baseline
+                .iter_mut()
+                .find(|(nr, _)| *nr == libc::SYS_openat2)
+                .unwrap();
+            assert_eq!(openat2.1, vec![Op::OpenAt2]);
+            openat2.1 = vec![Op::Unsound(
+                "it used openat2, which the tracer cannot follow",
+            )];
+            for nr in [libc::SYS_accept, libc::SYS_accept4] {
+                assert_eq!(
+                    legacy.iter().find(|(n, _)| *n == nr).unwrap().1,
+                    vec![Op::Accept]
+                );
+            }
+            baseline.retain(|(nr, _)| {
+                ![
+                    libc::SYS_accept,
+                    libc::SYS_accept4,
+                    libc::SYS_process_vm_writev,
+                    libc::SYS_ptrace,
+                ]
+                .contains(nr)
+            });
+            for (_, ops) in &mut baseline {
+                ops.retain(|op| *op != Op::UserfaultfdIoctl);
+            }
+            baseline.retain(|(_, ops)| !ops.is_empty());
+            let baseline_nrs: Vec<_> = baseline.iter().map(|(nr, _)| *nr).collect();
             let mut expected = legacy_nrs.clone();
             expected.extend(additional.into_iter().filter(|nr| !legacy_nrs.contains(nr)));
             assert_eq!(floor_nrs, expected);
@@ -4526,13 +4826,7 @@ mod tests {
                 .find(|(nr, _)| *nr == libc::SYS_pidfd_getfd)
                 .unwrap();
             assert_eq!(pidfd.1.len(), old_pidfd.1.len() + 1);
-            let filter = |nrs: &[i64]| {
-                bpf_filter(nrs, &denied())
-                    .into_iter()
-                    .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
-                    .collect::<Vec<_>>()
-            };
-            // Snapshots of the complete table and BPF program from base efca1ef.
+            // Compare the original table and filter after removing the intentional new guards.
             let (expected_table, expected_filter) = match (std::env::consts::ARCH, observe_reads) {
                 ("x86_64", false) => (
                     "9936561065993d82573d73a65e3a65ab1c3abaac3b7690267b6a300e38ebde19",
@@ -4553,16 +4847,81 @@ mod tests {
                 _ => unreachable!("unsupported tracer architecture"),
             };
             assert_eq!(
-                blake3::hash(format!("{legacy:?}").as_bytes())
+                blake3::hash(format!("{baseline:?}").as_bytes())
                     .to_hex()
                     .as_str(),
                 expected_table
             );
+            let mut historical = bpf_filter(&baseline_nrs, &[libc::SYS_io_uring_setup]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(historical[3].code, 0x45);
+                historical.remove(3);
+                historical[1].jf -= 1;
+            }
+            assert_eq!(historical[3].k, libc::SYS_ioctl as u32);
+            drop(historical.drain(3..8));
+            historical[1].jf -= 5;
+            let historical: Vec<_> = historical
+                .into_iter()
+                .map(|ins| (ins.code, ins.jt, ins.jf, ins.k))
+                .collect();
             assert_eq!(
-                blake3::hash(format!("{:?}", filter(&legacy_nrs)).as_bytes())
+                blake3::hash(format!("{historical:?}").as_bytes())
                     .to_hex()
                     .as_str(),
                 expected_filter
+            );
+            let denied = denied();
+            for nrs in [&baseline_nrs, &legacy_nrs, &floor_nrs] {
+                let filter = bpf_filter(nrs, &denied);
+                for nr in 0..=1024u32 {
+                    let expected = if denied.contains(&(nr as i64)) {
+                        SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+                    } else if nrs.contains(&(nr as i64)) {
+                        SECCOMP_RET_TRACE
+                    } else {
+                        SECCOMP_RET_ALLOW
+                    };
+                    assert_eq!(
+                        execute_filter(&filter, AUDIT_ARCH, nr),
+                        expected,
+                        "syscall {nr}"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(
+                        execute_filter(&filter, AUDIT_ARCH, nr | 0x4000_0000),
+                        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+                        "x32 syscall {nr}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption() {
+        for observe_reads in [false, true] {
+            let table = table(observe_reads, false);
+            let nrs: Vec<_> = table
+                .iter()
+                .filter(|(_, ops)| ops.as_slice() != [Op::UserfaultfdIoctl])
+                .map(|(nr, _)| *nr)
+                .collect();
+            let filter = bpf_filter(&nrs, &denied());
+            for request in [0xaa00, 0xc028_aa05] {
+                assert_eq!(
+                    execute_filter_with_arg(&filter, AUDIT_ARCH, libc::SYS_ioctl as u32, request),
+                    SECCOMP_RET_TRACE
+                );
+            }
+            assert_eq!(
+                execute_filter_with_arg(&filter, AUDIT_ARCH, libc::SYS_ioctl as u32, 0x1234),
+                if observe_reads {
+                    SECCOMP_RET_TRACE
+                } else {
+                    SECCOMP_RET_ALLOW
+                }
             );
         }
     }
@@ -4920,26 +5279,7 @@ for path in sys.argv[1:]:
 
     #[test]
     fn consumption_filter_never_traps_data_reads() {
-        fn execute(program: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
-            let mut pc = 0usize;
-            let mut acc = 0u32;
-            loop {
-                let op = program[pc];
-                match op.code {
-                    0x20 => {
-                        acc = match op.k {
-                            0 => nr,
-                            4 => arch,
-                            other => panic!("unexpected load {other}"),
-                        };
-                        pc += 1;
-                    }
-                    0x15 => pc += 1 + usize::from(if acc == op.k { op.jt } else { op.jf }),
-                    0x06 => return op.k,
-                    other => panic!("unexpected opcode {other}"),
-                }
-            }
-        }
+        let execute = execute_filter;
         let table = table(true, false);
         let nrs: Vec<_> = table.iter().map(|(nr, _)| *nr).collect();
         let filter = bpf_filter(&nrs, &denied());
@@ -4960,6 +5300,10 @@ for path in sys.argv[1:]:
         );
         assert_eq!(
             execute(&filter, AUDIT_ARCH, libc::SYS_io_uring_setup as u32),
+            SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+        );
+        assert_eq!(
+            execute(&filter, AUDIT_ARCH, libc::SYS_userfaultfd as u32),
             SECCOMP_RET_ERRNO | libc::ENOSYS as u32
         );
         assert_eq!(execute(&filter, 0, 0), SECCOMP_RET_TRACE);
@@ -5246,6 +5590,7 @@ for path in sys.argv[1:]:
             pending_witness: HashMap::new(),
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
+            pending_accept: HashSet::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,
             consumption_candidates: None,
@@ -5253,6 +5598,8 @@ for path in sys.argv[1:]:
             confirmed_reads: HashMap::new(),
             landing_inodes: HashMap::new(),
             shared_context: false,
+            shared_vm_tasks: HashSet::new(),
+            pending_shared_clone: HashSet::new(),
             live_tasks: HashSet::new(),
             syscall: 0,
             allow_network: false,
@@ -5260,6 +5607,84 @@ for path in sys.argv[1:]:
             execs: None,
             t: Trace::default(),
         }
+    }
+
+    #[test]
+    fn successful_accept_is_refused_but_eagain_is_not() {
+        let mut tracer = empty_tracer();
+        tracer.finish_accept(Some(-(libc::EAGAIN as i64)));
+        assert!(tracer.t.unsound.is_empty());
+        tracer.finish_accept(Some(3));
+        assert_eq!(
+            tracer.t.unsound,
+            ["it accepted a connection whose peer a file trace cannot see; pass --allow-network to record it anyway"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_accept_result_is_refused() {
+        let mut tracer = empty_tracer();
+        tracer.finish_accept(None);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it accepted a connection whose peer could not be inspected"]
+        );
+    }
+
+    #[test]
+    fn vfork_consumes_the_pending_clone_marker_before_exec() {
+        let mut tracer = empty_tracer();
+        tracer.pending_shared_clone.insert(10);
+        tracer.note_vm_fork(10, Some(11), true);
+        assert!(tracer.pending_shared_clone.is_empty());
+        assert!(tracer.shared_vm_tasks.contains(&10));
+        assert!(tracer.shared_vm_tasks.contains(&11));
+        tracer.shared_vm_tasks.remove(&11);
+        assert!(!tracer.shared_vm_tasks.contains(&11));
+    }
+
+    #[test]
+    fn open_how_requires_one_thread_and_private_anonymous_mapping() {
+        let private = "1000-2000 rw-p 00000000 00:00 0 [heap]\n";
+        assert!(private_open_how("Threads:\t1\n", private, 0x1000, 24));
+        assert!(!private_open_how("Threads:\t2\n", private, 0x1000, 24));
+        assert!(!private_open_how(
+            "Threads:\t1\n",
+            "1000-2000 rw-s 00000000 00:00 0\n",
+            0x1000,
+            24
+        ));
+        assert!(!private_open_how(
+            "Threads:\t1\n",
+            "1000-2000 rw-p 00000000 00:01 42 /tmp/data\n",
+            0x1000,
+            24
+        ));
+        assert!(!private_open_how("Threads:\t1\n", private, 0x1ff0, 24));
+        assert!(!private_open_how("Threads:\t1\n", private, u64::MAX, 24));
+    }
+    #[test]
+    fn openat2_refuses_uninspectable_or_shared_arguments() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut tracer = empty_tracer();
+        tracer.openat2(tid, &[0, 0, 1, 24, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with an unreadable open_how"]
+        );
+        let mut tracer = empty_tracer();
+        tracer.shared_vm_tasks.insert(tid);
+        tracer.openat2(tid, &[0, 0, 0, 24, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with shared process memory"]
+        );
+        let mut tracer = empty_tracer();
+        tracer.openat2(tid, &[0, 0, 0, 8, 0, 0]);
+        assert_eq!(
+            tracer.t.unsound,
+            ["it used openat2 with an unsupported open_how size"]
+        );
     }
 
     #[test]
@@ -5296,7 +5721,14 @@ for path in sys.argv[1:]:
             let mut tracer = empty_tracer();
             tracer.check_connect(
                 tid,
-                &[0, address.as_ptr() as u64, address.len() as u64, 0, 0, 0],
+                &[
+                    u64::MAX,
+                    address.as_ptr() as u64,
+                    address.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
             );
             tracer.finish_connect(tid, Some(result));
             assert_eq!(

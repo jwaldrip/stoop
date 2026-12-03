@@ -1,9 +1,11 @@
+import {validScope} from './key.js';
+
 /**
  * @param {string} input
- * @param {string} job
+ * @param {string} scope
  * @returns {{mode: 'on'|'shadow'|'off', warning?: string}}
  */
-export function resolveMode(input, job) {
+export function resolveMode(input, scope) {
   const invalid = (reason) => ({
     mode: 'off',
     warning: `invalid mode "${input}": ${reason}; stoop is off for this job`,
@@ -26,12 +28,12 @@ export function resolveMode(input, job) {
     if (parts.length !== 2) return invalid(`malformed entry "${entry}"`);
     const name = parts[0].trim();
     const value = parts[1].trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)) {
-      return invalid(`invalid job "${name}"`);
+    if (!validScope(name)) {
+      return invalid(`invalid scope "${name}"`);
     }
     if (!valid.has(value)) return invalid(`unknown mode "${value}"`);
-    if (overrides.has(name)) return invalid(`duplicate job "${name}"`);
+    if (overrides.has(name)) return invalid(`duplicate scope "${name}"`);
     overrides.set(name, value);
   }
-  return {mode: overrides.get(job) ?? defaultMode ?? 'on'};
+  return {mode: overrides.get(scope) ?? defaultMode ?? 'on'};
 }

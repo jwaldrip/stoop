@@ -235,7 +235,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dt>stoop: skip KEY: no tracked input changed (N units, M inputs)</dt>
   <dd>With <code>STOOP_SPLIT=1</code>, no unit is affected, so the command did not run. See <a href="#split">unit skips</a>.</dd>
   <dt>stoop: run KEY: REASON</dt>
-  <dd>No proof matched. REASON is what differed from the newest one: <code>no proof yet</code>, <code>src/main.rs changed</code>, <code>env changed</code>, <code>proof expired</code>, <code>STOOP_FULL is set</code>.</dd>
+  <dd>No proof matched. REASON is what differed from the newest one: <code>no proof yet</code>, <code>src/main.rs changed</code>, <code>env `NAME` changed</code>, <code>proof expired</code>, <code>STOOP_FULL is set</code>. Added and removed environment variables are reported as <code>env `NAME` changed (added)</code> or <code>env `NAME` changed (removed)</code>. When more names differ, the reason ends with <code>(+N more)</code>. <code>stoop explain</code> lists up to 20 differing names per proof. Environment values are not printed.</dd>
   <dt>stoop: recorded N inputs for KEY</dt>
   <dd>The run passed and a proof was written.</dd>
   <dt>stoop: stored N outputs (B bytes) for KEY</dt>

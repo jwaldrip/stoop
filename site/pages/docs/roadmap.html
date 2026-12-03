@@ -18,6 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
+<h2>Released in 0.5.0</h2>
+<ul>
+  <li>Environment misses name the changed variable, for example <code>env `NAME` changed</code>, with <code>(added)</code> or <code>(removed)</code> and <code>(+N more)</code> when applicable. Values remain private.</li>
+  <li>Proofs record command durations; local statistics and badges show checks and savings. Optional reporting sends job metrics to a collector.</li>
+  <li>GitHub Actions caches support scopes and pruning, and <code>stoop gha lint</code> checks workflow policies.</li>
+  <li>Linux tracing supports ordinary <code>openat2</code> reads and guards against x32 and userfaultfd bypasses.</li>
+</ul>
+
 <h2>Released in 0.4.0</h2>
 <ul>
   <li>Restored outputs on Linux, using a local directory store and roots named with <code>--restore</code>.</li>

@@ -13,6 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use units_common::model::{Model, Op, Rng, Tree};
@@ -103,8 +104,19 @@ impl Pair {
             "{label}: status\n{a}\n{b}"
         );
         assert_eq!(left.stdout, right.stdout, "{label}: stdout\n{a}\n{b}");
-        assert_eq!(a, b, "{label}: stderr");
-        a
+        // The environment reason deliberately names variables on the subject.
+        static ENV_REASON: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r"env `[^`\n]+` changed(?: \((?:added|removed)\))?(?: \(\+\d+ more\))?",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            ENV_REASON.replace_all(&a, "env changed"),
+            ENV_REASON.replace_all(&b, "env changed"),
+            "{label}: stderr"
+        );
+        b
     }
 
     fn run(
@@ -396,7 +408,7 @@ fn basic_scenarios() {
     );
     contains(
         &pair.run("D4 env changed", "env", &[], script, &[("FOO", "b")]),
-        "env changed",
+        "env `FOO` changed",
     );
     contains(
         &pair.run(
@@ -416,7 +428,7 @@ fn basic_scenarios() {
             script,
             &[("FOO", "a")],
         ),
-        "env changed",
+        "env `FOO` changed (removed)",
     );
     pair.edit_proof("excluded", |v| {
         v["proofs"][0]["env_excluded"]

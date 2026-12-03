@@ -9,8 +9,10 @@ import {fileURLToPath} from 'node:url';
 import {setup} from '../src/main.js';
 import {finish} from '../src/post.js';
 import {pax, tarArchive} from '../fixtures/tar-fixture.mjs';
+import {archiveFor} from '../fixtures/cache-plant/index.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
+import {resolveRole} from '../src/lib/role.js';
 import {runBinary} from '../src/lib/install.js';
 
 const execFile = promisify(execFileCallback);
@@ -45,8 +47,8 @@ function cacheFixture(restore) {
     },
   };
 }
-async function context(overrides = {}) {
-  const temp = await mkdtemp(path.join(root, 'run-'));
+async function context(overrides = {}, tempRoot = root) {
+  const temp = await mkdtemp(path.join(tempRoot, 'run-'));
   const workspace = path.join(temp, 'workspace');
   await mkdir(workspace);
   const env = {...process.env};
@@ -56,7 +58,7 @@ async function context(overrides = {}) {
   Object.assign(env, {RUNNER_TEMP: temp, RUNNER_OS: process.platform === 'win32' ? 'Windows' : 'Linux',
     RUNNER_ARCH: 'X64', GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main',
     GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '123', GITHUB_JOB: 'test', GITHUB_WORKSPACE: workspace, ...overrides});
-  return {env, coreApi: coreFixture(), cacheApi: cacheFixture(), actionDir, inputMode: '', binary: launcher,
+  return {env, coreApi: coreFixture(), cacheApi: cacheFixture(), actionDir, inputMode: '', inputScope: 'test', binary: launcher,
     payload: {repository: {default_branch: 'main'}}};
 }
 async function capture(f) {
@@ -173,6 +175,68 @@ test('exports the required environment for each mode and role', async () => {
       assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, mode === 'off' ? 'none' : 'cold');
       assert.deepEqual(ctx.coreApi.paths, [path.join(ctx.env.RUNNER_TEMP, 'stoop', 'bin')]);
     }
+  }
+});
+
+test('scope overrides, lookup timeout and dtrace inputs are exported and validated', async () => {
+  for (const [scope, mode] of [['e1-a', 'off'], ['e1-b', 'on']]) {
+    const ctx = await context({GITHUB_JOB: 'same-job'});
+    ctx.inputScope = scope;
+    ctx.inputMode = 'on, e1-a=off';
+    const state = await setup(ctx);
+    assert.equal(state.mode, mode);
+    assert.equal(ctx.coreApi.vars.STOOP_SCOPE, scope);
+    assert.equal(ctx.coreApi.vars.STOOP_OFF, mode === 'off' ? '1' : undefined);
+  }
+  for (const [osName, dtrace, expected] of [['macOS', 'list', 'list'], ['macOS', 'raw', 'raw'], ['Linux', 'off', '0']]) {
+    const ctx = await context({RUNNER_OS: osName});
+    ctx.inputLookupTimeout = '30';
+    ctx.inputDtrace = dtrace;
+    await setup(ctx);
+    assert.equal(ctx.coreApi.vars.STOOP_LOOKUP_TIMEOUT, '30s');
+    assert.equal(ctx.coreApi.vars.STOOP_DTRACE_DIAGNOSTIC, expected);
+  }
+  for (const [field, value] of [['inputLookupTimeout', '0'], ['inputLookupTimeout', '301'],
+    ['inputLookupTimeout', '1.5'], ['inputLookupTimeout', '1s'], ['inputDtrace', 'raw'], ['inputDtrace', 'unknown']]) {
+    const ctx = await context({RUNNER_OS: 'Linux'});
+    ctx[field] = value;
+    const state = await setup(ctx);
+    assert.equal(state.mode, 'off', `${field}=${value}`);
+    assert.ok(ctx.coreApi.warnings.length, `${field}=${value} warns`);
+  }
+});
+
+test('recorded scope restores across jobs and isolates other scopes', async () => {
+  const record = await context({GITHUB_JOB: 'record'});
+  record.inputScope = 'e1-a';
+  const recorded = await setup(record);
+  await mkdir(recorded.store, {recursive: true});
+  await writeFile(path.join(recorded.store, 'proof'), 'recorded');
+  await finish({...record, state: recorded});
+  assert.equal(record.cacheApi.saves[0].key, `stoop-0.4.0-test-${record.env.RUNNER_OS}-X64-e1-a.123-1`);
+
+  for (const [scope, expected] of [['e1-a', 'verified'], ['e1-b', 'cold']]) {
+    const check = await context({GITHUB_EVENT_NAME: 'merge_group', GITHUB_JOB: 'another-job'});
+    check.inputScope = scope;
+    const store = path.join(check.env.RUNNER_TEMP, 'stoop', 'store');
+    const prefix = path.relative(check.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+    check.cacheApi = cacheFixture(async (_paths, keys) => keys.prefix === recorded.prefix
+      ? {key: record.cacheApi.saves[0].key, location: tarArchive([{name: `${prefix}/proof`, data: 'recorded'}])}
+      : null);
+    const checked = await setup(check);
+    assert.equal(checked.role, 'check');
+    assert.equal(checked.storeState, expected, scope);
+  }
+});
+
+test('the record post step prunes local outputs, the check post does not', async () => {
+  for (const [event, expected] of [['push', true], ['pull_request', false]]) {
+    const ctx = await context({GITHUB_EVENT_NAME: event});
+    ctx.env.STUB_LOG = path.join(ctx.env.RUNNER_TEMP, 'commands.log');
+    const state = await setup(ctx);
+    await finish({...ctx, state});
+    const commands = (await readFile(ctx.env.STUB_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(commands.some((args) => args[0] === 'prune' && args[1] === '--outputs'), expected);
   }
 });
 
@@ -305,9 +369,9 @@ test('post mints a fresh attestation and reports failed record commands', async 
   assert.match(ctx.coreApi.notices[0], /^2 commands failed on this record run/);
 });
 
-test('attest and verify use the exact job and matrix scope from the cache key', async () => {
-  const matrix = '{"os":"linux"}';
-  const record = await context({GITHUB_JOB: 'job.name', STOOP_MATRIX: matrix, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example'});
+test('attest and verify use the exact declared scope from the cache key', async () => {
+  const record = await context({GITHUB_JOB: 'record-job', ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example'});
+  record.inputScope = 'shared-scope';
   record.env.STUB_LOG = path.join(record.env.RUNNER_TEMP, 'commands.log');
   const recorded = await setup(record);
   await mkdir(recorded.store, {recursive: true});
@@ -318,7 +382,8 @@ test('attest and verify use the exact job and matrix scope from the cache key', 
   assert.equal(attest[attest.indexOf('--scope') + 1], recorded.scope);
   assert.ok(recorded.prefix.endsWith(`-${recorded.scope}.`));
 
-  const check = await context({GITHUB_EVENT_NAME: 'pull_request', GITHUB_JOB: 'job.name', STOOP_MATRIX: matrix});
+  const check = await context({GITHUB_EVENT_NAME: 'pull_request', GITHUB_JOB: 'check-job'});
+  check.inputScope = 'shared-scope';
   check.env.STUB_LOG = path.join(check.env.RUNNER_TEMP, 'commands.log');
   const store = path.join(check.env.RUNNER_TEMP, 'stoop', 'store');
   const prefix = path.relative(check.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
@@ -332,14 +397,12 @@ test('attest and verify use the exact job and matrix scope from the cache key', 
 });
 
 test('cache scope enforces its exact 128-byte boundary', async () => {
-  for (const [job, matrix, accepted] of [
-    ['', '{"os":"linux"}', false],
-    ['x'.repeat(119), '{"os":"linux"}', false],
-    ['x'.repeat(118), '{"os":"linux"}', true],
-    ['x'.repeat(128), undefined, true],
-    ['x'.repeat(129), undefined, false],
+  for (const [scope, accepted] of [
+    ['', false], ['x'.repeat(128), true], ['x'.repeat(129), false],
+    ['scope.with.dots', false], ['123_scope-name', true],
   ]) {
-    const ctx = await context({GITHUB_JOB: job, STOOP_MATRIX: matrix});
+    const ctx = await context();
+    ctx.inputScope = scope;
     const state = await setup(ctx);
     assert.equal(state.storeState, accepted ? 'cold' : 'untrusted');
     assert.equal(ctx.cacheApi.restores.length, accepted ? 2 : 0);
@@ -466,14 +529,15 @@ test('shim handles sh arguments and explain without executing', {skip: process.p
     (error) => error.code === 1 && error.stdout.includes('would run'));
 });
 
-test('bundled main and post exchange GitHub state and run summary', async () => {
+test('bundled main and post exchange GitHub state after a failed subprocess', async () => {
   const ctx = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'none'});
   const stateFile = path.join(ctx.env.RUNNER_TEMP, 'state');
   const envFile = path.join(ctx.env.RUNNER_TEMP, 'environment');
   const pathFile = path.join(ctx.env.RUNNER_TEMP, 'path');
   const marker = path.join(ctx.env.RUNNER_TEMP, 'summary-marker');
   for (const file of [stateFile, envFile, pathFile]) await writeFile(file, '');
-  const env = {...ctx.env, INPUT_BINARY: launcher, INPUT_MODE: 'on', GITHUB_ACTIONS: 'true',
+  const env = {...ctx.env, INPUT_BINARY: launcher, INPUT_MODE: 'on', INPUT_SCOPE: 'bundled',
+    'INPUT_LOOKUP-TIMEOUT': '30', GITHUB_ACTIONS: 'true',
     GITHUB_STATE: stateFile, GITHUB_ENV: envFile, GITHUB_PATH: pathFile, STUB_SUMMARY_MARKER: marker};
   const main = await execFile(process.execPath, [path.join(actionDir, 'dist', 'main.cjs')], {env, timeout: 30000});
   assert.match(main.stdout, /mode on, check role, store none/);
@@ -486,12 +550,34 @@ test('bundled main and post exchange GitHub state and run summary', async () => 
   const entries = /^([A-Za-z_][A-Za-z0-9_]*)<<([^\r\n]+)\r?\n([\s\S]*?)\r?\n\2(?:\r?\n|$)/gm;
   for (const entry of environment.matchAll(entries)) exported[entry[1]] = entry[3];
   assert.equal(exported.STOOP_STORE, state.store);
+  assert.equal(exported.STOOP_SCOPE, 'bundled');
+  assert.equal(exported.STOOP_LOOKUP_TIMEOUT, '30s');
   assert.equal(exported.STOOP_NO_RECORD, '1');
+  await assert.rejects(execFile(process.execPath, ['-e', 'process.exit(23)'], {env}),
+    (error) => error.code === 23);
   const postEnv = {...env, ...exported, STATE_stoop: match[2]};
   const post = await execFile(process.execPath, [path.join(actionDir, 'dist', 'post.cjs')], {env: postEnv, timeout: 30000});
   assert.match(post.stdout, /stoop: totals /);
   assert.equal(await readFile(marker, 'utf8'), 'summary ran');
   assert.equal(JSON.parse(await readFile(`${marker}.env`, 'utf8')).store, state.store);
+  const witness = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'post-witness', 'post.cjs')], {env: postEnv});
+  assert.match(witness.stdout, /stoop post ran summary with the exported store after the failed step/);
+});
+
+test('E1 consumer invokes the bundled action in check role on a main push', async () => {
+  const ctx = await context({GITHUB_EVENT_NAME: 'push', ACTIONS_CACHE_MODE: 'none'});
+  assert.equal(resolveRole(ctx.env, ctx.payload).role, 'record');
+  const event = path.join(ctx.env.RUNNER_TEMP, 'event.json');
+  const stateFile = path.join(ctx.env.RUNNER_TEMP, 'state');
+  const envFile = path.join(ctx.env.RUNNER_TEMP, 'environment');
+  const pathFile = path.join(ctx.env.RUNNER_TEMP, 'path');
+  await writeFile(event, JSON.stringify({repository: {default_branch: 'main'}}));
+  for (const file of [stateFile, envFile, pathFile]) await writeFile(file, '');
+  const env = {...ctx.env, GITHUB_EVENT_PATH: event, GITHUB_ACTIONS: 'true', INPUT_BINARY: launcher,
+    INPUT_SCOPE: 'e1-check-absolute', GITHUB_STATE: stateFile, GITHUB_ENV: envFile, GITHUB_PATH: pathFile};
+  const result = await execFile(process.execPath, [path.join(actionDir, 'fixtures', 'check-role', 'index.cjs')], {env, timeout: 30000});
+  assert.match(result.stdout, /mode on, check role, store none/);
+  assert.match(await readFile(envFile, 'utf8'), /STOOP_NO_RECORD<<[^\r\n]+\r?\n1\r?\n/);
 });
 
 test('check role never saves a changed store', async () => {
@@ -541,6 +627,56 @@ test('write-only and none cache modes never restore', async () => {
     const state = await setup(ctx);
     assert.equal(state.storeState, 'none');
     assert.equal(ctx.cacheApi.restores.length, 0, mode);
+  }
+});
+
+test('E1 cache fixtures are refused by check-role setup with a read-only cache', async (t) => {
+  const cases = [
+    ['absolute', process.platform === 'win32' ? 'a member path has a forbidden character' : 'a member is outside the store'],
+    ['parent', 'a member path escapes the store'],
+    ['link', 'an unsupported member type'],
+    ['oversize', 'the archive is too large when unpacked'],
+    ['unknown', 'an unsupported member type'],
+    ['forged', null],
+  ];
+  for (const [kind, reason] of cases) {
+    await t.test(kind, async () => {
+      const shortRoot = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+      const ctx = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'read', STUB_VERIFY_CODE: '1'}, shortRoot);
+      try {
+        ctx.inputScope = `e1-check-${kind}`;
+        const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+        const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+        const archive = kind === 'forged'
+          ? tarArchive([{name: `${prefix}/proof`, data: 'unattested'}])
+          : archiveFor(kind, store, ctx.env.GITHUB_WORKSPACE);
+        ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
+        let state;
+        const lines = await capture(async () => { state = await setup(ctx); });
+        assert.equal(state.role, 'check');
+        assert.equal(state.storeState, 'untrusted');
+        assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, 'untrusted');
+        assert.equal(ctx.cacheApi.saves.length, 0);
+        if (reason) assert.ok(lines.includes(`stoop: store archive refused: ${reason}`), lines.join(' | '));
+        await assert.rejects(access(path.join(store, 'accepted-before-refusal')));
+        await assert.rejects(access(path.join(ctx.env.RUNNER_TEMP, 'stoop', `e1-sentinel-${kind}`)));
+        await assert.rejects(access(path.join(store, 'proof')));
+        if (kind === 'forged') {
+          const control = await context({GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'read', STUB_VERIFY_CODE: '0'}, shortRoot);
+          try {
+            control.inputScope = ctx.inputScope;
+            control.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: archive}));
+            const accepted = await setup(control);
+            assert.equal(accepted.storeState, 'verified');
+            assert.equal(await readFile(path.join(accepted.store, 'proof'), 'utf8'), 'unattested');
+          } finally {
+            await rm(control.env.RUNNER_TEMP, {recursive: true, force: true});
+          }
+        }
+      } finally {
+        await rm(ctx.env.RUNNER_TEMP, {recursive: true, force: true});
+      }
+    });
   }
 });
 
@@ -773,7 +909,8 @@ test('setup clears a planted store before install in every cache mode and role',
     }
   }
   for (const kind of ['off', 'shim', 'invalid-scope']) {
-    const ctx = await context(kind === 'invalid-scope' ? {GITHUB_JOB: ''} : {});
+    const ctx = await context();
+    if (kind === 'invalid-scope') ctx.inputScope = '';
     if (kind === 'off') ctx.inputMode = 'off';
     if (kind === 'shim') ctx.binary = '';
     const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');

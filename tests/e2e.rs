@@ -140,6 +140,425 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
     assert!(!skipped(&e) && e.contains("in.txt changed"), "{e}");
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn compat_openat2_syscall_is_not_recorded_as_native() {
+    let w = Ws::new("openat2-compat");
+    let script = "python3 -c 'import ctypes,mmap; m=mmap.mmap(-1,4096,prot=7); m.write(bytes.fromhex(\"53b8b501000031db31c931d231f6cd805bc3\")); p=ctypes.addressof(ctypes.c_char.from_buffer(m)); ctypes.CFUNCTYPE(ctypes.c_long)(p)()'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("foreign syscall ABI"),
+        "{output}"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x32_syscalls_are_denied_without_hiding_file_access() {
+    let w = Ws::new("x32-denied");
+    let script = "python3 -c 'import ctypes; c=ctypes.CDLL(None,use_errno=True); r=c.syscall(0x40000000|39); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn userfaultfd_syscall_is_denied() {
+    let w = Ws::new("userfaultfd-denied");
+    let script = "python3 -c 'import ctypes,platform; c=ctypes.CDLL(None,use_errno=True); n=282 if platform.machine()==\"aarch64\" else 323; r=c.syscall(n,0); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn userfaultfd_device_open_is_not_recorded() {
+    let w = Ws::new("userfaultfd-device");
+    let script = "python3 -c 'import os\ntry: fd=os.open(\"/dev/userfaultfd\",os.O_RDWR)\nexcept OSError: pass\nelse: os.close(fd)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("/dev/userfaultfd"),
+        "{output}"
+    );
+}
+
+#[test]
+fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
+    let w = Ws::new("userfaultfd-ioctl");
+    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0xaa00,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("userfaultfd ioctl"),
+        "{output}"
+    );
+    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0x1234,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn clone_untraced_is_never_recorded() {
+    let w = Ws::new("clone-untraced");
+    let script = "python3 -c 'import ctypes,os,platform; n=220 if platform.machine()==\"aarch64\" else 56; p=ctypes.CDLL(None,use_errno=True).syscall(n,0x800000|17,0,0,0,0); assert p>=0,ctypes.get_errno(); os._exit(0) if p==0 else os.waitpid(p,0)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("untraced child"),
+        "{output}"
+    );
+}
+
+#[test]
+fn attempts_to_write_process_memory_are_not_recorded() {
+    let w = Ws::new("process-memory-write");
+    let (code, output) =
+        w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).process_vm_writev(-1,None,0,None,0,0)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("another process's memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn opening_a_proc_memory_file_for_writing_is_not_recorded() {
+    let w = Ws::new("proc-memory-write");
+    let (code, output) =
+        w.sh("python3 -c 'import os; fd=os.open(\"/proc/self/mem\",os.O_WRONLY); os.close(fd)'");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("process memory file"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
+    let w = Ws::new("openat2-input");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,0); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.read(f,100); os.close(f)'";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    w.write("in.txt", "changed");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn openat2_path_resolution_flags_remain_unrecorded() {
+    let w = Ws::new("openat2-resolve");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,4); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("unsupported flags or path resolution"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_with_shared_argument_mapping_is_not_recorded() {
+    let w = Ws::new("openat2-shared-mapping");
+    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); h=(ctypes.c_ulonglong*3).from_buffer(m); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared argument memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_with_a_live_shared_address_space_is_not_recorded() {
+    let w = Ws::new("openat2-shared");
+    w.write(
+        "shared.py",
+        r#"import ctypes, os, threading
+ready, done = threading.Event(), threading.Event()
+def worker():
+    ready.set()
+    done.wait(4)
+t = threading.Thread(target=worker)
+t.start()
+assert ready.wait(4)
+h = (ctypes.c_ulonglong * 3)(0, 0, 0)
+fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+done.set()
+t.join()
+"#,
+    );
+    let (code, output) = w.sh("python3 shared.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared process memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn traced_unix_listener_and_client_are_not_recorded() {
+    let w = Ws::new("owned-unix-socket");
+    w.write(
+        "owned.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
+server.bind("owned.sock")
+server.listen()
+child = os.fork()
+if child == 0:
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(4)
+    client.connect("owned.sock")
+    client.sendall(b"x")
+    assert client.recv(1) == b"y"
+    client.close()
+    os._exit(0)
+peer, _ = server.accept()
+peer.settimeout(4)
+assert peer.recv(1) == b"x"
+assert open("in.txt", "rb").read()
+peer.sendall(b"y")
+peer.close()
+server.close()
+assert os.waitpid(child, 0)[1] == 0
+os.unlink("owned.sock")
+"#,
+    );
+    let (code, output) = w.sh("python3 owned.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+
+    let (code, allowed) = w.stoop(&[
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "allowed-unix",
+        "--allow-network",
+        "--",
+        "python3",
+        "owned.py",
+    ]);
+    assert_eq!(code, 0, "{allowed}");
+    assert!(allowed.contains("stoop: recorded"), "{allowed}");
+}
+
+#[test]
+fn internal_socketpair_exchange_records_and_tracks_inputs() {
+    let w = Ws::new("internal-socketpair");
+    w.write(
+        "pair.py",
+        r#"import os, socket
+parent, child = socket.socketpair()
+parent.settimeout(4)
+child.settimeout(4)
+pid = os.fork()
+if pid == 0:
+    parent.close()
+    child.sendall(b"x")
+    assert child.recv(1) == b"y"
+    child.close()
+    os._exit(0)
+child.close()
+assert parent.recv(1) == b"x"
+assert open("in.txt", "rb").read()
+parent.sendall(b"y")
+parent.close()
+assert os.waitpid(pid, 0)[1] == 0
+"#,
+    );
+    let (code, first) = w.sh("python3 pair.py");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh("python3 pair.py");
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    w.write("in.txt", "changed");
+    let (code, changed) = w.sh("python3 pair.py");
+    assert_eq!(code, 0, "{changed}");
+    assert!(
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn nonblocking_accept_without_a_client_records() {
+    let w = Ws::new("nonblocking-accept");
+    w.write(
+        "accept.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.bind("empty.sock")
+server.listen()
+server.setblocking(False)
+try:
+    server.accept()
+    raise AssertionError("accepted without a client")
+except BlockingIOError:
+    pass
+server.close()
+os.unlink("empty.sock")
+"#,
+    );
+    let (code, first) = w.sh("python3 accept.py");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (code, second) = w.sh("python3 accept.py");
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
+fn a_shared_descriptor_table_cannot_authorize_a_unix_peer() {
+    let w = Ws::new("shared-unix-fds");
+    w.write(
+        "shared-socket.py",
+        r#"import os, socket, threading
+server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
+server.bind("owned.sock")
+server.listen()
+def client():
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(4)
+    conn.connect("owned.sock")
+    conn.sendall(b"x")
+    conn.close()
+t = threading.Thread(target=client)
+t.start()
+peer, _ = server.accept()
+assert peer.recv(1) == b"x"
+peer.close()
+server.close()
+t.join()
+os.unlink("owned.sock")
+"#,
+    );
+    let (code, output) = w.sh("python3 shared-socket.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("not recorded"), "{output}");
+}
+
+#[test]
+fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
+    use std::os::unix::net::UnixListener;
+
+    let w = Ws::new("foreign-unix-socket");
+    let listener = UnixListener::bind(w.root.join("foreign.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < until {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+        false
+    });
+    let (code, output) = w.sh(
+        "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"foreign.sock\"); s.close()'",
+    );
+    assert!(
+        server.join().unwrap(),
+        "outside listener received no connection"
+    );
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
+    use std::os::unix::net::UnixDatagram;
+
+    let w = Ws::new("foreign-unix-datagram");
+    let server = UnixDatagram::bind(w.root.join("foreign.sock")).unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+        .unwrap();
+    let receiver = std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        server
+            .recv(&mut byte)
+            .map(|n| n == 1 && byte == *b"x")
+            .unwrap_or(false)
+    });
+    let script = "python3 -c 'import socket; a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM); a.connect(\"foreign.sock\"); a.send(b\"x\"); a.close(); b.close()'";
+    let (code, output) = w.sh(script);
+    assert!(
+        receiver.join().unwrap(),
+        "outside datagram listener received nothing"
+    );
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("local service"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_outside_client_accepted_by_the_trace_is_not_recorded() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let w = Ws::new("foreign-unix-client");
+    w.write(
+        "server.py",
+        r#"import os, socket
+server = socket.socket(socket.AF_UNIX)
+server.settimeout(4)
+server.bind("owned.sock")
+server.listen()
+peer, _ = server.accept()
+assert peer.recv(1) == b"x"
+peer.close()
+server.close()
+os.unlink("owned.sock")
+"#,
+    );
+    let path = w.root.join("owned.sock");
+    let client = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < until {
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                stream.write_all(b"x").unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let (code, output) = w.sh("python3 server.py");
+    assert!(client.join().unwrap(), "outside client could not connect");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("accepted a connection"),
+        "{output}"
+    );
+}
+
 #[test]
 fn a_file_the_command_never_read_does_not_matter() {
     let w = Ws::new("unrelated");
@@ -320,7 +739,151 @@ fn the_whole_environment_is_an_input() {
     run_with_foo(&w, "a", &[]);
     assert!(skipped(&run_with_foo(&w, "a", &[])));
     let e = run_with_foo(&w, "b", &[]);
-    assert!(!skipped(&e) && e.contains("env changed"), "{e}");
+    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
+}
+
+fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
+    let mut command = support::stoop();
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.join(".stoop"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .current_dir(&w.root)
+        .args([
+            subcommand,
+            "--root",
+            ".",
+            "--key",
+            "env-diagnostic",
+            "--",
+            "sh",
+            "-c",
+            "cat in.txt > /dev/null",
+        ]);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    let out = command.output().unwrap();
+    assert!(out.stdout.is_empty());
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn environment_diagnostic_reports_a_changed_value() {
+    let w = Ws::new("env-diagnostic-changed");
+    let old = [("DIAG_FOO", "old-secret")];
+    let new = [("DIAG_FOO", "new-secret")];
+    let (code, first) = environment_diagnostic(&w, "run", &old);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("recorded"), "{first}");
+    assert!(skipped(&environment_diagnostic(&w, "run", &old).1));
+    let (code, output) = environment_diagnostic(&w, "run", &new);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_FOO` changed"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("old-secret") && !output.contains("new-secret"),
+        "{output}"
+    );
+}
+
+#[test]
+fn environment_diagnostic_reports_an_added_variable() {
+    let w = Ws::new("env-diagnostic-added");
+    assert!(environment_diagnostic(&w, "run", &[])
+        .1
+        .contains("recorded"));
+    let (code, output) = environment_diagnostic(&w, "run", &[("DIAG_ADDED", "secret")]);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_ADDED` changed (added)"),
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+}
+
+#[test]
+fn environment_diagnostic_reports_a_removed_variable() {
+    let w = Ws::new("env-diagnostic-removed");
+    assert!(
+        environment_diagnostic(&w, "run", &[("DIAG_REMOVED", "secret")])
+            .1
+            .contains("recorded")
+    );
+    let (code, output) = environment_diagnostic(&w, "run", &[]);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !skipped(&output) && output.contains("env `DIAG_REMOVED` changed (removed)"),
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+}
+
+#[test]
+fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
+    let w = Ws::new("env-diagnostic-explain");
+    let old = [
+        ("DIAG_ALPHA", "old-secret"),
+        ("DIAG_CHARLIE", "removed-secret"),
+    ];
+    let new = [("DIAG_ALPHA", "new-secret"), ("DIAG_BETA", "added-secret")];
+    assert!(environment_diagnostic(&w, "run", &old)
+        .1
+        .contains("recorded"));
+    let (code, output) = environment_diagnostic(&w, "explain", &new);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("proof 1 ("), "{output}");
+    assert!(
+        output.contains("env `DIAG_ALPHA` changed (+2 more)"),
+        "{output}"
+    );
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("  changed") && line.contains("env `"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  changed: env `DIAG_ALPHA`",
+            "  changed (added): env `DIAG_BETA`",
+            "  changed (removed): env `DIAG_CHARLIE`",
+        ],
+        "{output}"
+    );
+    assert!(!output.contains("secret"), "{output}");
+
+    let capped = Ws::new("env-diagnostic-explain-cap");
+    assert!(environment_diagnostic(&capped, "run", &[])
+        .1
+        .contains("recorded"));
+    let names: Vec<_> = (0..25).map(|n| format!("DIAG_{n:02}")).collect();
+    let vars: Vec<_> = names.iter().map(|name| (name.as_str(), "secret")).collect();
+    let (code, output) = environment_diagnostic(&capped, "explain", &vars);
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("env `DIAG_00` changed (added) (+24 more)"),
+        "{output}"
+    );
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("  changed") && line.contains("env `"))
+        .collect();
+    assert_eq!(lines.len(), 20, "{output}");
+    assert!(
+        lines.contains(&"  changed (added): env `DIAG_19`"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("DIAG_20") && !output.contains("secret"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -852,7 +1415,10 @@ fn the_same_salt_skips_and_a_different_or_missing_salt_runs() {
     assert!(skipped(&run_salted(&w, &[("STOOP_ENV_SALT", "one")], &[])));
     let e = run_salted(&w, &[("STOOP_ENV_SALT", "two")], &[]);
     assert!(
-        !skipped(&e) && e.contains("env changed"),
+        !skipped(&e)
+            && regex::Regex::new(r"env `[^`]+` changed")
+                .unwrap()
+                .is_match(&e),
         "another salt cannot match: {e}"
     );
     // A run without the secret (a fork pull request) cannot verify, so it runs.
@@ -866,7 +1432,7 @@ fn a_changed_variable_still_runs_with_a_salt() {
     let w = Ws::new("salt-changed");
     run_salted(&w, &[("STOOP_ENV_SALT", "one")], &[]);
     let e = run_salted(&w, &[("STOOP_ENV_SALT", "one"), ("FOO", "other")], &[]);
-    assert!(!skipped(&e) && e.contains("env changed"), "{e}");
+    assert!(!skipped(&e) && e.contains("env `FOO` changed"), "{e}");
 }
 
 #[test]

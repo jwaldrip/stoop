@@ -2,9 +2,20 @@ name: Set up stoop
 description: Install stoop and restore its proof store
 inputs:
   mode:
-    description: on, shadow, off, and optional per-job overrides
+    description: on, shadow, off, and optional per-scope overrides
     required: false
     default: ''
+  scope:
+    description: Store family shared by jobs that should reuse the same proofs
+    required: true
+  lookup-timeout:
+    description: Maximum proof lookup time in seconds, from 1 to 300
+    required: false
+    default: '300'
+  dtrace:
+    description: macOS diagnostic level, off, list, or raw
+    required: false
+    default: 'off'
   binary:
     description: Path to a locally built stoop binary
     required: false

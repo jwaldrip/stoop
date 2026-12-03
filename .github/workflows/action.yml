@@ -31,19 +31,16 @@ jobs:
         shell: bash
         run: |
           (cd action && npm ci && npm run build)
-          git diff --exit-code action/dist
-          test -z "$(git ls-files --others --exclude-standard -- action/dist)"
+          git diff --exit-code action/dist prune/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist)"
       - name: Test
         working-directory: action
         run: npm test
 
   e1_build:
     name: E1 build
-    # Fork and Dependabot pull requests may have no writable cache token.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.actor != 'dependabot[bot]')
+    # Pull requests exercise the same refusal cases with local fixtures because their cache is read-only.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -60,7 +57,7 @@ jobs:
 
   e1_prime:
     name: E1 prime (${{ matrix.case }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_build
     runs-on: ubuntu-latest
     permissions:
@@ -114,7 +111,7 @@ jobs:
 
   e1_check:
     name: E1 check (${{ matrix.case }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_prime
     runs-on: ubuntu-latest
     permissions:
@@ -124,7 +121,6 @@ jobs:
       matrix:
         case: [forged, absolute, parent, link, oversize, unknown]
     env:
-      STOOP_MATRIX: ${{ matrix.case }}
       E1_CASE: ${{ matrix.case }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -137,9 +133,10 @@ jobs:
           chmod +x target/release/stoop
           echo "E1_START_NS=$(date +%s%N)" >> "$GITHUB_ENV"
       - name: Set up stoop
-        uses: ./
+        uses: ./action/fixtures/check-role
         with:
           binary: target/release/stoop
+          scope: e1-check-${{ matrix.case }}
       - name: Check refusal and run the command
         id: check
         run: |
@@ -158,7 +155,7 @@ jobs:
             echo 'Untrusted proof was discarded and the matching command ran'
             E1_VERSION="$(target/release/stoop --version | awk '{print $2}')"
             export E1_VERSION
-            node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; console.log('key=' + cacheKeys(process.env.E1_VERSION, process.env).key)" >> "$GITHUB_OUTPUT"
+            node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; console.log('key=' + cacheKeys(process.env.E1_VERSION, process.env, process.env.STOOP_SCOPE).key)" >> "$GITHUB_OUTPUT"
           else
             echo "Archive fixture $E1_CASE was refused without publishing staged files or creating the sentinel"
           fi
@@ -182,7 +179,7 @@ jobs:
 
   e1_check_logs:
     name: E1 refusal log assertions
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: e1_check
     runs-on: ubuntu-latest
     permissions:
@@ -240,6 +237,7 @@ jobs:
         uses: ./
         with:
           binary: target/release/stoop
+          scope: e1-a
       - name: Record a proof for attestation
         id: record
         run: |
@@ -252,8 +250,48 @@ jobs:
           test -f .e1-marker
           E1_VERSION="$(target/release/stoop --version | awk '{print $2}')"
           export E1_VERSION
-          node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; const {key,scope}=cacheKeys(process.env.E1_VERSION,process.env); console.log('key='+key+'\\nscope='+scope)" >> "$GITHUB_OUTPUT"
+          node --input-type=module -e "import {cacheKeys} from './action/src/lib/key.js'; const {key,scope}=cacheKeys(process.env.E1_VERSION,process.env,process.env.STOOP_SCOPE); const expected='stoop-'+process.env.E1_VERSION+'-Linux-X64-e1-a.'+process.env.GITHUB_RUN_ID+'-1'; if(key!==expected || scope!=='e1-a') throw new Error('incorrect record key: '+key); console.log('key='+key+'\\nscope='+scope)" >> "$GITHUB_OUTPUT"
           echo 'The record job ran a command; its action post step will attest and save the store'
+
+  e1_scope_check:
+    name: E1 scope (${{ matrix.case }})
+    needs: [e1_build, e1_record]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {case: shared, scope: e1-a, mode: 'on', expected: verified}
+          - {case: separate, scope: e1-b, mode: 'on', expected: cold}
+          - {case: disabled, scope: e1-a, mode: 'on, e1-a=off', expected: none}
+          - {case: enabled, scope: e1-b, mode: 'on, e1-a=off', expected: cold}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up check-role stoop
+        uses: ./action/fixtures/check-role
+        with:
+          binary: target/release/stoop
+          scope: ${{ matrix.scope }}
+          mode: ${{ matrix.mode }}
+      - name: Check selected scope and mode
+        env:
+          EXPECTED: ${{ matrix.expected }}
+          SCOPE: ${{ matrix.scope }}
+          CASE: ${{ matrix.case }}
+        run: |
+          set -euo pipefail
+          test "$STOOP_SCOPE" = "$SCOPE"
+          test "$STOOP_NO_RECORD" = 1
+          test "$STOOP_STORE_STATE" = "$EXPECTED"
+          if [ "$CASE" = disabled ]; then test "$STOOP_OFF" = 1; else test -z "${STOOP_OFF:-}"; fi
+          echo "Scope $SCOPE: $STOOP_STORE_STATE, check role, case $CASE"
 
   e1_verify:
     name: E1 attested restore and overhead
@@ -271,7 +309,10 @@ jobs:
       - name: Restore the record job store
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/stoop/store
+          # The cache version hashes these exact paths; they must equal cachePaths() in action/src/lib/store.js.
+          path: |
+            ${{ runner.temp }}/stoop/store/*
+            !${{ runner.temp }}/stoop/store/metrics/
           key: ${{ needs.e1_record.outputs.key }}
           fail-on-cache-miss: true
       - name: Verify the attestation and reject one changed byte

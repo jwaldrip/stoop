@@ -138,6 +138,7 @@ export async function finish(options) {
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', '256M'], env));
+    await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));
     await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);

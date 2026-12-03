@@ -29,6 +29,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Probe x32 and userfaultfd controls
+        run: |
+          cargo test --test e2e userfaultfd_
+          cargo test --test e2e x32_syscalls_are_denied_without_hiding_file_access
+          cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
+          cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
       - name: Compare recorder performance with base
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
@@ -80,6 +86,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install the shells the hook tests run under
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Probe userfaultfd controls
+        run: |
+          cargo test --test e2e userfaultfd_
+          cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
+          cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
       - run: cargo test
 
   macos:

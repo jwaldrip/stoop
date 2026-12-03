@@ -708,6 +708,162 @@ fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String>
         .collect()
 }
 
+fn environment_differences(
+    saved: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+    limit: usize,
+) -> (Vec<(String, &'static str)>, usize) {
+    let mut saved = saved.iter().peekable();
+    let mut current = current.iter().peekable();
+    let mut differences = Vec::new();
+    let mut count = 0;
+    loop {
+        let (name, reason) = match (saved.peek(), current.peek()) {
+            (Some((old, _)), Some((new, _))) if old < new => {
+                (saved.next().unwrap().0, "changed (removed)")
+            }
+            (Some((old, _)), Some((new, _))) if old > new => {
+                (current.next().unwrap().0, "changed (added)")
+            }
+            (Some(_), Some(_)) => {
+                let (name, old) = saved.next().unwrap();
+                let (_, new) = current.next().unwrap();
+                if old == new {
+                    continue;
+                }
+                (name, "changed")
+            }
+            (Some(_), None) => (saved.next().unwrap().0, "changed (removed)"),
+            (None, Some(_)) => (current.next().unwrap().0, "changed (added)"),
+            (None, None) => break,
+        };
+        count += 1;
+        if differences.len() == limit {
+            continue;
+        }
+        let label = if name.starts_with('\0') {
+            let escaped = format!("{:?}", env_name(name));
+            let display = escaped
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&escaped);
+            format!("env `{display}`")
+        } else {
+            format!("env `{name}`")
+        };
+        differences.push((label, reason));
+    }
+    (differences, count)
+}
+
+#[cfg(test)]
+mod env_diagnostics_tests {
+    use super::*;
+
+    fn env(values: &[(&str, &str)]) -> BTreeMap<String, String> {
+        values
+            .iter()
+            .map(|(name, hash)| ((*name).into(), (*hash).into()))
+            .collect()
+    }
+
+    #[test]
+    fn changed_value_names_the_variable() {
+        let (diffs, count) =
+            environment_differences(&env(&[("FOO", "old")]), &env(&[("FOO", "new")]), 1);
+        assert_eq!(diffs, [("env `FOO`".into(), "changed")]);
+        assert_eq!(count, 1);
+        let name = "CI\n::warning::forged";
+        let (diffs, _) = environment_differences(&env(&[(name, "old")]), &env(&[(name, "new")]), 1);
+        assert_eq!(
+            shown_text(&diffs[0].0),
+            r"env `CI\u{a}%3A%3Awarning%3A%3Aforged`"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = env_key(OsStr::from_bytes(b"NON_UTF_\xff"));
+            let saved = BTreeMap::from([(name.clone(), "old".into())]);
+            let current = BTreeMap::from([(name, "new".into())]);
+            let (diffs, _) = environment_differences(&saved, &current, 1);
+            assert_eq!(diffs[0].0, r"env `NON_UTF_\xFF`");
+        }
+    }
+
+    #[test]
+    fn added_variable_names_the_variable() {
+        let (diffs, count) = environment_differences(&env(&[]), &env(&[("FOO", "hash")]), 1);
+        assert_eq!(diffs, [("env `FOO`".into(), "changed (added)")]);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn removed_variable_names_the_variable() {
+        let (diffs, count) = environment_differences(&env(&[("FOO", "hash")]), &env(&[]), 1);
+        assert_eq!(diffs, [("env `FOO`".into(), "changed (removed)")]);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn explain_lists_all_differing_names_once_without_values() {
+        let saved = env(&[
+            ("B", "old-secret"),
+            ("C", "removed-secret"),
+            ("SAME", "hash"),
+        ]);
+        let current = env(&[("A", "added-secret"), ("B", "new-secret"), ("SAME", "hash")]);
+        let (diffs, count) = environment_differences(&saved, &current, 20);
+        assert_eq!(
+            diffs,
+            [
+                ("env `A`".into(), "changed (added)"),
+                ("env `B`".into(), "changed"),
+                ("env `C`".into(), "changed (removed)"),
+            ]
+        );
+        assert_eq!(count, 3);
+        let many: BTreeMap<_, _> = (0..25)
+            .map(|n| (format!("VAR_{n:02}"), "hash".into()))
+            .collect();
+        let (limited, count) = environment_differences(&BTreeMap::new(), &many, 20);
+        assert_eq!(limited.len(), 20);
+        assert_eq!(count, 25);
+        assert_eq!(limited[19].0, "env `VAR_19`");
+        let (first, count) = environment_differences(&BTreeMap::new(), &many, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn every_reason_matches_ci_environment_classifier() {
+        let pattern = regex::Regex::new("env.*changed").unwrap();
+        for (saved, current, expected) in [
+            (
+                env(&[("FOO", "old")]),
+                env(&[("FOO", "new")]),
+                "env `FOO` changed",
+            ),
+            (
+                env(&[]),
+                env(&[("FOO", "hash")]),
+                "env `FOO` changed (added)",
+            ),
+            (
+                env(&[("FOO", "hash")]),
+                env(&[]),
+                "env `FOO` changed (removed)",
+            ),
+        ] {
+            let (diffs, _) = environment_differences(&saved, &current, 1);
+            let reason = format!("{} {}", diffs[0].0, diffs[0].1);
+            assert_eq!(reason, expected);
+            assert!(pattern.is_match(&reason), "{reason}");
+            assert!(pattern.is_match(&format!("{reason} (+3 more)")));
+        }
+    }
+}
+
 /// A proof stops counting after this long. It bounds what a file trace cannot see
 /// (the clock above all): a test that depends on today's date is wrong for at most this long.
 pub const DEFAULT_MAX_AGE: u64 = 7 * 86_400;
@@ -3099,6 +3255,7 @@ fn lookup_worker(
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
             let mut candidate = None;
+            let mut omitted_environment_differences = 0;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
@@ -3113,7 +3270,13 @@ fn lookup_worker(
                 vec![("proof".to_string(), "expired")]
             } else if &p.env != env_now {
                 candidate_reason = "environment";
-                vec![("env".to_string(), "changed")]
+                let (diffs, count) = environment_differences(
+                    &p.env,
+                    env_now,
+                    if explain && !o.quiet { 20 } else { 1 },
+                );
+                omitted_environment_differences = count - diffs.len();
+                diffs
             } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
@@ -3249,8 +3412,9 @@ fn lookup_worker(
             if i == 0 {
                 reason_code = candidate_reason;
                 let first = &diffs[0];
-                let more = if diffs.len() > 1 {
-                    format!(" (+{} more)", diffs.len() - 1)
+                let count = diffs.len() + omitted_environment_differences;
+                let more = if count > 1 {
+                    format!(" (+{} more)", count - 1)
                 } else {
                     String::new()
                 };
@@ -5830,7 +5994,7 @@ mod lookup_seen_tests {
         assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
         let miss = legacy_lookup(&cx, "without-marker", false);
         assert_eq!(miss.hit_idx, None);
-        assert_eq!(miss.why, "env changed");
+        assert_eq!(miss.why, "env `NSC_INSTANCE_ID` changed (+2 more)");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
