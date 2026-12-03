@@ -61,6 +61,7 @@ const DOCS = [
   ["blind-spots", "Blind spots"],
   ["faq", "FAQ"],
   ["roadmap", "Roadmap"],
+  ["privacy", "Privacy"],
 ];
 
 // One line per page for the discovery files and the WebMCP index. These sentences are
@@ -76,6 +77,7 @@ const SUMMARY = {
   "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   roadmap: "Where stoop is going. Nothing on it is built yet.",
+  privacy: "What a metrics report holds, how to keep it off, what is kept, and how to delete it.",
 };
 
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied
@@ -373,10 +375,10 @@ const generatedText = ["llms.txt", "llms-full.txt", "docs-index.json", "robots.t
 const problems = [
   ...unlisted.map((s) => `pages/docs/${s}.html is not in DOCS, so it would never be built`),
   ...stray.map((f) => `${f} is a built page that the build does not know about`),
-  ...checkRequiredFiles(out, ["CNAME", ".nojekyll", "install.sh", "webmcp.js", "AGENTS.md", "docs/index.html", "llms.txt", "llms-full.txt", "robots.txt", "sitemap.xml", "docs-index.json", ...pages.flatMap((p) => [p.key, p.path])]),
+  ...checkRequiredFiles(out, ["CNAME", ".nojekyll", "install.sh", "webmcp.js", "live.js", "AGENTS.md", "docs/index.html", "llms.txt", "llms-full.txt", "robots.txt", "sitemap.xml", "docs-index.json", ...pages.flatMap((p) => [p.key, p.path])]),
   ...checkPages(out, pages),
   ...checkGeneratedLinks(out, generatedText),
-  ...checkDashes(out, [...indexPages.map((p) => p.path), "llms.txt", "llms-full.txt", "docs-index.json", "webmcp.js", "AGENTS.md"]),
+  ...checkDashes(out, [...indexPages.map((p) => p.path), "llms.txt", "llms-full.txt", "docs-index.json", "webmcp.js", "live.js", "AGENTS.md"]),
   ...checkLlms(out, { docs: docsPages, guide, home }),
   ...checkIndex(out, JSON.parse(readFileSync(join(out, "docs-index.json"), "utf8")), indexPages),
   ...checkRobots(out),

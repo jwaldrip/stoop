@@ -236,6 +236,42 @@ p { margin: 0 0 1em; }
 .ledger th { font-weight: 500; color: var(--soft); font-size: 0.9rem; }
 .ledger .num { font-family: var(--display); font-weight: 700; font-size: 2.2rem; white-space: nowrap; font-variation-settings: "opsz" 72; }
 
+/* ---------- Home: the live ledger ----------
+   The same ledger, filled from the collector when the page loads. Each period is a row group
+   under a small heading, so both periods share their columns. The badge lookup is one field
+   and one button, drawn like the theme switch. */
+.live { row-gap: clamp(2.5rem, 5vw, 4.5rem); }
+.live th[scope="rowgroup"] { border-top: 0; padding: 0 0 0.6rem; }
+.live tbody + tbody th[scope="rowgroup"] { padding-top: 2.4rem; }
+.live-state { font-family: var(--display); font-style: italic; font-size: 1.45rem; line-height: 1.3; margin: 0 0 0.8rem; }
+[data-state="loading"] > .live-state { color: var(--soft); }
+.live .note { margin: 1.6rem 0 0; }
+.live .asof { margin: 1rem 0 0; font-size: 0.9rem; color: var(--soft); }
+.lookup label { display: block; font-weight: 600; margin-bottom: 0.45rem; }
+.lookup-row { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.lookup input {
+  flex: 1 1 16rem; max-width: 22rem; min-width: 0;
+  font: 400 1rem/1.4 var(--mono); color: var(--ink);
+  background: transparent; border: 1px solid var(--slate); border-radius: 2px;
+  padding: 0.6rem 0.75rem;
+}
+.lookup input[aria-invalid="true"] { border-color: var(--focus); box-shadow: inset 0 0 0 1px var(--focus); }
+.lookup button {
+  font: 500 0.95rem/1 var(--text); color: var(--ink); white-space: nowrap;
+  background: transparent; border: 1px solid var(--slate); border-radius: 2px;
+  padding: 0.7rem 1rem; cursor: pointer;
+}
+.lookup button:hover { border-color: var(--ink); background: var(--sky-deep); }
+.lookup button:disabled { cursor: progress; opacity: 0.6; }
+.lookup .hint { font-size: 0.9rem; color: var(--soft); margin: 0.55rem 0 0; }
+.lookup-result { margin-top: 1.2rem; }
+.lookup-result:empty { display: none; }
+.lookup-result p { margin: 0 0 0.7rem; }
+.lookup-result .live-state { font: 400 1rem/1.6 var(--text); }
+.live .lookup-result .asof { margin: 0 0 1.2rem; }
+.badge-image img { height: 1.75rem; width: auto; }
+.lookup-result pre { margin: 0.4rem 0 0; }
+
 /* ---------- Home: watching ---------- */
 .watch { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
 .watch-photo { margin: 0; position: sticky; top: 0; }
