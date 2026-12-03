@@ -20,7 +20,7 @@ provider_resource=$pool_resource/providers/$provider
 apply=stoop-metrics-apply@$project.iam.gserviceaccount.com
 plan=stoop-metrics-plan@$project.iam.gserviceaccount.com
 runtime=stoop-metrics-run@$project.iam.gserviceaccount.com
-proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.get,datastore.indexes.get,datastore.indexes.list,firebase.projects.get,firebasehosting.sites.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
+proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.getMetadata,datastore.indexes.get,datastore.indexes.list,datastore.schemas.get,datastore.schemas.list,firebase.projects.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
 tmp=${TMPDIR:-/tmp}/stoop-metrics-owner-$$
 
 show_plain() { printf '%q ' "$@"; printf '\n'; }
@@ -292,7 +292,7 @@ setup_cloud() {
   for role in roles/artifactregistry.admin roles/datastore.owner roles/firebasehosting.admin roles/firebaserules.admin roles/logging.configWriter roles/serviceusage.serviceUsageConsumer roles/run.admin roles/cloudscheduler.admin roles/datastore.indexAdmin roles/artifactregistry.writer; do
     retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$apply" --role="$role" --condition=None --quiet
   done
-  for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer "projects/$project/roles/stoopMetricsProofReader"; do
+  for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer roles/firebasehosting.viewer "projects/$project/roles/stoopMetricsProofReader"; do
     retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$plan" --role="$role" --condition=None --quiet
   done
   retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/(default)',title=stoop-metrics-collector-database" --quiet

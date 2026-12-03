@@ -110,6 +110,28 @@ class GcpTrustTest(unittest.TestCase):
     def test_accepted(self):
         trust.check_gcp(**fixture())
 
+    def test_plan_role_contains_required_metadata_permissions(self):
+        required = {"datastore.databases.getMetadata", "datastore.indexes.get",
+                    "datastore.indexes.list", "datastore.schemas.get", "datastore.schemas.list"}
+        self.assertTrue(required <= trust.PROOF_PERMISSIONS)
+        self.assertTrue({"datastore.entities.get", "datastore.entities.list"}.isdisjoint(trust.PROOF_PERMISSIONS))
+        self.assertIn("roles/firebasehosting.viewer", trust.PROJECT_ROLES["plan"])
+        role = {"name": f"projects/{P}/roles/stoopMetricsProofReader",
+                "stage": "GA", "includedPermissions": sorted(trust.PROOF_PERMISSIONS)}
+        trust.check_proof_role(P, role)
+        for permission in required:
+            with self.subTest(permission=permission):
+                incomplete = copy.deepcopy(role)
+                incomplete["includedPermissions"].remove(permission)
+                with self.assertRaises(trust.Invalid):
+                    trust.check_proof_role(P, incomplete)
+        data = fixture()
+        data["project_policy"]["bindings"] = [
+            b for b in data["project_policy"]["bindings"] if b["role"] != "roles/firebasehosting.viewer"
+        ]
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
     def test_rejections(self):
         def add_binding(f, where, role, member, condition=None):
             f[where]["bindings"].append(policy({(role, member, condition)})["bindings"][0])

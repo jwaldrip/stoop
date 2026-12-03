@@ -126,7 +126,7 @@ for ident in apply plan run; do
     gcloud iam service-accounts create "stoop-metrics-$ident" --project="$project" --display-name="Stoop metrics $ident" --quiet
   fi
 done
-proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.get,datastore.indexes.get,datastore.indexes.list,firebase.projects.get,firebasehosting.sites.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
+proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.getMetadata,datastore.indexes.get,datastore.indexes.list,datastore.schemas.get,datastore.schemas.list,firebase.projects.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
 gcloud iam roles list --project="$project" --show-deleted --format=json > "$tmp/roles.json"
 jq -e 'type == "array" and all(.[]; (.name | type) == "string")' "$tmp/roles.json"
 if jq -e --arg r "projects/$project/roles/stoopMetricsProofReader" 'any(.[]; .name == $r)' "$tmp/roles.json" >/dev/null; then
@@ -186,7 +186,7 @@ python3 collector/terraform/check-trust.py "${args[@]}"
 for role in roles/artifactregistry.admin roles/datastore.owner roles/firebasehosting.admin roles/firebaserules.admin roles/logging.configWriter roles/serviceusage.serviceUsageConsumer roles/run.admin roles/cloudscheduler.admin roles/datastore.indexAdmin roles/artifactregistry.writer; do
   gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$apply" --role="$role" --condition=None --quiet
 done
-for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer "projects/$project/roles/stoopMetricsProofReader"; do
+for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer roles/firebasehosting.viewer "projects/$project/roles/stoopMetricsProofReader"; do
   gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$plan" --role="$role" --condition=None --quiet
 done
 gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/(default)',title=stoop-metrics-collector-database" --quiet
@@ -258,14 +258,13 @@ gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
 gh api "$api/actions/runs/$run_id/pending_deployments"
 ```
 
-Review the pending environment jobs and their preview summaries, then approve the applicable jobs through GitHub. After approval:
+When the bootstrap job is required, review its plan summary and approve `production-bootstrap` through GitHub. On a first deployment, wait for that job to create the Hosting custom domain; on later deployments the bootstrap job may be skipped. Do not approve `production` yet. The proof job contacts the public domain after deployment, so DNS and the certificate must be ready before that approval.
+
+Read the domain's requested records and compare them with authoritative DNS:
 
 ```bash
-gh run watch "$run_id" --repo "$repo" --exit-status
-gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha and .conclusion == "success"'
-gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json
-gcloud firestore fields ttls list --project="$project" --database='(default)' --format=json
-gcloud artifacts docker tags list "us-central1-docker.pkg.dev/$project/collector/stoop-metrics" --project="$project" --format=json
+gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
+gh api "$api/actions/runs/$run_id/pending_deployments"
 token=$(gcloud auth print-access-token)
 curl --silent --show-error --fail-with-body --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "https://firebasehosting.googleapis.com/v1beta1/projects/$project/sites/$project-metrics/customDomains/metrics.stoop.build" > "$tmp/domain.json"
 unset token
@@ -276,10 +275,31 @@ dig +short CNAME metrics.stoop.build
 dig +short A metrics.stoop.build
 dig +short AAAA metrics.stoop.build
 dig +short TXT metrics.stoop.build
+if jq -e '.hostState == "HOST_ACTIVE" and .ownershipState == "OWNERSHIP_ACTIVE" and .cert.state == "CERT_ACTIVE" and ((.issues // []) | length == 0)' "$tmp/domain.json" >/dev/null; then echo 'DNS and certificate ready'; else echo 'STOP: DNS or certificate is not ready; do not approve production.' >&2; fi
+```
+
+Use the DNS owner's approved change path for exactly the records in `requiredDnsUpdates`; do not invent record values. Repeat the domain and DNS readback until it prints `DNS and certificate ready`. Only then review the runtime plan summary and approve `production`.
+
+```bash
+gh run watch "$run_id" --repo "$repo" --exit-status
+gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha and .conclusion == "success"'
+gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json
+gcloud firestore fields ttls list --project="$project" --database='(default)' --format=json
+gcloud artifacts docker tags list "us-central1-docker.pkg.dev/$project/collector/stoop-metrics" --project="$project" --format=json
 curl --silent --show-error --include -H 'Origin: https://stoop.build' https://metrics.stoop.build/v1/totals
 ```
 
-Match the run to the reviewed main commit and inspect its checks, environment approvals and deploy proof. Compare Firebase's `requiredDnsUpdates` with the authoritative DNS records; use the DNS owner's approved change path for any required records, then repeat readback. Require `HOST_ACTIVE`, `OWNERSHIP_ACTIVE`, a ready certificate and a successful request before calling the domain live. Before reads are enabled, an uncached totals request should return 410 with `Access-Control-Allow-Origin: *`. A 410 does not prove data collection. Badge IDs come only from an authenticated claim; never invent one for a probe.
+Match the run to the reviewed main commit and inspect its checks, environment approvals and deploy proof. Before reads are enabled, an uncached totals request should return 410 with `Access-Control-Allow-Origin: *`. A 410 does not prove data collection. Badge IDs come only from an authenticated claim; never invent one for a probe.
+
+If the first public proof already failed, treat the deployed revision as unverified. Revert to a known-good revision through the reviewed CI path before investigating. On the first deployment there may be no previous collector revision: reverting the workflow's activation guard alone does not withdraw the deployed service. Keep all switches off and arrange a reviewed CI change that contains public serving before retrying; the current rail has no automatic first-deployment withdrawal. Read the failed run and serving revision without modifying them:
+
+```bash
+gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url
+gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json > "$tmp/serving.json"
+jq '{metadata: {name: .metadata.name, labels: .metadata.labels}, status: .status}' "$tmp/serving.json"
+```
+
+After containment and DNS readiness, restore through a reviewed main-branch change and observe its new run. If the same commit still serves and the owner has contained the failure without changing it, use the Actions UI to re-run the failed dispatcher jobs, then read the same run with `gh run watch "$run_id" --repo "$repo" --exit-status`. A new serving commit needs its own main-branch run and proof; rerunning proof for an older commit does not verify it.
 
 ## Spending and containment
 

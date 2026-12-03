@@ -17,13 +17,13 @@ PROJECT_ROLES = {
     },
     "plan": {
         "roles/run.viewer", "roles/logging.viewer", "roles/firebaserules.viewer",
-        "roles/iam.workloadIdentityPoolViewer",
+        "roles/iam.workloadIdentityPoolViewer", "roles/firebasehosting.viewer",
     },
 }
 PROOF_PERMISSIONS = {
     "artifactregistry.repositories.get", "cloudscheduler.jobs.get",
-    "datastore.databases.get", "datastore.indexes.get", "datastore.indexes.list",
-    "firebase.projects.get", "firebasehosting.sites.get",
+    "datastore.databases.getMetadata", "datastore.indexes.get", "datastore.indexes.list",
+    "datastore.schemas.get", "datastore.schemas.list", "firebase.projects.get",
     "iam.roles.get", "iam.serviceAccountKeys.list", "iam.serviceAccounts.getIamPolicy", "iam.serviceAccounts.list",
     "resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy",
     "secretmanager.secrets.get", "secretmanager.secrets.getIamPolicy", "secretmanager.versions.get",
