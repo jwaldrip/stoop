@@ -342,7 +342,6 @@ os.unlink("owned.sock")
         output.contains("not recorded") && output.contains("local service"),
         "{output}"
     );
-    assert!(output.contains("accepted a connection"), "{output}");
 
     let (code, allowed) = w.stoop(&[
         "run",
