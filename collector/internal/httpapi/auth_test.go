@@ -203,9 +203,122 @@ func TestVerifierFailureClasses(t *testing.T) {
 		want int
 	}{{oidc.ErrInvalid, 401}, {oidc.ErrUnavailable, 503}} {
 		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
-		w := authRequest(h, "/v1/claim", "token")
+		w := authRequest(h, "/v1/claim", "e30.e30.AA")
 		if w.Code != tc.want || w.Body.Len() != 0 {
 			t.Fatalf("status=%d", w.Code)
 		}
+	}
+}
+
+type countingVerifier struct {
+	calls int
+	err   error
+}
+
+func (v *countingVerifier) Verify(context.Context, string) (string, error) {
+	v.calls++
+	return "Example/Repo", v.err
+}
+
+func TestMalformedAuthorizationDoesNotSpendAuthCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	verifier := &countingVerifier{}
+	h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}}
+	headers := [][]string{
+		nil,
+		{""},
+		{"Bearer"},
+		{"Basic e30.e30.AA"},
+		{"Bearer !token"},
+		{"Bearer token"},
+		{"Bearer e30.e30"},
+		{"Bearer e30..AA"},
+		{"Bearer AA.AA.AA.AA"},
+		{"Bearer AA.AA.A"},
+		{"Bearer =token"},
+		{"Bearer token=value"},
+		{"Bearer e30.e30.A!"},
+		{"Bearer e30.e30.AA extra"},
+		{"Bearer\te30.e30.AA"},
+		{"Bearer " + strings.Repeat("a", 8193)},
+		{"Bearer e30.e30.AA", "Bearer e30.e30.AA"},
+	}
+	for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		for range 40 {
+			for _, values := range headers {
+				req := httptest.NewRequest(http.MethodPost, path, nil)
+				for _, value := range values {
+					req.Header.Add("Authorization", value)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("%s malformed header: status=%d", path, w.Code)
+				}
+			}
+		}
+	}
+	if verifier.calls != 0 {
+		t.Fatalf("malformed credentials reached verifier %d times", verifier.calls)
+	}
+	for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		for i := range 15 {
+			if w := authRequest(h, path, "e30.e30.AA"); w.Code != http.StatusOK {
+				t.Fatalf("%s authorized request %d: status=%d", path, i, w.Code)
+			}
+		}
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 30 {
+		t.Fatalf("pre-auth quota: status=%d verifier calls=%d", w.Code, verifier.calls)
+	}
+}
+
+func TestForgedTokensHaveBoundedPreAuthCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	forged := &countingVerifier{err: oidc.ErrInvalid}
+	valid := &countingVerifier{}
+	h := &Handler{ClaimVerifier: forged, DeleteVerifier: valid, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}}
+	for i := range 30 {
+		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("forgery %d: status=%d", i, w.Code)
+		}
+	}
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || forged.calls != 30 {
+		t.Fatalf("pre-auth limit: status=%d verifier calls=%d", w.Code, forged.calls)
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || valid.calls != 0 {
+		t.Fatalf("shared pre-auth exhaustion: status=%d verifier calls=%d", w.Code, valid.calls)
+	}
+	now = now.Add(time.Minute)
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusOK {
+		t.Fatalf("delete after pre-auth refill: status=%d", w.Code)
+	}
+}
+
+func TestPostVerificationQuotasAreIndependent(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, exhausted, other string
+		take                   func(*limits.Limiter) bool
+	}{
+		{"claim", "/v1/claim", "/v1/delete", (*limits.Limiter).Claim},
+		{"delete", "/v1/delete", "/v1/claim", (*limits.Limiter).Delete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier := &countingVerifier{}
+			limiter := limits.New(func() time.Time { return now })
+			h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limiter, Logs: &logx.Counters{}}
+			for range 30 {
+				if !tc.take(limiter) {
+					t.Fatal("could not exhaust post-verification quota")
+				}
+			}
+			if w := authRequest(h, tc.exhausted, "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 1 {
+				t.Fatalf("exhausted quota: status=%d verifier calls=%d", w.Code, verifier.calls)
+			}
+			if w := authRequest(h, tc.other, "e30.e30.AA"); w.Code != http.StatusOK {
+				t.Fatalf("independent quota: status=%d", w.Code)
+			}
+		})
 	}
 }

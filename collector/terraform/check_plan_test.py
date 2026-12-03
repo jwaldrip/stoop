@@ -272,24 +272,29 @@ class PlanGuardTest(unittest.TestCase):
         candidate["resource_changes"].append(copy.deepcopy(resource(candidate, secret)))
         self.assert_rejects("bootstrap", candidate)
 
-    def test_report_enablement_is_limited_relative_to_prior_state(self):
-        candidate = plan("runtime", existing=True)
-        candidate["variables"]["reports_accepted"]["value"] = True
-        run = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]
-        run["template"][0]["containers"][0]["env"][2]["value"] = "true"
-        self.assert_accepts("runtime", candidate)
-        candidate["variables"]["developer_reports_accepted"]["value"] = True
-        run["template"][0]["containers"][0]["env"][3]["value"] = "true"
-        self.assert_rejects("runtime", candidate)
-        candidate["prior_state"]["values"]["outputs"]["reports_accepted"]["value"] = True
-        self.assert_accepts("runtime", candidate)
-        candidate["variables"]["reports_accepted"]["value"] = False
-        run["template"][0]["containers"][0]["env"][2]["value"] = "false"
-        self.assert_accepts("runtime", candidate)
-        candidate["prior_state"]["values"]["outputs"] = {}
-        candidate["variables"]["reports_accepted"]["value"] = True
-        run["template"][0]["containers"][0]["env"][2]["value"] = "true"
-        self.assert_rejects("runtime", candidate)
+    def test_public_switches_remain_locked_and_can_be_disabled(self):
+        for name, env_index, finding in (
+            ("reports_accepted", 2, "STOOP-REPORT-01"),
+            ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
+            ("reads_accepted", 4, "STOOP-READ-01"),
+        ):
+            with self.subTest(switch=name):
+                candidate = plan("runtime", existing=True)
+                candidate["variables"][name]["value"] = True
+                env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+                env[env_index]["value"] = "true"
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(finding, result.stderr)
+
+                candidate["variables"][name]["value"] = False
+                env[env_index]["value"] = "false"
+                candidate["prior_state"]["values"]["outputs"][name] = {"value": True}
+                self.assert_accepts("runtime", candidate)
+
+        malformed = plan("runtime", existing=True)
+        malformed["prior_state"]["values"]["outputs"] = []
+        self.assert_rejects("runtime", malformed)
 
     def test_unknown_values_and_scheduler_uri(self):
         candidate = plan("runtime")

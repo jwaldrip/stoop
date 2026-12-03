@@ -103,15 +103,18 @@ def check_switches(plan, values):
     names = ("reports_accepted", "developer_reports_accepted", "reads_accepted")
     current = {name: variable(plan, name) for name in names}
     require(all(type(value) is bool for value in current.values()), "switches must be known booleans")
-    outputs = values.get("outputs") or {}
+    outputs = values.get("outputs")
+    if outputs is None:
+        outputs = {}
     require(isinstance(outputs, dict), "invalid prior outputs")
-    enabled = 0
-    for name in names[:2]:
+    for name in names:
         prior = outputs.get(name, {"value": False})
         require(isinstance(prior, dict) and type(prior.get("value")) is bool,
                 f"invalid prior {name} output")
-        enabled += current[name] and not prior["value"]
-    require(enabled <= 1, "cannot enable both report classes in one plan")
+    require(not current["reports_accepted"] and not current["developer_reports_accepted"],
+            "report intake stays disabled until verified project attribution and repository-ID scoping land (STOOP-REPORT-01, STOOP-DELETE-01)")
+    require(not current["reads_accepted"],
+            "uncached reads stay disabled until privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory are complete (STOOP-READ-01, STOOP-LOGS-01)")
     return current
 
 

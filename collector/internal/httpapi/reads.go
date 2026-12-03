@@ -57,10 +57,10 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	var err error
 	if r.URL.Path == "/v1/totals" {
-		body, err = h.Reads.Totals(ctx, h.ReadsAccepted, h.Limits.Read)
+		body, err = h.Reads.Totals(ctx, h.ReadsAccepted, h.Limits.Totals)
 	} else {
 		var result totals.Badge
-		result, err = h.Reads.Badge(ctx, id, h.ReadsAccepted, h.Limits.Read)
+		result, err = h.Reads.Badge(ctx, id, h.ReadsAccepted, h.Limits.Badge)
 		if ext == "svg" {
 			body = result.SVG
 		} else {

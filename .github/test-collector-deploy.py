@@ -120,7 +120,7 @@ fi
             env=env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=20,
             check=False,
         )
 
@@ -152,7 +152,7 @@ fi
         self.assertIn("queue: max", TEXT)
         self.assertIn("environment: production-bootstrap", TEXT)
         self.assertIn("environment: production", TEXT)
-        for identity in ("apply", "plan"):
+        for identity in ("bootstrap-apply", "deploy-apply", "plan"):
             self.assertIn(f"service_account: stoop-metrics-{identity}@", TEXT)
         guards = re.findall(r"(?ms)^  (?:preflight|proof):\n.*?^    if: >-\n(.*?)(?=^    [a-z])", TEXT)
         self.assertEqual(len(guards), 2)
@@ -181,7 +181,10 @@ fi
                 self.assertIn(f"collector/scripts/plan-readonly.sh {root}", preview)
                 apply = job("bootstrap" if root == "bootstrap" else "deploy")
                 self.assertIn(f"needs.plan_{root}.result == 'success'", apply)
-                self.assertIn("service_account: stoop-metrics-apply@", apply)
+                identity = "bootstrap-apply" if root == "bootstrap" else "deploy-apply"
+                other = "deploy-apply" if root == "bootstrap" else "bootstrap-apply"
+                self.assertIn(f"service_account: stoop-metrics-{identity}@", apply)
+                self.assertNotIn(f"service_account: stoop-metrics-{other}@", apply)
                 self.assertIn("environment: production", apply)
                 script = step_script(f"Apply {root} plan")
                 self.assertIn('> "$runlog" 2>&1', script)
@@ -237,8 +240,8 @@ esac
 
     def test_plan_and_proof_contract(self):
         self.assertEqual(
-            set(re.findall(r"\bMETRICS_[A-Z_]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET"},
+            set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
@@ -267,6 +270,28 @@ esac
         self.assertIn('collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED"', proof)
         self.assertIn('collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"', proof)
         self.assertNotIn("/v1/totals", TEXT)
+
+    def test_environment_identity_pairing(self):
+        for job, account, environment in (
+            ("preflight", "plan", None),
+            ("plan_bootstrap", "plan", None),
+            ("bootstrap", "bootstrap-apply", "production-bootstrap"),
+            ("plan_runtime", "plan", None),
+            ("deploy", "deploy-apply", "production"),
+            ("proof", "plan", None),
+        ):
+            with self.subTest(job=job):
+                match = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [a-z_]+:|\Z)", TEXT)
+                self.assertIsNotNone(match)
+                block = match.group(1)
+                accounts = re.findall(r"service_account: stoop-metrics-([^@]+)@", block)
+                self.assertEqual(accounts, [account])
+                self.assertLess(block.index("Mask collector principals"), block.index("google-github-actions/auth@"))
+                self.assertIn("::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com", block)
+                if environment:
+                    self.assertRegex(block, rf"(?m)^    environment: {environment}$")
+                else:
+                    self.assertNotRegex(block, r"(?m)^    environment:")
 
     def test_ttl_policy_check_requires_both_active(self):
         self._fake("sleep", "#!/bin/sh\nexit 0\n")
@@ -369,62 +394,40 @@ esac
 
     def test_cloud_trust_preflight_checks_every_account(self):
         spec = importlib.util.spec_from_file_location(
-            "trust_fixtures", ROOT / "collector/terraform/check_trust_test.py"
+            "owner_setup_fixtures", ROOT / "collector/terraform/owner_setup_test.py"
         )
-        fixtures = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(fixtures)
-        data = fixtures.fixture()
-        project, number, bucket = data["project"], data["number"], data["bucket"]
-
-        def save(name, value):
-            (self.directory / f"{name}.json").write_text(json.dumps(value))
-
-        save("project", {"projectId": project, "projectNumber": number})
-        role = {"name": f"projects/{project}/roles/stoopMetricsProofReader",
-                "stage": "GA", "includedPermissions": sorted(fixtures.trust.PROOF_PERMISSIONS)}
-        save("role", role)
-        for name in ("pool", "providers", "provider", "accounts"):
-            save(name, data[name])
-        for source, name in (("project_policy", "project-policy"),
-                             ("secret_policy", "secret-policy"),
-                             ("bucket_policy", "bucket-policy")):
-            save(name, data[source])
-        for ident, policy in data["account_policies"].items():
-            save(f"{ident}-policy", policy)
-        self._fake(
-            "gcloud",
-            r'''#!/usr/bin/env bash
-set -eu
-base="$FIXTURES"
-if [[ "$1 $2" == "projects describe" ]]; then f=project
-elif [[ "$1 $2 $3" == "iam roles describe" ]]; then f=role
-elif [[ "$1 $2 $3" == "iam workload-identity-pools describe" ]]; then f=pool
-elif [[ "$1 $2 $3 $4" == "iam workload-identity-pools providers list" ]]; then f=providers
-elif [[ "$1 $2 $3 $4" == "iam workload-identity-pools providers describe" ]]; then f=provider
-elif [[ "$1 $2" == "projects get-iam-policy" ]]; then f=project-policy
-elif [[ "$1 $2" == "secrets get-iam-policy" ]]; then f=secret-policy
-elif [[ "$1 $2 $3" == "storage buckets get-iam-policy" ]]; then f=bucket-policy
-elif [[ "$1 $2 $3" == "iam service-accounts list" ]]; then f=accounts
-elif [[ "$1 $2 $3" == "iam service-accounts get-iam-policy" ]]; then
-  ident="${4%%@*}"; f="${ident#stoop-metrics-}-policy"
-elif [[ "$1 $2 $3 $4" == "iam service-accounts keys list" ]]; then
-  [[ "$5" == --iam-account=* ]] || exit 7
-  printf '%s\n' "${MOCK_KEYS:-[]}"
-  exit 0
-else
-  echo "unexpected gcloud command: $*" >&2; exit 9
-fi
-cat "$base/$f.json"
-''',
-        )
-        variables = {"METRICS_GCP_PROJECT": project, "METRICS_GCP_PROJECT_NUMBER": number,
-                     "METRICS_TF_STATE_BUCKET": bucket, "FIXTURES": str(self.directory)}
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        rail = helpers.FakeRail(self.directory)
+        data = rail.data
+        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": data["owner_sha256"]}])
+        variables = dict(rail.env)
+        variables.update(METRICS_GCP_PROJECT=data["project"],
+                         METRICS_GCP_PROJECT_NUMBER=data["number"],
+                         METRICS_TF_STATE_BUCKET=data["bucket"])
         name = "Verify cloud identity boundaries"
         result = self.run_step(name, **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.run_step(name, **(variables | {"MOCK_KEYS": '[{"name":"key"}]'})).returncode, 0)
-        role["includedPermissions"].append("datastore.entities.delete")
-        save("role", role)
+        calls = rail.calls()
+        self.assertTrue(any(c[:3] == ["gcloud", "projects", "get-ancestors-iam-policy"] for c in calls))
+        self.assertEqual(len([c for c in calls if c[:4] == ["gcloud", "iam", "service-accounts", "get-iam-policy"]]), len(data["accounts"]))
+        self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyCreation") for c in calls))
+        self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyUpload") for c in calls))
+        self.assertNotIn(helpers.fixtures.OWNER.casefold(), (result.stdout + result.stderr).casefold())
+        self.assertNotIn(data["owner_sha256"], result.stdout + result.stderr + json.dumps(calls))
+        rail.variables([])
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": "bad"}])
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": "0" * 64}])
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+        rail.variables([{"name": "METRICS_OWNER_PRINCIPAL_SHA256", "value": data["owner_sha256"]}])
+        data["keys"][data["accounts"][0]["email"]] = [{"name": "key"}]
+        rail.save()
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+        data["keys"][data["accounts"][0]["email"]] = []
+        data["proof_role"]["includedPermissions"].append("datastore.entities.delete")
+        rail.save()
         self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
 
     def test_registry_protection_tag_is_read_back(self):

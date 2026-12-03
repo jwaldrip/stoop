@@ -87,6 +87,11 @@ jobs:
             gh api "repos/jwaldrip/stoop/environments/$name/deployment-branch-policies" > "$branches"
             python3 collector/terraform/check-trust.py environment "$envfile" "$branches"
           done
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
@@ -97,8 +102,16 @@ jobs:
           version: '580.0.0'
       - name: Verify cloud identity boundaries
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         # stoop: unwrapped -- reads IAM and WIF policies
-        run: collector/scripts/verify-cloud-trust.sh "$METRICS_GCP_PROJECT" "$METRICS_GCP_PROJECT_NUMBER" "$METRICS_TF_STATE_BUCKET"
+        run: |
+          set +x
+          set -euo pipefail
+          owner_sha256="$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/METRICS_OWNER_PRINCIPAL_SHA256" --jq '.value' 2>/dev/null)" || { echo 'Cannot read the pinned owner token.' >&2; exit 1; }
+          [[ "$owner_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid pinned owner token.' >&2; exit 1; }
+          collector/scripts/verify-cloud-trust.sh gcp "$METRICS_GCP_PROJECT" "$METRICS_GCP_PROJECT_NUMBER" "$METRICS_TF_STATE_BUCKET" "$owner_sha256"
+          unset owner_sha256
       - name: Compare serving revision with requested revision
         id: preflight
         shell: bash
@@ -119,6 +132,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
@@ -169,11 +187,16 @@ jobs:
           gh api repos/jwaldrip/stoop/environments/production-bootstrap > "$envfile"
           gh api repos/jwaldrip/stoop/environments/production-bootstrap/deployment-branch-policies > "$branches"
           python3 collector/terraform/check-trust.py environment "$envfile" "$branches"
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-bootstrap-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
@@ -234,6 +257,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
@@ -319,11 +347,16 @@ jobs:
           gh api repos/jwaldrip/stoop/environments/production > "$envfile"
           gh api repos/jwaldrip/stoop/environments/production/deployment-branch-policies > "$branches"
           python3 collector/terraform/check-trust.py environment "$envfile" "$branches"
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-deploy-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
@@ -501,6 +534,11 @@ jobs:
         with:
           go-version-file: collector/go.mod
           cache-dependency-path: collector/go.sum
+      - name: Mask collector principals
+        shell: bash
+        run: |
+          set +x
+          for ident in plan bootstrap-apply deploy-apply run; do printf '::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com\n' "$ident" "$METRICS_GCP_PROJECT"; done
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}

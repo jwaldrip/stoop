@@ -253,13 +253,15 @@ func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
 	if db.launches.Load() != launches || db.aggregates.Load() != aggregates {
 		t.Fatal("disabled warm or expired reads reached backend")
 	}
-	for i := range 298 {
-		if !limiter.Read() {
-			t.Fatalf("read token %d missing", i)
+	for _, take := range []func() bool{limiter.Totals, limiter.Badge} {
+		for i := range 299 {
+			if !take() {
+				t.Fatalf("refresh token %d missing", i)
+			}
 		}
-	}
-	if limiter.Read() {
-		t.Fatal("warming did not consume exactly two read tokens")
+		if take() {
+			t.Fatal("warming did not consume exactly one token per read class")
+		}
 	}
 }
 
@@ -276,8 +278,8 @@ func TestPublicReadCORS(t *testing.T) {
 		{"disabled", http.StatusGone, func(h *Handler) { h.ReadsAccepted = false }},
 		{"limited", http.StatusTooManyRequests, func(h *Handler) {
 			for range 300 {
-				if !h.Limits.Read() {
-					t.Fatal("could not exhaust read limit")
+				if !h.Limits.Totals() || !h.Limits.Badge() {
+					t.Fatal("could not exhaust read limits")
 				}
 			}
 		}},
@@ -309,6 +311,27 @@ func TestPublicReadCORS(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	limiter := limits.New(func() time.Time { return now })
+	for range 300 {
+		if !limiter.Badge() {
+			t.Fatal("badge quota exhausted early")
+		}
+	}
+	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }), ReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("badge status=%d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/totals", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("totals status=%d after badge quota exhausted", w.Code)
 	}
 }
 

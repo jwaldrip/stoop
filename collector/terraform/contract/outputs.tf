@@ -10,12 +10,20 @@ output "artifact_repository" {
   value = "collector"
 }
 
-output "apply_account_id" {
-  value = "stoop-metrics-apply"
+output "bootstrap_account_id" {
+  value = "stoop-metrics-bootstrap-apply"
 }
 
-output "apply_account_email" {
-  value = "stoop-metrics-apply@${var.project_id}.iam.gserviceaccount.com"
+output "bootstrap_account_email" {
+  value = "stoop-metrics-bootstrap-apply@${var.project_id}.iam.gserviceaccount.com"
+}
+
+output "deploy_account_id" {
+  value = "stoop-metrics-deploy-apply"
+}
+
+output "deploy_account_email" {
+  value = "stoop-metrics-deploy-apply@${var.project_id}.iam.gserviceaccount.com"
 }
 
 output "plan_account_id" {

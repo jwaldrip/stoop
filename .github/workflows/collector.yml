@@ -162,6 +162,7 @@ jobs:
           stoop run -- python3 .github/test-collector-deploy.py
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_plan_test.py'
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_trust_test.py'
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'owner_setup_test.py'
           stoop run -- python3 collector/scripts/test-check-secret-version.py
           stoop run -- bash -n collector/scripts/validate-ci-context.sh collector/scripts/preflight-release.sh collector/scripts/serving-image.sh collector/scripts/protect-image.sh collector/scripts/verify-cloud-trust.sh collector/scripts/plan-readonly.sh collector/terraform/owner-setup.sh
 
