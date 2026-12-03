@@ -301,6 +301,23 @@ jq '{metadata: {name: .metadata.name, labels: .metadata.labels}, status: .status
 
 After containment and DNS readiness, restore through a reviewed main-branch change and observe its new run. If the same commit still serves and the owner has contained the failure without changing it, use the Actions UI to re-run the failed dispatcher jobs, then read the same run with `gh run watch "$run_id" --repo "$repo" --exit-status`. A new serving commit needs its own main-branch run and proof; rerunning proof for an older commit does not verify it.
 
+### 10. Start or stop CI reporting
+
+After the separate CI reporting change has landed, enable collector reads and reports through reviewed deployments and verify their live behavior. Then set the opt-in repository variable. The reporting change limits reports to default-branch push jobs.
+
+```bash
+gh variable set METRICS_CI_REPORT --repo jwaldrip/stoop --body on
+gh variable get METRICS_CI_REPORT --repo jwaldrip/stoop
+```
+
+To stop CI reporting, remove the opt-in and read back the complete repository variable list:
+
+```bash
+gh variable delete METRICS_CI_REPORT --repo jwaldrip/stoop
+gh api 'repos/jwaldrip/stoop/actions/variables?per_page=100' > "$tmp/variables.json"
+jq -e '.total_count == (.variables | length) and all(.variables[]; .name != "METRICS_CI_REPORT")' "$tmp/variables.json"
+```
+
 ## Spending and containment
 
 The owner is responsible for configuring and handling the $25 alert. It is an alert, not a hard spending cap. Cloud Run is public at its `run.app` address because Firebase Hosting rewrites require ingress `ALL`. The per-instance request limits and maximum instance count limit load; they do not make requests free. Scheduled requests also continue unless the owner changes the schedule through the approved deployment path.
