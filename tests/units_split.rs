@@ -630,7 +630,7 @@ fn g1_an_environment_change_seen_by_a_full_run_makes_the_next_change_a_subset() 
     let out = split(&s, &env);
     success(&out);
     assert!(
-        stderr(&out).contains("the environment changed since the last full run"),
+        stderr(&out).contains("env `FOO` changed"),
         "{}",
         stderr(&out)
     );

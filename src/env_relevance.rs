@@ -64,7 +64,10 @@ pub(crate) fn implicit(name: &str) -> bool {
         "PKG_CONFIG_PATH",
         "SOURCE_DATE_EPOCH",
     ];
-    EXACT.contains(&name) || name.starts_with("LC_") || name.starts_with("CARGO_")
+    EXACT.contains(&name)
+        || name.starts_with("LC_")
+        || name.starts_with("CARGO_")
+        || name.starts_with("GIT_CONFIG_")
 }
 
 fn word_byte(byte: u8) -> bool {
@@ -420,6 +423,7 @@ mod tests {
             "NODE_ENV",
             "LC_TIME",
             "CARGO_TARGET_DIR",
+            "GIT_CONFIG_VALUE_0",
             "VAR",
             "EXTRA",
         ]);
@@ -432,7 +436,7 @@ mod tests {
         );
         assert_eq!(proof.reasons["VAR"], "named in command");
         assert_eq!(proof.reasons["EXTRA"], "forced by --env");
-        for name in &candidates[..4] {
+        for name in &candidates[..5] {
             assert_eq!(proof.reasons[name], "allowlisted");
         }
     }

@@ -315,7 +315,7 @@ fn t7_a_new_relevant_environment_variable_takes_the_full_form() {
     success(&out);
     assert_eq!(decision(&out), "full", "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("the environment changed since the last full run"),
+        stderr(&out).contains("env `NODE_ENV` changed"),
         "{}",
         stderr(&out)
     );
