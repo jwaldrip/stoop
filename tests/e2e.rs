@@ -1172,7 +1172,15 @@ fn explain_reports_without_running() {
     fs::remove_file(w.root.join("ran")).ok();
     w.write("in.txt", "new");
     let (c, e) = w.stoop(&[
-        "explain", "--root", ".", "--key", "t", "--", "sh", "-c", "x",
+        "explain",
+        "--root",
+        ".",
+        "--key",
+        "t",
+        "--",
+        "sh",
+        "-c",
+        "cat in.txt > /dev/null; touch ran",
     ]);
     assert_eq!(c, 1, "{e}");
     assert!(e.contains("in.txt"), "{e}");
@@ -1476,7 +1484,7 @@ fn an_empty_off_variable_does_not_disable_stoop() {
 
 /// Run with the given variables; returns stderr. `FOO` is a low-entropy "secret".
 fn run_salted(w: &Ws, vars: &[(&str, &str)], extra: &[&str]) -> String {
-    let mut args = vec!["run", "--root", ".", "--key", "salt"];
+    let mut args = vec!["run", "--root", ".", "--key", "salt", "--env", "FOO"];
     args.extend(extra);
     args.extend(["--", "sh", "-c", SCRIPT]);
     let mut c = support::stoop();
