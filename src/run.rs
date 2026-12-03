@@ -755,6 +755,50 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn marker_learning_never_excludes_a_relevant_name() {
+        let env = BTreeMap::from([
+            ("NSC_VM_ID".to_owned(), "hash".to_owned()),
+            ("UNRELATED".to_owned(), "hash".to_owned()),
+        ]);
+        let marker = vec!["NSC_VM_ID".to_owned()];
+        let relevant = BTreeMap::from([("NSC_VM_ID".to_owned(), "named in file x".to_owned())]);
+        let counted = env_policy_with(relevant, &env, &marker, &marker, false, |_| true);
+        assert!(counted.reasons.contains_key("NSC_VM_ID"));
+        assert!(counted.excluded.is_empty() && counted.learned.is_empty());
+
+        let learned = env_policy_with(BTreeMap::new(), &env, &marker, &marker, false, |_| false);
+        assert!(!learned.reasons.contains_key("NSC_VM_ID"));
+        assert_eq!(learned.excluded, marker);
+        assert_eq!(learned.learned, marker);
+
+        let unvouched = env_policy_with(BTreeMap::new(), &env, &[], &[], false, |name| {
+            name == "NSC_VM_ID"
+        });
+        assert_eq!(unvouched.reasons["NSC_VM_ID"], volatile::UNVOUCHED);
+        assert!(!unvouched.reasons.contains_key("UNRELATED"));
+    }
+
+    #[test]
+    fn marker_exclusion_cause_changes_invalidate_the_proof() {
+        let env = BTreeMap::from([("NSC_VM_ID".to_owned(), "hash".to_owned())]);
+        let names = vec!["NSC_VM_ID".to_owned()];
+        let policy = env_policy_with(BTreeMap::new(), &env, &names, &names, false, |_| false);
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1,
+            "argv": [],
+            "env": {},
+            "inputs": [],
+            "env_excluded": ["NSC_VM_ID"],
+            "env_learned": []
+        }))
+        .unwrap();
+        let excluded = policy.excluded.iter().collect::<BTreeSet<_>>();
+        assert!(!exclusions_match(&proof, &excluded, &policy.learned));
+        proof.env_learned = Some(names);
+        assert!(exclusions_match(&proof, &excluded, &policy.learned));
+    }
+
+    #[test]
     fn shell_mentions_ignore_transient_script_path_but_keep_the_body_and_arguments() {
         let mut opts = Opts {
             shell_key: true,
@@ -2491,8 +2535,17 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     candidates.sort();
     candidates.dedup();
     let env_now = env_hashes(&candidates, salt.as_deref());
-    let env_excluded = Vec::new();
-    let env_learned = Vec::new();
+    let env_learned: Vec<String> = if hook.is_some() {
+        Vec::new()
+    } else {
+        volatile
+            .plan
+            .learned
+            .into_iter()
+            .filter(|name| !injected(name) && volatile::marker_gated(name))
+            .collect()
+    };
+    let env_excluded = env_learned.clone();
 
     let remote = o
         .sync
@@ -2943,6 +2996,70 @@ pub(crate) struct EnvComparison {
     pub(crate) saved: BTreeMap<String, String>,
     pub(crate) current: BTreeMap<String, String>,
     pub(crate) reasons: BTreeMap<String, String>,
+    pub(crate) excluded: Vec<String>,
+    pub(crate) learned: Vec<String>,
+}
+
+struct EnvPolicy {
+    reasons: BTreeMap<String, String>,
+    excluded: Vec<String>,
+    learned: Vec<String>,
+}
+
+fn env_policy_with(
+    mut reasons: BTreeMap<String, String>,
+    env_now: &BTreeMap<String, String>,
+    excluded: &[String],
+    learned: &[String],
+    full_environment: bool,
+    unvouched: impl Fn(&str) -> bool,
+) -> EnvPolicy {
+    if full_environment {
+        return EnvPolicy {
+            reasons,
+            excluded: excluded.to_vec(),
+            learned: learned.to_vec(),
+        };
+    }
+    for name in env_now.keys() {
+        if !reasons.contains_key(name) && !excluded.contains(name) && unvouched(name) {
+            reasons.insert(name.clone(), volatile::UNVOUCHED.into());
+        }
+    }
+    let excluded = excluded
+        .iter()
+        .filter(|name| !reasons.contains_key(*name))
+        .cloned()
+        .collect();
+    let learned = learned
+        .iter()
+        .filter(|name| !reasons.contains_key(*name))
+        .cloned()
+        .collect();
+    EnvPolicy {
+        reasons,
+        excluded,
+        learned,
+    }
+}
+
+fn env_policy(
+    cx: &RunCx<'_>,
+    reasons: BTreeMap<String, String>,
+    full_environment: bool,
+) -> EnvPolicy {
+    let markers = volatile::markers_set();
+    env_policy_with(
+        reasons,
+        &cx.env_now,
+        &cx.env_excluded,
+        &cx.env_learned,
+        full_environment,
+        |name| {
+            let value = std::env::var_os(env_name(name));
+            volatile::unvouched(name, value.as_deref(), &markers)
+        },
+    )
 }
 
 /// Compare only names the recorded command could read. Explicit exclusions win
@@ -2969,6 +3086,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         &command_mentions(o),
         &o.env,
     )?;
+    let policy = env_policy(cx, reasons, relevance.full_environment);
     let saved = proof
         .env
         .iter()
@@ -2978,13 +3096,15 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     let current = cx
         .env_now
         .iter()
-        .filter(|(name, _)| reasons.contains_key(*name))
+        .filter(|(name, _)| policy.reasons.contains_key(*name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     Some(EnvComparison {
         saved,
         current,
-        reasons,
+        reasons: policy.reasons,
+        excluded: policy.excluded,
+        learned: policy.learned,
     })
 }
 
@@ -3261,9 +3381,7 @@ fn lookup_worker(
     let bypass = cx.bypass || refused;
     let explain = cx.explain;
     let no_record = o.no_record;
-    let env_excluded = &cx.env_excluded;
     let remote = &cx.remote;
-    let excluded_now: BTreeSet<&String> = env_excluded.iter().collect();
     let t0 = Instant::now();
     let patterns = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) => ignore.patterns(),
@@ -3369,7 +3487,10 @@ fn lookup_worker(
                 );
                 omitted_environment_differences = count - diffs.len();
                 diffs
-            } else if !exclusions_match(p, &excluded_now, &cx.env_learned) {
+            } else if environment.as_ref().is_some_and(|env| {
+                let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
+                !exclusions_match(p, &excluded_now, &env.learned)
+            }) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
             } else if p.allow_network != Some(o.allow_network)
@@ -3986,10 +4107,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             } else {
                 crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
             };
+            let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let env = cx
                 .env_now
                 .iter()
-                .filter(|(name, _)| relevance.reasons.contains_key(*name))
+                .filter(|(name, _)| policy.reasons.contains_key(*name))
                 .map(|(name, hash)| (name.clone(), hash.clone()))
                 .collect();
             let mut proof = Proof {
@@ -4005,8 +4127,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 provenance: Some(trace::Provenance::current()),
                 env,
                 env_relevance: Some(relevance),
-                env_excluded: cx.env_excluded.clone(),
-                env_learned: Some(cx.env_learned.clone()),
+                env_excluded: policy.excluded,
+                env_learned: Some(policy.learned),
                 inputs,
                 outputs,
                 probes,

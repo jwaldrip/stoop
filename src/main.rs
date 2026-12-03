@@ -196,6 +196,9 @@ BLIND SPOTS
   unreadable or text files over 4 MiB make all candidates count. Names used
   only implicitly by a library outside the allowlist can be missed. Pass
   --env NAME for those dependencies. --ignore-env NAME exempts one.
+  An opaque provider-specific name without its provider marker counts until
+  four consecutive distinct observations teach it to the local learner.
+  Learned exclusions keep their provenance; the planner refuses them.
 ";
 
 fn main() {
