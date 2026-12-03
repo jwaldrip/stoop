@@ -1531,13 +1531,14 @@ mod help_tests {
     use super::HELP;
 
     #[test]
-    fn the_help_says_a_providers_names_are_ignored_only_where_its_marker_is_set() {
+    fn the_help_names_relevance_and_the_conservative_fallback() {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("a traced text input names them"), "{text}");
         assert!(
-            text.contains("a provider's names are ignored only where its marker variable is set."),
+            text.contains("text files over 4 MiB make all candidates count"),
             "{text}"
         );
-        assert!(!text.contains("count only where"), "{text}");
+        assert!(text.contains("--env NAME for those dependencies"), "{text}");
     }
 }
 

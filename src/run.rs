@@ -5077,7 +5077,11 @@ mod flag_tests {
         for salt in [None, Some("secret salt".as_bytes())] {
             let actual = super::env_hashes(&names, salt);
             assert_eq!(actual[&names[0]], super::env_hash(&names[0], "value", salt));
-            assert_eq!(actual[&names[1]], super::env_hash(&names[1], "", salt));
+            assert!(!actual.contains_key(&names[1]));
+            std::env::set_var(&names[1], "");
+            let with_empty = super::env_hashes(&names, salt);
+            assert_eq!(with_empty[&names[1]], super::env_hash(&names[1], "", salt));
+            std::env::remove_var(&names[1]);
             let expected = match salt {
                 None => blake3::hash(b"value").to_hex().to_string(),
                 Some(salt) => {
@@ -6063,7 +6067,10 @@ mod lookup_seen_tests {
             env_excluded,
             restore: None,
             env_learned: Some(Vec::new()),
-            env_relevance: None,
+            env_relevance: Some(crate::env_relevance::record_all(
+                &names,
+                &command_mentions(&Opts::default()),
+            )),
         };
         store.save("with-marker", proof.clone()).unwrap();
         let (env, env_excluded) = snapshot(&empty, "first-instance-123");
@@ -6155,7 +6162,10 @@ mod lookup_seen_tests {
             env_excluded: vec![],
             restore: None,
             env_learned: None,
-            env_relevance: None,
+            env_relevance: Some(crate::env_relevance::record_all(
+                &[],
+                &command_mentions(&Opts::default()),
+            )),
         };
         let mut miss1 = hit.clone();
         miss1.inputs = vec![a.clone(), missing("missing1")];
@@ -6458,6 +6468,12 @@ mod reason_override_tests {
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let store = Store::new(root.join(".stoop"));
+        let opts = Opts {
+            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            no_record: true,
+            quiet: true,
+            ..Opts::default()
+        };
         if !hooked_miss {
             let mut proof: Proof = serde_json::from_value(serde_json::json!({
                 "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
@@ -6465,6 +6481,10 @@ mod reason_override_tests {
             .unwrap();
             proof.provenance = Some(trace::Provenance::current());
             proof.allow_network = Some(false);
+            proof.env_relevance = Some(crate::env_relevance::record_all(
+                &[],
+                &command_mentions(&opts),
+            ));
             proof.ignore = Some(
                 units::universe::catalog_ignore(&root, &[], &[])
                     .unwrap()
@@ -6472,12 +6492,6 @@ mod reason_override_tests {
             );
             store.save("k", proof).unwrap();
         }
-        let opts = Opts {
-            argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
-            no_record: true,
-            quiet: true,
-            ..Opts::default()
-        };
         let hook = hooked_miss.then(|| units::hook::Hook {
             original: opts.argv.clone(),
             argv: opts.argv.clone(),
