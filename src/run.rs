@@ -765,6 +765,7 @@ fn whole_environment_names(o: &Opts) -> Vec<String> {
         .map(|(name, _)| env_key(&name))
         .filter(|name| {
             (!o.ignore_env.contains(name) || o.env.contains(name))
+                && (!crate::env_relevance::always_excluded(name) || o.env.contains(name))
                 && !maintenance.is_some_and(|count| maintenance_override(name, count))
         })
         .collect();
@@ -810,6 +811,7 @@ fn whole_environment_record(
             .chain(cx.o.env.iter().cloned())
             .filter(|name| {
                 (!cx.o.ignore_env.contains(name) || cx.o.env.contains(name))
+                    && (!crate::env_relevance::always_excluded(name) || cx.o.env.contains(name))
                     && !maintenance.is_some_and(|count| maintenance_override(name, count))
             }),
     );
@@ -858,7 +860,9 @@ fn whole_environment_differences(
     let mention = whole_command_text(cx.o);
     let mut changes = BTreeMap::new();
     for (name, old) in &proof.env {
-        if cx.o.ignore_env.contains(name) && !cx.o.env.contains(name) {
+        if (cx.o.ignore_env.contains(name) || crate::env_relevance::always_excluded(name))
+            && !cx.o.env.contains(name)
+        {
             continue;
         }
         let present = names.binary_search(name).is_ok();

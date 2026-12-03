@@ -21,6 +21,21 @@ pub(crate) fn planner_verifies(name: &str) -> bool {
     name == "GITHUB_JOB" || crate::gha::context::VERIFIED_VARS.contains(&name)
 }
 
+pub(crate) fn always_excluded(name: &str) -> bool {
+    matches!(
+        name,
+        "_" | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "TERM"
+            | "HOSTNAME"
+            | "INVOCATION_ID"
+            | "JOURNAL_STREAM"
+            | "SSH_AUTH_SOCK"
+            | "XDG_RUNTIME_DIR"
+    )
+}
+
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
 pub(crate) fn implicit(name: &str) -> bool {
     const EXACT: &[&str] = &[
@@ -108,7 +123,9 @@ pub(crate) fn classify(
         if let Some(reason) = direct_reason(name, mention, forced) {
             reasons.insert(name.clone(), reason.into());
         } else if scannable(name) {
-            wanted.insert(name.as_bytes(), name.as_str());
+            if name.len() >= 3 {
+                wanted.insert(name.as_bytes(), name.as_str());
+            }
         } else {
             reasons.insert(
                 name.clone(),
@@ -188,6 +205,9 @@ pub(crate) fn classify(
     }
     if !complete {
         for name in names {
+            if scannable(name) && name.len() < 3 && !reasons.contains_key(name) {
+                continue;
+            }
             reasons
                 .entry(name.clone())
                 .or_insert_with(|| "input scan incomplete; counted conservatively".into());
@@ -239,6 +259,18 @@ mod tests {
         assert!(!reasons.contains_key("FOO"));
         assert_eq!(reasons["PATH"], "allowlisted");
         assert_eq!(reasons["FORCED"], "forced by --env");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn short_names_need_a_command_mention_or_force() {
+        let (root, input) = fixture(b"AB FOO");
+        let candidates = names(&["AB", "FOO"]);
+        let reasons = classify(&root, std::slice::from_ref(&input), &candidates, "run", &[]);
+        assert!(!reasons.contains_key("AB"));
+        assert_eq!(reasons["FOO"], "named in file input");
+        let command = classify(&root, &[input], &candidates, "run AB", &[]);
+        assert_eq!(command["AB"], "named in command");
         fs::remove_dir_all(root).unwrap();
     }
 

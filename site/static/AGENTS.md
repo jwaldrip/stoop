@@ -99,7 +99,9 @@ A matching suite may set `unit_env` to a table of string overrides for unit laun
 
 ## What a skip means
 
-A whole-command skip means the recorded file inputs, counted environment values and probe outputs match. Network permission and the effective ignore rules must also match the proof. Whole-command proofs count allowlisted names, names forced by `--env`, and names in command text or recorded text inputs, including mentioned `CI_` and other runner names. Present names found irrelevant are remembered without their values; names absent from the proof are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes names count conservatively.
+A whole-command skip means the recorded file inputs, counted environment values and probe outputs match. Network permission and the effective ignore rules must also match the proof. Whole-command proofs count allowlisted names, names forced by `--env`, and eligible names in command text or recorded text inputs, including mentioned `CI_` and other runner names. Present names found irrelevant are remembered without their values; names absent from the proof are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes eligible names count conservatively.
+
+The fixed exclusions `_`, `PWD`, `OLDPWD`, `SHLVL`, `TERM`, `HOSTNAME`, `INVOCATION_ID`, `JOURNAL_STREAM`, `SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` stay excluded even when mentioned unless forced with `--env`. For other names of one or two ASCII bytes, file content alone cannot establish relevance; command mentions, the allowlist and `--env` can still count them.
 
 Scanning bounded-size text can miss names constructed dynamically or found only in binaries. Use `--env NAME` for those dependencies. Changed-unit hooks retain the full-environment guard and its curated and learned volatility exclusions.
 

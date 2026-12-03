@@ -131,7 +131,7 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dt id="opt-grace">--grace DUR</dt>
   <dd>For <code>stoop prune --outputs</code>, keep manifests and objects modified within this duration. Accepts seconds or a suffix such as <code>30m</code>, <code>1h</code>, or <code>1d</code>. Default <code>1h</code>; <code>0</code> disables the grace period. A retained manifest keeps its referenced objects too.</dd>
   <dt id="opt-env">--env NAME</dt>
-  <dd>Force this variable to count, even if <code>--ignore-env</code> also names it. Whole-command proofs otherwise count allowlisted names and names in command text or recorded text inputs. Use this for a dependency whose name is constructed dynamically or appears only in a binary. Repeatable.</dd>
+  <dd>Force this variable to count, even if <code>--ignore-env</code> also names it. This is the way to count a fixed exclusion such as <code>PWD</code>. Whole-command proofs otherwise count allowlisted names and eligible names in command text or recorded text inputs. File content alone does not count other names of one or two ASCII bytes. Use <code>--env</code> for a dependency whose name is constructed dynamically or appears only in a binary. See <a href="blind-spots.html#volatile">the full limits</a>. Repeatable.</dd>
   <dt id="opt-ignore-env">--ignore-env NAME</dt>
   <dd>Exempt a variable that changes without mattering, such as a per-run token. <code>--env NAME</code> takes precedence when both options name the same variable. Repeatable.</dd>
   <dt id="opt-no-learn-volatile">--no-learn-volatile</dt>

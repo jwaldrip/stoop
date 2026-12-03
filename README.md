@@ -165,11 +165,13 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 |---|---|
 | Files read, executed, looked up or listed | Traced; every byte hashed, inside the repository and out |
 | A file that was absent and appears | Recorded as absent inside the repository |
-| The environment | Whole-command proofs count names in command text or recorded text inputs, allowlisted names and names forced with `--env`. `--ignore-env` excludes a name unless `--env` also forces it. Changed-unit hooks keep their full-environment guard and volatility policy |
+| The environment | Whole-command proofs count eligible names in command text or recorded text inputs, allowlisted names and names forced with `--env`. The exclusions and short-name limits are below. `--ignore-env` excludes a name unless `--env` also forces it. Changed-unit hooks keep their full-environment guard and volatility policy |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
-Whole-command proofs remember present names found irrelevant without storing their values. New names are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes names count conservatively. Text scanning can miss a name constructed at runtime or found only in a binary; use `--env NAME` for such dependencies. Mentioned runner names, including `CI_` names, count too.
+Whole-command proofs remember present names found irrelevant without storing their values. New names are checked against recorded inputs. A scan failure or an oversized, unreadable or changed input makes eligible names count conservatively. Text scanning can miss a name constructed at runtime or found only in a binary; use `--env NAME` for such dependencies. Mentioned `CI_` and other runner names can count.
+
+The fixed exclusions `_`, `PWD`, `OLDPWD`, `SHLVL`, `TERM`, `HOSTNAME`, `INVOCATION_ID`, `JOURNAL_STREAM`, `SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` stay excluded even when mentioned unless forced with `--env`. For other names of one or two ASCII bytes, file content alone cannot establish relevance; command mentions, the allowlist and `--env` can still count them.
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 

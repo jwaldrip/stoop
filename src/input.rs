@@ -599,15 +599,21 @@ impl ReadCounter {
 #[cfg(test)]
 impl Drop for ReadCounter {
     fn drop(&mut self) {
-        *READ_COUNTER_ROOT.lock().unwrap() = None;
+        *READ_COUNTER_ROOT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 }
 
 #[cfg(test)]
 pub(crate) fn count_reads_under(root: &Path) -> ReadCounter {
-    let guard = READ_COUNTER_LOCK.lock().unwrap();
+    let guard = READ_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     READ_COUNTER.store(0, Ordering::Relaxed);
-    *READ_COUNTER_ROOT.lock().unwrap() = Some(root.to_path_buf());
+    *READ_COUNTER_ROOT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(root.to_path_buf());
     ReadCounter { _guard: guard }
 }
 
@@ -615,7 +621,7 @@ pub(crate) fn count_reads_under(root: &Path) -> ReadCounter {
 fn count_identity_read(path: &Path) {
     if READ_COUNTER_ROOT
         .lock()
-        .unwrap()
+        .unwrap_or_else(|error| error.into_inner())
         .as_ref()
         .is_some_and(|root| path.starts_with(root))
     {

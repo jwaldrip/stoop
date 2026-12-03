@@ -794,8 +794,12 @@ fn irrelevant_environment_changes_additions_and_removals_skip() {
     assert!(first.contains("recorded"), "{first}");
     let proof = relevance_proof(&w);
     assert_eq!(proof["v"], 5);
-    for (name, _) in first_vars {
-        assert_eq!(proof["proofs"][0]["env"][name], "-", "{name}: {proof}");
+    for (name, marker) in [
+        ("UNUSED_VALUE", "~"),
+        ("CI_JOB_ID", "-"),
+        ("GITHUB_RUN_ID", "-"),
+    ] {
+        assert_eq!(proof["proofs"][0]["env"][name], marker, "{name}: {proof}");
     }
 
     for vars in [
@@ -814,6 +818,35 @@ fn irrelevant_environment_changes_additions_and_removals_skip() {
         assert_eq!(code, 0, "{output}");
         assert!(skipped(&output), "{output}");
     }
+}
+
+#[test]
+fn underscore_stays_excluded_unless_forced() {
+    let w = Ws::new("relevance-underscore");
+    w.write("in.txt", "_ AB FOO\n");
+    let (_, first) = relevance_case(&w, "run", &[("_", "one")], &[], RELEVANCE_SCRIPT);
+    assert!(first.contains("recorded"), "{first}");
+    let proof = relevance_proof(&w);
+    assert!(proof["proofs"][0]["env"].get("_").is_none(), "{proof}");
+    assert!(
+        !proof["proofs"][0]["unplannable"]
+            .to_string()
+            .contains("environment _ "),
+        "{proof}"
+    );
+    let (_, unchanged) = relevance_case(&w, "run", &[("_", "two")], &[], RELEVANCE_SCRIPT);
+    assert!(skipped(&unchanged), "{unchanged}");
+
+    let forced = Ws::new("relevance-underscore-forced");
+    forced.write("in.txt", "_\n");
+    let options = ["--env", "_"];
+    let (_, first) = relevance_case(&forced, "run", &[("_", "one")], &options, RELEVANCE_SCRIPT);
+    assert!(first.contains("recorded"), "{first}");
+    let (_, changed) = relevance_case(&forced, "run", &[("_", "two")], &options, RELEVANCE_SCRIPT);
+    assert!(
+        !skipped(&changed) && changed.contains("env `_` changed"),
+        "{changed}"
+    );
 }
 
 #[test]

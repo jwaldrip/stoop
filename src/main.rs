@@ -199,13 +199,18 @@ BLIND SPOTS
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
   Whole-command proofs count names forced with --env, allowlisted names, and
-  names in command text (argv and the `stoop sh` body) or recorded, bounded-size
-  text inputs. CI_ and other runner names count when mentioned. A present name
-  found irrelevant is remembered without its value. New names are checked
-  against recorded inputs. If a scan fails or an input is oversized, unreadable,
-  or changed, names count conservatively. Text scanning can miss names built at
-  runtime or found only in binaries: use --env NAME for those. --ignore-env
-  excludes a name unless --env NAME also forces it.
+  eligible names in command text (argv and the `stoop sh` body) or recorded,
+  bounded-size text inputs. CI_ and other runner names can count when mentioned.
+  The fixed exclusions _, PWD, OLDPWD, SHLVL, TERM, HOSTNAME, INVOCATION_ID,
+  JOURNAL_STREAM, SSH_AUTH_SOCK and XDG_RUNTIME_DIR stay excluded even when
+  mentioned unless --env forces them. Other names of one or two ASCII bytes
+  are not matched from file content; they still count by command mention,
+  allowlist, or --env. A present name found irrelevant is remembered without
+  its value. New names are checked against recorded inputs. If a scan fails or
+  an input is oversized, unreadable, or changed, eligible names count
+  conservatively. Text scanning can miss names built at runtime or found only
+  in binaries: use --env NAME for those. --ignore-env excludes a name unless
+  --env NAME also forces it.
   Changed-unit hooks keep their full-environment guard and volatility policy.
   Variables that change on every run can be learned and ignored while they hold
   an id; a provider's names are ignored only where its marker variable is set.
@@ -1552,6 +1557,8 @@ mod help_tests {
             "a provider's names are ignored only where its marker variable is set.",
             "Changed-unit hooks keep their full-environment guard and volatility policy.",
             "names count conservatively.",
+            "stay excluded even when mentioned unless --env forces them.",
+            "one or two ASCII bytes are not matched from file content;",
             "a job skipped by the planner never does that check.",
             "unless --env NAME also forces it.",
         ] {

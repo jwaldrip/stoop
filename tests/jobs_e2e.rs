@@ -1982,7 +1982,8 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
         script.trim_end()
     );
     fs::write(w.root.join(".github/workflows/ci.yml"), workflow).unwrap();
-    git(&w.root, &["add", ".github/workflows/ci.yml"]);
+    fs::write(w.root.join("in.txt"), "NSC_VM_ID\n").unwrap();
+    git(&w.root, &["add", ".github/workflows/ci.yml", "in.txt"]);
     git(
         &w.root,
         &[
@@ -2056,11 +2057,13 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
     let learned = run(5, false, false, "1");
     assert!(!learned.contains("stoop: skip"), "{learned}");
-    assert!(learned.contains("env exclusions changed"), "{learned}");
+    assert!(learned.contains("env `NSC_VM_ID` changed"), "{learned}");
     assert!(learned.contains("recorded"), "{learned}");
-    assert_eq!(
-        read_proof()["env_learned"],
-        serde_json::json!(["NSC_VM_ID"])
+    let proof = read_proof();
+    assert_eq!(proof["env_learned"], serde_json::json!([]));
+    assert!(
+        proof["unplannable"].to_string().contains("NSC_VM_ID"),
+        "{proof}"
     );
 
     let workflow_ref = "owner/repo/.github/workflows/ci.yml@refs/heads/main";
@@ -2101,7 +2104,7 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
         plan["jobs"][0]["detail"]
             .as_str()
             .unwrap()
-            .contains("NSC_VM_ID was learned"),
+            .contains("NSC_VM_ID is relevant but cannot be verified"),
         "{plan}"
     );
 }

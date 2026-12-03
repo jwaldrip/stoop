@@ -552,9 +552,9 @@ fn a_non_utf8_salt_keys_every_recorded_environment_hash() {
     let file: serde_json::Value = serde_json::from_slice(&fs::read(proof.path()).unwrap()).unwrap();
     let env = file["proofs"][0]["env"].as_object().unwrap();
     assert!(env["NONUTF8_TEST"].as_str().unwrap().starts_with("s:"));
-    assert_eq!(env["IRRELEVANT_TEST"], "-");
+    assert_eq!(env["IRRELEVANT_TEST"], "~");
     for (name, hash) in env {
-        if hash != "-" && hash != "!" {
+        if hash != "-" && hash != "~" && hash != "!" {
             assert!(
                 hash.as_str().unwrap().starts_with("s:"),
                 "{name} was recorded unsalted: {hash}"
