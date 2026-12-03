@@ -38,6 +38,15 @@ struct Frame<'a, 'b> {
     key: &'a str,
 }
 
+fn guard_for_units(
+    cx: &RunCx<'_>,
+    ignore: &Ignore,
+    pending: &Pending,
+    proofs: &[Proof],
+) -> bundle::LaunchGuard {
+    attribution::guard_of(cx, ignore, pending, proofs)
+}
+
 /// Decides again under the suite lock, and launches the affected units when the decision still holds (spec 3.10, E17 and
 /// E18). A busy lock gives the full command, with the busy line. Only the units the locked decision names are launched.
 pub(crate) fn execute(
@@ -52,9 +61,13 @@ pub(crate) fn execute(
         return Attempt::Decided(engine::unrun());
     };
     let ignore = attribution::ignore_for(cx, store);
-    let guard = attribution::guard_of(cx, &ignore, pending);
-    let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
+    let guard = guard_for_units(cx, &ignore, pending, &lookup.proofs);
+    let expected_guard = guard.digest();
     match bundle::keep(store, pending, key, guard, |view| {
+        let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
+        if !judged.guard_matches(&expected_guard) {
+            return Err(Box::new(engine::unrun()));
+        }
         engine::judge_units(&judged, view)
     }) {
         Kept::Busy => {
@@ -103,9 +116,13 @@ pub(crate) fn learn(
         return;
     }
     let ignore = attribution::ignore_for(cx, store);
-    let guard = attribution::guard_of(cx, &ignore, pending);
-    let judged = Judged::new(cx, pending, std::slice::from_ref(proof), max_age);
+    let guard = guard_for_units(cx, &ignore, pending, std::slice::from_ref(proof));
+    let expected_guard = guard.digest();
     let (mut pass, units) = match bundle::keep(store, pending, key, guard, |view| {
+        let judged = Judged::new(cx, pending, std::slice::from_ref(proof), max_age);
+        if !judged.guard_matches(&expected_guard) {
+            return Err("environment changed during admission");
+        }
         engine::learn(&judged, view)
     }) {
         Kept::Locked(pass, units) => (pass, units),
@@ -199,7 +216,10 @@ pub(crate) fn learn(
             key,
             &proof.digest(),
             &proof.inputs,
-            |view| engine::holds(&judged, view),
+            |view| {
+                let judged = Judged::new(cx, pending, std::slice::from_ref(proof), max_age);
+                judged.guard_matches(&expected_guard) && engine::holds(&judged, view)
+            },
         );
     }
 }
@@ -417,6 +437,14 @@ fn say(quiet: bool, line: String) {
 mod tests {
     use super::super::engine::Affected;
     use super::*;
+
+    #[test]
+    fn subset_consumer_relevance_guard() {
+        super::super::relevance_fixture::assert_guard_relevance(|cx, pending, proof| {
+            let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+            guard_for_units(cx, &ignore, pending, std::slice::from_ref(proof)).digest()
+        });
+    }
 
     #[test]
     fn the_header_names_the_cause_and_at_most_twenty_units() {

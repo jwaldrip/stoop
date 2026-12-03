@@ -1485,6 +1485,7 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: Some(vec![]),
+            env_relevance: None,
         }
     }
 

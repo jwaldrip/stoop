@@ -893,6 +893,14 @@ struct ModelProvenance {
     version: u32,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ModelEnvRelevance {
+    reasons: BTreeMap<String, String>,
+    ignored: Vec<String>,
+    complete: bool,
+    mention_hash: String,
+}
+
 #[derive(serde::Deserialize)]
 struct ModelStoredProof {
     inputs: Vec<ModelProofInput>,
@@ -901,6 +909,7 @@ struct ModelStoredProof {
     #[serde(default)]
     removed: Vec<String>,
     env: BTreeMap<String, String>,
+    env_relevance: Option<ModelEnvRelevance>,
     #[serde(default)]
     probes: BTreeMap<String, String>,
     #[serde(default)]
@@ -942,6 +951,12 @@ fn model_proof_digest(value: &Value) -> String {
         &proof.provenance,
     ))
     .expect("model proof fields serialize");
+    if let Some(relevance) = &proof.env_relevance {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"env_relevance\":");
+        serde_json::to_writer(&mut bytes, relevance).expect("relevance serializes");
+        bytes.extend_from_slice(b"}]");
+    }
     if let Some(learned) = &proof.env_learned {
         assert_eq!(bytes.pop(), Some(b']'));
         bytes.extend_from_slice(b",{\"env_learned\":");

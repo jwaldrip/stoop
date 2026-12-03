@@ -3406,7 +3406,7 @@ mod pass_tests {
         );
         let roster = ["tests/a.t", "tests/b.t", "tests/c.t"];
         let pending = pending_for(&roster);
-        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending).digest();
+        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending, &[]).digest();
         let proof = whole_proof(&[]);
         let mut bundle = bundle_for(pending_for(&roster), "key");
         bundle.whole = Some(proof.digest());
@@ -4143,6 +4143,7 @@ mod pass_tests {
             env_excluded: excluded.iter().map(|name| (*name).to_owned()).collect(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         // record() is best effort. A busy suite lock makes it return without writing, which happens while another
         // test thread's child still holds a copy of this suite's lock descriptor (see start_after_release). So it is
@@ -4191,6 +4192,7 @@ mod pass_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 
@@ -5106,7 +5108,7 @@ mod settle_tests {
         let pending = pending_for(&["tests/a.t", "tests/b.t"]);
         let ignore =
             crate::ignore::Ignore::new(&o.ignore, Some(&root.join(".stoopignore")), &o.transient);
-        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending);
+        let guard = super::super::attribution::guard_of(&cx, &ignore, &pending, &[]);
         let table: Vec<Input> = ["tests/a.t", "tests/b.t"]
             .iter()
             .map(|path| Input {
@@ -5135,6 +5137,7 @@ mod settle_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         let digest = proof.digest();
         let mut a = version(0);
@@ -5249,7 +5252,7 @@ mod settle_tests {
                 Some(&cx.root.join(".stoopignore")),
                 &cx.o.transient,
             );
-            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending, &lookup.proofs);
             match keep(dir, pending, "key", guard, |view| {
                 engine::judge_units(&judged, view)
             }) {
@@ -5356,7 +5359,7 @@ mod settle_tests {
                 Some(&cx.root.join(".stoopignore")),
                 &cx.o.transient,
             );
-            let guard = super::super::attribution::guard_of(cx, &ignore, pending);
+            let guard = super::super::attribution::guard_of(cx, &ignore, pending, &lookup.proofs);
             let judged = engine::Judged::new(cx, pending, &lookup.proofs, 0);
             let view = view(dir, pending, "key").unwrap();
             assert!(!engine::holds(&judged, &view));
@@ -6217,6 +6220,7 @@ mod keep_tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 

@@ -17,7 +17,7 @@ use super::residue;
 use crate::ignore::Ignore;
 use crate::input::Input;
 use crate::pathutil::to_key;
-use crate::proof::now;
+use crate::proof::{now, Proof};
 use crate::run::{self, How, Lookup, Outcome, RunCx};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -49,7 +49,7 @@ pub(crate) fn pass(
     // 8 and 9: the bundle is checked without the lock, then again under it. The store's unit folder is
     // excluded by its literal name, wherever the store sits, so no trace of it becomes an input (spec 4.7).
     let ignore = ignore_for(cx, store);
-    let guard = guard_of(cx, &ignore, pending);
+    let guard = guard_of(cx, &ignore, pending, &lookup.proofs);
     let quiet = cx.o.quiet;
     let mut bundle_pass: Pass = match bundle::start(store, pending, key, guard) {
         Start::Pass(bundle_pass) => bundle_pass,
@@ -160,9 +160,14 @@ pub(super) fn ignore_for(cx: &RunCx<'_>, store: &Path) -> Ignore {
 }
 
 /// The guard that a version and a whole proof are judged against, for the ignore set of `ignore_for` (spec 3.6).
-pub(super) fn guard_of(cx: &RunCx<'_>, ignore: &Ignore, pending: &Pending) -> LaunchGuard {
+pub(super) fn guard_of(
+    cx: &RunCx<'_>,
+    ignore: &Ignore,
+    pending: &Pending,
+    proofs: &[Proof],
+) -> LaunchGuard {
     LaunchGuard {
-        env: cx.env_now.clone(),
+        env: run::unit_environment(cx, proofs),
         env_excluded: cx.env_excluded.clone(),
         ignore: ignore.patterns(),
         unit_env: pending.unit_env_digest(),
@@ -1175,6 +1180,13 @@ fn write_form(
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn attribution_consumer_relevance_guard() {
+        super::super::relevance_fixture::assert_guard_relevance(|cx, pending, proof| {
+            let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+            super::guard_of(cx, &ignore, pending, std::slice::from_ref(proof)).digest()
+        });
+    }
 
     #[test]
     fn unit_env_admitted_pass_checks_fit_after_locked_admission() {

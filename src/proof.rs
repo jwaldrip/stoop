@@ -36,6 +36,9 @@ pub struct Proof {
     pub provenance: Option<Provenance>,
     /// Hashes of the effective environment captured for the run.
     pub env: BTreeMap<String, String>,
+    /// The recorded relevance decision and its evidence for newly added names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) env_relevance: Option<crate::env_relevance::EnvRelevance>,
     pub inputs: Vec<Input>,
     /// Files the run produced inside the repository. A skip needs them still in
     /// place, because skipping does not run the command that makes them.
@@ -101,6 +104,13 @@ impl Proof {
             &self.provenance,
         ))
         .expect("proof fields serialize");
+        if let Some(relevance) = &self.env_relevance {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"env_relevance\":");
+            serde_json::to_writer(&mut bytes, relevance).expect("environment relevance serializes");
+            bytes.extend_from_slice(b"}]");
+        }
         if let Some(learned) = &self.env_learned {
             let closing = bytes.pop();
             debug_assert_eq!(closing, Some(b']'));
@@ -246,6 +256,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.outputs == b.outputs
         && a.removed == b.removed
         && a.env == b.env
+        && a.env_relevance == b.env_relevance
         && a.probes == b.probes
         && a.env_excluded == b.env_excluded
         && a.env_learned == b.env_learned
@@ -798,6 +809,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: None,
+            env_relevance: None,
             removed: vec![],
             ignore: None,
             allow_network: None,
@@ -1637,7 +1649,7 @@ mod tests {
         assert_eq!(a.load("k").len(), 3);
         let bytes = a.export("k").unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(wire["v"], 4);
+        assert_eq!(wire["v"], PROOF_VERSION);
         assert_eq!(b.import("k", &bytes).unwrap(), 3);
         assert_eq!(b.import("k", &bytes).unwrap(), 0);
         let platforms = &b.list()[0].platforms;
@@ -1650,7 +1662,7 @@ mod tests {
     #[test]
     fn legacy_proof_resaves_byte_for_byte_without_duration() {
         let store = store("legacy-duration-bytes");
-        let before = br#"{"v":4,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
+        let before = br#"{"v":5,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
         let old = ProofFile::decode(before).unwrap();
         assert_eq!(old.proofs[0].duration_ms, None);
         store.save("k", old.proofs[0].clone()).unwrap();
@@ -1731,8 +1743,44 @@ mod tests {
             assert_eq!(saved[0].inputs[0].id, "f:new");
             let wire: serde_json::Value =
                 serde_json::from_slice(&old_store.export("k").unwrap()).unwrap();
-            assert_eq!(wire["v"], 4);
+            assert_eq!(wire["v"], PROOF_VERSION);
         }
+    }
+
+    #[test]
+    fn tracer_fifteen_does_not_make_a_version_four_proof_current() {
+        let old_store = store("old-format-new-tracer");
+        let mut old = proof("f:old");
+        old.provenance.as_mut().unwrap().version = 15;
+        let bytes = serde_json::to_vec(&ProofFile {
+            v: 4,
+            key: "k".into(),
+            proofs: vec![old],
+        })
+        .unwrap();
+        fs::create_dir_all(old_store.file("k").parent().unwrap()).unwrap();
+        fs::write(old_store.file("k"), &bytes).unwrap();
+        assert!(old_store.load("k").is_empty());
+        let other = store("old-format-new-tracer-import");
+        assert_eq!(other.import("k", &bytes).unwrap(), 0);
+    }
+
+    #[test]
+    fn relevance_evidence_is_part_of_the_proof_identity() {
+        let store = store("environment-relevance-identity");
+        let mut first = proof("f:1");
+        first.env_relevance = Some(crate::env_relevance::EnvRelevance::default());
+        let mut second = first.clone();
+        second
+            .env_relevance
+            .as_mut()
+            .unwrap()
+            .reasons
+            .insert("FOO".into(), "named in file config".into());
+        assert_ne!(first.digest(), second.digest());
+        store.save("k", first).unwrap();
+        store.save("k", second).unwrap();
+        assert_eq!(store.load("k").len(), 2);
     }
 
     #[test]

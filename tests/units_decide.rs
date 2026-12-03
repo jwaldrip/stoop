@@ -305,13 +305,13 @@ fn t6_a_change_every_unit_reads_takes_the_full_form() {
     );
 }
 
-/// T7 (D7): a new environment variable changes every unit's environment. The full form runs, and the reason says so.
+/// T7 (D7): an allowlisted environment variable changes every unit's environment.
 #[test]
-fn t7_a_new_environment_variable_takes_the_full_form() {
+fn t7_a_new_relevant_environment_variable_takes_the_full_form() {
     let s = Suite::new();
     success(&passed(&s, &[], &[SPLIT]));
     s.clear_log();
-    let out = split(&s, &[("FOO", "1")]);
+    let out = split(&s, &[("NODE_ENV", "test")]);
     success(&out);
     assert_eq!(decision(&out), "full", "{}", stderr(&out));
     assert!(
@@ -324,6 +324,70 @@ fn t7_a_new_environment_variable_takes_the_full_form() {
         4,
         "the full form launches once, then completion relaunches the three units"
     );
+}
+
+#[test]
+fn engine_ignores_an_unrelated_environment_change_for_a_subset() {
+    let s = Suite::new();
+    let original = [("NODE_ENV", "test"), ("UNRELATED_ENV", "first")];
+    success(&passed(&s, &original, &[SPLIT]));
+    s.write("src/c.src", "changed c\n");
+    let unaffected = split(&s, &[("NODE_ENV", "test"), ("UNRELATED_ENV", "second")]);
+    success(&unaffected);
+    assert_eq!(decision(&unaffected), "subset", "{}", stderr(&unaffected));
+    let relevant = split(
+        &s,
+        &[("NODE_ENV", "production"), ("UNRELATED_ENV", "second")],
+    );
+    success(&relevant);
+    assert_eq!(decision(&relevant), "full", "{}", stderr(&relevant));
+}
+
+#[test]
+fn attribution_guards_ignore_unrelated_changes_and_count_relevant_ones() {
+    let s = Suite::new();
+    let original = [("NODE_ENV", "test"), ("UNRELATED_ENV", "first")];
+    success(&passed(&s, &original, &[]));
+    let unaffected = split(&s, &[("NODE_ENV", "test"), ("UNRELATED_ENV", "second")]);
+    success(&unaffected);
+    assert_eq!(decision(&unaffected), "skip", "{}", stderr(&unaffected));
+    let relevant = split(
+        &s,
+        &[("NODE_ENV", "production"), ("UNRELATED_ENV", "second")],
+    );
+    success(&relevant);
+    assert_eq!(decision(&relevant), "full", "{}", stderr(&relevant));
+}
+
+#[test]
+fn subset_guards_ignore_unrelated_changes_and_count_relevant_ones() {
+    let s = Suite::new();
+    let original = [("NODE_ENV", "test"), ("UNRELATED_ENV", "first")];
+    success(&split(&s, &original));
+    s.write("src/c.src", "changed c\n");
+    let subset = split(&s, &original);
+    success(&subset);
+    assert_eq!(decision(&subset), "subset", "{}", stderr(&subset));
+    let unaffected = split(&s, &[("NODE_ENV", "test"), ("UNRELATED_ENV", "second")]);
+    success(&unaffected);
+    assert_eq!(decision(&unaffected), "skip", "{}", stderr(&unaffected));
+    let relevant = split(
+        &s,
+        &[("NODE_ENV", "production"), ("UNRELATED_ENV", "second")],
+    );
+    success(&relevant);
+    assert_eq!(decision(&relevant), "full", "{}", stderr(&relevant));
+}
+
+#[test]
+fn a_changed_unit_file_that_names_a_previously_irrelevant_variable_runs_full() {
+    let s = Suite::new();
+    let original = [("UNRELATED_ENV", "first")];
+    success(&split(&s, &original));
+    s.write("src/c.src", "now names UNRELATED_ENV\n");
+    let out = split(&s, &original);
+    success(&out);
+    assert_eq!(decision(&out), "full", "{}", stderr(&out));
 }
 
 /// T8 (D8): a unit's own output that a later run deletes is not kept, so the next run is not a skip.

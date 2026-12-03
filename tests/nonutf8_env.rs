@@ -230,7 +230,7 @@ fn pull_and_ls_survive_an_unrelated_non_utf8_variable() {
 #[test]
 fn a_changed_non_utf8_variable_invalidates_a_proof() {
     let dir = Dir::new("run-changed");
-    repo(dir.path(), &[("in.txt", "one\n")]);
+    repo(dir.path(), &[("in.txt", "NONUTF8_TEST\n")]);
     let first = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
         .env("NONUTF8_TEST", raw(b"\xfe"))
         .output()
@@ -254,7 +254,7 @@ fn a_changed_non_utf8_variable_invalidates_a_proof() {
 #[test]
 fn explain_reports_a_changed_non_utf8_variable_as_a_run() {
     let dir = Dir::new("explain-changed");
-    repo(dir.path(), &[("in.txt", "one\n")]);
+    repo(dir.path(), &[("in.txt", "NONUTF8_TEST\n")]);
     let first = stoop(dir.path(), &["run", "--", "cat", "in.txt"])
         .env("NONUTF8_TEST", raw(b"a-\xfe"))
         .output()

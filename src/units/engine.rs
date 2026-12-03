@@ -230,7 +230,7 @@ impl<'a> Judged<'a> {
             suite: pending.suite(),
             roster: pending.units(),
             proofs,
-            guard: guard_now(cx, pending),
+            guard: guard_now(cx, pending, proofs),
             unit_env: pending.unit_env(),
             unit_env_digest: pending.unit_env_digest(),
             max_age,
@@ -238,6 +238,10 @@ impl<'a> Judged<'a> {
             seed: None,
             group: None,
         }
+    }
+
+    pub(super) fn guard_matches(&self, digest: &str) -> bool {
+        self.guard == digest
     }
 
     fn seeded(mut self, seed: &'a Seen) -> Judged<'a> {
@@ -555,14 +559,14 @@ fn grouped() -> bool {
 
 /// The guard digest the run would record now (spec 3.6). It is built as `attribution::pass` builds its guard, so a
 /// version and the whole proof agree on it.
-fn guard_now(cx: &RunCx<'_>, pending: &Pending) -> String {
+fn guard_now(cx: &RunCx<'_>, pending: &Pending, proofs: &[Proof]) -> String {
     let ignore = Ignore::new(
         &cx.o.ignore,
         Some(&cx.root.join(".stoopignore")),
         &cx.o.transient,
     );
     LaunchGuard {
-        env: cx.env_now.clone(),
+        env: crate::run::unit_environment(cx, proofs),
         env_excluded: cx.env_excluded.clone(),
         ignore: ignore.patterns(),
         unit_env: pending.unit_env_digest(),
@@ -2055,9 +2059,9 @@ pub(crate) fn settle(
     key: &str,
     max_age: u64,
 ) -> Option<Decision> {
-    let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
     let mut later = None;
     let settled = bundle::drop_stale(store, pending, key, |view| {
+        let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
         let verdict = judge(&judged, view);
         let skips = matches!(verdict.decision, Decision::Skip(_));
         later = Some(verdict.decision);
@@ -2124,7 +2128,7 @@ pub(crate) fn learn_line(
     if !bundle::writable(store) {
         return None;
     }
-    let judged = Judged::new(cx, pending, &[], max_age);
+    let judged = Judged::new(cx, pending, &lookup.proofs, max_age);
     // A changed run records its whole proof, which leaves the residue unknown unless the bundle already holds a known
     // residue for that same proof (`record`, PR 86 review round 2). Completion then learns each unit without a valid
     // version, whatever the residue was before the run. Explain cannot tell the same-proof case before the run, so it
@@ -2260,6 +2264,13 @@ pub(crate) fn disagree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_consumer_relevance_guard() {
+        super::super::relevance_fixture::assert_guard_relevance(|cx, pending, proof| {
+            guard_now(cx, pending, std::slice::from_ref(proof))
+        });
+    }
 
     fn assert_raw_environment_bytes(
         rows: &[&[u8]],
@@ -2768,6 +2779,7 @@ mod tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         }
     }
 
@@ -3445,6 +3457,7 @@ mod tests {
             env_excluded: Vec::new(),
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         view.whole = proof.digest();
         let proofs = [proof];

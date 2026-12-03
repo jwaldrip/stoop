@@ -210,6 +210,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 env_excluded: vec![],
                 restore: None,
                 env_learned: Some(vec![]),
+                env_relevance: None,
             };
             proof::Store::new(r.store()).save(step, p.clone()).unwrap();
             steps.push(StepRecord {
@@ -1761,6 +1762,7 @@ fn control_break_it_fixtures_all_run() {
         env_excluded: vec![],
         restore: None,
         env_learned: None,
+        env_relevance: None,
     };
     proof::Store::new(r.store())
         .save(&step, weak.clone())

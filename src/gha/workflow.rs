@@ -2466,6 +2466,7 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         store.save(keys[0], proof).unwrap();
         assert_eq!(store.load(keys[0]).len(), 1);

@@ -2,6 +2,7 @@
 compile_error!("fault-injection is not available in release builds");
 
 mod attest;
+mod env_relevance;
 mod gc;
 #[allow(dead_code)]
 mod gha;
@@ -110,9 +111,9 @@ OPTIONS
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
-  --env NAME        also require this variable (the whole environment already counts)
-  --ignore-env NAME exempt a variable that changes without mattering
-  --no-learn-volatile  do not learn variables that change on every run (see BLIND SPOTS)
+  --env NAME        count this variable, even if it is not mentioned
+  --ignore-env NAME exempt a variable (unless also named by --env)
+  --no-learn-volatile  do not update the local volatility history
   --allow-network   record runs that used the network (see BLIND SPOTS)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
@@ -190,14 +191,11 @@ BLIND SPOTS
   which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
-  Variables that change on every run (a timestamp, a per-job id) are learned after four
-  runs and ignored while they hold an id, unless the command text names them. A curated
-  list covers the common CI and terminal ones; a provider's names are ignored only where its
-  marker variable is set. The command text is the argv words and the `stoop sh` step body,
-  not the files a command runs, so a curated name read from a file is still ignored: pass
-  `--env NAME` to count it. A variable that really changes what a command does, and
-  takes a new value on every run, would be ignored too. `stoop forget --volatile KEY`
-  resets what was learned for a key; `--env NAME` counts a name again.
+  Environment names count when the command or a traced text input names them,
+  or when they are on the implicit runtime allowlist. Binary files are skipped;
+  unreadable or text files over 4 MiB make all candidates count. Names used
+  only implicitly by a library outside the allowlist can be missed. Pass
+  --env NAME for those dependencies. --ignore-env NAME exempts one.
 ";
 
 fn main() {
