@@ -262,3 +262,93 @@ func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
 		t.Fatal("warming did not consume exactly two read tokens")
 	}
 }
+
+func TestPublicReadCORS(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	badge := "/b/" + strings.Repeat("a", 26)
+	paths := []string{"/v1/totals", badge + ".svg", badge + ".json"}
+	for _, tc := range []struct {
+		name   string
+		status int
+		setup  func(*Handler)
+	}{
+		{"ok", http.StatusOK, func(*Handler) {}},
+		{"disabled", http.StatusGone, func(h *Handler) { h.ReadsAccepted = false }},
+		{"limited", http.StatusTooManyRequests, func(h *Handler) {
+			for range 300 {
+				if !h.Limits.Read() {
+					t.Fatal("could not exhaust read limit")
+				}
+			}
+		}},
+		{"unavailable", http.StatusServiceUnavailable, func(h *Handler) { h.Reads = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{
+				Reads:         totals.New(memory.New(), func() time.Time { return now }),
+				ReadsAccepted: true,
+				Limits:        limits.New(func() time.Time { return now }),
+				Logs:          &logx.Counters{},
+			}
+			tc.setup(h)
+			server := httptest.NewServer(h)
+			defer server.Close()
+			for _, path := range paths {
+				req, err := http.NewRequest(http.MethodGet, server.URL+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Origin", "https://stoop.build")
+				res, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				if res.StatusCode != tc.status || res.Header.Get("Access-Control-Allow-Origin") != "*" || res.Header.Get("Access-Control-Allow-Credentials") != "" {
+					t.Fatalf("%s: status=%d origin=%q credentials=%q", path, res.StatusCode, res.Header.Get("Access-Control-Allow-Origin"), res.Header.Get("Access-Control-Allow-Credentials"))
+				}
+			}
+		})
+	}
+}
+
+func TestCORSExcludedFromOtherRoutesAndMethods(t *testing.T) {
+	h := &Handler{Limits: limits.New(nil), Logs: &logx.Counters{}}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	badge := "/b/" + strings.Repeat("a", 26)
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPost, "/v1/totals", http.StatusMethodNotAllowed},
+		{http.MethodHead, "/v1/totals", http.StatusMethodNotAllowed},
+		{http.MethodOptions, badge + ".svg", http.StatusMethodNotAllowed},
+		{http.MethodPost, badge + ".json", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/b/invalid.svg", http.StatusNotFound},
+		{http.MethodGet, "/b/" + strings.Repeat("A", 26) + ".json", http.StatusNotFound},
+		{http.MethodGet, badge + ".png", http.StatusNotFound},
+		{http.MethodGet, badge + ".svg/extra", http.StatusNotFound},
+		{http.MethodGet, "/v1/totals/extra", http.StatusNotFound},
+		{http.MethodGet, "/unknown", http.StatusNotFound},
+		{http.MethodPost, "/v1/reports", http.StatusGone},
+		{http.MethodPost, "/v1/claim", http.StatusUnauthorized},
+		{http.MethodPost, "/v1/delete", http.StatusUnauthorized},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, server.URL+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Origin", "https://stoop.build")
+			res, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != tc.status || res.Header.Get("Access-Control-Allow-Origin") != "" {
+				t.Fatalf("status=%d origin=%q", res.StatusCode, res.Header.Get("Access-Control-Allow-Origin"))
+			}
+		})
+	}
+}

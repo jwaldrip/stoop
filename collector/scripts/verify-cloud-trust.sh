@@ -24,7 +24,7 @@ gcloud storage buckets get-iam-policy "gs://$bucket" --format=json > "$dir/bucke
 gcloud iam service-accounts list --project="$project" --format=json > "$dir/accounts.json"
 jq -e 'type == "array" and all(.[]; (.email | type) == "string") and ([.[].email] | length == (unique | length))' "$dir/accounts.json" > /dev/null
 args=(gcp --project-id "$project" --project-number "$number" --pool "$dir/pool.json" --providers "$dir/providers.json" --provider "$dir/provider.json" --project-policy "$dir/project-policy.json" --secret-policy "$dir/secret-policy.json" --service-accounts-list "$dir/accounts.json" --bucket "$bucket" --bucket-policy "$dir/bucket-policy.json")
-for ident in bootstrap deploy proof run; do
+for ident in apply plan run; do
   email="stoop-metrics-$ident@$project.iam.gserviceaccount.com"
   gcloud iam service-accounts get-iam-policy "$email" --project="$project" --format=json > "$dir/$ident-policy.json"
   args+=(--service-account "$ident=$dir/$ident-policy.json")

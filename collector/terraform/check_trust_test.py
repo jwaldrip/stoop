@@ -44,14 +44,14 @@ def fixture():
     provider = {"name": trust.provider_name(N), "state": "ACTIVE", "oidc": {"issuerUri": trust.ISSUER},
                 "attributeMapping": dict(trust.ATTRIBUTE_MAPPING), "attributeCondition": trust.ATTRIBUTE_CONDITION}
     accounts = {}
-    for ident in ("bootstrap", "deploy", "proof"):
+    for ident in ("apply", "plan"):
         principal = f"principalSet://iam.googleapis.com/{trust.pool_name(N)}/attribute.stoop_identity/{ident}"
         accounts[ident] = policy({("roles/iam.workloadIdentityUser", principal, None)})
-    accounts["run"] = policy({("roles/iam.serviceAccountUser", f"serviceAccount:{trust.account(P, 'deploy')}", None)})
-    secret = policy({("roles/secretmanager.secretVersionAdder", f"serviceAccount:{trust.account(P, 'bootstrap')}", None),
-                     ("roles/secretmanager.viewer", f"serviceAccount:{trust.account(P, 'bootstrap')}", None),
+    accounts["run"] = policy({("roles/iam.serviceAccountUser", f"serviceAccount:{trust.account(P, 'apply')}", None)})
+    secret = policy({("roles/secretmanager.secretVersionAdder", f"serviceAccount:{trust.account(P, 'apply')}", None),
+                     ("roles/secretmanager.viewer", f"serviceAccount:{trust.account(P, 'apply')}", None),
                      ("roles/secretmanager.secretAccessor", f"serviceAccount:{trust.account(P, 'run')}", None)})
-    listing = [{"email": trust.account(P, ident)} for ident in ("bootstrap", "deploy", "proof", "run")]
+    listing = [{"email": trust.account(P, ident)} for ident in ("apply", "plan", "run")]
     return {"project": P, "number": N, "pool": pool, "providers": [copy.deepcopy(provider)], "provider": provider,
             "account_policies": accounts, "project_policy": policy(trust.expected_project_bindings(P)),
             "secret_policy": secret, "accounts": listing, "keys": {x["email"]: [] for x in listing},
@@ -129,11 +129,11 @@ class GcpTrustTest(unittest.TestCase):
             "identity mapping": lambda f: f["provider"]["attributeMapping"].update({"attribute.stoop_identity": "'bootstrap'"}),
             "extra mapping": lambda f: f["provider"]["attributeMapping"].update({"attribute.extra": "assertion.actor"}),
             "claim condition": lambda f: f["provider"].update(attributeCondition="true"),
-            "bootstrap impersonates deploy": lambda f: f["account_policies"]["deploy"]["bindings"][0]["members"].__setitem__(0, f"principalSet://iam.googleapis.com/{trust.pool_name(N)}/attribute.stoop_identity/bootstrap"),
-            "bootstrap account extra member": lambda f: f["account_policies"]["bootstrap"]["bindings"][0]["members"].append("user:unknown@example.invalid"),
+            "plan impersonates apply": lambda f: f["account_policies"]["apply"]["bindings"][0]["members"].__setitem__(0, f"principalSet://iam.googleapis.com/{trust.pool_name(N)}/attribute.stoop_identity/plan"),
+            "apply account extra member": lambda f: f["account_policies"]["apply"]["bindings"][0]["members"].append("user:unknown@example.invalid"),
             "runtime project actAs": lambda f: f["account_policies"]["run"]["bindings"].append({"role": "roles/iam.serviceAccountUser", "members": ["allUsers"]}),
-            "missing account policy": lambda f: f["account_policies"].pop("proof"),
-            "extra project grant": lambda f: add_binding(f, "project_policy", "roles/owner", f"serviceAccount:{trust.account(P, 'deploy')}"),
+            "missing account policy": lambda f: f["account_policies"].pop("plan"),
+            "extra project grant": lambda f: add_binding(f, "project_policy", "roles/owner", f"serviceAccount:{trust.account(P, 'apply')}"),
             "unconditioned datastore": lambda f: add_binding(f, "project_policy", "roles/datastore.user", f"serviceAccount:{trust.account(P, 'run')}"),
             "condition wrong database": lambda f: add_binding(f, "project_policy", "roles/datastore.user", f"serviceAccount:{trust.account(P, 'run')}", ("stoop-metrics-collector-database", "true")),
             "pool project grant": lambda f: add_binding(f, "project_policy", "roles/viewer", f"principalSet://iam.googleapis.com/{trust.pool_name(N)}/*"),
@@ -143,15 +143,17 @@ class GcpTrustTest(unittest.TestCase):
             "compute default": lambda f: add_binding(f, "project_policy", "roles/editor", f"serviceAccount:{N}-compute@developer.gserviceaccount.com"),
             "app engine default": lambda f: add_binding(f, "project_policy", "roles/editor", f"serviceAccount:{P}@appspot.gserviceaccount.com"),
             "sdk extra grant": lambda f: add_binding(f, "project_policy", "roles/owner", f"serviceAccount:firebase-adminsdk-x@{P}.iam.gserviceaccount.com"),
-            "deployer secret access": lambda f: add_binding(f, "secret_policy", "roles/secretmanager.secretAccessor", f"serviceAccount:{trust.account(P, 'deploy')}"),
+            "apply secret access": lambda f: add_binding(f, "secret_policy", "roles/secretmanager.secretAccessor", f"serviceAccount:{trust.account(P, 'apply')}"),
             "secret public": lambda f: add_binding(f, "secret_policy", "roles/secretmanager.secretAccessor", "allUsers"),
-            "missing key inventory": lambda f: f["keys"].pop(trust.account(P, "proof")),
-            "unmanaged key": lambda f: f["keys"][trust.account(P, "proof")].append({"name": "key"}),
+            "missing key inventory": lambda f: f["keys"].pop(trust.account(P, "plan")),
+            "unmanaged key": lambda f: f["keys"][trust.account(P, "plan")].append({"name": "key"}),
             "missing service account": lambda f: f["accounts"].pop(),
             "disabled account": lambda f: f["accounts"][0].update(disabled=True),
-            "proof bucket access": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectViewer", f"serviceAccount:{trust.account(P, 'proof')}"),
+            "plan unscoped bucket access": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectViewer", f"serviceAccount:{trust.account(P, 'plan')}"),
+            "plan write access": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectUser", f"serviceAccount:{trust.account(P, 'plan')}"),
+            "legacy bucket access": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectUser", f"serviceAccount:{trust.account(P, 'deploy')}"),
             "runtime bucket access": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectViewer", f"serviceAccount:{trust.account(P, 'run')}"),
-            "wrong state prefix": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectUser", f"serviceAccount:{trust.account(P, 'deploy')}", ("wide", "true")),
+            "wrong state prefix": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectUser", f"serviceAccount:{trust.account(P, 'apply')}", ("wide", "true")),
             "bucket public": lambda f: add_binding(f, "bucket_policy", "roles/storage.objectViewer", "allUsers"),
             "missing bucket policy": lambda f: f.update(bucket_policy=None),
         }
@@ -205,7 +207,7 @@ class GcpTrustTest(unittest.TestCase):
                             data["bucket_policy"], complete=False)
         preflight()
         data["project_policy"]["bindings"].append({"role": "roles/owner",
-                                                   "members": [f"serviceAccount:{trust.account(P, 'deploy')}"]})
+                                                   "members": [f"serviceAccount:{trust.account(P, 'apply')}"]})
         with self.assertRaisesRegex(trust.Invalid, "project service account bindings"):
             preflight()
 
@@ -215,7 +217,7 @@ class GcpTrustTest(unittest.TestCase):
         trust.check_ancestors(P, N, [own, folder])
         with self.assertRaises(trust.Invalid):
             trust.check_ancestors(P, N, [folder])
-        folder["policy"] = policy({("roles/owner", f"serviceAccount:{trust.account(P, 'deploy')}", None)})
+        folder["policy"] = policy({("roles/owner", f"serviceAccount:{trust.account(P, 'apply')}", None)})
         with self.assertRaises(trust.Invalid):
             trust.check_ancestors(P, N, [own, folder])
 
@@ -270,7 +272,7 @@ class OwnerPrintTest(unittest.TestCase):
             sa_grants = grants("gcloud iam service-accounts add-iam-policy-binding ", 4)
             self.assertEqual(sa_grants, {
                 trust.account(P, identity): trust.binding_entries(expected["account_policies"][identity], identity)
-                for identity in ("bootstrap", "deploy", "proof", "run")
+                for identity in ("apply", "plan", "run")
             })
             self.assertEqual(grants("gcloud secrets add-iam-policy-binding ", 3),
                              {"stoop-metrics-pkey": trust.binding_entries(expected["secret_policy"], "secret")})
@@ -278,7 +280,7 @@ class OwnerPrintTest(unittest.TestCase):
                              {f"gs://{B}": trust.expected_bucket_bindings(P, B)})
             self.assertIn("environments/production-bootstrap", result.stdout)
             self.assertIn("environments/production", result.stdout)
-            for identity in ("bootstrap", "deploy", "proof"):
+            for identity in ("apply", "plan"):
                 self.assertIn(f"attribute.stoop_identity/{identity}", result.stdout)
             self.assertIn("can_admins_bypass", result.stdout)
             self.assertIn("43164", result.stdout)

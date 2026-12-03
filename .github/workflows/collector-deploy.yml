@@ -91,7 +91,7 @@ jobs:
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-proof@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-plan@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
@@ -105,9 +105,41 @@ jobs:
         # stoop: unwrapped -- reads the serving revision
         run: collector/scripts/preflight-release.sh "$METRICS_GCP_PROJECT" "$GITHUB_SHA"
 
-  bootstrap:
+  plan_bootstrap:
     needs: preflight
     if: needs.preflight.outputs.deploy == 'true' && needs.preflight.outputs.bootstrap == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      actions: ${{ steps.preview.outputs.actions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ env.METRICS_GCP_PROJECT }}
+          workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
+          service_account: stoop-metrics-plan@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - name: Preview bootstrap plan
+        id: preview
+        shell: bash
+        # stoop: unwrapped -- reads remote state and cloud resources without a state lock
+        run: collector/scripts/plan-readonly.sh bootstrap
+
+  bootstrap:
+    needs: [preflight, plan_bootstrap]
+    if: needs.preflight.outputs.deploy == 'true' && needs.preflight.outputs.bootstrap == 'true' && needs.plan_bootstrap.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production-bootstrap
@@ -141,7 +173,7 @@ jobs:
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-bootstrap@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
@@ -151,6 +183,8 @@ jobs:
           terraform_wrapper: false
       - name: Apply bootstrap plan
         shell: bash
+        env:
+          PREVIEW_ACTIONS: ${{ needs.plan_bootstrap.outputs.actions }}
         # stoop: unwrapped -- applies the checked bootstrap plan
         run: |
           set -euo pipefail
@@ -159,25 +193,70 @@ jobs:
           plan="$RUNNER_TEMP/stoop-bootstrap.tfplan"
           planjson="$RUNNER_TEMP/stoop-bootstrap-plan.json"
           versions="$RUNNER_TEMP/stoop-secret-versions.json"
-          trap 'rm -f "$plan" "$planjson" "$versions"' EXIT
+          runlog="$RUNNER_TEMP/stoop-bootstrap-terraform.log"
+          summary="$RUNNER_TEMP/stoop-bootstrap-summary.txt"
+          trap 'rm -f "$plan" "$planjson" "$versions" "$runlog" "$summary"' EXIT
           root=collector/terraform/bootstrap
           terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
-            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/bootstrap
+            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/bootstrap > "$runlog" 2>&1 || { echo 'Bootstrap initialization failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m \
-            -var="project_id=$METRICS_GCP_PROJECT" -out="$plan"
-          terraform -chdir="$root" show -json "$plan" > "$planjson"
-          python3 collector/terraform/check-plan.py bootstrap "$planjson"
+            -var="project_id=$METRICS_GCP_PROJECT" -out="$plan" > "$runlog" 2>&1 || { echo 'Bootstrap plan failed.' >&2; exit 1; }
+          terraform -chdir="$root" show -json "$plan" > "$planjson" 2>> "$runlog"
+          echo 'Refreshed bootstrap apply plan (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
+          python3 collector/terraform/check-plan.py bootstrap "$planjson" > "$summary"
+          cat "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$(tail -n 1 "$summary")" != "$PREVIEW_ACTIONS" ]]; then
+            echo 'Bootstrap action counts changed since approval; refusing apply.' | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          echo 'Bootstrap action counts match the preview.' >> "$GITHUB_STEP_SUMMARY"
           gcloud secrets versions list stoop-metrics-pkey --project "$METRICS_GCP_PROJECT" --format=json > "$versions"
           python3 collector/scripts/check-secret-version.py "$planjson" "$versions"
-          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan"
+          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan" > "$runlog" 2>&1 || { echo 'Bootstrap apply failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
-            -var="project_id=$METRICS_GCP_PROJECT"
+            -var="project_id=$METRICS_GCP_PROJECT" > "$runlog" 2>&1 || { echo 'Bootstrap post-apply plan is not clean.' >&2; exit 1; }
 
-  deploy:
+  plan_runtime:
     needs: [preflight, bootstrap]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
       needs.preflight.outputs.deploy == 'true' &&
+      (needs.bootstrap.result == 'success' ||
+       (needs.bootstrap.result == 'skipped' && needs.preflight.outputs.bootstrap == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      actions: ${{ steps.preview.outputs.actions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ env.METRICS_GCP_PROJECT }}
+          workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
+          service_account: stoop-metrics-plan@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - name: Preview runtime plan
+        id: preview
+        shell: bash
+        # stoop: unwrapped -- reads remote state and cloud resources without a state lock
+        run: collector/scripts/plan-readonly.sh runtime
+
+  deploy:
+    needs: [preflight, bootstrap, plan_runtime]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.preflight.outputs.deploy == 'true' && needs.plan_runtime.result == 'success' &&
       (needs.bootstrap.result == 'success' ||
        (needs.bootstrap.result == 'skipped' && needs.preflight.outputs.bootstrap == 'false'))
     runs-on: ubuntu-latest
@@ -244,7 +323,7 @@ jobs:
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-deploy@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-apply@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
@@ -328,21 +407,34 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ steps.image.outputs.image }}
+          PREVIEW_ACTIONS: ${{ needs.plan_runtime.outputs.actions }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
         run: |
           set -euo pipefail
           umask 077
+          for key in "${!TF_LOG@}"; do unset "$key"; done
           plan="$RUNNER_TEMP/stoop-runtime.tfplan"
-          trap 'rm -f "$plan"' EXIT
+          planjson="$RUNNER_TEMP/stoop-runtime-plan.json"
+          runlog="$RUNNER_TEMP/stoop-runtime-terraform.log"
+          summary="$RUNNER_TEMP/stoop-runtime-summary.txt"
+          trap 'rm -f "$plan" "$planjson" "$runlog" "$summary"' EXIT
           root=collector/terraform/runtime
           terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
-            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime
+            -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime > "$runlog" 2>&1 || { echo 'Runtime initialization failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m \
-            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -out="$plan"
-          terraform -chdir="$root" show -json "$plan" | python3 collector/terraform/check-plan.py runtime -
-          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan"
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -out="$plan" > "$runlog" 2>&1 || { echo 'Runtime plan failed.' >&2; exit 1; }
+          terraform -chdir="$root" show -json "$plan" > "$planjson" 2>> "$runlog"
+          echo 'Refreshed runtime apply plan using the built image (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
+          python3 collector/terraform/check-plan.py runtime "$planjson" > "$summary"
+          cat "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$(tail -n 1 "$summary")" != "$PREVIEW_ACTIONS" ]]; then
+            echo 'Runtime action counts changed since approval; refusing apply.' | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          echo 'Runtime action counts match the preview; the image digest differs from the sentinel.' >> "$GITHUB_STEP_SUMMARY"
+          terraform -chdir="$root" apply -input=false -no-color -lock-timeout=5m "$plan" > "$runlog" 2>&1 || { echo 'Runtime apply failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
-            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA"
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" > "$runlog" 2>&1 || { echo 'Runtime post-apply plan is not clean.' >&2; exit 1; }
       - name: Protect the new serving image
         if: steps.freshness.outputs.deploy == 'true'
         shell: bash
@@ -413,7 +505,7 @@ jobs:
         with:
           project_id: ${{ env.METRICS_GCP_PROJECT }}
           workload_identity_provider: ${{ env.METRICS_WIF_PROVIDER }}
-          service_account: stoop-metrics-proof@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
+          service_account: stoop-metrics-plan@${{ env.METRICS_GCP_PROJECT }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'

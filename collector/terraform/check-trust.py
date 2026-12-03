@@ -8,26 +8,26 @@ import sys
 
 
 PROJECT_ROLES = {
-    "bootstrap": {
+    "apply": {
         "roles/artifactregistry.admin", "roles/datastore.owner",
         "roles/firebasehosting.admin", "roles/firebaserules.admin",
         "roles/logging.configWriter", "roles/serviceusage.serviceUsageConsumer",
+        "roles/run.admin", "roles/cloudscheduler.admin", "roles/datastore.indexAdmin",
+        "roles/artifactregistry.writer",
     },
-    "deploy": {
-        "roles/run.admin", "roles/firebasehosting.admin", "roles/cloudscheduler.admin",
-        "roles/datastore.indexAdmin", "roles/artifactregistry.writer",
-        "roles/serviceusage.serviceUsageConsumer",
-    },
-    "proof": {
+    "plan": {
         "roles/run.viewer", "roles/logging.viewer", "roles/firebaserules.viewer",
         "roles/iam.workloadIdentityPoolViewer",
     },
 }
 PROOF_PERMISSIONS = {
-    "datastore.indexes.get", "datastore.indexes.list",
+    "artifactregistry.repositories.get", "cloudscheduler.jobs.get",
+    "datastore.databases.get", "datastore.indexes.get", "datastore.indexes.list",
+    "firebase.projects.get", "firebasehosting.sites.get",
     "iam.roles.get", "iam.serviceAccountKeys.list", "iam.serviceAccounts.getIamPolicy", "iam.serviceAccounts.list",
     "resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy",
-    "secretmanager.secrets.getIamPolicy", "storage.buckets.get", "storage.buckets.getIamPolicy",
+    "secretmanager.secrets.get", "secretmanager.secrets.getIamPolicy", "secretmanager.versions.get",
+    "serviceusage.services.use", "storage.buckets.get", "storage.buckets.getIamPolicy",
 }
 SDK_ROLES = {"roles/firebase.sdkAdminServiceAgent", "roles/iam.serviceAccountTokenCreator"}
 REPOSITORY = "jwaldrip/stoop"
@@ -35,9 +35,9 @@ IMMUTABLE_REPO = "repo:jwaldrip@43164/stoop@1461965814"
 CALLER = f"{REPOSITORY}/.github/workflows/collector.yml@refs/heads/main"
 DEPLOY = f"{REPOSITORY}/.github/workflows/collector-deploy.yml@refs/heads/main"
 MAPPING_IDENTITY = (
-    f"assertion.sub == '{IMMUTABLE_REPO}:environment:production-bootstrap' && assertion.job_workflow_ref == '{DEPLOY}' ? 'bootstrap' : "
-    f"assertion.sub == '{IMMUTABLE_REPO}:environment:production' && assertion.job_workflow_ref == '{DEPLOY}' ? 'deploy' : "
-    f"assertion.sub == '{IMMUTABLE_REPO}:ref:refs/heads/main' && assertion.job_workflow_ref == '{DEPLOY}' ? 'proof' : 'none'"
+    f"assertion.sub == '{IMMUTABLE_REPO}:environment:production-bootstrap' && assertion.job_workflow_ref == '{DEPLOY}' ? 'apply' : "
+    f"assertion.sub == '{IMMUTABLE_REPO}:environment:production' && assertion.job_workflow_ref == '{DEPLOY}' ? 'apply' : "
+    f"assertion.sub == '{IMMUTABLE_REPO}:ref:refs/heads/main' && assertion.job_workflow_ref == '{DEPLOY}' ? 'plan' : 'none'"
 )
 ATTRIBUTE_CONDITION = (
     "assertion.repository_id == '1461965814' && assertion.repository_owner_id == '43164' && "
@@ -152,20 +152,21 @@ def expected_project_bindings(project):
     for ident, roles in PROJECT_ROLES.items():
         for role in roles:
             expected.add((role, f"serviceAccount:{account(project, ident)}", None))
-    expected.add((f"projects/{project}/roles/stoopMetricsProofReader", f"serviceAccount:{account(project, 'proof')}", None))
+    expected.add((f"projects/{project}/roles/stoopMetricsProofReader", f"serviceAccount:{account(project, 'plan')}", None))
     expected.add(("roles/datastore.user", f"serviceAccount:{account(project, 'run')}", condition(
         "stoop-metrics-collector-database", f"resource.name=='projects/{project}/databases/(default)'")))
     return expected
 
 
 def expected_bucket_bindings(project, bucket):
-    result = set()
-    for ident in ("bootstrap", "deploy"):
-        member = f"serviceAccount:{account(project, ident)}"
-        root = "bootstrap" if ident == "bootstrap" else "runtime"
-        result.add(("roles/storage.legacyBucketReader", member, None))
-        result.add(("roles/storage.objectUser", member, condition(
+    apply = f"serviceAccount:{account(project, 'apply')}"
+    plan = f"serviceAccount:{account(project, 'plan')}"
+    result = {("roles/storage.legacyBucketReader", apply, None)}
+    for root in ("bootstrap", "runtime"):
+        result.add(("roles/storage.objectUser", apply, condition(
             f"stoop-metrics-{root}-state", f"resource.name.startsWith('projects/_/buckets/{bucket}/objects/collector/{root}/')")))
+        result.add(("roles/storage.objectViewer", plan, condition(
+            f"stoop-metrics-{root}-plan-state", f"resource.name=='projects/_/buckets/{bucket}/objects/collector/{root}/default.tfstate'")))
     return result
 
 
@@ -182,13 +183,13 @@ def check_iam(project, number, account_policies, project_policy, secret_policy, 
               bucket=None, bucket_policy=None, complete=True):
     require(bool(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)), "invalid project id")
     require(bool(re.fullmatch(r"[0-9]+", number)), "invalid project number")
-    require(set(account_policies) == {"bootstrap", "deploy", "proof", "run"}, "missing or extra service account policy")
-    for ident in ("bootstrap", "deploy", "proof"):
+    require(set(account_policies) == {"apply", "plan", "run"}, "missing or extra service account policy")
+    for ident in ("apply", "plan"):
         principal = f"principalSet://iam.googleapis.com/{pool_name(number)}/attribute.stoop_identity/{ident}"
         actual = binding_entries(account_policies[ident], f"{ident} account policy")
         expected = {("roles/iam.workloadIdentityUser", principal, None)}
         require(actual == expected if complete else actual <= expected, f"{ident} account policy bindings differ")
-    expected = {("roles/iam.serviceAccountUser", f"serviceAccount:{account(project, 'deploy')}", None)}
+    expected = {("roles/iam.serviceAccountUser", f"serviceAccount:{account(project, 'apply')}", None)}
     actual = binding_entries(account_policies["run"], "run account policy")
     require(actual == expected if complete else actual <= expected, "run account policy bindings differ")
 
@@ -213,8 +214,8 @@ def check_iam(project, number, account_policies, project_policy, secret_policy, 
     require(found == expected if complete else found <= expected, "project service account bindings differ")
 
     secret = {
-        ("roles/secretmanager.secretVersionAdder", f"serviceAccount:{account(project, 'bootstrap')}", None),
-        ("roles/secretmanager.viewer", f"serviceAccount:{account(project, 'bootstrap')}", None),
+        ("roles/secretmanager.secretVersionAdder", f"serviceAccount:{account(project, 'apply')}", None),
+        ("roles/secretmanager.viewer", f"serviceAccount:{account(project, 'apply')}", None),
         ("roles/secretmanager.secretAccessor", f"serviceAccount:{account(project, 'run')}", None),
     }
     actual = binding_entries(secret_policy, "secret policy")
@@ -226,11 +227,11 @@ def check_iam(project, number, account_policies, project_policy, secret_policy, 
         item = obj(item, "service account")
         email = item.get("email")
         require(isinstance(email, str) and email, "service account missing email")
-        if email in {account(project, ident) for ident in ("bootstrap", "deploy", "proof", "run")}:
+        if email in {account(project, ident) for ident in ("apply", "plan", "run")}:
             require(item.get("disabled", False) is False, f"required service account disabled: {email}")
         emails.append(email)
     require(len(emails) == len(set(emails)), "duplicate service account")
-    require({account(project, ident) for ident in ("bootstrap", "deploy", "proof", "run")} <= set(emails),
+    require({account(project, ident) for ident in ("apply", "plan", "run")} <= set(emails),
             "missing required service account")
     require(set(keys) == set(emails), "key inventory must cover every service account")
     for email in emails:
@@ -240,10 +241,12 @@ def check_iam(project, number, account_policies, project_policy, secret_policy, 
         require(bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", bucket)) and ".." not in bucket,
                 "invalid bucket")
         bucket_entries = binding_entries(bucket_policy, "bucket policy")
-        members = {f"serviceAccount:{account(project, ident)}" for ident in ("bootstrap", "deploy", "proof", "run")}
+        members = {f"serviceAccount:{account(project, ident)}" for ident in ("apply", "plan", "run")}
         found = {entry for entry in bucket_entries if entry[1] in members}
         expected = expected_bucket_bindings(project, bucket)
         require(found == expected if complete else found <= expected, "bucket CI bindings differ")
+        legacy = {f"serviceAccount:{account(project, ident)}" for ident in ("bootstrap", "deploy", "proof")}
+        require(not any(member in legacy for _, member, _ in bucket_entries), "legacy collector identity has bucket access")
         require(not any(member in {"allUsers", "allAuthenticatedUsers"} or "workloadIdentityPools/stoop-github" in member
                         for _, member, _ in bucket_entries), "bucket has public or pool principal binding")
 
@@ -277,7 +280,7 @@ def check_ancestors(project, number, policies):
     policies = array(policies, "ancestor policies")
     own = [p for p in policies if isinstance(p, dict) and p.get("type") == "project" and p.get("id") == project]
     require(len(own) == 1, "ancestor inventory must include the project exactly once")
-    forbidden = {f"serviceAccount:{account(project, ident)}" for ident in ("bootstrap", "deploy", "proof", "run")}
+    forbidden = {f"serviceAccount:{account(project, ident)}" for ident in ("apply", "plan", "run", "bootstrap", "deploy", "proof")}
     for item in policies:
         item = obj(item, "ancestor")
         require(item.get("type") in {"project", "folder", "organization"}, "unknown ancestor type")

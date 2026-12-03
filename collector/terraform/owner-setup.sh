@@ -17,11 +17,10 @@ pool=stoop-github
 provider=stoop-main
 pool_resource=projects/$number/locations/global/workloadIdentityPools/$pool
 provider_resource=$pool_resource/providers/$provider
-bootstrap=stoop-metrics-bootstrap@$project.iam.gserviceaccount.com
-deploy=stoop-metrics-deploy@$project.iam.gserviceaccount.com
-proof=stoop-metrics-proof@$project.iam.gserviceaccount.com
+apply=stoop-metrics-apply@$project.iam.gserviceaccount.com
+plan=stoop-metrics-plan@$project.iam.gserviceaccount.com
 runtime=stoop-metrics-run@$project.iam.gserviceaccount.com
-proof_permissions='datastore.indexes.get,datastore.indexes.list,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.getIamPolicy,storage.buckets.get,storage.buckets.getIamPolicy'
+proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.get,datastore.indexes.get,datastore.indexes.list,firebase.projects.get,firebasehosting.sites.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy'
 tmp=${TMPDIR:-/tmp}/stoop-metrics-owner-$$
 
 show_plain() { printf '%q ' "$@"; printf '\n'; }
@@ -89,7 +88,7 @@ configure_environment() {
   if [[ $mode == print || $present == true ]]; then
     notice "Existing $environment environment: inspect branch rules before updating."
     capture "$tmp/environment-before.json" gh api "$api/environments/$environment"
-    run jq -e --arg e "$environment" 'type == "object" and .name == $e and (.deployment_branch_policy == null or ((.deployment_branch_policy.custom_branch_policies | type) == "boolean" and (.deployment_branch_policy.protected_branches | type) == "boolean"))' "$tmp/environment-before.json"
+    run jq -e --arg e "$environment" '.name == $e and (.deployment_branch_policy == null or (.deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false)) and all(.protection_rules[]?; .type == "branch_policy" or (.type == "wait_timer" and .wait_timer == 0) or (.type == "required_reviewers" and .prevent_self_review == false and (.reviewers | length) == 1 and .reviewers[0].type == "User" and .reviewers[0].reviewer.id == 43164))' "$tmp/environment-before.json"
     if [[ $mode == print ]]; then notice 'The following branch policy lookup applies if custom branch policies are enabled.'; fi
     if [[ $mode == print ]] || jq -e '.deployment_branch_policy.custom_branch_policies == true' "$tmp/environment-before.json" >/dev/null; then
       capture "$tmp/branches-before.json" gh api "$api/environments/$environment/deployment-branch-policies?per_page=100"
@@ -187,7 +186,7 @@ collect_iam() {
   if [[ $command == gcp ]]; then
     trust_args+=(--pool "$tmp/pool.json" --providers "$tmp/providers.json" --provider "$tmp/provider.json")
   fi
-  for ident in bootstrap deploy proof run; do
+  for ident in apply plan run; do
     email=stoop-metrics-$ident@$project.iam.gserviceaccount.com
     capture "$tmp/$ident-policy.json" gcloud iam service-accounts get-iam-policy "$email" --project="$project" --format=json
     trust_args+=(--service-account "$ident=$tmp/$ident-policy.json")
@@ -232,7 +231,7 @@ setup_cloud() {
 
   list_accounts
   local ident email present
-  for ident in bootstrap deploy proof run; do
+  for ident in apply plan run; do
     email=stoop-metrics-$ident@$project.iam.gserviceaccount.com
     present=false
     if [[ $mode != print ]]; then present=$(jq -r --arg e "$email" '[.[] | select(.email == $e)] | length == 1' "$tmp/accounts.json"); fi
@@ -290,26 +289,23 @@ setup_cloud() {
   collect_iam preflight-iam
 
   local role member
-  for role in roles/artifactregistry.admin roles/datastore.owner roles/firebasehosting.admin roles/firebaserules.admin roles/logging.configWriter roles/serviceusage.serviceUsageConsumer; do
-    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$bootstrap" --role="$role" --condition=None --quiet
-  done
-  for role in roles/run.admin roles/firebasehosting.admin roles/cloudscheduler.admin roles/datastore.indexAdmin roles/artifactregistry.writer roles/serviceusage.serviceUsageConsumer; do
-    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$deploy" --role="$role" --condition=None --quiet
+  for role in roles/artifactregistry.admin roles/datastore.owner roles/firebasehosting.admin roles/firebaserules.admin roles/logging.configWriter roles/serviceusage.serviceUsageConsumer roles/run.admin roles/cloudscheduler.admin roles/datastore.indexAdmin roles/artifactregistry.writer; do
+    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$apply" --role="$role" --condition=None --quiet
   done
   for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer "projects/$project/roles/stoopMetricsProofReader"; do
-    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$proof" --role="$role" --condition=None --quiet
+    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$plan" --role="$role" --condition=None --quiet
   done
   retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/(default)',title=stoop-metrics-collector-database" --quiet
-  retry gcloud iam service-accounts add-iam-policy-binding "$runtime" --project="$project" --member="serviceAccount:$deploy" --role=roles/iam.serviceAccountUser --condition=None --quiet
+  retry gcloud iam service-accounts add-iam-policy-binding "$runtime" --project="$project" --member="serviceAccount:$apply" --role=roles/iam.serviceAccountUser --condition=None --quiet
 
-  retry gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$bootstrap" --role=roles/secretmanager.secretVersionAdder --condition=None --quiet
-  retry gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$bootstrap" --role=roles/secretmanager.viewer --condition=None --quiet
+  retry gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$apply" --role=roles/secretmanager.secretVersionAdder --condition=None --quiet
+  retry gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$apply" --role=roles/secretmanager.viewer --condition=None --quiet
   retry gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$runtime" --role=roles/secretmanager.secretAccessor --condition=None --quiet
 
-  for ident in bootstrap deploy; do
-    if [[ $ident == bootstrap ]]; then email=$bootstrap; root=bootstrap; else email=$deploy; root=runtime; fi
-    retry gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$email" --role=roles/storage.legacyBucketReader --condition=None --quiet
-    retry gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$email" --role=roles/storage.objectUser "--condition=expression=resource.name.startsWith('projects/_/buckets/$bucket/objects/collector/$root/'),title=stoop-metrics-$root-state" --quiet
+  retry gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$apply" --role=roles/storage.legacyBucketReader --condition=None --quiet
+  for root in bootstrap runtime; do
+    retry gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$apply" --role=roles/storage.objectUser "--condition=expression=resource.name.startsWith('projects/_/buckets/$bucket/objects/collector/$root/'),title=stoop-metrics-$root-state" --quiet
+    retry gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$plan" --role=roles/storage.objectViewer "--condition=expression=resource.name=='projects/_/buckets/$bucket/objects/collector/$root/default.tfstate',title=stoop-metrics-$root-plan-state" --quiet
   done
 
   list_pools
@@ -328,7 +324,7 @@ setup_cloud() {
   fi
   if [[ $mode != print && $present == false ]]; then list_providers; fi
   local mapping condition provider_present=false
-  mapping="^~^google.subject=assertion.sub~attribute.stoop_identity=assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production-bootstrap' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'bootstrap' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'deploy' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:ref:refs/heads/main' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'proof' : 'none'"
+  mapping="^~^google.subject=assertion.sub~attribute.stoop_identity=assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production-bootstrap' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'apply' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'apply' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:ref:refs/heads/main' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'plan' : 'none'"
   condition="assertion.repository_id == '1461965814' && assertion.repository_owner_id == '43164' && assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main' && attribute.stoop_identity != 'none'"
   if [[ $mode != print ]]; then provider_present=$(jq -r 'length == 1' "$tmp/providers.json"); fi
   if [[ $mode == print || $provider_present == false ]]; then
@@ -344,7 +340,7 @@ setup_cloud() {
   list_providers
   capture "$tmp/provider.json" gcloud iam workload-identity-pools providers describe "$provider" --project="$project" --location=global --workload-identity-pool="$pool" --format=json
   run python3 "$checker" provider --project-number "$number" --pool "$tmp/pool.json" --providers "$tmp/providers.json" --provider "$tmp/provider.json"
-  for ident in bootstrap deploy proof; do
+  for ident in apply plan; do
     email=stoop-metrics-$ident@$project.iam.gserviceaccount.com
     member=principalSet://iam.googleapis.com/$pool_resource/attribute.stoop_identity/$ident
     retry gcloud iam service-accounts add-iam-policy-binding "$email" --project="$project" --member="$member" --role=roles/iam.workloadIdentityUser --condition=None --quiet

@@ -38,8 +38,8 @@ run "runtime_resources" {
     error_message = "Cloud Run must receive the exact configuration and secret version 1."
   }
   assert {
-    condition     = !var.reports_accepted && !var.developer_reports_accepted && var.reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "true"
-    error_message = "Reporting defaults off and reads default on."
+    condition     = !var.reports_accepted && !var.developer_reports_accepted && !var.reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false"
+    error_message = "All reporting and read switches must default off."
   }
   assert {
     condition     = google_cloud_scheduler_job.totals_refresh.schedule == "*/15 * * * *" && google_cloud_scheduler_job.totals_refresh.time_zone == "Etc/UTC" && google_cloud_scheduler_job.totals_refresh.attempt_deadline == "30s" && one(google_cloud_scheduler_job.totals_refresh.retry_config).retry_count == 0 && one(google_cloud_scheduler_job.totals_refresh.http_target).http_method == "GET" && one(google_cloud_scheduler_job.totals_refresh.http_target).uri == "${google_cloud_run_v2_service.collector.uri}/v1/totals" && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oidc_token) == 0 && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oauth_token) == 0
@@ -51,13 +51,13 @@ run "runtime_resources" {
   }
 }
 
-run "reads_off" {
+run "reads_on" {
   command = plan
   variables {
-    reads_accepted = false
+    reads_accepted = true
   }
   assert {
-    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false" && output.reads_accepted == false
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "true" && output.reads_accepted == true
     error_message = "The reads switch must reach Cloud Run and the output."
   }
 }

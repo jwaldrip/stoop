@@ -152,7 +152,7 @@ fi
         self.assertIn("queue: max", TEXT)
         self.assertIn("environment: production-bootstrap", TEXT)
         self.assertIn("environment: production", TEXT)
-        for identity in ("bootstrap", "deploy", "proof"):
+        for identity in ("apply", "plan"):
             self.assertIn(f"service_account: stoop-metrics-{identity}@", TEXT)
         guards = re.findall(r"(?ms)^  (?:preflight|proof):\n.*?^    if: >-\n(.*?)(?=^    [a-z])", TEXT)
         self.assertEqual(len(guards), 2)
@@ -167,6 +167,73 @@ fi
             ):
                 self.assertIn(expected, guard)
 
+    def test_read_only_plans_gate_both_protected_applies(self):
+        def job(name):
+            match = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [a-z_]+:\n|\Z)", TEXT)
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        for root in ("bootstrap", "runtime"):
+            with self.subTest(root=root):
+                preview = job(f"plan_{root}")
+                self.assertIn("service_account: stoop-metrics-plan@", preview)
+                self.assertNotIn("environment: production", preview)
+                self.assertIn(f"collector/scripts/plan-readonly.sh {root}", preview)
+                apply = job("bootstrap" if root == "bootstrap" else "deploy")
+                self.assertIn(f"needs.plan_{root}.result == 'success'", apply)
+                self.assertIn("service_account: stoop-metrics-apply@", apply)
+                self.assertIn("environment: production", apply)
+                script = step_script(f"Apply {root} plan")
+                self.assertIn('> "$runlog" 2>&1', script)
+                self.assertIn('> "$planjson"', script)
+                self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', script)
+
+        plan_script = (ROOT / "collector/scripts/plan-readonly.sh").read_text()
+        self.assertIn("backend \"local\" {}", plan_script)
+        self.assertIn("default.tfstate?alt=media", plan_script)
+        self.assertIn("-lock=false", plan_script)
+        self.assertIn("404) rm -f \"$state\"", plan_script)
+        self.assertIn("*) echo", plan_script)
+        self.assertIn("sentinel image digest", plan_script)
+        self.assertNotIn("upload-artifact", TEXT)
+
+    def test_runtime_apply_refuses_changed_preview_actions(self):
+        spec = importlib.util.spec_from_file_location(
+            "plan_fixtures", ROOT / "collector/terraform/check_plan_test.py"
+        )
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        plan_file = self.directory / "fixture.json"
+        plan_file.write_text(json.dumps(fixtures.plan("runtime")))
+        marker = self.directory / "applied"
+        summary = self.directory / "summary"
+        self._fake(
+            "terraform",
+            r'''#!/usr/bin/env bash
+set -eu
+case "$2" in
+  init|plan) exit 0 ;;
+  show) cat "$MOCK_PLAN" ;;
+  apply) touch "$MARKER" ;;
+  *) exit 9 ;;
+esac
+''',
+        )
+        variables = {
+            "MOCK_PLAN": str(plan_file), "MARKER": str(marker),
+            "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(summary),
+            "IMAGE": "ignored-by-fake-terraform",
+        }
+        changed = "actions: create=0, update=0, replace=0, delete=0, no-op=5"
+        result = self.run_step("Apply runtime plan", **(variables | {"PREVIEW_ACTIONS": changed}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertIn("changed since approval", result.stderr)
+        matching = "actions: create=5, update=0, replace=0, delete=0, no-op=0"
+        result = self.run_step("Apply runtime plan", **(variables | {"PREVIEW_ACTIONS": matching}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists())
+
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_]+\b", TEXT)),
@@ -179,11 +246,12 @@ fi
                 script = step_script(f"Apply {root} plan")
                 self.assertIn(f"root=collector/terraform/{root}", script)
                 self.assertIn(f"-backend-config=prefix=collector/{root}", script)
+                apply = script.index(' -chdir="$root" apply ')
                 self.assertLess(script.index(" show -json "), script.index(f"check-plan.py {root} "))
-                self.assertLess(script.index(f"check-plan.py {root} "), script.index(" apply "))
-                self.assertGreater(script.index("-detailed-exitcode"), script.index(" apply "))
+                self.assertLess(script.index(f"check-plan.py {root} "), apply)
+                self.assertGreater(script.index("-detailed-exitcode"), apply)
                 if root == "bootstrap":
-                    self.assertLess(script.index("check-secret-version.py"), script.index(" apply "))
+                    self.assertLess(script.index("check-secret-version.py"), apply)
                     self.assertIn('for key in "${!TF_LOG@}"; do unset "$key"; done', script)
         runtime = step_script("Apply runtime plan")
         for argument in (

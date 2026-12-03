@@ -49,5 +49,5 @@ variable "reads_accepted" {
   description = "Accept uncached reads; set false to return 410."
   type        = bool
   nullable    = false
-  default     = true
+  default     = false
 }

@@ -65,7 +65,7 @@ def fixtures():
     ]
     env_values = {
         "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "false",
-        "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "true", "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+        "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "false", "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
@@ -101,7 +101,7 @@ def plan(root, *, existing=False, **overrides):
     variables = {"project_id": {"value": PROJECT}}
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
-                          "reads_accepted": {"value": True}})
+                          "reads_accepted": {"value": False}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
                         "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False}}}} if existing else None
     return {"errored": False, "complete": True, "variables": variables, "prior_state": prior,
@@ -137,6 +137,14 @@ class PlanGuardTest(unittest.TestCase):
             for existing in (False, True):
                 with self.subTest(root=root, existing=existing):
                     self.assert_accepts(root, plan(root, existing=existing))
+
+    def test_summary_contains_actions_but_not_values(self):
+        candidate = plan("runtime")
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("actions: create=5, update=0, replace=0, delete=0, no-op=0", result.stdout)
+        self.assertNotIn(PROJECT, result.stdout)
+        self.assertNotIn(DIGEST, result.stdout)
 
     def test_iam_and_unlisted_types_are_always_rejected(self):
         for root in ("bootstrap", "runtime"):

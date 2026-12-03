@@ -47,6 +47,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if h.Reads == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

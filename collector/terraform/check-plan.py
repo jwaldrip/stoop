@@ -403,6 +403,14 @@ def main():
         print(f"plan rejected: {error}", file=sys.stderr)
         return 1
     print(f"plan accepted: {args.root}, {count} managed changes, {'initial' if first_plan else 'existing'} state")
+    actions = {"create": 0, "update": 0, "replace": 0, "delete": 0, "no-op": 0}
+    for resource in plan.get("resource_changes", []):
+        if resource.get("mode") != "managed":
+            continue
+        change = resource["change"]["actions"]
+        label = "replace" if len(change) == 2 else change[0]
+        actions[label] += 1
+    print("actions: " + ", ".join(f"{name}={count}" for name, count in actions.items()))
     return 0
 
 
