@@ -27,11 +27,12 @@ PROJECT_ROLES = {
 }
 # Google role definitions list permissions as `service.resource.verb` and, for
 # newer services, as `service.googleapis.com/resource.verb`. Both forms are
-# accepted; the second form is treated as dangerous unless its verb is read-only.
+# accepted; the second form is dangerous unless its verb is on an exact read-only
+# allowlist (prefix matching would pass getAccessToken and similar).
 PERMISSION_FORMAT = re.compile(
     r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}"
     r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.googleapis\.com/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
-READ_VERB_PREFIXES = ("get", "list", "view")
+SLASH_FORM_READ_VERBS = {"get", "list", "getIamPolicy", "getAttestationRules"}
 IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply", "run")
 WIF_IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply")
 RETIRED_IDENTITIES = ("apply", "bootstrap", "deploy", "proof")
@@ -146,7 +147,7 @@ def state_authority(permissions):
 def dangerous_permissions(permissions):
     authority = state_authority(permissions)
     unclassified = {permission for permission in permissions if "/" in permission
-                    and not permission.rsplit(".", 1)[-1].startswith(READ_VERB_PREFIXES)}
+                    and permission.rsplit(".", 1)[-1] not in SLASH_FORM_READ_VERBS}
     return (set(permissions) & DANGEROUS_PERMISSIONS) | authority | unclassified
 
 

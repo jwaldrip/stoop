@@ -655,6 +655,9 @@ class GcpTrustTest(unittest.TestCase):
         self.assertEqual(trust.dangerous_permissions(indexed["roles/iam.workloadIdentityPoolViewer"]), set())
         for permission in ("iam.googleapis.com/workloadIdentityPools.update",
                            "iam.googleapis.com/workloadIdentityPools.setIamPolicy",
+                           "iam.googleapis.com/serviceAccounts.getAccessToken",
+                           "iam.googleapis.com/serviceAccounts.getOpenIdToken",
+                           "iam.googleapis.com/workloadIdentityPools.viewAndModify",
                            "storage.googleapis.com/objects.create"):
             with self.subTest(permission=permission):
                 self.assertEqual(trust.dangerous_permissions({permission}), {permission})
