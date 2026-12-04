@@ -1,0 +1,34 @@
+output "service_uri" {
+  description = "Cloud Run service URI used by the scheduler."
+  value       = google_cloud_run_v2_service.collector.uri
+}
+
+output "hosting_origin" {
+  description = "Firebase Hosting default origin."
+  value       = module.contract.hosting_origin
+}
+
+output "public_origin" {
+  description = "Public authentication and Hosting origin."
+  value       = module.contract.public_origin
+}
+
+output "reports_accepted" {
+  description = "Whether ordinary reports are accepted."
+  value       = var.reports_accepted
+}
+
+output "developer_reports_accepted" {
+  description = "Whether developer reports are accepted."
+  value       = var.developer_reports_accepted
+}
+
+output "reads_accepted" {
+  description = "Whether uncached reads are accepted."
+  value       = var.reads_accepted
+}
+
+output "auth_routes_accepted" {
+  description = "Whether authenticated claim and delete requests are accepted."
+  value       = var.auth_routes_accepted
+}

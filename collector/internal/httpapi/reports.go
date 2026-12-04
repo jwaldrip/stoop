@@ -26,8 +26,10 @@ type Handler struct {
 	DeleteVerifier           TokenVerifier
 	Store                    store.Store
 	Key                      []byte
+	ReadsAccepted            bool
 	ReportsAccepted          bool
 	DeveloperReportsAccepted bool
+	AuthRoutesAccepted       bool
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +42,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if r.URL.Path == "/v1/claim" || r.URL.Path == "/v1/delete" {
+		if !h.AuthRoutesAccepted {
+			w.WriteHeader(http.StatusGone)
+			return
+		}
 		h.authenticated(w, r)
 		return
 	}

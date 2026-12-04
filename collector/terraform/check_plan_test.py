@@ -1,0 +1,422 @@
+import copy
+import json
+import pathlib
+import subprocess
+import sys
+import unittest
+
+
+GUARD = pathlib.Path(__file__).with_name("check-plan.py")
+PROJECT = "stoop-ci-test"
+DIGEST = "a" * 64
+RULES = (
+    "rules_version = '2';\n"
+    "service cloud.firestore {\n"
+    "  match /databases/{database}/documents {\n"
+    "    match /{document=**} {\n"
+    "      allow read, write: if false;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def change(kind, after, actions=None, **extra):
+    return {"mode": "managed", "type": kind,
+            "change": {"actions": actions or ["create"], "after": after, **extra}}
+
+
+def fixtures():
+    bootstrap = [
+        change("google_artifact_registry_repository", {
+            "project": PROJECT, "location": "us-central1", "repository_id": "collector", "format": "DOCKER",
+            "deletion_policy": "PREVENT", "cleanup_policy_dry_run": False,
+            "docker_config": [{"immutable_tags": False}],
+            "cleanup_policies": [
+                {"id": "keep-recent", "action": "KEEP", "most_recent_versions": [{"keep_count": 10}]},
+                {"id": "keep-protected", "action": "KEEP", "condition": [{"tag_state": "TAGGED", "tag_prefixes": ["serving", "rollback", "candidate"]}]},
+                {"id": "delete-untagged", "action": "DELETE", "condition": [{"tag_state": "UNTAGGED", "older_than": "604800s"}]},
+            ],
+        }),
+        change("google_firestore_database", {
+            "project": PROJECT, "name": "(default)", "location_id": "us-central1", "type": "FIRESTORE_NATIVE",
+            "delete_protection_state": "DELETE_PROTECTION_ENABLED", "deletion_policy": "PREVENT",
+        }),
+        change("google_firestore_field", {
+            "project": PROJECT, "database": "(default)", "collection": "jobs", "field": "expire_at",
+            "ttl_config": [{}], "index_config": [{"indexes": []}],
+        }),
+        change("google_firebaserules_ruleset", {
+            "project": PROJECT, "name": f"projects/{PROJECT}/rulesets/test-rules", "source": [{"files": [{"name": "firestore.rules", "content": RULES}]}],
+        }),
+        change("google_firebaserules_release", {"project": PROJECT, "name": "cloud.firestore", "ruleset_name": f"projects/{PROJECT}/rulesets/test-rules"}),
+        change("google_logging_project_exclusion", {
+            "project": PROJECT, "name": "stoop-metrics-requests", "disabled": False,
+            "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-metrics" AND log_id("run.googleapis.com/requests")',
+        }),
+        change("google_secret_manager_secret_version", {
+            "secret": f"projects/{PROJECT}/secrets/stoop-metrics-pkey", "version": "1", "deletion_policy": "PREVENT",
+            "secret_data_wo_version": "1", "is_secret_data_base64": False, "secret_data": None, "enabled": True,
+        }),
+        change("google_firebase_hosting_site", {"project": PROJECT, "site_id": f"{PROJECT}-metrics", "deletion_policy": "PREVENT"}),
+        change("google_firebase_hosting_custom_domain", {
+            "project": PROJECT, "site_id": f"{PROJECT}-metrics", "custom_domain": "metrics.stoop.build", "deletion_policy": "PREVENT",
+        }),
+    ]
+    env_values = {
+        "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "false",
+        "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false",
+        "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+        "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
+    }
+    env = [{"name": name, "value": value} for name, value in env_values.items()]
+    env.append({"name": "PKEY_SECRET", "value_source": [{"secret_key_ref": [{"secret": "stoop-metrics-pkey", "version": "1"}]}]})
+    runtime = [
+        change("google_cloud_run_v2_service", {
+            "project": PROJECT, "name": "stoop-metrics", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
+            "invoker_iam_disabled": True, "default_uri_disabled": False,
+            "template": [{"service_account": f"stoop-metrics-run@{PROJECT}.iam.gserviceaccount.com", "volumes": [],
+                          "scaling": [{"max_instance_count": 3}],
+                          "containers": [{"image": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}",
+                                          "env": env, "volume_mounts": []}]}],
+        }),
+        change("google_firebase_hosting_version", {
+            "site_id": f"{PROJECT}-metrics", "config": [{"rewrites": [{"glob": "**", "run": [{"service_id": "stoop-metrics", "region": "us-central1"}]}]}],
+        }),
+        change("google_firebase_hosting_release", {"site_id": f"{PROJECT}-metrics"}),
+        change("google_cloud_scheduler_job", {
+            "project": PROJECT, "name": "stoop-metrics-totals-refresh", "region": "us-central1",
+            "schedule": "*/15 * * * *", "time_zone": "Etc/UTC", "attempt_deadline": "30s",
+            "retry_config": [{"retry_count": 0}],
+            "http_target": [{"http_method": "GET", "uri": "https://stoop-metrics-test.run.app/v1/totals", "oidc_token": [], "oauth_token": []}],
+        }),
+        change("google_firestore_index", {"project": PROJECT, "database": "(default)", "query_scope": "COLLECTION"}),
+    ]
+    return {"bootstrap": bootstrap, "runtime": runtime}
+
+
+def plan(root, *, existing=False, **overrides):
+    resources = fixtures()[root]
+    for resource in resources:
+        resource["change"]["actions"] = ["no-op"] if existing else ["create"]
+    variables = {"project_id": {"value": PROJECT}}
+    if root == "runtime":
+        variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
+                          "reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False}})
+    prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
+                        "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
+                                    "auth_routes_accepted": {"value": False}}}} if existing else None
+    planned = {"outputs": {"auth_routes_accepted": {"value": False, "type": "bool", "sensitive": False}}} if root == "runtime" else {}
+    return {"errored": False, "complete": True, "variables": variables, "prior_state": prior,
+            "planned_values": planned, "resource_changes": resources, **overrides}
+
+
+def resource(candidate, kind):
+    return next(item for item in candidate["resource_changes"] if item["type"] == kind)
+
+
+def set_path(obj, path, value):
+    for key in path[:-1]:
+        obj = obj[key]
+    obj[path[-1]] = value
+
+
+def check(root, candidate):
+    return subprocess.run([sys.executable, str(GUARD), root, "-"], input=json.dumps(candidate),
+                          text=True, capture_output=True, check=False)
+
+
+class PlanGuardTest(unittest.TestCase):
+    def assert_accepts(self, root, candidate):
+        result = check(root, candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def assert_rejects(self, root, candidate):
+        result = check(root, candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_passing_initial_and_repeat_plans(self):
+        for root in ("bootstrap", "runtime"):
+            for existing in (False, True):
+                with self.subTest(root=root, existing=existing):
+                    self.assert_accepts(root, plan(root, existing=existing))
+
+    def test_summary_contains_actions_but_not_values(self):
+        candidate = plan("runtime")
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("actions: create=5, update=0, replace=0, delete=0, no-op=0", result.stdout)
+        self.assertNotIn(PROJECT, result.stdout)
+        self.assertNotIn(DIGEST, result.stdout)
+
+    def test_iam_and_unlisted_types_are_always_rejected(self):
+        for root in ("bootstrap", "runtime"):
+            for kind in ("google_project_iam_member", "google_project_iam_binding", "google_project_iam_policy",
+                         "google_secret_manager_secret_iam_member", "google_secret_manager_secret_iam_binding",
+                         "google_secret_manager_secret_iam_policy", "google_service_account_iam_member",
+                         "google_service_account_iam_binding", "google_service_account_iam_policy",
+                         "google_storage_bucket_iam_member", "google_cloud_run_v2_service_iam_member",
+                         "google_project_service", "google_service_account", "google_secret_manager_secret"):
+                with self.subTest(root=root, kind=kind):
+                    candidate = plan(root)
+                    candidate["resource_changes"].append(change(kind, {}))
+                    self.assert_rejects(root, candidate)
+
+    def test_actions_and_imports(self):
+        for root in ("bootstrap", "runtime"):
+            for kind in (item["type"] for item in fixtures()[root]):
+                for action in (["delete", "create"], ["create", "delete"], ["delete"]):
+                    with self.subTest(root=root, kind=kind, action=action):
+                        candidate = plan(root, existing=True)
+                        target = resource(candidate, kind)["change"]
+                        target["actions"] = action
+                        if action == ["delete"]:
+                            target["after"] = None
+                        allowed = kind in {"google_cloud_run_v2_service", "google_firebase_hosting_version",
+                                           "google_firebase_hosting_release", "google_firestore_index"}
+                        if action == ["delete"]:
+                            allowed = kind == "google_firestore_index"
+                        (self.assert_accepts if allowed else self.assert_rejects)(root, candidate)
+        candidate = plan("bootstrap")
+        resource(candidate, "google_firestore_database")["change"]["actions"] = ["update"]
+        self.assert_rejects("bootstrap", candidate)
+        candidate = plan("runtime", existing=True)
+        resource(candidate, "google_firestore_index")["change"]["actions"] = ["forget"]
+        self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime")
+        resource(candidate, "google_firestore_index")["change"]["importing"] = {"id": "index"}
+        self.assert_rejects("runtime", candidate)
+
+    def test_runtime_content_negative_controls(self):
+        run = "google_cloud_run_v2_service"
+        sched = "google_cloud_scheduler_job"
+        hosting = "google_firebase_hosting_version"
+        idx = "google_firestore_index"
+        cases = [
+            (run, ["name"], "other"), (run, ["location"], "us-east1"), (run, ["ingress"], "INGRESS_TRAFFIC_INTERNAL_ONLY"),
+            (run, ["invoker_iam_disabled"], False), (run, ["default_uri_disabled"], True),
+            (run, ["template", 0, "service_account"], "other@example.com"),
+            (run, ["template", 0, "scaling", 0, "max_instance_count"], 4),
+            (run, ["template", 0, "volumes"], [{"name": "data"}]),
+            (run, ["template", 0, "containers", 0, "volume_mounts"], [{"name": "data"}]),
+            (run, ["template", 0, "containers", 0, "image"], f"us-central1-docker.pkg.dev/other/collector/stoop-metrics@sha256:{DIGEST}"),
+            (run, ["template", 0, "containers", 0, "image"], f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics:latest"),
+            (run, ["template", 0, "containers", 0, "env", 0, "name"], "EXTRA"),
+            (run, ["template", 0, "containers", 0, "env", 2, "value"], "true"),
+            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "secret"], "other"),
+            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "version"], "latest"),
+            (sched, ["http_target", 0, "http_method"], "POST"),
+            (sched, ["http_target", 0, "oidc_token"], [{"service_account_email": "other"}]),
+            (sched, ["http_target", 0, "oauth_token"], [{"service_account_email": "other"}]),
+            (sched, ["http_target", 0, "uri"], "https://example.com/not-totals"),
+            (sched, ["retry_config", 0, "retry_count"], 3), (sched, ["schedule"], "* * * * *"),
+            (hosting, ["config", 0, "rewrites", 0, "glob"], "/api/**"),
+            (hosting, ["config", 0, "rewrites", 0, "run", 0, "service_id"], "other"),
+            (hosting, ["config", 0, "rewrites", 0, "run", 0, "region"], "us-east1"),
+            (idx, ["database"], "other"), (idx, ["query_scope"], "COLLECTION_GROUP"),
+        ]
+        for kind, path, value in cases:
+            with self.subTest(kind=kind, path=path, value=value):
+                candidate = plan("runtime")
+                set_path(resource(candidate, kind)["change"]["after"], path, value)
+                self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime")
+        container = resource(candidate, run)["change"]["after"]["template"][0]["containers"]
+        container.append(copy.deepcopy(container[0]))
+        self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime")
+        env = resource(candidate, run)["change"]["after"]["template"][0]["containers"][0]["env"]
+        env.append(copy.deepcopy(env[0]))
+        self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime")
+        rewrites = resource(candidate, hosting)["change"]["after"]["config"][0]["rewrites"]
+        rewrites.append(copy.deepcopy(rewrites[0]))
+        self.assert_rejects("runtime", candidate)
+
+    def test_bootstrap_content_negative_controls(self):
+        repo, db, field = "google_artifact_registry_repository", "google_firestore_database", "google_firestore_field"
+        secret = "google_secret_manager_secret_version"
+        cases = [
+            (repo, ["format"], "MAVEN"), (repo, ["repository_id"], "other"),
+            (repo, ["deletion_policy"], "DELETE"), (repo, ["cleanup_policy_dry_run"], True),
+            (repo, ["docker_config", 0, "immutable_tags"], True),
+            (repo, ["cleanup_policies", 0, "most_recent_versions", 0, "keep_count"], 9),
+            (repo, ["cleanup_policies", 1, "condition", 0, "tag_prefixes"], ["serving"]),
+            (repo, ["cleanup_policies", 2, "condition", 0, "tag_state"], "ANY"),
+            (repo, ["cleanup_policies", 2, "condition", 0, "older_than"], "3600s"),
+            (repo, ["cleanup_policies", 2, "action"], "KEEP"),
+            (db, ["type"], "DATASTORE_MODE"), (db, ["name"], "other"),
+            (db, ["delete_protection_state"], "DELETE_PROTECTION_DISABLED"), (db, ["deletion_policy"], "DELETE"),
+            (field, ["database"], "other"), (field, ["collection"], "other"), (field, ["ttl_config"], []),
+            (field, ["index_config", 0, "indexes"], [{"query_scope": "COLLECTION"}]),
+            (secret, ["secret"], f"projects/{PROJECT}/secrets/other"), (secret, ["deletion_policy"], "DELETE"),
+            (secret, ["secret_data_wo_version"], "2"), (secret, ["is_secret_data_base64"], True),
+            (secret, ["enabled"], False), (secret, ["version"], "2"),
+            (secret, ["secret_data"], "payload-must-not-enter-state"),
+            ("google_firebase_hosting_site", ["deletion_policy"], "DELETE"),
+            ("google_firebase_hosting_custom_domain", ["custom_domain"], "other.example"),
+            ("google_firebaserules_ruleset", ["source", 0, "files", 0, "content"], "allow read: if true;"),
+            ("google_firebaserules_release", ["name"], "other"),
+            ("google_firebaserules_release", ["ruleset_name"], f"projects/{PROJECT}/rulesets/other"),
+            ("google_logging_project_exclusion", ["disabled"], True),
+        ]
+        for kind, path, value in cases:
+            with self.subTest(kind=kind, path=path, value=value):
+                candidate = plan("bootstrap")
+                set_path(resource(candidate, kind)["change"]["after"], path, value)
+                self.assert_rejects("bootstrap", candidate)
+        candidate = plan("bootstrap", existing=True)
+        resource(candidate, secret)["change"]["after"]["version"] = "2"
+        self.assert_rejects("bootstrap", candidate)
+        candidate = plan("bootstrap")
+        resource(candidate, repo)["change"]["after"]["cleanup_policies"].append({"id": "delete-all", "action": "DELETE"})
+        self.assert_rejects("bootstrap", candidate)
+        candidate = plan("bootstrap")
+        candidate["resource_changes"].append(copy.deepcopy(resource(candidate, secret)))
+        self.assert_rejects("bootstrap", candidate)
+
+    def test_public_switches_remain_locked_and_can_be_disabled(self):
+        for name, env_index, finding in (
+            ("reports_accepted", 2, "STOOP-REPORT-01"),
+            ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
+            ("reads_accepted", 4, "STOOP-READ-01"),
+            ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
+        ):
+            with self.subTest(switch=name):
+                candidate = plan("runtime", existing=True)
+                candidate["variables"][name]["value"] = True
+                env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+                env[env_index]["value"] = "true"
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(finding, result.stderr)
+
+                candidate["variables"][name]["value"] = False
+                env[env_index]["value"] = "false"
+                candidate["prior_state"]["values"]["outputs"][name] = {"value": True}
+                self.assert_accepts("runtime", candidate)
+
+        malformed = plan("runtime", existing=True)
+        malformed["prior_state"]["values"]["outputs"] = []
+        self.assert_rejects("runtime", malformed)
+
+    def test_auth_routes_plan_lock_and_wiring(self):
+        lock = "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                candidate = plan("runtime", existing=existing)
+                candidate["variables"]["auth_routes_accepted"]["value"] = True
+                env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+                next(item for item in env if item["name"] == "AUTH_ROUTES_ACCEPTED")["value"] = "true"
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(lock, result.stderr)
+
+        candidate = plan("runtime", existing=True)
+        del candidate["prior_state"]["values"]["outputs"]["auth_routes_accepted"]
+        self.assert_accepts("runtime", candidate)
+
+        for value in (None, "false", 0, 1, [], {}):
+            with self.subTest(invalid_variable=value):
+                candidate = plan("runtime")
+                candidate["variables"]["auth_routes_accepted"]["value"] = value
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("switches must be known booleans", result.stderr)
+
+        for missing in ("variable", "value"):
+            with self.subTest(missing=missing):
+                candidate = plan("runtime")
+                if missing == "variable":
+                    del candidate["variables"]["auth_routes_accepted"]
+                else:
+                    del candidate["variables"]["auth_routes_accepted"]["value"]
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("missing plan variable auth_routes_accepted", result.stderr)
+
+        candidate = plan("runtime", existing=True)
+        candidate["prior_state"]["values"]["outputs"]["auth_routes_accepted"] = {"value": "false"}
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("invalid prior auth_routes_accepted output", result.stderr)
+
+        candidate = plan("runtime")
+        env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "AUTH_ROUTES_ACCEPTED")["value"] = "true"
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("incorrect Cloud Run environment value: AUTH_ROUTES_ACCEPTED", result.stderr)
+
+        candidate = plan("runtime")
+        env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+        env[:] = [item for item in env if item["name"] != "AUTH_ROUTES_ACCEPTED"]
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Cloud Run environment names must match the contract exactly", result.stderr)
+
+        for value in (True, "false", None):
+            with self.subTest(invalid_output=value):
+                candidate = plan("runtime")
+                candidate["planned_values"]["outputs"]["auth_routes_accepted"]["value"] = value
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("planned auth_routes_accepted output must match the configured switch", result.stderr)
+
+        for missing in ("planned_values", "outputs", "auth_routes_accepted", "value"):
+            with self.subTest(missing_output=missing):
+                candidate = plan("runtime")
+                if missing == "planned_values":
+                    del candidate["planned_values"]
+                elif missing == "outputs":
+                    del candidate["planned_values"]["outputs"]
+                elif missing == "auth_routes_accepted":
+                    del candidate["planned_values"]["outputs"]["auth_routes_accepted"]
+                else:
+                    del candidate["planned_values"]["outputs"]["auth_routes_accepted"]["value"]
+                self.assert_rejects("runtime", candidate)
+
+    def test_unknown_values_and_scheduler_uri(self):
+        candidate = plan("runtime")
+        job = resource(candidate, "google_cloud_scheduler_job")["change"]
+        job["after"]["http_target"][0].pop("uri")
+        job["after_unknown"] = {"http_target": [{"uri": True}]}
+        self.assert_accepts("runtime", candidate)
+        job["after_unknown"] = {"http_target": [{"oidc_token": True, "uri": True}]}
+        self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime")
+        resource(candidate, "google_cloud_run_v2_service")["change"]["after_unknown"] = {"template": [{"volumes": True}]}
+        self.assert_rejects("runtime", candidate)
+        candidate = plan("bootstrap")
+        resource(candidate, "google_artifact_registry_repository")["change"]["after_unknown"] = {"cleanup_policies": True}
+        self.assert_rejects("bootstrap", candidate)
+        candidate = plan("bootstrap")
+        field = resource(candidate, "google_firestore_field")["change"]
+        field["after_unknown"] = {"ttl_config": [{"state": True, "expiration_offset": True}]}
+        self.assert_accepts("bootstrap", candidate)
+        field["after_unknown"] = {"ttl_config": True}
+        self.assert_rejects("bootstrap", candidate)
+        candidate = plan("bootstrap")
+        ruleset = resource(candidate, "google_firebaserules_ruleset")["change"]
+        release = resource(candidate, "google_firebaserules_release")["change"]
+        ruleset["after"].pop("name")
+        release["after"].pop("ruleset_name")
+        ruleset["after_unknown"] = {"name": True}
+        release["after_unknown"] = {"ruleset_name": True}
+        self.assert_accepts("bootstrap", candidate)
+        release["after_unknown"] = {}
+        self.assert_rejects("bootstrap", candidate)
+
+    def test_incomplete_state_and_data(self):
+        for kwargs in ({"errored": True}, {"complete": False}, {"deferred_changes": [{}]}):
+            self.assert_rejects("runtime", plan("runtime", **kwargs))
+        candidate = plan("bootstrap")
+        candidate["resource_changes"].append({"mode": "data", "type": "google_secret_manager_secret", "change": {"actions": ["read"]}})
+        self.assert_accepts("bootstrap", candidate)
+        candidate = plan("runtime", existing=True)
+        candidate["prior_state"]["values"]["root_module"] = {"child_modules": [{"resources": [{"mode": "managed"}]}]}
+        self.assert_accepts("runtime", candidate)
+
+
+if __name__ == "__main__":
+    unittest.main()

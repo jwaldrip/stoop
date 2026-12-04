@@ -1,0 +1,98 @@
+mock_provider "google" {
+  mock_resource "google_cloud_run_v2_service" {
+    defaults = { uri = "https://stoop-metrics-test.run.app" }
+  }
+}
+mock_provider "google-beta" {}
+
+variables {
+  project_id = "stoop-ci-test"
+  image      = "us-central1-docker.pkg.dev/stoop-ci-test/collector/stoop-metrics@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  commit_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+run "runtime_resources" {
+  command = apply
+
+  assert {
+    condition = length(google_firestore_index.collector) == length(local.firestore_index_config.indexes) && alltrue([
+      for key, index in google_firestore_index.collector :
+      index.database == "(default)" && index.collection == local.firestore_indexes[key].collectionGroup &&
+      index.query_scope == local.firestore_indexes[key].queryScope &&
+      jsonencode([for field in index.fields : { fieldPath = field.field_path, order = field.order }]) == jsonencode(local.firestore_indexes[key].fields)
+    ])
+    error_message = "Every declared Firestore index must be created on the default database."
+  }
+  assert {
+    condition     = google_cloud_run_v2_service.collector.ingress == "INGRESS_TRAFFIC_ALL" && google_cloud_run_v2_service.collector.invoker_iam_disabled && !google_cloud_run_v2_service.collector.default_uri_disabled && !google_cloud_run_v2_service.collector.deletion_protection && google_cloud_run_v2_service.collector.labels["stoop-commit"] == var.commit_sha && one(google_cloud_run_v2_service.collector.template).max_instance_request_concurrency == 80 && one(one(google_cloud_run_v2_service.collector.template).scaling).min_instance_count == 0 && one(one(google_cloud_run_v2_service.collector.template).scaling).max_instance_count == 3
+    error_message = "Cloud Run must carry the revision, public ingress and bounded scaling."
+  }
+  assert {
+    condition     = one(google_cloud_run_v2_service.collector.template).service_account == module.contract.runtime_account_email && one(google_cloud_run_v2_service.collector.template).timeout == "30s" && one(one(google_cloud_run_v2_service.collector.template).containers).image == var.image && one(one(one(google_cloud_run_v2_service.collector.template).containers).resources).limits["cpu"] == "1" && one(one(one(google_cloud_run_v2_service.collector.template).containers).resources).limits["memory"] == "512Mi" && one(one(one(google_cloud_run_v2_service.collector.template).containers).resources).cpu_idle
+    error_message = "The collector must use the runtime identity, configured image and bounded resources."
+  }
+  assert {
+    condition = toset([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env.name]) == toset([
+      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PKEY_SECRET"
+    ]) && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).secret == "stoop-metrics-pkey" && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).version == "1"
+    error_message = "Cloud Run must receive the exact configuration and secret version 1."
+  }
+  assert {
+    condition     = !var.reports_accepted && !var.developer_reports_accepted && !var.reads_accepted && !var.auth_routes_accepted && !output.auth_routes_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "AUTH_ROUTES_ACCEPTED"]).value == "false"
+    error_message = "All reporting, read, and authenticated route switches must default off."
+  }
+  assert {
+    condition     = google_cloud_scheduler_job.totals_refresh.schedule == "*/15 * * * *" && google_cloud_scheduler_job.totals_refresh.time_zone == "Etc/UTC" && google_cloud_scheduler_job.totals_refresh.attempt_deadline == "30s" && one(google_cloud_scheduler_job.totals_refresh.retry_config).retry_count == 0 && one(google_cloud_scheduler_job.totals_refresh.http_target).http_method == "GET" && one(google_cloud_scheduler_job.totals_refresh.http_target).uri == "${google_cloud_run_v2_service.collector.uri}/v1/totals" && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oidc_token) == 0 && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oauth_token) == 0
+    error_message = "The unauthenticated scheduler must refresh the run.app totals endpoint every 15 minutes."
+  }
+  assert {
+    condition     = google_firebase_hosting_version.metrics.site_id == "stoop-ci-test-metrics" && google_firebase_hosting_release.metrics.site_id == "stoop-ci-test-metrics" && one(one(one(google_firebase_hosting_version.metrics.config).rewrites).run).service_id == google_cloud_run_v2_service.collector.name && one(one(one(google_firebase_hosting_version.metrics.config).rewrites).run).region == module.contract.region && one(one(google_firebase_hosting_version.metrics.config).rewrites).glob == "**"
+    error_message = "The Hosting version must route all paths to the collector."
+  }
+}
+
+run "reads_on" {
+  command = plan
+  variables {
+    reads_accepted = true
+  }
+  assert {
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "true" && output.reads_accepted == true
+    error_message = "The reads switch must reach Cloud Run and the output."
+  }
+}
+
+run "auth_routes_on" {
+  command = plan
+  variables {
+    auth_routes_accepted = true
+  }
+  assert {
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "AUTH_ROUTES_ACCEPTED"]).value == "true" && output.auth_routes_accepted == true
+    error_message = "The authenticated route switch must reach Cloud Run and the output."
+  }
+}
+
+run "reject_image_tag" {
+  command = plan
+  variables {
+    image = "us-central1-docker.pkg.dev/stoop-ci-test/collector/stoop-metrics:latest"
+  }
+  expect_failures = [var.image]
+}
+
+run "reject_other_project_image" {
+  command = plan
+  variables {
+    image = "us-central1-docker.pkg.dev/other-project/collector/stoop-metrics@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+  expect_failures = [var.image]
+}
+
+run "reject_bad_commit" {
+  command = plan
+  variables {
+    commit_sha = "not-a-commit"
+  }
+  expect_failures = [var.commit_sha]
+}

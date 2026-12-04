@@ -23,7 +23,7 @@ func TestFoldWaitsForFinalizationGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 2, 0, 0, 30, 0, time.UTC)
-	payload, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	payload, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestFoldWaitsForFinalizationGrace(t *testing.T) {
 		t.Fatal("folded before grace elapsed")
 	}
 	now = time.Date(2026, 12, 2, 0, 1, 0, 0, time.UTC)
-	payload, err = New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	payload, err = New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}

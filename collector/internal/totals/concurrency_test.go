@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,17 +52,17 @@ func TestWarmHitsAndOtherKeysDoNotWaitOnSlowMiss(t *testing.T) {
 	s := New(backend, nil)
 	ctx := context.Background()
 	allow := func() bool { return true }
-	if _, err := s.Badge(ctx, "warm", allow); err != nil {
+	if _, err := s.Badge(ctx, "warm", true, allow); err != nil {
 		t.Fatal(err)
 	}
 	slow := make(chan error, 1)
-	go func() { _, err := s.Badge(ctx, "slow", allow); slow <- err }()
+	go func() { _, err := s.Badge(ctx, "slow", true, allow); slow <- err }()
 	<-backend.started
 	follower := make(chan error, 1)
-	go func() { _, err := s.Badge(ctx, "slow", allow); follower <- err }()
+	go func() { _, err := s.Badge(ctx, "slow", true, allow); follower <- err }()
 	other := make(chan error, 2)
-	go func() { _, err := s.Badge(ctx, "warm", allow); other <- err }()
-	go func() { _, err := s.Badge(ctx, "other", allow); other <- err }()
+	go func() { _, err := s.Badge(ctx, "warm", true, allow); other <- err }()
+	go func() { _, err := s.Badge(ctx, "other", true, allow); other <- err }()
 	for range 2 {
 		select {
 		case err := <-other:
@@ -100,7 +101,7 @@ func TestBackendConcurrencyIsBounded(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := s.Badge(context.Background(), string(rune('a'+i)), func() bool { return true })
+			_, err := s.Badge(context.Background(), string(rune('a'+i)), true, func() bool { return true })
 			errs <- err
 		}(i)
 	}
@@ -138,11 +139,11 @@ func TestMissingAndEmptyBadgesUseSameLookup(t *testing.T) {
 	}
 	backend := &observedStore{Store: base, calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
 	s := New(backend, func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
-	a, err := s.Badge(context.Background(), "known", func() bool { return true })
+	a, err := s.Badge(context.Background(), "known", true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Badge(context.Background(), "missing", func() bool { return true })
+	b, err := s.Badge(context.Background(), "missing", true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,11 +158,14 @@ func TestWaiterCancellationDoesNotBlockLeader(t *testing.T) {
 	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
 	s := New(backend, nil)
 	done := make(chan error, 1)
-	go func() { _, err := s.Badge(context.Background(), "slow", func() bool { return true }); done <- err }()
+	go func() {
+		_, err := s.Badge(context.Background(), "slow", true, func() bool { return true })
+		done <- err
+	}()
 	<-backend.started
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.Badge(ctx, "slow", func() bool { return true }); !errors.Is(err, context.Canceled) {
+	if _, err := s.Badge(ctx, "slow", true, func() bool { return true }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("waiter=%v", err)
 	}
 	close(backend.release)
@@ -195,19 +199,19 @@ func TestCanceledTotalsLeaderDoesNotPoisonFollowers(t *testing.T) {
 	s := New(backend, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan error, 1)
-	go func() { _, err := s.Totals(ctx, func() bool { return true }); first <- err }()
+	go func() { _, err := s.Totals(ctx, true, func() bool { return true }); first <- err }()
 	<-backend.started
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
 		t.Fatalf("leader=%v", err)
 	}
 	next := make(chan error, 1)
-	go func() { _, err := s.Totals(context.Background(), func() bool { return true }); next <- err }()
+	go func() { _, err := s.Totals(context.Background(), true, func() bool { return true }); next <- err }()
 	close(backend.release)
 	if err := <-next; err != nil {
 		t.Fatalf("follower=%v", err)
 	}
-	if _, err := s.Totals(context.Background(), func() bool { return true }); err != nil {
+	if _, err := s.Totals(context.Background(), true, func() bool { return true }); err != nil {
 		t.Fatalf("cache=%v", err)
 	}
 	backend.mu.Lock()
@@ -222,14 +226,17 @@ func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
 	s := New(backend, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan error, 1)
-	go func() { _, err := s.Badge(ctx, "slow", func() bool { return true }); first <- err }()
+	go func() { _, err := s.Badge(ctx, "slow", true, func() bool { return true }); first <- err }()
 	<-backend.started
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
 		t.Fatalf("leader=%v", err)
 	}
 	next := make(chan error, 1)
-	go func() { _, err := s.Badge(context.Background(), "slow", func() bool { return true }); next <- err }()
+	go func() {
+		_, err := s.Badge(context.Background(), "slow", true, func() bool { return true })
+		next <- err
+	}()
 	close(backend.release)
 	if err := <-next; err != nil {
 		t.Fatalf("follower=%v", err)
@@ -249,7 +256,10 @@ func TestAbandonedBadgesCannotStarveTotals(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 3)
 	for i := range 3 {
-		go func(i int) { _, err := s.Badge(ctx, string(rune('a'+i)), func() bool { return true }); done <- err }(i)
+		go func(i int) {
+			_, err := s.Badge(ctx, string(rune('a'+i)), true, func() bool { return true })
+			done <- err
+		}(i)
 	}
 	for range 3 {
 		<-backend.started
@@ -262,7 +272,98 @@ func TestAbandonedBadgesCannotStarveTotals(t *testing.T) {
 	}
 	totalCtx, totalCancel := context.WithTimeout(context.Background(), time.Second)
 	defer totalCancel()
-	if _, err := s.Totals(totalCtx, func() bool { return true }); err != nil {
+	if _, err := s.Totals(totalCtx, true, func() bool { return true }); err != nil {
 		t.Fatalf("totals starved: %v", err)
+	}
+}
+
+func TestDisabledTotalsDoesNotJoinRefresh(t *testing.T) {
+	backend := &blockedLaunch{Store: memory.New(), started: make(chan struct{}), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(backend.release) }) }
+	defer unblock()
+	s := New(backend, nil)
+	var permits atomic.Int64
+	allow := func() bool { permits.Add(1); return true }
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		body, err := s.Totals(context.Background(), true, allow)
+		done <- result{body, err}
+	}()
+	select {
+	case <-backend.started:
+	case <-time.After(time.Second):
+		t.Fatal("totals refresh did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := s.Totals(ctx, false, allow); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled in-flight totals: %v", err)
+	}
+	backend.mu.Lock()
+	calls := backend.calls
+	backend.mu.Unlock()
+	if calls != 1 || permits.Load() != 1 {
+		t.Fatalf("disabled follower reached backend or limiter: calls=%d permits=%d", calls, permits.Load())
+	}
+	unblock()
+	first := <-done
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	cached, err := s.Totals(context.Background(), false, allow)
+	if err != nil || string(cached) != string(first.body) || permits.Load() != 1 {
+		t.Fatalf("disabled cache after refresh: %v", err)
+	}
+}
+
+func TestDisabledBadgeDoesNotJoinRefresh(t *testing.T) {
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(backend.release) }) }
+	defer unblock()
+	s := New(backend, nil)
+	var permits atomic.Int64
+	allow := func() bool { permits.Add(1); return true }
+	type result struct {
+		badge Badge
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		badge, err := s.Badge(context.Background(), "slow", true, allow)
+		done <- result{badge, err}
+	}()
+	select {
+	case <-backend.started:
+	case <-time.After(time.Second):
+		t.Fatal("badge refresh did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := s.Badge(ctx, "slow", false, allow); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled in-flight badge: %v", err)
+	}
+	backend.mu.Lock()
+	calls := backend.calls["slow"]
+	backend.mu.Unlock()
+	if calls != 1 || permits.Load() != 1 {
+		t.Fatalf("disabled follower reached backend or limiter: calls=%d permits=%d", calls, permits.Load())
+	}
+	unblock()
+	first := <-done
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	cached, err := s.Badge(context.Background(), "slow", false, allow)
+	backend.mu.Lock()
+	calls = backend.calls["slow"]
+	backend.mu.Unlock()
+	if err != nil || string(cached.JSON) != string(first.badge.JSON) || string(cached.SVG) != string(first.badge.SVG) || calls != 2 || permits.Load() != 1 {
+		t.Fatalf("disabled cache after refresh: err=%v calls=%d permits=%d", err, calls, permits.Load())
 	}
 }

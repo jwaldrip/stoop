@@ -11,9 +11,9 @@ type bucket struct {
 	limit  float64
 }
 type Limiter struct {
-	mu                   sync.Mutex
-	reports, auth, reads bucket
-	now                  func() time.Time
+	mu                                           sync.Mutex
+	reports, auth, claim, delete, badges, totals bucket
+	now                                          func() time.Time
 }
 
 func New(now func() time.Time) *Limiter {
@@ -21,7 +21,15 @@ func New(now func() time.Time) *Limiter {
 		now = time.Now
 	}
 	t := now()
-	return &Limiter{now: now, reports: bucket{300, t, 300}, auth: bucket{30, t, 30}, reads: bucket{300, t, 300}}
+	return &Limiter{
+		now:     now,
+		reports: bucket{300, t, 300},
+		auth:    bucket{30, t, 30},
+		claim:   bucket{30, t, 30},
+		delete:  bucket{30, t, 30},
+		badges:  bucket{300, t, 300},
+		totals:  bucket{300, t, 300},
+	}
 }
 func (l *Limiter) take(b *bucket) bool {
 	l.mu.Lock()
@@ -43,4 +51,7 @@ func (l *Limiter) take(b *bucket) bool {
 }
 func (l *Limiter) Report() bool { return l.take(&l.reports) }
 func (l *Limiter) Auth() bool   { return l.take(&l.auth) }
-func (l *Limiter) Read() bool   { return l.take(&l.reads) }
+func (l *Limiter) Claim() bool  { return l.take(&l.claim) }
+func (l *Limiter) Delete() bool { return l.take(&l.delete) }
+func (l *Limiter) Badge() bool  { return l.take(&l.badges) }
+func (l *Limiter) Totals() bool { return l.take(&l.totals) }
