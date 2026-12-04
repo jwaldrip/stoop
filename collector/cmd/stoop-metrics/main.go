@@ -27,9 +27,9 @@ import (
 )
 
 type config struct {
-	key                                             []byte
-	project, database, origin, port, deleteAudience string
-	reports, developer, reads, authRoutes           bool
+	key                                                             []byte
+	project, database, origin, port, deleteAudience, reportAudience string
+	reports, developer, reads, badgeReads, authRoutes               bool
 }
 
 func readConfig() (config, error) {
@@ -37,7 +37,7 @@ func readConfig() (config, error) {
 	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
 		return c, errors.New("emulator configuration is forbidden")
 	}
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_REPOSITORY_IDS", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -51,6 +51,10 @@ func readConfig() (config, error) {
 	c.database = os.Getenv("FIRESTORE_DATABASE")
 	c.origin = os.Getenv("PUBLIC_ORIGIN")
 	c.deleteAudience = os.Getenv("DELETE_AUDIENCE")
+	c.reportAudience = os.Getenv("REPORT_AUDIENCE")
+	if os.Getenv("REPORT_REPOSITORY_IDS") != "*" {
+		return config{}, errors.New("invalid report repositories")
+	}
 	c.port = os.Getenv("PORT")
 	c.reports, err = strconv.ParseBool(os.Getenv("REPORTS_ACCEPTED"))
 	if err != nil {
@@ -64,6 +68,10 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, errors.New("invalid reads switch")
 	}
+	c.badgeReads, err = strconv.ParseBool(os.Getenv("BADGE_READS_ACCEPTED"))
+	if err != nil {
+		return config{}, errors.New("invalid badge reads switch")
+	}
 	c.authRoutes, err = strconv.ParseBool(os.Getenv("AUTH_ROUTES_ACCEPTED"))
 	if err != nil {
 		return config{}, errors.New("invalid auth route switch")
@@ -75,6 +83,10 @@ func readConfig() (config, error) {
 	audience, err := url.Parse(c.deleteAudience)
 	if err != nil || audience.Scheme != "https" || audience.Host == "" || audience.User != nil || audience.RawQuery != "" || audience.Fragment != "" || c.deleteAudience == c.origin {
 		return config{}, errors.New("invalid delete audience")
+	}
+	reportAudience, err := url.Parse(c.reportAudience)
+	if err != nil || reportAudience.Scheme != "https" || reportAudience.Host == "" || reportAudience.User != nil || reportAudience.RawQuery != "" || reportAudience.ForceQuery || reportAudience.Fragment != "" || c.reportAudience == c.origin || c.reportAudience == c.deleteAudience {
+		return config{}, errors.New("invalid report audience")
 	}
 	port, err := strconv.Atoi(c.port)
 	if err != nil || port < 1 || port > 65535 {
@@ -102,7 +114,7 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, AuthRoutesAccepted: cfg.authRoutes}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportRepositories: map[string]struct{}{"*": {}}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	handler.Reads = totals.New(db, nil)
 	ticker := time.NewTicker(time.Minute)

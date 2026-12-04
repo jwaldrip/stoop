@@ -26,7 +26,7 @@ func TestBadgeErrorsMatchForKnownAndUnknown(t *testing.T) {
 	if err := base.Update(context.Background(), func(tx store.Tx) error { return tx.PutProject(store.Project{ID: known}) }); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Reads: totals.New(failedBadgeStore{base}, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true}
+	h := &Handler{Reads: totals.New(failedBadgeStore{base}, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	request := func(id string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+id+".svg", nil))

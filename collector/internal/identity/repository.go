@@ -28,3 +28,17 @@ func RepositoryProject(repository string) (string, error) {
 	_, _ = h.Write([]byte(canonical))
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+// RepositoryIDProject binds a project to GitHub's immutable repository ID.
+func RepositoryIDProject(id string) (string, error) {
+	if len(id) == 0 || len(id) > 20 || id[0] < '1' || id[0] > '9' {
+		return "", ErrInvalid
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", ErrInvalid
+		}
+	}
+	sum := sha256.Sum256([]byte("stoop metrics repository v1\ngithub.com/" + id))
+	return hex.EncodeToString(sum[:]), nil
+}

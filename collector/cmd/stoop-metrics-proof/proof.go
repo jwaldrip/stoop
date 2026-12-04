@@ -26,8 +26,11 @@ type runner struct {
 	client             *http.Client
 	origin             *url.URL
 	audience           string
+	reportAudience     string
+	reportToken        bool
 	accepted           bool
 	readsAccepted      bool
+	badgeReadsAccepted bool
 	authRoutesAccepted bool
 	token              tokenSource
 	out                io.Writer
@@ -136,6 +139,23 @@ func checkedBadgeJSON(body []byte, empty bool) error {
 	}
 	return nil
 }
+func checkedTotalsJSON(body []byte) error {
+	var doc totals.Response
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&doc) != nil {
+		return errors.New("invalid totals JSON")
+	}
+	canonical, err := json.Marshal(doc)
+	if err != nil || !bytes.Equal(canonical, body) || doc.V != 1 {
+		return errors.New("invalid totals shape")
+	}
+	asof, err := time.Parse(time.RFC3339, doc.AsOf)
+	if err != nil || time.Since(asof) < -2*time.Minute || time.Since(asof) > 22*time.Minute {
+		return errors.New("invalid totals timestamp")
+	}
+	return nil
+}
 func (p runner) check(ctx context.Context, label, method, path, contentType, token string, body []byte, want int, cache, media string) ([]byte, error) {
 	status, headers, response, err := p.request(ctx, method, path, contentType, token, body)
 	if err != nil || status != want {
@@ -163,7 +183,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if err != nil {
 		return err
 	}
-	if p.readsAccepted {
+	if p.badgeReadsAccepted {
 		svg, err := p.check(ctx, "empty badge SVG", http.MethodGet, "/b/"+id+".svg", "", "", nil, 200, "public, max-age=3600", "image/svg+xml")
 		if err != nil {
 			return err
@@ -191,24 +211,91 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			return err
 		}
 	}
+	wantTotals, cache, media := http.StatusGone, "no-store", ""
+	if p.readsAccepted {
+		wantTotals, cache, media = http.StatusOK, "public, max-age=600", "application/json"
+	}
+	status, headers, totalsBody, err := p.request(ctx, http.MethodGet, "/v1/totals", "", "", nil)
+	if err != nil || status != wantTotals || headers.Get("Access-Control-Allow-Origin") != "*" ||
+		headers.Get("X-Content-Type-Options") != "nosniff" || headers.Get("Cache-Control") != cache {
+		return errors.New("totals: unexpected response")
+	}
+	if wantTotals == http.StatusOK {
+		actual, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
+		if err != nil || actual != media {
+			return errors.New("totals: invalid content type")
+		}
+		if err := checkedTotalsJSON(totalsBody); err != nil {
+			return err
+		}
+	} else if len(totalsBody) != 0 {
+		return errors.New("totals: unexpected error body")
+	}
 	status, headers, body, err := p.request(ctx, http.MethodGet, "/v1/reports", "", "", nil)
 	if err != nil || status != 405 || headers.Get("Allow") != "POST" || headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" || len(body) != 0 {
 		return errors.New("report method: unexpected response")
 	}
-	for _, x := range []struct {
-		label, media   string
-		body           []byte
-		acceptedStatus int
-	}{{"report media", "text/plain", []byte("{}"), 415}, {"report size", "application/json", bytes.Repeat([]byte{'x'}, schema.MaxBytes+1), 413}, {"invalid report", "application/json", []byte("{}"), 400}} {
-		if _, decodeErr := schema.Decode(x.body); decodeErr == nil {
+	if _, err = p.check(ctx, "missing report token", http.MethodPost, "/v1/reports", "application/json", "", []byte("{}"), 410, "no-store", ""); err != nil {
+		return err
+	}
+	forgedStatus := http.StatusGone
+	if p.accepted {
+		forgedStatus = http.StatusUnauthorized
+	}
+	if _, err = p.check(ctx, "forged report token", http.MethodPost, "/v1/reports", "application/json", "not-a-token", []byte("{}"), forgedStatus, "no-store", ""); err != nil {
+		return err
+	}
+	if p.reportToken && p.accepted {
+		if p.token == nil {
+			return errors.New("report token source unavailable")
+		}
+		token, err := p.token(ctx, p.reportAudience)
+		if err != nil {
+			return errors.New("report token unavailable")
+		}
+		parts := strings.Split(token, ".")
+		if len(parts) != 3 {
+			return errors.New("invalid report token")
+		}
+		for _, part := range parts {
+			if part == "" || strings.IndexFunc(part, func(c rune) bool {
+				return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_')
+			}) >= 0 {
+				return errors.New("invalid report token")
+			}
+		}
+		replacement := byte('A')
+		if parts[2][0] == replacement {
+			replacement = 'B'
+		}
+		badSignature := parts[0] + "." + parts[1] + "." + string(replacement) + parts[2][1:]
+		wrongAudience, err := p.token(ctx, "stoop-metrics-proof-negative")
+		if err != nil {
+			return errors.New("negative report token unavailable")
+		}
+		invalidBody := []byte("{}")
+		if _, decodeErr := schema.Decode(invalidBody); decodeErr == nil {
 			return errors.New("unsafe proof body")
 		}
-		want := x.acceptedStatus
-		if !p.accepted {
-			want = 410
+		for _, negative := range []struct{ label, token string }{
+			{"report audience", wrongAudience},
+			{"report signature", badSignature},
+		} {
+			if _, err = p.check(ctx, negative.label, http.MethodPost, "/v1/reports", "application/json", negative.token, invalidBody, http.StatusUnauthorized, "no-store", ""); err != nil {
+				return err
+			}
 		}
-		if _, err = p.check(ctx, x.label, http.MethodPost, "/v1/reports", x.media, "", x.body, want, "no-store", ""); err != nil {
-			return err
+		for _, x := range []struct {
+			label, media string
+			body         []byte
+			status       int
+		}{{"report media", "text/plain", []byte("{}"), 415}, {"report size", "application/json", bytes.Repeat([]byte{'x'}, schema.MaxBytes+1), 413}, {"invalid report", "application/json", []byte("{}"), 400}} {
+			if _, decodeErr := schema.Decode(x.body); decodeErr == nil {
+				return errors.New("unsafe proof body")
+			}
+			if _, err = p.check(ctx, x.label, http.MethodPost, "/v1/reports", x.media, token, x.body, x.status, "no-store", ""); err != nil {
+				return err
+			}
 		}
 	}
 	if p.authRoutesAccepted {
@@ -285,7 +372,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if _, err = p.check(ctx, "claim audience", http.MethodPost, "/v1/claim", "", negative, nil, 401, "no-store", ""); err != nil {
 		return err
 	}
-	if p.readsAccepted {
+	if p.badgeReadsAccepted {
 		body, err = p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "public, max-age=600", "application/json")
 		if err != nil {
 			return err

@@ -60,7 +60,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		body, err = h.Reads.Totals(ctx, h.ReadsAccepted, h.Limits.Totals)
 	} else {
 		var result totals.Badge
-		result, err = h.Reads.Badge(ctx, id, h.ReadsAccepted, h.Limits.Badge)
+		result, err = h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
 		if ext == "svg" {
 			body = result.SVG
 		} else {

@@ -15,6 +15,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	firestorestore "github.com/jwaldrip/stoop/collector/internal/store/firestore"
@@ -23,7 +24,9 @@ import (
 
 type staticVerifier struct{}
 
-func (staticVerifier) Verify(context.Context, string) (string, error) { return "Example/Repo", nil }
+func (staticVerifier) Verify(context.Context, string) (oidc.Identity, error) {
+	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42"}, nil
+}
 func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if host == "" {
@@ -44,7 +47,7 @@ func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 	defer client.Close()
 	db := firestorestore.NewForEmulator(client)
 	key := make([]byte, 32)
-	project, _ := identity.RepositoryProject("Example/Repo")
+	project, _ := identity.RepositoryIDProject("1296269")
 	pkey, _ := identity.PKey(key, project)
 	now := time.Now().UTC()
 	err = db.Update(ctx, func(tx store.Tx) error {
@@ -102,7 +105,9 @@ func TestClaimOverLoopback(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != 200 || string(body) != `{"badge":"iaitz5bclghbnupun6zpbpca26"}` {
+	project, _ := identity.RepositoryIDProject("1296269")
+	pkey, _ := identity.PKey(make([]byte, 32), project)
+	if err != nil || resp.StatusCode != 200 || string(body) != `{"badge":"`+pkey+`"}` {
 		t.Fatalf("status=%d body=%s err=%v", resp.StatusCode, body, err)
 	}
 }

@@ -68,6 +68,9 @@ def fixtures():
         "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false",
         "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
+        "BADGE_READS_ACCEPTED": "false",
+        "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
+        "REPORT_REPOSITORY_IDS": "*",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
     env.append({"name": "PKEY_SECRET", "value_source": [{"secret_key_ref": [{"secret": "stoop-metrics-pkey", "version": "1"}]}]})
@@ -102,11 +105,13 @@ def plan(root, *, existing=False, **overrides):
     variables = {"project_id": {"value": PROJECT}}
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
-                          "reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False}})
+                          "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
                         "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
                                     "auth_routes_accepted": {"value": False}}}} if existing else None
-    planned = {"outputs": {"auth_routes_accepted": {"value": False, "type": "bool", "sensitive": False}}} if root == "runtime" else {}
+    planned = {"outputs": {"auth_routes_accepted": {"value": False, "type": "bool", "sensitive": False},
+                           "badge_reads_accepted": {"value": False, "type": "bool", "sensitive": False},
+                           "report_audience": {"value": "https://metrics.stoop.build/v1/reports"}}} if root == "runtime" else {}
     return {"errored": False, "complete": True, "variables": variables, "prior_state": prior,
             "planned_values": planned, "resource_changes": resources, **overrides}
 
@@ -140,6 +145,18 @@ class PlanGuardTest(unittest.TestCase):
             for existing in (False, True):
                 with self.subTest(root=root, existing=existing):
                     self.assert_accepts(root, plan(root, existing=existing))
+
+    def test_report_contract_and_badge_switch_are_locked(self):
+        candidate = plan("runtime")
+        candidate["variables"]["badge_reads_accepted"]["value"] = True
+        self.assert_rejects("runtime", candidate)
+        for name, value in (("REPORT_AUDIENCE", "https://example.com/v1/reports"),
+                            ("REPORT_REPOSITORY_IDS", "1461965814"),
+                            ("BADGE_READS_ACCEPTED", "true")):
+            candidate = plan("runtime")
+            env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+            next(item for item in env if item["name"] == name)["value"] = value
+            self.assert_rejects("runtime", candidate)
 
     def test_summary_contains_actions_but_not_values(self):
         candidate = plan("runtime")
@@ -203,8 +220,6 @@ class PlanGuardTest(unittest.TestCase):
             (run, ["template", 0, "containers", 0, "image"], f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics:latest"),
             (run, ["template", 0, "containers", 0, "env", 0, "name"], "EXTRA"),
             (run, ["template", 0, "containers", 0, "env", 2, "value"], "true"),
-            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "secret"], "other"),
-            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "version"], "latest"),
             (sched, ["http_target", 0, "http_method"], "POST"),
             (sched, ["http_target", 0, "oidc_token"], [{"service_account_email": "other"}]),
             (sched, ["http_target", 0, "oauth_token"], [{"service_account_email": "other"}]),
@@ -219,6 +234,13 @@ class PlanGuardTest(unittest.TestCase):
             with self.subTest(kind=kind, path=path, value=value):
                 candidate = plan("runtime")
                 set_path(resource(candidate, kind)["change"]["after"], path, value)
+                self.assert_rejects("runtime", candidate)
+        for field, value in (("secret", "other"), ("version", "latest")):
+            with self.subTest(secret_field=field):
+                candidate = plan("runtime")
+                env = resource(candidate, run)["change"]["after"]["template"][0]["containers"][0]["env"]
+                secret = next(entry for entry in env if entry["name"] == "PKEY_SECRET")
+                secret["value_source"][0]["secret_key_ref"][0][field] = value
                 self.assert_rejects("runtime", candidate)
         candidate = plan("runtime")
         container = resource(candidate, run)["change"]["after"]["template"][0]["containers"]

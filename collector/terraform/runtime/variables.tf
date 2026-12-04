@@ -46,7 +46,14 @@ variable "developer_reports_accepted" {
 }
 
 variable "reads_accepted" {
-  description = "Accept uncached reads; set false to return 410."
+  description = "Accept uncached totals reads; set false to return 410."
+  type        = bool
+  nullable    = false
+  default     = false
+}
+
+variable "badge_reads_accepted" {
+  description = "Accept uncached badge reads; set false to return 410."
   type        = bool
   nullable    = false
   default     = false

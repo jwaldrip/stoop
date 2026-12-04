@@ -3,32 +3,49 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	"github.com/jwaldrip/stoop/collector/internal/store/memory"
 )
 
 func sample(source string) []byte {
-	r := schema.Report{V: 1, Source: source, Report: strings.Repeat("a", 32), Seq: 1, Project: strings.Repeat("b", 64), Counters: schema.Counters{Checks: 1}}
+	project, _ := identity.RepositoryProject("Example/Repo")
+	r := schema.Report{V: 1, Source: source, Report: strings.Repeat("a", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 1}}
 	b, _ := json.Marshal(r)
 	return b
 }
+
+type reportVerifier struct {
+	subject oidc.Identity
+	err     error
+}
+
+func (v reportVerifier) Verify(context.Context, string) (oidc.Identity, error) {
+	return v.subject, v.err
+}
+
 func fixture() *Handler {
-	return &Handler{Ingest: ingest.New(memory.New(), make([]byte, 32), nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true}
+	return &Handler{Ingest: ingest.New(memory.New(), make([]byte, 32), nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportVerifier: reportVerifier{subject: oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}}, ReportRepositories: map[string]struct{}{"*": {}}, ReportsAccepted: true, DeveloperReportsAccepted: true}
 }
 func request(h *Handler, body []byte, contentType string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
 	r.Header.Set("Content-Type", contentType)
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
@@ -67,6 +84,7 @@ func TestStatusAndBodyRules(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(bytes.Repeat([]byte("x"), 1025)))
 	r.ContentLength = -1
 	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
 	w := httptest.NewRecorder()
 	fixture().ServeHTTP(w, r)
 	if w.Code != 413 {
@@ -75,6 +93,7 @@ func TestStatusAndBodyRules(t *testing.T) {
 	r = httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(valid))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Content-Encoding", "gzip")
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
 	w = httptest.NewRecorder()
 	fixture().ServeHTTP(w, r)
 	if w.Code != 415 {
@@ -118,6 +137,7 @@ func TestLogsNeverContainRequestOrPanic(t *testing.T) {
 	body := sample(schema.GitHubActions)
 	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
 	r.Header.Set("X-Planted", "planted-header-secret")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -137,7 +157,7 @@ func TestInstanceLimit(t *testing.T) {
 	h := fixture()
 	h.Limits = limits.New(func() time.Time { return now })
 	body := sample(schema.GitHubActions)
-	for range 300 {
+	for range 60 {
 		if got := request(h, body, "application/json").Code; got != 204 {
 			t.Fatalf("unexpected status %d", got)
 		}
@@ -145,8 +165,124 @@ func TestInstanceLimit(t *testing.T) {
 	if got := request(h, body, "application/json").Code; got != 429 {
 		t.Fatalf("limit=%d", got)
 	}
+	h.repoLimits["1296269"] = repoWindow{start: time.Now().Add(-time.Minute), count: 60}
 	now = now.Add(time.Minute)
 	if got := request(h, body, "application/json").Code; got != 204 {
 		t.Fatalf("refill=%d", got)
+	}
+}
+
+func TestAuthenticatedReports(t *testing.T) {
+	valid := sample(schema.GitHubActions)
+	h := fixture()
+	db := &countingAuthStore{Store: memory.New()}
+	h.Ingest = ingest.New(db, make([]byte, 32), nil)
+	h.ReportRepositories = map[string]struct{}{"1296269": {}}
+	call := func(auth []string, body []byte) int {
+		r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		for _, value := range auth {
+			r.Header.Add("Authorization", value)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := call(nil, valid); got != 410 {
+		t.Fatalf("missing token=%d", got)
+	}
+	for _, values := range [][]string{{""}, {"Basic aaa.bbb.ccc"}, {"Bearer  aaa.bbb.ccc"}, {"Bearer aaa.bbb.ccc", "Bearer aaa.bbb.ccc"}} {
+		if got := call(values, valid); got != 401 {
+			t.Fatalf("malformed authorization=%d", got)
+		}
+	}
+	subject := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}
+	h.ReportVerifier = reportVerifier{err: oidc.ErrInvalid}
+	for range 300 {
+		if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 401 {
+			t.Fatalf("forged token=%d", got)
+		}
+	}
+	h.ReportVerifier = reportVerifier{err: oidc.ErrUnavailable}
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 503 {
+		t.Fatalf("unavailable keys=%d", got)
+	}
+	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: subject.Repository, RepositoryID: "1234", OwnerID: subject.OwnerID, CheckRunID: subject.CheckRunID}}
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 410 {
+		t.Fatalf("unapproved repository=%d", got)
+	}
+	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: subject.Repository, RepositoryID: subject.RepositoryID, OwnerID: subject.OwnerID}}
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 401 {
+		t.Fatalf("missing check run=%d", got)
+	}
+	h.ReportVerifier = reportVerifier{subject: subject}
+	var report schema.Report
+	if err := json.Unmarshal(valid, &report); err != nil {
+		t.Fatal(err)
+	}
+	report.Project = strings.Repeat("c", 64)
+	wrong, _ := json.Marshal(report)
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, wrong); got != 400 {
+		t.Fatalf("mismatched project=%d", got)
+	}
+	if db.calls != 0 {
+		t.Fatalf("rejected requests touched store %d times", db.calls)
+	}
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 204 {
+		t.Fatalf("valid token=%d", got)
+	}
+	sum := sha256.Sum256([]byte("stoop metrics job v1\n1296269\n123"))
+	id := hex.EncodeToString(sum[:16])
+	project, _ := identity.RepositoryIDProject(subject.RepositoryID)
+	pkey, _ := identity.PKey(make([]byte, 32), project)
+	err := db.Update(context.Background(), func(tx store.Tx) error {
+		job, found, err := tx.Job(id)
+		if err != nil || !found || job.PKey != pkey || job.Seq != 1 {
+			return errors.New("verified job not stored under expected ID and project")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report.Project, _ = identity.RepositoryProject(subject.Repository)
+	report.Report = strings.Repeat("d", 32)
+	report.Seq = 2
+	report.Checks = 2
+	updated, _ := json.Marshal(report)
+	if got := call([]string{"Bearer aaa.bbb.ccc"}, updated); got != 204 {
+		t.Fatalf("update=%d", got)
+	}
+	err = db.Update(context.Background(), func(tx store.Tx) error {
+		job, found, err := tx.Job(id)
+		if err != nil || !found || job.Seq != 2 || job.Counters.Checks != 2 {
+			return errors.New("same verified job did not update")
+		}
+		if _, found, err = tx.Job(report.Report); err != nil || found {
+			return errors.New("untrusted report ID was stored")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
+	h := fixture()
+	valid := sample(schema.GitHubActions)
+	for range 60 {
+		if got := request(h, valid, "application/json").Code; got != 204 {
+			t.Fatalf("first repository=%d", got)
+		}
+	}
+	for range 400 {
+		if got := request(h, valid, "application/json").Code; got != 429 {
+			t.Fatalf("repository limit=%d", got)
+		}
+	}
+	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: "Example/Repo", RepositoryID: "999", OwnerID: "42", CheckRunID: "123"}}
+	if got := request(h, valid, "application/json").Code; got != 204 {
+		t.Fatalf("second repository=%d", got)
 	}
 }

@@ -52,6 +52,10 @@ resource "google_cloud_run_v2_service" "collector" {
         value = tostring(var.reads_accepted)
       }
       env {
+        name  = "BADGE_READS_ACCEPTED"
+        value = tostring(var.badge_reads_accepted)
+      }
+      env {
         name  = "AUTH_ROUTES_ACCEPTED"
         value = tostring(var.auth_routes_accepted)
       }
@@ -62,6 +66,14 @@ resource "google_cloud_run_v2_service" "collector" {
       env {
         name  = "DELETE_AUDIENCE"
         value = module.contract.delete_audience
+      }
+      env {
+        name  = "REPORT_AUDIENCE"
+        value = module.contract.report_audience
+      }
+      env {
+        name  = "REPORT_REPOSITORY_IDS"
+        value = join(",", module.contract.report_repository_ids)
       }
       env {
         name = "PKEY_SECRET"

@@ -78,6 +78,14 @@ output "delete_audience" {
   value = "https://metrics.stoop.build/v1/delete"
 }
 
+output "report_audience" {
+  value = "https://metrics.stoop.build/v1/reports"
+}
+
+output "report_repository_ids" {
+  value = ["*"]
+}
+
 output "registry_keep_count" {
   value = 10
 }

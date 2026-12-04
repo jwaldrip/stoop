@@ -63,7 +63,7 @@ func TestLaunchFailureRollsBackJobAndProject(t *testing.T) {
 	clock := &fakeClock{time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
 	s := New(failLaunchStore{db}, make([]byte, 32), clock)
 	r := report(123, schema.GitHubActions)
-	if _, err := s.Accept(context.Background(), r); err == nil {
+	if _, err := s.Accept(context.Background(), r, r.Project); err == nil {
 		t.Fatal("launch failure accepted")
 	}
 	err := db.Update(context.Background(), func(tx store.Tx) error {

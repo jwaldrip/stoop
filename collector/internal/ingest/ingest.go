@@ -33,11 +33,11 @@ func New(s store.Store, key []byte, clock Clock) *Service {
 	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock, capped: map[string]struct{}{}}
 }
 
-func (s *Service) Accept(ctx context.Context, r schema.Report) (bool, error) {
+func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (bool, error) {
 	if !r.Valid() {
 		return false, schema.ErrInvalid
 	}
-	pkey, err := identity.PKey(s.Key, r.Project)
+	pkey, err := identity.PKey(s.Key, project)
 	if err != nil {
 		return false, schema.ErrInvalid
 	}

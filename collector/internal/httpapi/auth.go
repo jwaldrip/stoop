@@ -14,7 +14,7 @@ import (
 )
 
 type TokenVerifier interface {
-	Verify(context.Context, string) (string, error)
+	Verify(context.Context, string) (oidc.Identity, error)
 }
 
 func validBearerToken(token string) bool {
@@ -77,7 +77,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	repository, err := verifier.Verify(ctx, token)
+	subject, err := verifier.Verify(ctx, token)
 	if errors.Is(err, oidc.ErrInvalid) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -98,7 +98,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	project, err := identity.RepositoryProject(repository)
+	project, err := identity.RepositoryIDProject(subject.RepositoryID)
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
