@@ -27,7 +27,7 @@ import (
 )
 
 type config struct {
-	key                                                              []byte
+	key                                                             []byte
 	project, database, origin, port, deleteAudience, reportAudience string
 	reports, developer, reads, badgeReads, authRoutes               bool
 }

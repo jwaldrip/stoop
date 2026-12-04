@@ -193,7 +193,9 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 
 type fakeVerifier struct{ err error }
 
-func (v fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) { return oidc.Identity{}, v.err }
+func (v fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) {
+	return oidc.Identity{}, v.err
+}
 func TestVerifierFailureClasses(t *testing.T) {
 	for _, tc := range []struct {
 		err  error

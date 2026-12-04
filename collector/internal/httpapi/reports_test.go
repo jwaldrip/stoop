@@ -29,9 +29,10 @@ func sample(source string) []byte {
 	b, _ := json.Marshal(r)
 	return b
 }
+
 type reportVerifier struct {
 	subject oidc.Identity
-	err error
+	err     error
 }
 
 func (v reportVerifier) Verify(context.Context, string) (oidc.Identity, error) {

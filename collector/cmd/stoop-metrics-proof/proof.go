@@ -287,8 +287,8 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		}
 		for _, x := range []struct {
 			label, media string
-			body []byte
-			status int
+			body         []byte
+			status       int
 		}{{"report media", "text/plain", []byte("{}"), 415}, {"report size", "application/json", bytes.Repeat([]byte{'x'}, schema.MaxBytes+1), 413}, {"invalid report", "application/json", []byte("{}"), 400}} {
 			if _, decodeErr := schema.Decode(x.body); decodeErr == nil {
 				return errors.New("unsafe proof body")

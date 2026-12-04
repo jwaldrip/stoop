@@ -604,7 +604,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         activation = "### 7. Activate, verify deployment and read back DNS"
         required = (
             "Before removing the dormant `false` guard",
-            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all four switches false.",
+            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all five switches false.",
             'gcloud logging sinks list --project="$project"',
             'gcloud logging sinks list --folder="$folder"',
             'gcloud logging sinks list --organization="$org"',

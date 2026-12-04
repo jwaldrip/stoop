@@ -287,11 +287,11 @@ func TestPublicReadCORS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Handler{
-				Reads:         totals.New(memory.New(), func() time.Time { return now }),
-				ReadsAccepted: true,
+				Reads:              totals.New(memory.New(), func() time.Time { return now }),
+				ReadsAccepted:      true,
 				BadgeReadsAccepted: true,
-				Limits:        limits.New(func() time.Time { return now }),
-				Logs:          &logx.Counters{},
+				Limits:             limits.New(func() time.Time { return now }),
+				Logs:               &logx.Counters{},
 			}
 			tc.setup(h)
 			server := httptest.NewServer(h)
