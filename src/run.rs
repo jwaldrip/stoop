@@ -903,6 +903,19 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn unset_markers_report_presence_transitions_without_values() {
+        let absent = env(&[("FOO", ENV_UNSET)]);
+        let empty = env(&[("FOO", &env_hash("FOO", "", None))]);
+        let (added, count) = environment_differences(&absent, &empty, 1);
+        assert_eq!(added, [("env `FOO`".into(), "changed (added)")]);
+        assert_eq!(count, 1);
+        let (removed, count) = environment_differences(&empty, &absent, 1);
+        assert_eq!(removed, [("env `FOO`".into(), "changed (removed)")]);
+        assert_eq!(count, 1);
+        assert_eq!(environment_differences(&absent, &absent, 1).1, 0);
+    }
+
+    #[test]
     fn explain_lists_all_differing_names_once_without_values() {
         let saved = env(&[
             ("B", "old-secret"),
