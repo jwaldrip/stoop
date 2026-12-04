@@ -14,6 +14,7 @@ import (
 )
 
 var ErrRate = errors.New("read rate limit")
+var ErrDisabled = errors.New("reads disabled")
 
 const maxSafe int64 = 9_007_199_254_740_991
 const cacheLife = 10 * time.Minute
@@ -194,13 +195,17 @@ func (s *Service) withBadgeGate(ctx context.Context, fn func() error) error {
 	}
 }
 
-func (s *Service) Totals(ctx context.Context, allow func() bool) ([]byte, error) {
+func (s *Service) Totals(ctx context.Context, readsAccepted bool, allow func() bool) ([]byte, error) {
 	s.mu.Lock()
 	now := s.now().UTC()
 	if now.Before(s.totalsUntil) && s.totals != nil {
 		value := s.totals
 		s.mu.Unlock()
 		return value, nil
+	}
+	if !readsAccepted {
+		s.mu.Unlock()
+		return nil, ErrDisabled
 	}
 	if f := s.totalFlight; f != nil {
 		s.mu.Unlock()
@@ -247,7 +252,7 @@ func (s *Service) refreshTotals(f *flight[[]byte]) {
 	s.mu.Unlock()
 }
 
-func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badge, error) {
+func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
 	s.mu.Lock()
 	now := s.now().UTC()
 	if e := s.badges[id]; e != nil {
@@ -260,6 +265,10 @@ func (s *Service) Badge(ctx context.Context, id string, allow func() bool) (Badg
 		}
 		s.lru.Remove(e)
 		delete(s.badges, id)
+	}
+	if !readsAccepted {
+		s.mu.Unlock()
+		return Badge{}, ErrDisabled
 	}
 	if f := s.badgeFlights[id]; f != nil {
 		s.mu.Unlock()

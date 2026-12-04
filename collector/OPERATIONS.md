@@ -1,0 +1,427 @@
+# Collector operations
+
+The collector deployment is dormant. Owner setup does not activate it.
+
+## Trust and approval
+
+The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:
+
+| Identity | Use | GitHub environment |
+| --- | --- | --- |
+| `stoop-metrics-plan` | Trust checks, plan previews and proof | None |
+| `stoop-metrics-bootstrap-apply` | Bootstrap apply | `production-bootstrap` |
+| `stoop-metrics-deploy-apply` | Runtime apply | `production` |
+| `stoop-metrics-run` | Cloud Run runtime | Not federated |
+
+The run account's direct `serviceAccountUser` binding is limited to deploy-apply. The trusted human owner and permitted Google-managed agents may also have project or inherited authority. Deploy-apply can deploy code that reads the runtime secret and data. Bootstrap-apply has separate Firestore owner, log configuration and secret-version creation authority. The retired identities `stoop-metrics-apply`, `stoop-metrics-bootstrap`, `stoop-metrics-deploy` and `stoop-metrics-proof`, and the old WIF attributes, receive no grants.
+
+Both environments require reviewer ID `43164`, prohibit administrator bypass and allow only `main`. Self-review is allowed, so this is not an independent-person approval. The repository owner can change the workflow, its variables and the pinned owner secret. IAM checks depend on the human owner, that GitHub owner and reviewer, Google, Workspace super administrators, and the explicitly exempt Google-managed service agents. The checks do not establish the trustworthiness of any of them.
+
+For impersonation-capable project roles, Google service-agent exemptions are limited to these exact principal and predefined-role pairs, where `N` is the project number:
+
+| Principal | Role |
+| --- | --- |
+| `service-N@serverless-robot-prod.iam.gserviceaccount.com` | `roles/run.serviceAgent` |
+| `service-N@gcp-sa-cloudscheduler.iam.gserviceaccount.com` | `roles/cloudscheduler.serviceAgent` |
+| `service-N@gcp-sa-firebase.iam.gserviceaccount.com` | `roles/firebase.managementServiceAgent` |
+
+The Firebase management role includes project IAM policy modification, so trusting this Google-managed control-plane agent is material. A different dangerous role on one of these agents, including Owner or Token Creator, is rejected. Other dangerous service-agent pairs also fail closed. Non-dangerous grants still require readable role definitions.
+
+The state-bucket boundary also trusts the project-level pairs `service-N@serverless-robot-prod.iam.gserviceaccount.com` with `roles/run.serviceAgent`, `service-N@gcp-sa-firebase.iam.gserviceaccount.com` with `roles/firebase.managementServiceAgent`, and `service-N@gcp-sa-firestore.iam.gserviceaccount.com` with `roles/firestore.serviceAgent`. Trusting these Google-managed principals permits the corresponding Google services to exercise their roles. The project-local Firebase Admin SDK service account may have only `roles/firebase.sdkAdminServiceAgent` and no user-managed keys. Other effective state writers or administrators fail the check.
+
+Moving the project or one of its ancestor folders can change the IAM policies inherited by the state bucket. At every inspected scope, `resourcemanager.projects.move` and `resourcemanager.folders.move` are dangerous: only the pinned owner may hold either permission, without a condition. Collector identities, Google service agents, and the Admin SDK account have no exemption for them. According to the [Resource Manager role reference](https://cloud.google.com/iam/docs/roles-permissions/resourcemanager), project move authority appears in roles including Owner, Editor, Project Mover, Folder Mover, Folder Admin, Resource Manager Editor, and the Deployment Manager service agent. Folder move authority appears in Folder Mover and Folder Admin roles. Other holders fail preflight and appear in the private possible-state-authority report. This does not inventory authority held only at a destination or protect against later changes by trusted authorities.
+
+Before grants, owner preflight inventories possible state authority as JSON rows. IAM rows identify the scope, principal, role and whether the binding is conditional, including expanded convenience principals. The report also includes pinned collector and Google-agent bindings when they are read-only, so extra grants can be identified. HMAC rows identify the service account. Managed-folder rows include `may_apply_to_state_prefix` for overlap with `collector/bootstrap` or `collector/runtime`. The conditional flag records presence only; preflight does not evaluate the condition.
+
+Preflight prints the report only after reading and validating every managed-folder page, each folder IAM policy and each referenced role definition. If any evidence cannot be verified, it reports an incomplete inventory and fails closed. After reporting the writers, it refuses any managed folder, even one with an empty policy.
+
+The report replaces the authorized human principal with `<pinned owner>` in direct and expanded entries, and does not print the owner hash or condition expressions. Inspect this inventory in the private owner session. CI emits no inventory. A state bucket in a project without Firebase is an alternative for an owner who does not accept these principals, but the current setup requires the bucket to belong to the collector project; using another project requires a separately reviewed change.
+
+`METRICS_OWNER_PRINCIPAL_SHA256` pins the authorized human user for both setup and CI. It is lowercase SHA-256 of UTF-8 `user:` followed by the case-folded active account email. The digest is a stable comparison token stored as a GitHub Actions repository secret. Setup derives it locally without printing the email or digest. GitHub does not return existing secret values, so secret metadata alone cannot prove a match. At the inspected scopes, CI rejects a different user or a group or external principal holding impersonation-capable authority, unreadable roles and unsafe grants.
+
+The dormant same-repository `workflow_call` explicitly passes this secret from the caller to the reusable workflow. GitHub documents [declared and passed secrets in reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow) and [the caller's GitHub context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#github-context). GitHub masks registered secret values in workflow logs, and the step disables shell tracing and prints neither the digest nor its input. The step rejects a missing or malformed digest. The secret wiring and log masking remain unverified in a real GitHub run.
+
+The checks read project and ancestor IAM, both effective key restrictions and the unfiltered, paginated source organization policies at every scope, every listed service-account policy and user-managed key inventory, and current role definitions on project, ancestor and service-account bindings. Planned project and account roles are also read and checked before grant, even when no binding exists yet. Effective policies alone can omit conditions, so conditional source policies are rejected. They inspect the reviewed secret, state bucket, custom role and complete provider configuration. These are point-in-time observations, not protection against subsequent changes by the trusted owner, Google or other authorities. The checks do not enumerate all resource-level data-plane grants or indirect authority outside the inspected policies. An unreadable role or policy fails closed.
+
+Plan can read logs, IAM metadata and the two state objects. Its preview copies state to a local backend rather than locking remote state. State or resources can change before apply. Each approved apply regenerates a locked plan and compares action counts to the preview; matching counts do not prove every value is identical.
+
+## Owner setup runbook
+
+Do not execute this runbook during preparation. It is for the separately authorized owner rollout from the reviewed revision. Use a private Bash session with `gcloud`, `gh`, `jq`, `curl` and `python3`. Disable shell tracing and keep the temporary files private. Stop on a failed command, conflicting variable or environment, inaccessible policy, drifted role or provider, or unexpected grant. Do not interpret a read failure as absence.
+
+The single mutating entry point is `owner-setup.sh apply`. The phase blocks below spell out its writes for review, including their conditions; they are not an alternative batch to run around its checks.
+
+```bash
+set +x
+set -euo pipefail
+umask 077
+project=stoop-metrics
+number=423865385875
+bucket=stoop-metrics-tfstate
+repo=jwaldrip/stoop
+api=repos/$repo
+pool=stoop-github
+provider=stoop-main
+pool_resource=projects/$number/locations/global/workloadIdentityPools/$pool
+provider_resource=$pool_resource/providers/$provider
+bootstrap_apply=stoop-metrics-bootstrap-apply@$project.iam.gserviceaccount.com
+deploy_apply=stoop-metrics-deploy-apply@$project.iam.gserviceaccount.com
+plan=stoop-metrics-plan@$project.iam.gserviceaccount.com
+runtime=stoop-metrics-run@$project.iam.gserviceaccount.com
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/stoop-metrics-review.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+collector/terraform/owner-setup.sh print "$project" "$number" "$bucket"
+```
+
+Review the output and this runbook. Only the owner, after authorizing setup, runs:
+
+```bash
+collector/terraform/owner-setup.sh apply "$project" "$number" "$bucket"
+```
+
+### 1. Read-only identity, variable and environment preflight
+
+Setup rejects `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` and `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` when set, reads `gcloud config get auth/impersonate_service_account`, and requires exactly one active non-service-account user from `gcloud auth list --filter=status:ACTIVE --format='value(account)'`. It derives the digest locally without logging its input. Before any write, it refuses `METRICS_DEPLOYER`, the legacy owner variable, an existing owner secret, or conflicting values in the four configuration variables. It reads secret metadata, not the secret value. The project number, immutable GitHub subject and pre-existing bucket's uniform access, public access prevention and versioning must match.
+
+Setup inventories both environments and branch policies before changing either. Existing rules must be compatible with reviewer 43164, no custom or extra reviewer/timer, and at most the `main` branch rule.
+
+### 2. APIs, first cloud trust preflight, then Firebase
+
+Setup performs these writes only after phase 1:
+
+```bash
+gcloud services enable artifactregistry.googleapis.com cloudresourcemanager.googleapis.com cloudscheduler.googleapis.com firebase.googleapis.com firebasehosting.googleapis.com firebaserules.googleapis.com firestore.googleapis.com iam.googleapis.com iamcredentials.googleapis.com logging.googleapis.com orgpolicy.googleapis.com run.googleapis.com secretmanager.googleapis.com serviceusage.googleapis.com sts.googleapis.com --project="$project" --quiet
+```
+
+Next it invokes `collector/scripts/verify-cloud-trust.sh preflight "$project" "$number" "$bucket" "$owner_sha256"`. The digest is derived inside setup and is not echoed. The collector enumerates project and ancestor policies, every project service account and its policy and keys, role definitions, and existing role, secret, pool and provider inventories. An existing provider's issuer, audience, keys, mapping and condition are checked before any grant. An existing WIF principal without that checked provider is rejected. This preflight must pass before Firebase initialization, environment changes or collector-resource creation.
+
+Only after that check does setup read the Firebase project. Only HTTP 404 permits a POST to `https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase`, followed by polling the returned operation. HTTP 200 must identify this project; all other results stop setup. The second full preflight runs after initialization and before collector IAM grants.
+
+For review, this is the conditional Firebase initialization write and operation readback used by the script; it is not run for HTTP 200 or any response other than 404:
+
+```bash
+token=$(gcloud auth print-access-token)
+status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$token") --request POST --data '{}' --output "$tmp/firebase-operation.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase")
+[[ "$status" == 200 ]]
+operation=$(jq -er '.name | select(type == "string" and test("^operations/[A-Za-z0-9_-]+$"))' "$tmp/firebase-operation.json")
+done=false
+for attempt in {1..60}; do
+  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --output "$tmp/firebase-poll.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/$operation")
+  [[ "$status" == 200 ]]
+  jq -e '.error == null' "$tmp/firebase-poll.json" >/dev/null
+  if jq -e '.done == true and (.response | type) == "object"' "$tmp/firebase-poll.json" >/dev/null; then done=true; break; fi
+  sleep 5
+done
+unset token
+[[ "$done" == true ]]
+```
+
+#### Required key-creation and key-upload restrictions
+
+Both `iam.disableServiceAccountKeyCreation` and `iam.disableServiceAccountKeyUpload` must be effectively enforced without conditions. Existing user-managed keys also fail the inventory check: organization policies do not remove keys already issued. After APIs are enabled and before rerunning the first trust preflight, the owner reads both effective policies:
+
+```bash
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyCreation --project="$project" --effective --format=json > "$tmp/key-creation-policy.json"
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyUpload --project="$project" --effective --format=json > "$tmp/key-upload-policy.json"
+```
+
+If either policy is missing, conditional or unenforced, stop. An organization policy administrator must inspect any existing project and inherited policies and approve the scope before changing them. Setting a policy replaces its project-level specification; do not overwrite an existing conditional policy or another owner's exceptions. For a separately authorized new project-level policy with no conflicting existing specification, the owner can use:
+
+```bash
+for constraint in iam.disableServiceAccountKeyCreation iam.disableServiceAccountKeyUpload; do
+  printf '{"name":"projects/%s/policies/%s","spec":{"rules":[{"enforce":true}]}}\n' "$project" "$constraint" > "$tmp/$constraint.json"
+  gcloud org-policies set-policy "$tmp/$constraint.json"
+done
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyCreation --project="$project" --effective --format=json > "$tmp/key-creation-policy.json"
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyUpload --project="$project" --effective --format=json > "$tmp/key-upload-policy.json"
+```
+
+The operator needs permission to read and set organization policies at the chosen scope, such as `roles/orgpolicy.policyAdmin`; CI's plan role needs `orgpolicy.policies.get` and `orgpolicy.policies.list` on the project and list permission on each ancestor. Whether these policies can be set for this standalone project, or whether it has an organization parent, is not established. If the API refuses a standalone project or either effective policy or any source inventory cannot be proven, setup and activation remain blocked. Do not replace these checks with key inventory alone.
+
+### 3. Protected environments
+
+For each environment, setup uses the following payload and only adds a `main` policy when absent:
+
+```bash
+env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[{"type":"User","id":43164}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
+for environment in production-bootstrap production; do
+  printf '%s' "$env_json" | gh api --method PUT "$api/environments/$environment" --input -
+  # Only when the inspected branch-policy list is empty:
+  gh api --method POST "$api/environments/$environment/deployment-branch-policies" -f name=main -f type=branch
+done
+```
+
+The script reads both protections back with `check-trust.py environment`. If GitHub does not retain `can_admins_bypass: false`, disable bypass in the environment settings and rerun; no IAM grant is allowed before readback passes.
+
+### 4. Create absent resources, then recheck trust
+
+Setup never overwrites an existing custom role or provider. These create commands run only for resources proven absent by the checked inventories:
+
+```bash
+for ident in bootstrap-apply deploy-apply plan run; do
+  gcloud iam service-accounts create "stoop-metrics-$ident" --project="$project" --display-name="Stoop metrics $ident" --quiet
+done
+proof_permissions='artifactregistry.repositories.get,cloudscheduler.jobs.get,datastore.databases.getMetadata,datastore.indexes.get,datastore.indexes.list,datastore.schemas.get,datastore.schemas.list,firebase.projects.get,iam.roles.get,iam.serviceAccountKeys.list,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.list,orgpolicy.policies.get,orgpolicy.policies.list,resourcemanager.projects.get,resourcemanager.projects.getIamPolicy,secretmanager.secrets.get,secretmanager.secrets.getIamPolicy,secretmanager.versions.get,serviceusage.services.use,storage.buckets.get,storage.buckets.getIamPolicy,storage.hmacKeys.list,storage.managedFolders.getIamPolicy,storage.managedFolders.list'
+gcloud iam roles create stoopMetricsProofReader --project="$project" --title='Stoop metrics proof reader' --permissions="$proof_permissions" --stage=GA --quiet
+gcloud secrets create stoop-metrics-pkey --project="$project" --replication-policy=automatic --quiet
+gcloud iam workload-identity-pools create "$pool" --project="$project" --location=global --display-name='Stoop GitHub' --quiet
+mapping="^~^google.subject=assertion.sub~attribute.stoop_identity=assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production-bootstrap' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'bootstrap-apply' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:environment:production' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'deploy-apply' : assertion.sub == 'repo:jwaldrip@43164/stoop@1461965814:ref:refs/heads/main' && assertion.job_workflow_ref == 'jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main' ? 'plan' : 'none'"
+condition="assertion.repository_id == '1461965814' && assertion.repository_owner_id == '43164' && assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main' && attribute.stoop_identity != 'none'"
+gcloud iam workload-identity-pools providers create-oidc "$provider" --project="$project" --location=global --workload-identity-pool="$pool" --issuer-uri=https://token.actions.githubusercontent.com "--attribute-mapping=$mapping" "--attribute-condition=$condition" --quiet
+```
+
+Existing accounts must be enabled; the custom role must match exactly. The secret must have automatic replication and no version except version 1. The script then invokes the same cloud `preflight` a second time. It must pass with the complete provider present before any privilege grant.
+
+### 5. Grant the reviewed roles
+
+These commands are executed by setup after the second preflight:
+
+```bash
+for role in roles/artifactregistry.admin roles/datastore.owner roles/firebasehosting.admin roles/firebaserules.admin roles/logging.configWriter roles/serviceusage.serviceUsageConsumer; do
+  gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$bootstrap_apply" --role="$role" --condition=None --quiet
+done
+for role in roles/run.admin roles/cloudscheduler.admin roles/datastore.indexAdmin roles/artifactregistry.writer roles/firebasehosting.admin roles/serviceusage.serviceUsageConsumer; do
+  gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$deploy_apply" --role="$role" --condition=None --quiet
+done
+for role in roles/run.viewer roles/logging.viewer roles/firebaserules.viewer roles/iam.workloadIdentityPoolViewer roles/firebasehosting.viewer "projects/$project/roles/stoopMetricsProofReader"; do
+  gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$plan" --role="$role" --condition=None --quiet
+done
+gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/(default)',title=stoop-metrics-collector-database" --quiet
+gcloud iam service-accounts add-iam-policy-binding "$runtime" --project="$project" --member="serviceAccount:$deploy_apply" --role=roles/iam.serviceAccountUser --condition=None --quiet
+gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$bootstrap_apply" --role=roles/secretmanager.secretVersionAdder --condition=None --quiet
+gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$bootstrap_apply" --role=roles/secretmanager.viewer --condition=None --quiet
+gcloud secrets add-iam-policy-binding stoop-metrics-pkey --project="$project" --member="serviceAccount:$runtime" --role=roles/secretmanager.secretAccessor --condition=None --quiet
+for ident in bootstrap-apply deploy-apply; do
+  email=stoop-metrics-$ident@$project.iam.gserviceaccount.com
+  gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$email" --role=roles/storage.legacyBucketReader --condition=None --quiet
+done
+for root in bootstrap runtime; do
+  if [[ $root == bootstrap ]]; then email=$bootstrap_apply; else email=$deploy_apply; fi
+  gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$email" --role=roles/storage.objectUser "--condition=expression=resource.name.startsWith('projects/_/buckets/$bucket/objects/collector/$root/'),title=stoop-metrics-$root-state" --quiet
+  gcloud storage buckets add-iam-policy-binding "gs://$bucket" --member="serviceAccount:$plan" --role=roles/storage.objectViewer "--condition=expression=resource.name=='projects/_/buckets/$bucket/objects/collector/$root/default.tfstate',title=stoop-metrics-$root-plan-state" --quiet
+done
+```
+
+### 6. Bind WIF last, set variables, verify
+
+WIF binding commands run after all other grants. Existing bindings may already be usable when setup is rerun:
+
+```bash
+for ident in bootstrap-apply deploy-apply plan; do
+  email=stoop-metrics-$ident@$project.iam.gserviceaccount.com
+  member=principalSet://iam.googleapis.com/$pool_resource/attribute.stoop_identity/$ident
+  gcloud iam service-accounts add-iam-policy-binding "$email" --project="$project" --member="$member" --role=roles/iam.workloadIdentityUser --condition=None --quiet
+done
+gh variable set METRICS_GCP_PROJECT --repo "$repo" --body "$project"
+gh variable set METRICS_GCP_PROJECT_NUMBER --repo "$repo" --body "$number"
+gh variable set METRICS_WIF_PROVIDER --repo "$repo" --body "$provider_resource"
+gh variable set METRICS_TF_STATE_BUCKET --repo "$repo" --body "$bucket"
+printf '%s' "$owner_sha256" | gh secret set METRICS_OWNER_PRINCIPAL_SHA256 --repo "$repo"
+```
+
+The owner digest is derived within setup and sent on stdin; do not print it or the email. Setup checks that the repository secret is absent before writes and checks again immediately before setting it. GitHub has no create-only operation for this command: an actor who creates the secret between the final check and the write could have it replaced. Run setup as an exclusive owner operation with no concurrent secret changes. An existing secret stops setup before writes; replacement requires a separately authorized owner operation and is never performed by setup.
+
+Setup performs a full `gcp` trust check and reads back variable values, secret metadata, environments, services and Firebase. A failure is not a successful setup. Standalone `verify` checks secret presence and the pin enforcement mechanism, but GitHub does not expose the secret value to compare with the active owner. Confirming that the stored value reaches CI and matches the owner requires a real run after separately approved activation. Verify the available evidence again with:
+
+```bash
+collector/terraform/owner-setup.sh verify "$project" "$number" "$bucket"
+```
+
+### Ancestor access and observed prerequisites
+
+Whether this project has folder or organization ancestors is unknown. `plan` must read each ancestor IAM policy, all source organization policies and the definition of every bound role. For an organization with ancestors, an administrator can create and grant a reviewed organization custom role containing only `resourcemanager.folders.getIamPolicy`, `resourcemanager.organizations.getIamPolicy`, `iam.roles.get` and `orgpolicy.policies.list` to the plan account at the organization. This exposes those policies to the plan identity. Whether these permissions suffice is unverified. No role or grant should be created before the first preflight succeeds.
+
+After the first preflight succeeds, and only if an organization exists and the administrator has separately approved the grant, use the following for an absent custom role. Inspect an existing role rather than overwriting it; stop if its permissions differ.
+
+```bash
+gcloud projects get-ancestors-iam-policy "$project" --format=json > "$tmp/owner-ancestors.json"
+org=$(jq -er '[.[] | select(.type == "organization") | .id] | if length == 1 then .[0] else error("expected one organization") end' "$tmp/owner-ancestors.json")
+gcloud iam roles list --organization="$org" --show-deleted --format=json > "$tmp/ancestor-roles.json"
+# Only when stoopMetricsAncestorReader is absent:
+gcloud iam roles create stoopMetricsAncestorReader --organization="$org" --title='Stoop metrics ancestor reader' --permissions='resourcemanager.folders.getIamPolicy,resourcemanager.organizations.getIamPolicy,iam.roles.get,orgpolicy.policies.list' --stage=GA --quiet
+gcloud organizations add-iam-policy-binding "$org" --member="serviceAccount:$plan" --role="organizations/$org/roles/stoopMetricsAncestorReader" --condition=None --quiet
+```
+
+If the plan account does not exist yet, the owner can run the authorized setup. If final verification stops because ancestor access is absent, leave activation blocked, have the organization administrator grant the narrow reviewed role to the newly created plan account, then rerun `verify`. The preflight and CI checker reject a broader ancestor role for plan. Independently observe the read as plan without printing policies:
+
+```bash
+gcloud projects get-ancestors-iam-policy "$project" --impersonate-service-account="$plan" --format=json > "$tmp/plan-ancestors.json"
+gcloud iam roles describe roles/run.admin --impersonate-service-account="$plan" --format=json > "$tmp/plan-role.json"
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyCreation --project="$project" --effective --impersonate-service-account="$plan" --format=json > "$tmp/plan-key-policy.json"
+gcloud org-policies describe constraints/iam.disableServiceAccountKeyUpload --project="$project" --effective --impersonate-service-account="$plan" --format=json > "$tmp/plan-upload-policy.json"
+gcloud org-policies list --project="$project" --impersonate-service-account="$plan" --format=json > "$tmp/plan-project-policy-list.json"
+while IFS= read -r folder; do gcloud org-policies list --folder="$folder" --impersonate-service-account="$plan" --format=json > "$tmp/plan-folder-$folder-policies.json"; done < <(jq -r '.[] | select(.type == "folder") | .id' "$tmp/plan-ancestors.json")
+if [[ -n ${org:-} ]]; then gcloud org-policies list --organization="$org" --impersonate-service-account="$plan" --format=json > "$tmp/plan-org-policy-list.json"; fi
+```
+
+The CLI list command is only an access check: its installed implementation can omit later pages. The trust collector uses the paginated Organization Policy API and checks every page for each scope. A successful list alone is not evidence of a complete inventory.
+
+For a standalone project, whether project permissions alone suffice is also unverified. A failed impersonated read is a blocker, not an empty policy. It is unverified whether Firebase has granted its Admin SDK service account project-level Token Creator. If observed, stop: separately authorize removal of that exact binding, then repeat preflight. The Admin SDK may retain only its reviewed `firebase.sdkAdminServiceAgent` project role under this contract.
+
+### Separately authorized migrations
+
+None of these changes is made by normal setup:
+
+* `METRICS_DEPLOYER`: inspect consumers across all branches before separately authorizing `gh variable delete METRICS_DEPLOYER --repo "$repo"`.
+* A mismatched or deleted proof role: review its users and effective permissions; authorize a specific migration rather than letting setup update it.
+* Provider drift: inventory and remove every binding reachable by that pool, including scopes outside this check, and wait for issued tokens to expire for at least one hour. Only after separately authorizing the migration may the owner use `gcloud iam workload-identity-pools providers update-oidc` with the reviewed mapping and condition, then rerun preflight. Do not assume this check enumerates every external binding.
+
+  After those prerequisites, with the reviewed `mapping` and `condition` from phase 4 in the owner session, the separately authorized provider migration command is:
+
+  ```bash
+  gcloud iam workload-identity-pools providers update-oidc "$provider" --project="$project" --location=global --workload-identity-pool="$pool" --issuer-uri=https://token.actions.githubusercontent.com --allowed-audiences= "--attribute-mapping=$mapping" "--attribute-condition=$condition" --quiet
+  ```
+* Retired identities: inventory their grants, policies and keys across accessible scopes; separately authorize the exact removals. Their existence alone is not evidence of safety.
+* An Admin SDK Token Creator grant, if observed: separately authorize removing only the exact unconditional project binding. The following requires exactly one matching Admin SDK account and a matching binding; it refuses ambiguous inventory.
+
+  ```bash
+  gcloud iam service-accounts list --project="$project" --format=json > "$tmp/sdk-accounts.json"
+  adminsdk=$(jq -er --arg project "$project" '[.[] | .email | select(startswith("firebase-adminsdk-") and endswith("@" + $project + ".iam.gserviceaccount.com"))] | if length == 1 then .[0] else error("expected one Admin SDK account") end' "$tmp/sdk-accounts.json")
+  gcloud projects get-iam-policy "$project" --format=json > "$tmp/sdk-project-policy.json"
+  jq -e --arg member "serviceAccount:$adminsdk" 'any(.bindings[]; .role == "roles/iam.serviceAccountTokenCreator" and .condition == null and any(.members[]; . == $member))' "$tmp/sdk-project-policy.json" >/dev/null
+  gcloud projects remove-iam-policy-binding "$project" --member="serviceAccount:$adminsdk" --role=roles/iam.serviceAccountTokenCreator --condition=None --quiet
+  ```
+
+### Activation gates: budget, logs and public auth routes
+
+Claim and delete are controlled by `auth_routes_accepted`, which defaults to false and is plan-locked. While disabled, both return the same empty, `no-store` 410 before method, credentials, verification, quota, datastore or body handling. With all four switches off, the first deployment has no writable route. Independent review of this containment is required before public activation. STOOP-DELETE-01 and STOOP-LIMIT-01 remain open for any future enablement, and retained rows must not be assumed absent.
+
+Also verify the owner has configured the intended $25 budget alert, project filter and notification recipients (STOOP-BUDGET-01). An alert is not a cap. Read the linked billing account and budgets privately:
+
+```bash
+billing_account=$(gcloud billing projects describe "$project" --format='value(billingAccountName)')
+[[ "$billing_account" == billingAccounts/* ]]
+gcloud billing budgets list --billing-account="${billing_account#billingAccounts/}" --format=json > "$tmp/budgets.json"
+```
+
+#### STOOP-LOGS-01: prerequisite before first deploy
+
+Before removing the dormant `false` guard, inventory and read back the project, folder and organization sinks, their destinations, `_Default` bucket retention, and Firebase Hosting `webrequests`. The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all four switches false. Review aggregated sinks, filters and exclusions, and determine every destination that can store or export request logs and its retention.
+
+Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the first site does not exist yet, verify its initial logging configuration and destinations before activation, or keep the guard. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, stop activation.
+
+The commands below collect evidence for that review. Successful commands alone do not establish that every page was inventoried, that all destination retention is acceptable, or that Hosting logging is disabled.
+
+```bash
+gcloud projects get-ancestors-iam-policy "$project" --format=json > "$tmp/ancestors.json"
+jq -e --arg project "$project" --arg number "$number" '
+  type == "array" and
+  all(.[]; (.type == "project" or .type == "folder" or .type == "organization") and
+    (.id | type) == "string" and (.id | test("^[A-Za-z0-9-]+$"))) and
+  ([.[] | select(.type == "project")] | length == 1) and
+  any(.[]; .type == "project" and (.id == $project or .id == $number)) and
+  ([.[] | [.type, .id] | join(":")] | length == (unique | length))
+' "$tmp/ancestors.json" >/dev/null
+jq -r '.[] | select(.type == "folder") | .id' "$tmp/ancestors.json" > "$tmp/folders"
+jq -r '.[] | select(.type == "organization") | .id' "$tmp/ancestors.json" > "$tmp/organizations"
+gcloud logging sinks list --project="$project" --format=json > "$tmp/project-sinks.json"
+gcloud logging buckets list --project="$project" --format=json > "$tmp/log-buckets.json"
+while IFS= read -r folder; do gcloud logging sinks list --folder="$folder" --format=json > "$tmp/folder-$folder-sinks.json"; done < "$tmp/folders"
+while IFS= read -r org; do gcloud logging sinks list --organization="$org" --format=json > "$tmp/org-$org-sinks.json"; done < "$tmp/organizations"
+for inventory in "$tmp"/project-sinks.json "$tmp"/folder-*-sinks.json "$tmp"/org-*-sinks.json; do
+  [[ -f $inventory ]] || continue
+  jq -e 'type == "array" and all(.[]; (.name | type) == "string" and (.destination | type) == "string")' "$inventory" >/dev/null
+done
+jq -e 'type == "array" and any(.[]; (.name | strings | endswith("/buckets/_Default")) and (.retentionDays | type) == "number")' "$tmp/log-buckets.json" >/dev/null
+gcloud logging read 'logName:"firebasehosting.googleapis.com%2Fwebrequests"' --project="$project" --limit=1 --format=json > "$tmp/hosting-webrequests.json"
+jq -e 'type == "array"' "$tmp/hosting-webrequests.json" >/dev/null
+```
+
+Report intake stays disabled until verified project attribution and repository-ID scoping land (STOOP-REPORT-01, STOOP-DELETE-01). Uncached reads stay disabled until privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory are complete (STOOP-READ-01, STOOP-LOGS-01; [issue 194](https://github.com/jwaldrip/stoop/issues/194)). Known and unknown badge IDs with the same public result must be indistinguishable in status, body, cache behavior and timing class, including backend failures. All four switches remain false and plan-locked; separate badge and totals quotas are interim protection, not authorization to enable reads.
+
+### 7. Activate, verify deployment and read back DNS
+
+Only after the public-route, budget, log inventory, trust and independent review gates pass may a separately approved PR remove the dormant `false` guard in `.github/workflows/collector.yml`. The push to `main` runs the plans and protected applies. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
+
+```bash
+gh run list --repo "$repo" --workflow collector.yml --branch main --limit 10
+gh pr view 180 --repo "$repo" --json state,headRefOid,mergeCommit
+main_sha=$(gh api "$api/commits/main" --jq .sha)
+export main_sha
+run_id=$(gh run list --repo "$repo" --workflow collector.yml --branch main --limit 100 --json databaseId,headSha,event --jq '.[] | select(.headSha == env.main_sha and .event == "push") | .databaseId' | head -n 1)
+[[ "$run_id" =~ ^[0-9]+$ ]]
+gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
+gh api "$api/actions/runs/$run_id/pending_deployments"
+```
+
+When the bootstrap job is required, review its plan summary and approve `production-bootstrap` through GitHub. On a first deployment, wait for that job to create the Hosting custom domain; on later deployments the bootstrap job may be skipped. Do not approve `production` yet. The proof job contacts the public domain after deployment, so DNS and the certificate must be ready before that approval.
+
+Read the domain's requested records and compare them with authoritative DNS:
+
+```bash
+gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
+gh api "$api/actions/runs/$run_id/pending_deployments"
+token=$(gcloud auth print-access-token)
+curl --silent --show-error --fail-with-body --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "https://firebasehosting.googleapis.com/v1beta1/projects/$project/sites/$project-metrics/customDomains/metrics.stoop.build" > "$tmp/domain.json"
+unset token
+jq '{hostState,ownershipState,cert,requiredDnsUpdates,issues,reconciling}' "$tmp/domain.json"
+dig +short NS stoop.build
+dig +trace metrics.stoop.build A
+dig +short CNAME metrics.stoop.build
+dig +short A metrics.stoop.build
+dig +short AAAA metrics.stoop.build
+dig +short TXT metrics.stoop.build
+if jq -e '.hostState == "HOST_ACTIVE" and .ownershipState == "OWNERSHIP_ACTIVE" and .cert.state == "CERT_ACTIVE" and ((.issues // []) | length == 0)' "$tmp/domain.json" >/dev/null; then echo 'DNS and certificate ready'; else echo 'STOP: DNS or certificate is not ready; do not approve production.' >&2; fi
+```
+
+Use the DNS owner's approved change path for exactly the records in `requiredDnsUpdates`; do not invent record values. Repeat the domain and DNS readback until it prints `DNS and certificate ready`. Only then review the runtime plan summary and approve `production`.
+
+```bash
+gh run watch "$run_id" --repo "$repo" --exit-status
+gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha and .conclusion == "success"'
+gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json
+gcloud firestore fields ttls list --project="$project" --database='(default)' --format=json
+gcloud artifacts docker tags list "us-central1-docker.pkg.dev/$project/collector/stoop-metrics" --project="$project" --format=json
+curl --silent --show-error --include -H 'Origin: https://stoop.build' https://metrics.stoop.build/v1/totals
+```
+
+Match the run to the reviewed main commit and inspect its checks, environment approvals and deploy proof. While auth routes are disabled, the proof verifies both routes return 410 and skips the claim flow without minting a token. Before reads are enabled, an uncached totals request should return 410 with `Access-Control-Allow-Origin: *`. A 410 does not prove data collection. Badge IDs come only from an authenticated claim; never invent one for a probe.
+
+If the first public proof already failed, treat the deployed revision as unverified. Revert to a known-good revision through the reviewed CI path before investigating. On the first deployment there may be no previous collector revision: reverting the workflow's activation guard alone does not withdraw the deployed service. Keep all switches off and arrange a reviewed CI change that contains public serving before retrying; the current rail has no automatic first-deployment withdrawal. Read the failed run and serving revision without modifying them:
+
+```bash
+gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url
+gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json > "$tmp/serving.json"
+jq '{metadata: {name: .metadata.name, labels: .metadata.labels}, status: .status}' "$tmp/serving.json"
+```
+
+After containment and DNS readiness, restore through a reviewed main-branch change and observe its new run. If the same commit still serves and the owner has contained the failure without changing it, use the Actions UI to re-run the failed dispatcher jobs, then read the same run with `gh run watch "$run_id" --repo "$repo" --exit-status`. A new serving commit needs its own main-branch run and proof; rerunning proof for an older commit does not verify it.
+
+### 8. Start or stop CI reporting
+
+Do not enable reporting while the report switches are locked. Only after STOOP-REPORT-01, STOOP-DELETE-01, STOOP-LIMIT-01 and STOOP-LOGS-01 are resolved and a reviewed change removes the corresponding plan locks may the owner enable the applicable capabilities and opt-in variable. The reporting change limits reports to default-branch push jobs.
+
+```bash
+gh variable set METRICS_CI_REPORT --repo jwaldrip/stoop --body on
+gh variable get METRICS_CI_REPORT --repo jwaldrip/stoop
+```
+
+To stop CI reporting, remove the opt-in and read back the complete repository variable list:
+
+```bash
+gh variable delete METRICS_CI_REPORT --repo jwaldrip/stoop
+gh api 'repos/jwaldrip/stoop/actions/variables?per_page=100' > "$tmp/variables.json"
+jq -e '.total_count == (.variables | length) and all(.variables[]; .name != "METRICS_CI_REPORT")' "$tmp/variables.json"
+```
+
+## Spending and containment
+
+The owner is responsible for configuring and handling the $25 alert. It is an alert, not a hard spending cap. Cloud Run is public at its `run.app` address because Firebase Hosting rewrites require ingress `ALL`. The per-instance request limits and maximum instance count limit load; they do not make requests free. Scheduled requests also continue unless the owner changes the schedule through the approved deployment path.
+
+The runtime Terraform switches are `reports_accepted`, `developer_reports_accepted`, `reads_accepted`, and `auth_routes_accepted`. All four default to `false` and are plan-locked. Do not enable them until their stated findings are resolved. Disabled claim and delete routes return an empty, `no-store` 410 before authentication, rate limits, datastore access or body reads. A disabled report switch returns 410 for that class. A disabled read returns an empty, `no-store` 410 for cache misses before a Firestore read. A fresh in-process cache hit can still be served while reads are disabled. A new Cloud Run revision starts with an empty process cache.
+
+Firebase Hosting's CDN can continue serving prior cached responses after the read switch changes: badge responses advertise up to 3,600 seconds and JSON totals up to 600 seconds. A disabled uncached read returns `no-store`. Scheduler requests to `/v1/totals` can receive 410 while reads are disabled. If reads remain disabled beyond the 35-day job retention period, the aggregate can retain unverified days in `since_launch` when the expired jobs can no longer be reconciled.
+
+The request-log exclusion applies only to the project's `_Default` sink. It does not apply to other project sinks, folder or organization sinks, or other logging charges. Check those sinks separately.
+
+## Registry retention and rollback
+
+Images are pushed by digest. The registry cleanup policy retains the ten most recent versions and deletes untagged versions older than seven days, subject to the registry's cleanup schedule. The mutable `serving`, `rollback`, and `candidate` tags protect the current, prior and in-flight digests. Before pushing, the workflow points `serving` and `rollback` to the live digest. It tags the new digest `candidate` before deployment and moves `serving` after confirming the new digest is live. Other tagged artifacts remain retained because the delete policy covers untagged images only. An interrupted run can leave an untagged unused build for cleanup. Check the deployed digest and protection tags during the first authorized rollout.
+
+## PKEY rotation and deletion
+
+**Do not revoke, disable, replace or destroy version 1 as a routine rotation.** Project keys are derived using the current PKEY, and `/v1/delete` currently derives only the current key. Switching keys without compatibility support would leave earlier rows outside a caller's deletion path.
+
+Before rotation, merge and deploy a reviewed change that accepts a legacy key and makes deletion cover project keys derived from both the current and legacy secrets. It must preserve deletion for all previously written rows, including across retries. Then create a new secret version as a new resource, keep version 1 available as the legacy key, and mount the new version as current. Verify both old-key and new-key deletions in a safe test environment before changing production traffic. The owner must verify that no rows written under the old key remain before unmounting and disabling version 1. CI has no secret-version destruction permission.
+
+The alternative is an explicit owner-approved purge of the affected `jobs` and `projects` records before revocation. A purge is destructive and must be separately authorized. Merely waiting for TTL, changing the current key, or receiving a successful delete for the new key is not proof that the old-key rows are gone.

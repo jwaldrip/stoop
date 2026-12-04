@@ -108,7 +108,7 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs := &logx.Counters{}
-	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs}
+	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs, AuthRoutesAccepted: true}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	httpClient := &http.Client{Transport: original}
@@ -202,10 +202,288 @@ func TestVerifierFailureClasses(t *testing.T) {
 		err  error
 		want int
 	}{{oidc.ErrInvalid, 401}, {oidc.ErrUnavailable, 503}} {
-		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}}
-		w := authRequest(h, "/v1/claim", "token")
+		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+		w := authRequest(h, "/v1/claim", "e30.e30.AA")
 		if w.Code != tc.want || w.Body.Len() != 0 {
 			t.Fatalf("status=%d", w.Code)
 		}
+	}
+}
+
+type countingVerifier struct {
+	calls int
+	err   error
+}
+
+func (v *countingVerifier) Verify(context.Context, string) (string, error) {
+	v.calls++
+	return "Example/Repo", v.err
+}
+
+func TestMalformedAuthorizationDoesNotSpendAuthCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	verifier := &countingVerifier{}
+	h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+	headers := [][]string{
+		nil,
+		{""},
+		{"Bearer"},
+		{"Basic e30.e30.AA"},
+		{"Bearer !token"},
+		{"Bearer token"},
+		{"Bearer e30.e30"},
+		{"Bearer e30..AA"},
+		{"Bearer AA.AA.AA.AA"},
+		{"Bearer AA.AA.A"},
+		{"Bearer =token"},
+		{"Bearer token=value"},
+		{"Bearer e30.e30.A!"},
+		{"Bearer e30.e30.AA extra"},
+		{"Bearer\te30.e30.AA"},
+		{"Bearer " + strings.Repeat("a", 8193)},
+		{"Bearer e30.e30.AA", "Bearer e30.e30.AA"},
+	}
+	for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		for range 40 {
+			for _, values := range headers {
+				req := httptest.NewRequest(http.MethodPost, path, nil)
+				for _, value := range values {
+					req.Header.Add("Authorization", value)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("%s malformed header: status=%d", path, w.Code)
+				}
+			}
+		}
+	}
+	if verifier.calls != 0 {
+		t.Fatalf("malformed credentials reached verifier %d times", verifier.calls)
+	}
+	for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		for i := range 15 {
+			if w := authRequest(h, path, "e30.e30.AA"); w.Code != http.StatusOK {
+				t.Fatalf("%s authorized request %d: status=%d", path, i, w.Code)
+			}
+		}
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 30 {
+		t.Fatalf("pre-auth quota: status=%d verifier calls=%d", w.Code, verifier.calls)
+	}
+}
+
+func TestForgedTokensHaveBoundedPreAuthCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	forged := &countingVerifier{err: oidc.ErrInvalid}
+	valid := &countingVerifier{}
+	h := &Handler{ClaimVerifier: forged, DeleteVerifier: valid, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+	for i := range 30 {
+		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("forgery %d: status=%d", i, w.Code)
+		}
+	}
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || forged.calls != 30 {
+		t.Fatalf("pre-auth limit: status=%d verifier calls=%d", w.Code, forged.calls)
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || valid.calls != 0 {
+		t.Fatalf("shared pre-auth exhaustion: status=%d verifier calls=%d", w.Code, valid.calls)
+	}
+	now = now.Add(time.Minute)
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusOK {
+		t.Fatalf("delete after pre-auth refill: status=%d", w.Code)
+	}
+}
+
+func TestPostVerificationQuotasAreIndependent(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, exhausted, other string
+		take                   func(*limits.Limiter) bool
+	}{
+		{"claim", "/v1/claim", "/v1/delete", (*limits.Limiter).Claim},
+		{"delete", "/v1/delete", "/v1/claim", (*limits.Limiter).Delete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier := &countingVerifier{}
+			limiter := limits.New(func() time.Time { return now })
+			h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limiter, Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+			for range 30 {
+				if !tc.take(limiter) {
+					t.Fatal("could not exhaust post-verification quota")
+				}
+			}
+			if w := authRequest(h, tc.exhausted, "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 1 {
+				t.Fatalf("exhausted quota: status=%d verifier calls=%d", w.Code, verifier.calls)
+			}
+			if w := authRequest(h, tc.other, "e30.e30.AA"); w.Code != http.StatusOK {
+				t.Fatalf("independent quota: status=%d", w.Code)
+			}
+		})
+	}
+}
+
+type countingAuthStore struct {
+	store.Store
+	calls   int
+	deletes int
+}
+
+func (s *countingAuthStore) Update(ctx context.Context, fn func(store.Tx) error) error {
+	s.calls++
+	return s.Store.Update(ctx, fn)
+}
+
+func (s *countingAuthStore) Count(ctx context.Context, f store.Filter) (int64, error) {
+	s.calls++
+	return s.Store.Count(ctx, f)
+}
+
+func (s *countingAuthStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
+	s.calls++
+	return s.Store.Aggregate(ctx, f)
+}
+
+func (s *countingAuthStore) HasProject(ctx context.Context, key string) (bool, error) {
+	s.calls++
+	return s.Store.HasProject(ctx, key)
+}
+
+func (s *countingAuthStore) ProjectsSince(ctx context.Context, day string) (int64, error) {
+	s.calls++
+	return s.Store.ProjectsSince(ctx, day)
+}
+
+func (s *countingAuthStore) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) {
+	s.calls++
+	return s.Store.Checkpoint(ctx)
+}
+
+func (s *countingAuthStore) Days(ctx context.Context, from, to string) ([]store.Day, error) {
+	s.calls++
+	return s.Store.Days(ctx, from, to)
+}
+
+func (s *countingAuthStore) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
+	s.calls++
+	return s.Store.FirstDay(ctx, source, from, to)
+}
+
+func (s *countingAuthStore) Launch(ctx context.Context) (string, string, error) {
+	s.calls++
+	return s.Store.Launch(ctx)
+}
+
+func (s *countingAuthStore) MarkLaunch(ctx context.Context, source store.Source, day string) error {
+	s.calls++
+	return s.Store.MarkLaunch(ctx, source, day)
+}
+
+func (s *countingAuthStore) DeleteProject(ctx context.Context, key string, max int) (int64, bool, error) {
+	s.calls++
+	s.deletes++
+	return s.Store.DeleteProject(ctx, key, max)
+}
+
+type countingAuthBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countingAuthBody) Read(p []byte) (int, error) {
+	b.reads++
+	return b.Reader.Read(p)
+}
+
+func (b *countingAuthBody) Close() error { return nil }
+
+func TestDisabledAuthRoutesAreInert(t *testing.T) {
+	for _, enabledPath := range []string{"/v1/claim", "/v1/delete"} {
+		t.Run(enabledPath, func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			claimVerifier, deleteVerifier := &countingVerifier{}, &countingVerifier{}
+			db := &countingAuthStore{Store: memory.New()}
+			h := &Handler{
+				ClaimVerifier:  claimVerifier,
+				DeleteVerifier: deleteVerifier,
+				Store:          db,
+				Key:            make([]byte, 32),
+				Limits:         limits.New(func() time.Time { return now }),
+				Logs:           &logx.Counters{},
+			}
+			cases := []struct {
+				name, body string
+				headers    []string
+			}{
+				{"no token", "", nil},
+				{"no token with body", `{"request":"ignored"}`, nil},
+				{"malformed token", "not json", []string{"Bearer !token"}},
+				{"valid-looking token", `{"request":"ignored"}`, []string{"Bearer e30.e30.AA"}},
+				{"duplicate tokens", "{}", []string{"Bearer e30.e30.AA", "Bearer e30.e30.AA"}},
+			}
+			for _, path := range []string{"/v1/claim", "/v1/delete", "/v1/claim?ignored=1", "/v1/delete?ignored=1"} {
+				for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch} {
+					for _, tc := range cases {
+						repeats := 1
+						if method == http.MethodPost && tc.name == "valid-looking token" {
+							repeats = 31
+						}
+						for range repeats {
+							req := httptest.NewRequest(method, path, nil)
+							body := &countingAuthBody{Reader: strings.NewReader(tc.body)}
+							req.Body = body
+							req.ContentLength = int64(len(tc.body))
+							req.Header.Set("Content-Type", "application/json")
+							for _, header := range tc.headers {
+								req.Header.Add("Authorization", header)
+							}
+							w := httptest.NewRecorder()
+							h.ServeHTTP(w, req)
+							if w.Code != http.StatusGone || w.Body.Len() != 0 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+								t.Fatalf("%s %s %s: status=%d body=%q headers=%v", method, path, tc.name, w.Code, w.Body.String(), w.Header())
+							}
+							if _, ok := w.Header()["Allow"]; ok {
+								t.Fatalf("%s %s %s: unexpected Allow header: %v", method, path, tc.name, w.Header())
+							}
+							if body.reads != 0 {
+								t.Fatalf("%s %s %s: body read %d times", method, path, tc.name, body.reads)
+							}
+						}
+					}
+				}
+			}
+			for _, path := range []string{"/v1/claim/", "/v1/delete/", "/v1/claims", "/v1/deletes"} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+				if w.Code != http.StatusNotFound {
+					t.Fatalf("%s: status=%d, want 404", path, w.Code)
+				}
+			}
+			if claimVerifier.calls != 0 || deleteVerifier.calls != 0 || db.calls != 0 || db.deletes != 0 {
+				t.Fatalf("disabled routes reached verifier or store: claim=%d delete=%d store=%d deletes=%d", claimVerifier.calls, deleteVerifier.calls, db.calls, db.deletes)
+			}
+
+			h.AuthRoutesAccepted = true
+			for i := range 30 {
+				w := authRequest(h, enabledPath, "e30.e30.AA")
+				if w.Code != http.StatusOK {
+					t.Fatalf("%s enabled request %d: status=%d body=%q", enabledPath, i, w.Code, w.Body.String())
+				}
+			}
+			w := authRequest(h, enabledPath, "e30.e30.AA")
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("%s enabled quota: status=%d, want 429", enabledPath, w.Code)
+			}
+			if claimVerifier.calls+deleteVerifier.calls != 30 {
+				t.Fatalf("%s verifier calls: claim=%d delete=%d", enabledPath, claimVerifier.calls, deleteVerifier.calls)
+			}
+			wantDeletes := 0
+			if enabledPath == "/v1/delete" {
+				wantDeletes = 30
+			}
+			if db.calls != wantDeletes || db.deletes != wantDeletes {
+				t.Fatalf("%s store calls=%d deletes=%d, want %d", enabledPath, db.calls, db.deletes, wantDeletes)
+			}
+		})
 	}
 }

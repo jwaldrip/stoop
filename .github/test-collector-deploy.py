@@ -1,0 +1,733 @@
+#!/usr/bin/env python3
+"""Exercise the dormant collector deploy rail without cloud credentials."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github/workflows/collector-deploy.yml"
+TEXT = WORKFLOW.read_text()
+OLD = "a" * 40
+NEW = "b" * 40
+
+
+def step_script(name):
+    lines = TEXT.splitlines()
+    first = lines.index(f"      - name: {name}")
+    for run in range(first + 1, len(lines)):
+        line = lines[run]
+        if line.startswith("      - "):
+            break
+        if line.startswith("        run: "):
+            value = line[len("        run: ") :]
+            if value != "|":
+                return value + "\n"
+            result = []
+            for item in lines[run + 1 :]:
+                if item and not item.startswith("          "):
+                    break
+                result.append(item[10:] if item else "")
+            return "\n".join(result) + "\n"
+    raise ValueError(f"step has no run command: {name}")
+
+
+class WorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.output = self.directory / "output"
+        self.env = os.environ.copy()
+        self.env.update(
+            PATH=f"{self.directory}{os.pathsep}{self.env['PATH']}",
+            GITHUB_OUTPUT=str(self.output),
+            GITHUB_REPOSITORY="jwaldrip/stoop",
+            GITHUB_REPOSITORY_ID="1461965814",
+            GITHUB_REPOSITORY_OWNER_ID="43164",
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            GITHUB_WORKFLOW_REF="jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
+            GITHUB_SHA=NEW,
+            METRICS_GCP_PROJECT="stoop-example",
+            METRICS_GCP_PROJECT_NUMBER="123456",
+            METRICS_WIF_PROVIDER="projects/123456/locations/global/workloadIdentityPools/stoop-github/providers/stoop-main",
+            METRICS_TF_STATE_BUCKET="stoop-state-example",
+            MOCK_HEAD=NEW,
+            MOCK_APIS="run.googleapis.com",
+            MOCK_SERVICES="[]",
+            MOCK_KNOWN="true",
+            MOCK_LIVE=OLD,
+            MOCK_RELATION="older",
+            MOCK_SERVICE="{}",
+            MOCK_REVISION="{}",
+        )
+        self._fake(
+            "git",
+            r'''#!/usr/bin/env bash
+set -eu
+case "$1" in
+  rev-parse) printf '%s\n' "$MOCK_HEAD" ;;
+  cat-file) [[ "$MOCK_KNOWN" == true ]] ;;
+  merge-base)
+    if [[ "$3" == "$4" ]]; then exit 0; fi
+    if [[ "$MOCK_RELATION" == newer && "$3" == "$GITHUB_SHA" && "$4" == "$MOCK_LIVE" ]]; then exit 0; fi
+    if [[ "$MOCK_RELATION" == older && "$3" == "$MOCK_LIVE" && "$4" == "$GITHUB_SHA" ]]; then exit 0; fi
+    exit 1 ;;
+  diff) [[ "${MOCK_DIFF_ERROR:-false}" != true ]] || exit 2; [[ "${MOCK_BOOTSTRAP_CHANGED:-false}" != true ]] ;;
+  *) echo "unexpected git command" >&2; exit 90 ;;
+esac
+''',
+        )
+        self._fake(
+            "gcloud",
+            r'''#!/usr/bin/env bash
+set -eu
+if [[ "$1 $2" == "services list" ]]; then
+  [[ "${MOCK_APIS_ERROR:-false}" != true ]] || exit 9
+  printf '%s\n' "$MOCK_APIS"
+elif [[ "$1 $2 $3" == "run services list" ]]; then
+  [[ "${MOCK_LIST_ERROR:-false}" != true ]] || exit 9
+  printf '%s\n' "$MOCK_SERVICES"
+elif [[ "$1 $2 $3" == "run services describe" ]]; then
+  printf '%s\n' "$MOCK_SERVICE"
+elif [[ "$1 $2 $3" == "run revisions describe" ]]; then
+  printf '%s\n' "$MOCK_REVISION"
+elif [[ "$1 $2 $3 $4" == "firestore fields ttls list" ]]; then
+  printf '%s\n' "$MOCK_TTLS"
+else
+  echo "unexpected gcloud command" >&2
+  exit 90
+fi
+''',
+        )
+
+    def _fake(self, name, text):
+        path = self.directory / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def run_step(self, name, **variables):
+        env = self.env | variables
+        return subprocess.run(
+            ["bash", "-c", step_script(name)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def output_text(self):
+        return self.output.read_text() if self.output.exists() else ""
+
+    @staticmethod
+    def service_list(label):
+        labels = {} if label is None else {"stoop-commit": label}
+        return json.dumps([{"metadata": {"name": "stoop-metrics", "labels": labels}}])
+
+    def test_dormant_and_guarded(self):
+        self.assertRegex(TEXT, r"(?m)^on:\n  workflow_call:\n")
+        for event in ("push", "pull_request", "workflow_dispatch", "schedule"):
+            self.assertNotRegex(TEXT, rf"(?m)^  {event}:")
+        caller = WORKFLOW.parent / "collector.yml"
+        for path in WORKFLOW.parent.glob("*.yml"):
+            if path != WORKFLOW and path != caller:
+                self.assertNotIn("./.github/workflows/collector-deploy.yml", path.read_text())
+        caller_text = caller.read_text()
+        self.assertEqual(caller_text.count("./.github/workflows/collector-deploy.yml"), 1)
+        self.assertIn("false && !cancelled()", caller_text)
+        self.assertIn("needs.test.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'", caller_text)
+        self.assertIn("STOOP_FULL: ${{ github.event_name == 'push' && '1' || '0' }}", caller_text)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", caller_text)
+        self.assertIn("permissions: {}", TEXT)
+        self.assertIn("group: stoop-metrics-release", TEXT)
+        self.assertIn("cancel-in-progress: false", TEXT)
+        self.assertIn("queue: max", TEXT)
+        self.assertIn("environment: production-bootstrap", TEXT)
+        self.assertIn("environment: production", TEXT)
+        for identity in ("bootstrap-apply", "deploy-apply", "plan"):
+            self.assertIn(f"service_account: stoop-metrics-{identity}@", TEXT)
+        guards = re.findall(r"(?ms)^  (?:preflight|proof):\n.*?^    if: >-\n(.*?)(?=^    [a-z])", TEXT)
+        self.assertEqual(len(guards), 2)
+        for guard in guards:
+            for expected in (
+                "github.repository == 'jwaldrip/stoop'",
+                "github.repository_id == '1461965814'",
+                "github.repository_owner_id == '43164'",
+                "github.event_name == 'push'",
+                "github.ref == 'refs/heads/main'",
+                "github.workflow_ref == 'jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main'",
+            ):
+                self.assertIn(expected, guard)
+
+    def test_read_only_plans_gate_both_protected_applies(self):
+        def job(name):
+            match = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [a-z_]+:\n|\Z)", TEXT)
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        for root in ("bootstrap", "runtime"):
+            with self.subTest(root=root):
+                preview = job(f"plan_{root}")
+                self.assertIn("service_account: stoop-metrics-plan@", preview)
+                self.assertNotIn("environment: production", preview)
+                self.assertIn(f"collector/scripts/plan-readonly.sh {root}", preview)
+                apply = job("bootstrap" if root == "bootstrap" else "deploy")
+                self.assertIn(f"needs.plan_{root}.result == 'success'", apply)
+                identity = "bootstrap-apply" if root == "bootstrap" else "deploy-apply"
+                other = "deploy-apply" if root == "bootstrap" else "bootstrap-apply"
+                self.assertIn(f"service_account: stoop-metrics-{identity}@", apply)
+                self.assertNotIn(f"service_account: stoop-metrics-{other}@", apply)
+                self.assertIn("environment: production", apply)
+                script = step_script(f"Apply {root} plan")
+                self.assertIn('> "$runlog" 2>&1', script)
+                self.assertIn('> "$planjson"', script)
+                self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', script)
+
+        plan_script = (ROOT / "collector/scripts/plan-readonly.sh").read_text()
+        self.assertIn("backend \"local\" {}", plan_script)
+        self.assertIn("default.tfstate?alt=media", plan_script)
+        self.assertIn("-lock=false", plan_script)
+        self.assertIn('for key in "${!TF_LOG@}"; do unset "$key"; done', plan_script)
+        self.assertIn("404) rm -f \"$state\"", plan_script)
+        self.assertIn("*) echo", plan_script)
+        self.assertIn("sentinel image digest", plan_script)
+        self.assertNotIn("upload-artifact", TEXT)
+
+    def test_runtime_apply_refuses_changed_preview_actions(self):
+        spec = importlib.util.spec_from_file_location(
+            "plan_fixtures", ROOT / "collector/terraform/check_plan_test.py"
+        )
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        plan_file = self.directory / "fixture.json"
+        plan_file.write_text(json.dumps(fixtures.plan("runtime")))
+        marker = self.directory / "applied"
+        summary = self.directory / "summary"
+        self._fake(
+            "terraform",
+            r'''#!/usr/bin/env bash
+set -eu
+case "$2" in
+  init|plan) exit 0 ;;
+  show) cat "$MOCK_PLAN" ;;
+  apply) touch "$MARKER" ;;
+  *) exit 9 ;;
+esac
+''',
+        )
+        variables = {
+            "MOCK_PLAN": str(plan_file), "MARKER": str(marker),
+            "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(summary),
+            "IMAGE": "ignored-by-fake-terraform",
+        }
+        changed = "actions: create=0, update=0, replace=0, delete=0, no-op=5"
+        result = self.run_step("Apply runtime plan", **(variables | {"PREVIEW_ACTIONS": changed}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertIn("changed since approval", result.stderr)
+        matching = "actions: create=5, update=0, replace=0, delete=0, no-op=0"
+        result = self.run_step("Apply runtime plan", **(variables | {"PREVIEW_ACTIONS": matching}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists())
+
+    def test_plan_and_proof_contract(self):
+        self.assertEqual(
+            set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256"},
+        )
+        for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
+            self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
+        for root in ("bootstrap", "runtime"):
+            with self.subTest(root=root):
+                script = step_script(f"Apply {root} plan")
+                self.assertIn(f"root=collector/terraform/{root}", script)
+                self.assertIn(f"-backend-config=prefix=collector/{root}", script)
+                apply = script.index(' -chdir="$root" apply ')
+                self.assertLess(script.index(" show -json "), script.index(f"check-plan.py {root} "))
+                self.assertLess(script.index(f"check-plan.py {root} "), apply)
+                self.assertGreater(script.index("-detailed-exitcode"), apply)
+                if root == "bootstrap":
+                    self.assertLess(script.index("check-secret-version.py"), apply)
+                    self.assertIn('for key in "${!TF_LOG@}"; do unset "$key"; done', script)
+        runtime = step_script("Apply runtime plan")
+        for argument in (
+            '-var="project_id=$METRICS_GCP_PROJECT"',
+            '-var="image=$IMAGE"',
+            '-var="commit_sha=$GITHUB_SHA"',
+        ):
+            self.assertIn(argument, runtime)
+        self.assertNotIn("reports_accepted", runtime)
+        self.assertNotIn("developer_reports_accepted", runtime)
+        self.assertNotIn("auth_routes_accepted", runtime)
+        reusable = TEXT.partition("\npermissions: {}")[0]
+        self.assertIn(
+            "      auth_routes_accepted:\n"
+            "        description: Whether authenticated claim and delete requests are accepted\n"
+            "        value: ${{ jobs.deploy.outputs.auth_routes_accepted }}",
+            reusable,
+        )
+        deploy = re.search(r"(?ms)^  deploy:\n(.*?)(?=^  proof:\n)", TEXT)
+        self.assertIsNotNone(deploy)
+        self.assertIn("      auth_routes_accepted: ${{ steps.publish.outputs.auth_routes_accepted }}", deploy.group(1))
+        proof_section = TEXT.partition("      - name: Exercise public endpoints\n")[2].partition("      - name: ")[0]
+        self.assertIn("          SERVICE_URI: ${{ needs.deploy.outputs.service_uri }}", proof_section)
+        self.assertIn("          AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}", proof_section)
+        proof = step_script("Exercise public endpoints")
+        commands = [line.strip() for line in proof.splitlines() if line.strip().startswith("collector/scripts/live-proof.sh ")]
+        self.assertEqual(commands, [
+            'collector/scripts/live-proof.sh -origin "$SERVICE_URI" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"',
+        ])
+        self.assertNotIn("/v1/totals", TEXT)
+
+    def test_publish_validates_and_exports_auth_route_output(self):
+        self._fake(
+            "terraform",
+            r'''#!/usr/bin/env bash
+set -eu
+[[ "$2" == output && "$3" == -raw ]] || exit 90
+case "$4" in
+  hosting_origin) printf '%s' 'https://stoop-example-metrics.web.app' ;;
+  public_origin) printf '%s' 'https://metrics.stoop.build' ;;
+  service_uri) printf '%s' 'https://stoop-metrics-test.run.app' ;;
+  reports_accepted|developer_reports_accepted|reads_accepted) printf '%s' 'false' ;;
+  auth_routes_accepted)
+    [[ "${MOCK_AUTH_MISSING:-false}" != true ]] || exit 91
+    printf '%s' "${MOCK_AUTH_VALUE-false}" ;;
+  *) exit 92 ;;
+esac
+''',
+        )
+        common = {"SHOULD_DEPLOY": "true", "IMAGE_DIGEST": "sha256:" + "a" * 64}
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                self.output.unlink(missing_ok=True)
+                result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_VALUE": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("deployed=true\n", self.output_text())
+                self.assertIn(f"auth_routes_accepted={value}\n", self.output_text())
+
+        for value in ("", "FALSE", "1", "null", "false\ntrue"):
+            with self.subTest(invalid=value):
+                self.output.unlink(missing_ok=True)
+                result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_VALUE": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output_text(), "")
+                self.assertNotIn("deployed=true", result.stdout)
+
+        self.output.unlink(missing_ok=True)
+        result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_MISSING": "true"}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output_text(), "")
+        self.assertNotIn("deployed=true", result.stdout)
+
+    def test_all_proof_commands_receive_deployed_auth_switch(self):
+        self._fake(
+            "proof",
+            r'''#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$PROOF_CALLS"
+''',
+        )
+        calls = self.directory / "proof-calls"
+        script = step_script("Exercise public endpoints").replace("collector/scripts/live-proof.sh", '"$PROOF_STUB"')
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                calls.unlink(missing_ok=True)
+                env = self.env | {
+                    "SERVICE_URI": "https://stoop-metrics-test.run.app",
+                    "HOSTING_ORIGIN": "https://stoop-example-metrics.web.app",
+                    "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+                    "REPORTS_ACCEPTED": "false",
+                    "READS_ACCEPTED": "false",
+                    "AUTH_ROUTES_ACCEPTED": value,
+                    "PROOF_STUB": str(self.directory / "proof"),
+                    "PROOF_CALLS": str(calls),
+                }
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True,
+                                        text=True, timeout=20, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                common = f"-reports-accepted false -reads-accepted false -auth-routes-accepted {value}"
+                self.assertEqual(calls.read_text().splitlines(), [
+                    f"-origin https://stoop-metrics-test.run.app {common}",
+                    f"-origin https://stoop-example-metrics.web.app {common}",
+                    f"-origin https://metrics.stoop.build {common} -claim -claim-audience https://metrics.stoop.build",
+                ])
+
+    def test_environment_identity_pairing(self):
+        for job, account, environment in (
+            ("preflight", "plan", None),
+            ("plan_bootstrap", "plan", None),
+            ("bootstrap", "bootstrap-apply", "production-bootstrap"),
+            ("plan_runtime", "plan", None),
+            ("deploy", "deploy-apply", "production"),
+            ("proof", "plan", None),
+        ):
+            with self.subTest(job=job):
+                match = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [a-z_]+:|\Z)", TEXT)
+                self.assertIsNotNone(match)
+                block = match.group(1)
+                accounts = re.findall(r"service_account: stoop-metrics-([^@]+)@", block)
+                self.assertEqual(accounts, [account])
+                self.assertLess(block.index("Mask collector principals"), block.index("google-github-actions/auth@"))
+                self.assertIn("::add-mask::stoop-metrics-%s@%s.iam.gserviceaccount.com", block)
+                if environment:
+                    self.assertRegex(block, rf"(?m)^    environment: {environment}$")
+                else:
+                    self.assertNotRegex(block, r"(?m)^    environment:")
+
+    def test_ttl_policy_check_requires_both_active(self):
+        self._fake("sleep", "#!/bin/sh\nexit 0\n")
+        fields = [
+            {"name": f"projects/p/databases/(default)/collectionGroups/{group}/fields/expire_at", "ttlConfig": {"state": "ACTIVE"}}
+            for group in ("jobs", "projects")
+        ]
+        name = "Verify Firestore TTL policies"
+        result = self.run_step(name, MOCK_TTLS=json.dumps(fields))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields[1]["ttlConfig"]["state"] = "NEEDS_REPAIR"
+        self.assertNotEqual(self.run_step(name, MOCK_TTLS=json.dumps(fields)).returncode, 0)
+        self.assertNotEqual(self.run_step(name, MOCK_TTLS="null").returncode, 0)
+
+    def test_scripts_do_not_interpolate_expressions(self):
+        names = re.findall(r"(?m)^      - name: (.+)$", TEXT)
+        self.assertGreater(len(names), 5)
+        for name in names:
+            with self.subTest(step=name):
+                self.assertNotIn("${{", step_script(name))
+
+    def test_identity_validation_fails_closed(self):
+        name = "Validate identity and configuration"
+        self.assertEqual(self.run_step(name).returncode, 0)
+        for variable, value in (
+            ("GITHUB_REPOSITORY", "other/stoop"),
+            ("GITHUB_REPOSITORY_ID", "123"),
+            ("GITHUB_REPOSITORY_OWNER_ID", "123"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_REF", "refs/heads/other"),
+            ("GITHUB_WORKFLOW_REF", "other/stoop/.github/workflows/collector.yml@refs/heads/main"),
+            ("MOCK_HEAD", OLD),
+            ("METRICS_GCP_PROJECT", ""),
+            ("METRICS_WIF_PROVIDER", "invalid"),
+            ("METRICS_GCP_PROJECT_NUMBER", "not-a-number"),
+            ("METRICS_TF_STATE_BUCKET", "../bad"),
+        ):
+            with self.subTest(variable=variable):
+                self.assertNotEqual(self.run_step(name, **{variable: value}).returncode, 0)
+        marker = self.directory / "injected"
+        result = self.run_step(name, METRICS_GCP_PROJECT=f"$(touch {marker})")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
+
+    def test_first_bootstrap_and_failures(self):
+        name = "Check deployed revision age"
+        result = self.run_step(name, MOCK_SERVICES="[]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deploy=true", self.output_text())
+        for variables in (
+            {"MOCK_LIST_ERROR": "true"},
+            {"MOCK_SERVICES": "not json"},
+            {"MOCK_SERVICES": self.service_list(None)},
+            {"MOCK_SERVICES": self.service_list("not-a-commit")},
+            {"MOCK_SERVICES": self.service_list(OLD), "MOCK_KNOWN": "false"},
+            {"MOCK_SERVICES": self.service_list(OLD), "MOCK_RELATION": "diverged"},
+            {"MOCK_SERVICES": json.dumps([{"metadata": {"name": "stoop-metrics"}}] * 2)},
+        ):
+            with self.subTest(variables=variables):
+                self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+
+    def test_stale_deploy_is_skipped(self):
+        name = "Check deployed revision age"
+        result = self.run_step(name, MOCK_SERVICES=self.service_list(OLD))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deploy=true", self.output_text())
+        self.output.unlink()
+        result = self.run_step(name, MOCK_SERVICES=self.service_list(OLD), MOCK_RELATION="newer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deploy=false", self.output_text())
+        self.output.unlink()
+        result = self.run_step(name, MOCK_SERVICES=self.service_list(NEW), MOCK_LIVE=NEW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deploy=true", self.output_text())
+
+    def test_preflight_selects_bootstrap_and_rejects_uncertainty(self):
+        name = "Compare serving revision with requested revision"
+        cases = (
+            ({"MOCK_SERVICES": "[]"}, "deploy=true\nbootstrap=true\n"),
+            ({"MOCK_SERVICES": self.service_list(OLD)}, "deploy=true\nbootstrap=false\n"),
+            ({"MOCK_SERVICES": self.service_list(OLD), "MOCK_BOOTSTRAP_CHANGED": "true"}, "deploy=true\nbootstrap=true\n"),
+            ({"MOCK_SERVICES": self.service_list(OLD), "MOCK_RELATION": "newer"}, "deploy=false\nbootstrap=false\n"),
+        )
+        for variables, expected in cases:
+            with self.subTest(variables=variables):
+                self.output.unlink(missing_ok=True)
+                result = self.run_step(name, **variables)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output_text(), expected)
+        for variables in (
+            {"MOCK_LIST_ERROR": "true"},
+            {"MOCK_SERVICES": "not json"},
+            {"MOCK_SERVICES": self.service_list(None)},
+            {"MOCK_SERVICES": self.service_list(OLD), "MOCK_KNOWN": "false"},
+            {"MOCK_SERVICES": self.service_list(OLD), "MOCK_RELATION": "diverged"},
+            {"MOCK_SERVICES": self.service_list(OLD), "MOCK_DIFF_ERROR": "true"},
+        ):
+            with self.subTest(variables=variables):
+                self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+
+    def test_owner_secret_is_explicitly_wired(self):
+        declaration = re.search(r"(?ms)^  workflow_call:\n(.*?)(?=^[^ ]|\Z)", TEXT)
+        self.assertIsNotNone(declaration)
+        self.assertRegex(
+            declaration.group(1),
+            r"(?m)^    secrets:\n      METRICS_OWNER_PRINCIPAL_SHA256:\n        required: true$",
+        )
+        caller = (WORKFLOW.parent / "collector.yml").read_text()
+        release = re.search(r"(?ms)^  release:\n(.*?)(?=^  [a-z_]+:\n|\Z)", caller)
+        self.assertIsNotNone(release)
+        self.assertIn("uses: ./.github/workflows/collector-deploy.yml", release.group(1))
+        self.assertIn(
+            "    secrets:\n      METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}",
+            release.group(1),
+        )
+        self.assertNotIn("secrets: inherit", release.group(1))
+        self.assertNotIn("vars.METRICS_OWNER_PRINCIPAL_SHA256", TEXT + caller)
+        self.assertNotRegex(
+            TEXT + caller,
+            r"(?m)^\s*METRICS_OWNER_PRINCIPAL_SHA256:\s*['\"]?[0-9a-f]{64}['\"]?\s*$",
+        )
+        step = re.search(
+            r"(?ms)^      - name: Verify cloud identity boundaries\n(.*?)(?=^      - |\Z)",
+            TEXT,
+        )
+        self.assertIsNotNone(step)
+        self.assertIn(
+            "METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}",
+            step.group(1),
+        )
+        self.assertNotIn("gh api", step_script("Verify cloud identity boundaries"))
+        self.assertNotIn("actions/variables", step.group(1))
+        script = step_script("Verify cloud identity boundaries")
+        self.assertIn('"${METRICS_OWNER_PRINCIPAL_SHA256:-}"', script)
+        self.assertIn('"$METRICS_OWNER_PRINCIPAL_SHA256"', script)
+        self.assertNotRegex(script, r"(?<![a-z0-9])[0-9a-f]{64}(?![a-z0-9])")
+
+    def test_owner_secret_validation_refuses_missing_and_malformed(self):
+        spec = importlib.util.spec_from_file_location(
+            "owner_setup_fixtures", ROOT / "collector/terraform/owner_setup_test.py"
+        )
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        rail = helpers.FakeRail(self.directory)
+        self.env.pop("METRICS_OWNER_PRINCIPAL_SHA256", None)
+        variables = dict(rail.env)
+        variables.pop("METRICS_OWNER_PRINCIPAL_SHA256", None)
+        variables.update(METRICS_GCP_PROJECT=rail.data["project"],
+                         METRICS_GCP_PROJECT_NUMBER=rail.data["number"],
+                         METRICS_TF_STATE_BUCKET=rail.data["bucket"])
+        marker = self.directory / "injected"
+        invalid = (None, "", "a" * 63, "a" * 65, "A" * 64, "g" * 64,
+                   "a" * 63 + "é", "١" * 64, "a" * 64 + "\n", f"$(touch {marker})")
+        for value in invalid:
+            with self.subTest(value=value):
+                supplied = variables.copy()
+                if value is not None:
+                    supplied["METRICS_OWNER_PRINCIPAL_SHA256"] = value
+                result = self.run_step("Verify cloud identity boundaries", **supplied)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid pinned owner token.", result.stderr)
+                if value:
+                    self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertFalse(rail.calls(), "invalid input must fail before any cloud or GitHub lookup")
+        self.assertFalse(marker.exists())
+
+    def test_cloud_trust_preflight_checks_every_account(self):
+        spec = importlib.util.spec_from_file_location(
+            "owner_setup_fixtures", ROOT / "collector/terraform/owner_setup_test.py"
+        )
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        rail = helpers.FakeRail(self.directory)
+        data = rail.data
+        variables = dict(rail.env)
+        variables.update(METRICS_GCP_PROJECT=data["project"],
+                         METRICS_GCP_PROJECT_NUMBER=data["number"],
+                         METRICS_TF_STATE_BUCKET=data["bucket"],
+                         METRICS_OWNER_PRINCIPAL_SHA256=data["owner_sha256"])
+        name = "Verify cloud identity boundaries"
+        result = self.run_step(name, **variables)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = rail.calls()
+        self.assertTrue(any(c[:3] == ["gcloud", "projects", "get-ancestors-iam-policy"] for c in calls))
+        self.assertEqual(len([c for c in calls if c[:4] == ["gcloud", "iam", "service-accounts", "get-iam-policy"]]), len(data["accounts"]))
+        self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyCreation") for c in calls))
+        self.assertTrue(any(c[:3] == ["gcloud", "org-policies", "describe"] and c[3].endswith("KeyUpload") for c in calls))
+        self.assertFalse(any(c[0] == "gh" for c in calls))
+        self.assertFalse(any("actions/variables" in arg for call in calls for arg in call))
+        self.assertNotIn(helpers.fixtures.OWNER.casefold(), (result.stdout + result.stderr).casefold())
+        self.assertNotIn(data["owner_sha256"], result.stdout + result.stderr + json.dumps(calls))
+        variables["METRICS_OWNER_PRINCIPAL_SHA256"] = "0" * 64
+        result = self.run_step(name, **variables)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("0" * 64, result.stdout + result.stderr + json.dumps(rail.calls()))
+        variables["METRICS_OWNER_PRINCIPAL_SHA256"] = data["owner_sha256"]
+        data["keys"][data["accounts"][0]["email"]] = [{"name": "key"}]
+        rail.save()
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+        data["keys"][data["accounts"][0]["email"]] = []
+        data["proof_role"]["includedPermissions"].append("datastore.entities.delete")
+        rail.save()
+        self.assertNotEqual(self.run_step(name, **variables).returncode, 0)
+
+    def test_log_inventory_precedes_first_deploy_with_negative_controls(self):
+        document = (ROOT / "collector/OPERATIONS.md").read_text()
+        heading = "#### STOOP-LOGS-01: prerequisite before first deploy"
+        activation = "### 7. Activate, verify deployment and read back DNS"
+        required = (
+            "Before removing the dormant `false` guard",
+            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all four switches false.",
+            'gcloud logging sinks list --project="$project"',
+            'gcloud logging sinks list --folder="$folder"',
+            'gcloud logging sinks list --organization="$org"',
+            'gcloud logging buckets list --project="$project"',
+            "`_Default` bucket retention",
+            'logName:"firebasehosting.googleapis.com%2Fwebrequests"',
+            "Cloud Logging integration",
+            "An empty request-log sample does not prove requests are unlogged.",
+            "If any scope, inventory, destination or retention cannot be verified, stop activation.",
+        )
+
+        def require_gate(text):
+            start = text.find(heading)
+            end = text.find(activation)
+            self.assertGreaterEqual(start, 0)
+            self.assertGreater(end, start)
+            section = text[start:end]
+            for marker in required:
+                self.assertIn(marker, section)
+            self.assertIn(
+                "Only after the public-route, budget, log inventory, trust and independent review gates pass",
+                text[end:],
+            )
+            return start, end, section
+
+        start, end, section = require_gate(document)
+        with self.assertRaises(AssertionError):
+            require_gate(document[:start] + document[end:] + section)
+        for marker in required:
+            with self.subTest(missing=marker), self.assertRaises(AssertionError):
+                require_gate(document[:start] + section.replace(marker, "", 1) + document[end:])
+
+    def test_registry_protection_tag_is_read_back(self):
+        marker = self.directory / "tag-added"
+        self._fake(
+            "gcloud",
+            r'''#!/usr/bin/env bash
+set -eu
+if [[ "$1 $2 $3 $4" == "artifacts docker tags list" ]]; then
+  if [[ -f "$MARKER" ]]; then printf '%s\n' "$AFTER"; else printf '%s\n' "$BEFORE"; fi
+elif [[ "$1 $2 $3 $4" == "artifacts docker tags add" ]]; then
+  touch "$MARKER"
+else
+  exit 9
+fi
+''',
+        )
+        digest = "sha256:" + "c" * 64
+        repo = "us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics"
+        tagged = json.dumps([{"name": "projects/p/locations/l/repositories/r/packages/i/tags/serving",
+                              "version": f"projects/p/locations/l/repositories/r/packages/i/versions/{digest}"}])
+
+        def run(before, after, image=repo, tag="serving"):
+            marker.unlink(missing_ok=True)
+            return subprocess.run(
+                ["collector/scripts/protect-image.sh", image, digest, tag], cwd=ROOT,
+                env=self.env | {"MARKER": str(marker), "BEFORE": before, "AFTER": after},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+
+        self.assertEqual(run("[]", tagged).returncode, 0)
+        self.assertTrue(marker.exists())
+        self.assertEqual(run(tagged, "[]").returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertNotEqual(run("[]", "[]").returncode, 0)
+        self.assertNotEqual(run("not json", tagged).returncode, 0)
+        self.assertNotEqual(run("[]", tagged, image="other/repo").returncode, 0)
+        self.assertNotEqual(run("[]", tagged, tag="unexpected").returncode, 0)
+
+    def test_serving_image_rejects_split_traffic(self):
+        revision = "stoop-metrics-00001-abc"
+        digest = "sha256:" + "c" * 64
+        image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
+        service = {"status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
+                              "conditions": [{"type": "Ready", "status": "True"}],
+                              "traffic": [{"revisionName": revision, "percent": 100}]}}
+        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image}]}}
+
+        def run():
+            return subprocess.run(
+                ["collector/scripts/serving-image.sh", "stoop-example"], cwd=ROOT,
+                env=self.env | {"MOCK_SERVICES": self.service_list(OLD), "MOCK_SERVICE": json.dumps(service),
+                                "MOCK_REVISION": json.dumps(described)},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), digest)
+        service["status"]["traffic"][0]["percent"] = 50
+        self.assertNotEqual(run().returncode, 0)
+        service["status"]["traffic"][0]["percent"] = 100
+        described["spec"]["containers"][0]["image"] = image.replace("stoop-example", "other-project")
+        self.assertNotEqual(run().returncode, 0)
+
+    def test_serving_revision_must_match_commit_digest_and_traffic(self):
+        name = "Verify serving revision"
+        revision = "stoop-metrics-00001-abc"
+        digest = "sha256:" + "c" * 64
+        image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
+        service = {
+            "metadata": {"labels": {"stoop-commit": NEW}},
+            "status": {
+                "latestReadyRevisionName": revision,
+                "latestCreatedRevisionName": revision,
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "traffic": [{"revisionName": revision, "percent": 100}],
+            },
+        }
+        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image}]}}
+
+        def run():
+            return self.run_step(
+                name,
+                IMAGE_DIGEST=digest,
+                MOCK_SERVICE=json.dumps(service),
+                MOCK_REVISION=json.dumps(described),
+            )
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        service["metadata"]["labels"]["stoop-commit"] = OLD
+        self.assertNotEqual(run().returncode, 0)
+        service["metadata"]["labels"]["stoop-commit"] = NEW
+        service["status"]["latestCreatedRevisionName"] = "other"
+        self.assertNotEqual(run().returncode, 0)
+        service["status"]["latestCreatedRevisionName"] = revision
+        service["status"]["traffic"][0]["revisionName"] = "other"
+        self.assertNotEqual(run().returncode, 0)
+        service["status"]["traffic"][0]["revisionName"] = revision
+        described["spec"]["containers"][0]["image"] = image.replace("c" * 64, "d" * 64)
+        self.assertNotEqual(run().returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

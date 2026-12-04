@@ -61,7 +61,7 @@ func TestFirestoreWorstCaseRefreshDeadline(t *testing.T) {
 	request, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	body, err := New(db, func() time.Time { return now }).Totals(request, func() bool { return true })
+	body, err := New(db, func() time.Time { return now }).Totals(request, true, func() bool { return true })
 	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("refresh after %s: %v", elapsed, err)
@@ -123,7 +123,7 @@ func TestFirestoreRecoversRetainedOldJobs(t *testing.T) {
 	}
 	for i, want := range []int64{1, 2, 2} {
 		req, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		body, err := New(db, func() time.Time { return now }).Totals(req, func() bool { return true })
+		body, err := New(db, func() time.Time { return now }).Totals(req, true, func() bool { return true })
 		cancel()
 		if err != nil {
 			t.Fatalf("refresh=%d err=%v", i, err)
@@ -166,7 +166,7 @@ func TestFirestoreRecoveryDoesNotCountBeforeLaunch(t *testing.T) {
 		unverified int64
 	}{{0, 0}, {33, 0}, {34, 0}, {35, 1}} {
 		now := launch.AddDate(0, 0, tc.offset)
-		body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		body, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 		if err != nil {
 			t.Fatal(err)
 		}
