@@ -25,13 +25,15 @@ PROJECT_ROLES = {
         "roles/iam.workloadIdentityPoolViewer", "roles/firebasehosting.viewer",
     },
 }
-# Google role definitions list permissions as `service.resource.verb` and, for
-# newer services, as `service.googleapis.com/resource.verb`. Both forms are
-# accepted; the second form is dangerous unless its verb is on an exact read-only
-# allowlist (prefix matching would pass getAccessToken and similar).
+# Role definitions list permissions as `service.resource.verb` and, for newer and
+# third-party services, as `<service domain>/resource.verb` (for example
+# `iam.googleapis.com/workloadIdentityPools.get`, or a marketplace service's
+# domain inside roles/owner and roles/editor). Both forms are accepted; the second
+# form is dangerous unless its verb is on an exact read-only allowlist (prefix
+# matching would pass getAccessToken and similar).
 PERMISSION_FORMAT = re.compile(
     r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}"
-    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.googleapis\.com/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
+    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)+/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
 SLASH_FORM_READ_VERBS = {"get", "list", "getIamPolicy", "getAttestationRules"}
 IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply", "run")
 WIF_IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply")

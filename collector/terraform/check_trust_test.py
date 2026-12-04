@@ -658,11 +658,17 @@ class GcpTrustTest(unittest.TestCase):
                            "iam.googleapis.com/serviceAccounts.getAccessToken",
                            "iam.googleapis.com/serviceAccounts.getOpenIdToken",
                            "iam.googleapis.com/workloadIdentityPools.viewAndModify",
-                           "storage.googleapis.com/objects.create"):
+                           "storage.googleapis.com/objects.create",
+                           "cloudonefs.isiloncloud.com/clusters.create",
+                           "cloudonefs.isiloncloud.com/clusters.updateAdvancedSettings"):
             with self.subTest(permission=permission):
                 self.assertEqual(trust.dangerous_permissions({permission}), {permission})
-        for permission in ("iam.googleapis.com/", "iam.googleapis.com/pools", "evil.example.com/pools.get",
-                           "iam.googleapis.com/pools.get/extra", "iam.googleapis.com//pools.get", "a/b.c", ""):
+        third_party = trust.role_index([role("roles/editor", ["cloudonefs.isiloncloud.com/clusters.get",
+                                                             "cloudonefs.isiloncloud.com/clusters.list"])], P, N)
+        self.assertEqual(trust.dangerous_permissions(third_party["roles/editor"]), set())
+        for permission in ("iam.googleapis.com/", "iam.googleapis.com/pools", "nodot/pools.get",
+                           "Evil.example.com/pools.get", "iam.googleapis.com/pools.get/extra",
+                           "iam.googleapis.com//pools.get", "a/b.c", ""):
             with self.subTest(rejected=permission), self.assertRaisesRegex(trust.Invalid, "invalid role permissions"):
                 trust.role_index([role("roles/viewer", [permission])], P, N)
 
