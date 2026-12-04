@@ -918,9 +918,6 @@ pub(crate) fn screen<'p>(
     }
     // 4 to 7: a CI job, an opted-out suite, and a roster that cannot be launched as units keep the full command.
     roster_screen(cx, hook, config, pending)?;
-    if lookup.reason_code == "environment" {
-        return Err(Refusal::Environment);
-    }
     Ok(pending)
 }
 
@@ -981,6 +978,9 @@ pub(crate) fn explain_lines(
             &admission_proofs(cx.store, key),
             cx.root,
         )?;
+        if lookup.reason_code == "environment" {
+            return Err(Refusal::Environment);
+        }
         if !super::engine::singleton_fit(
             cx,
             pending,
