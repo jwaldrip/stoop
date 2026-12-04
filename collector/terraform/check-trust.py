@@ -461,7 +461,7 @@ def check_planned_roles(roles):
         if role == "roles/storage.objectUser":
             allowed_prefixes = ("storage.objects.", "storage.multipartUploads.",
                                 "storage.folders.", "storage.managedFolders.")
-            require(all(permission.startswith(allowed_prefixes) and permission not in {
+            require(all("/" not in permission and permission.startswith(allowed_prefixes) and permission not in {
                 "storage.objects.setIamPolicy", "storage.managedFolders.setIamPolicy",
             } for permission in authority), "collector bucket role exceeds its reviewed scope")
         else:

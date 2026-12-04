@@ -1043,6 +1043,8 @@ class GcpTrustTest(unittest.TestCase):
                 ("roles/storage.objectUser", "storage.objects.setIamPolicy"),
                 ("roles/storage.objectUser", "storage.managedFolders.setIamPolicy"),
                 ("roles/storage.objectUser", "iam.serviceAccounts.signBlob"),
+                ("roles/storage.objectUser", "storage.objects.example.invalid/buckets.update"),
+                ("roles/storage.objectUser", "storage.folders.example.invalid/folders.delete"),
             ):
                 data = make()
                 next(item for item in data["role_definitions"] if item["name"] == role_name)["includedPermissions"].append(permission)
