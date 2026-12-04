@@ -2940,7 +2940,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // while the context is whole.
     let mut suite_lines = match after_full {
         Some(lines) => Some(lines),
-        None => (explain && !o.quiet)
+        None => (explain && !o.quiet && !hook_env_miss)
             .then(|| {
                 let refusal = units_refusal(&cx, config_invalid, independent_false);
                 let suite = unit_suite(&cx, &config, refusal);
