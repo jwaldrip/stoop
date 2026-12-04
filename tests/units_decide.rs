@@ -253,17 +253,24 @@ fn t4_residue_takes_the_full_form_and_names_it() {
 /// T5 (D5), replaced for W7-3. On the base, a unit that fails in the pass keeps no proof, so the residue is not matched
 /// to the units, and the next change takes the full form with the reason "not matched yet". With the switch on there is
 /// no pass, and a failing full run records nothing (C1 and C2 in units_completion.rs pin the failing cases). This test
-/// reaches the same reason another way: a recorded run in CI learns nothing, and a unit that joined the roster after the
-/// last proof has no proof to measure the residue with.
+/// reaches the same reason another way: a forced full run with the switch off learns nothing,
+/// and a unit that joined the roster after the last proof has no proof to measure the residue with.
 #[test]
 fn t5_a_recorded_run_that_learns_nothing_leaves_the_residue_unmatched() {
     let s = Suite::new();
     success(&passed(&s, &[], &[SPLIT]));
-    // A unit joins the roster, and the change leaves the whole proof behind. The CI run takes the full form and records
-    // the whole proof, but learns no unit proof, so the new unit has none.
+    // A unit joins the roster, and the change leaves the whole proof behind. The forced full
+    // run records the whole proof without learning a proof for the new unit.
     s.write("tests/d.t", "src/c.src\n");
     edit(&s, 3);
-    success(&split(&s, &[("CI", "true")]));
+    let recorded = s.hook(&[("STOOP_FULL", "1")]);
+    success(&recorded);
+    assert!(
+        stderr(&recorded).contains("stoop: recorded "),
+        "{}",
+        stderr(&recorded)
+    );
+    assert!(s.bundle().unwrap()["units"].get("tests/d.t").is_none());
     // Another change leaves the recorded whole proof behind, and its residue is unknown. The run takes the full form and
     // says so. Its completion then learns a, b and d, the units with no current proof.
     edit(&s, 4);
