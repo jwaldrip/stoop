@@ -38,7 +38,7 @@ func (s *blockedBadges) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 }
 func TestTotalsRemainAvailableAfterAbandonedBadgeRequests(t *testing.T) {
 	backend := &blockedBadges{Store: memory.New(), started: make(chan struct{}, 8), release: make(chan struct{})}
-	h := &Handler{Ingest: ingest.New(backend, make([]byte, 32), nil), Reads: totals.New(backend, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true}
+	h := &Handler{Ingest: ingest.New(backend, make([]byte, 32), nil), Reads: totals.New(backend, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, ReadsAccepted: true}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	defer close(backend.release)

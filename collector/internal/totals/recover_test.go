@@ -55,7 +55,7 @@ func TestRetainedExpiredJobsAreRecoveredAndDisclosed(t *testing.T) {
 	}
 	for i, want := range []int64{36, 37, 37} {
 		counted := &countedStore{Store: db}
-		body, err := New(counted, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		body, err := New(counted, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +107,7 @@ func TestCheckpointValidatedAfterGraceAdvances(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(before.UnixNano())
 	backend := &cutoffStore{Store: db, now: &clock, advance: after}
-	body, err := New(backend, func() time.Time { return time.Unix(0, clock.Load()) }).Totals(ctx, func() bool { return true })
+	body, err := New(backend, func() time.Time { return time.Unix(0, clock.Load()) }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestTTLEdgeDisclosesLateRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		body, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +174,7 @@ func TestSinceLaunchUsesEarlierSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	body, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestRecoveryCountsOnlyFromLaunch(t *testing.T) {
 		{0, 0, true}, {33, 0, true}, {34, 0, true}, {35, 1, false},
 	} {
 		now := launch.AddDate(0, 0, tc.offset)
-		body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+		body, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -236,7 +236,7 @@ func TestPendingExcludesPrelaunchDays(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 2, 10, 12, 0, 0, 0, time.UTC)
-	body, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true })
+	body, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestTotalsRejectsImpossibleCheckpointCounts(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Date(2026, 1, 6, 12, 0, 0, 0, time.UTC)
-			if _, err := New(db, func() time.Time { return now }).Totals(ctx, func() bool { return true }); !errors.Is(err, store.ErrBadDoc) {
+			if _, err := New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true }); !errors.Is(err, store.ErrBadDoc) {
 				t.Fatalf("count %d accepted: %v", n, err)
 			}
 		})

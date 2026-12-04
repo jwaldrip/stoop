@@ -17,15 +17,33 @@ type TokenVerifier interface {
 	Verify(context.Context, string) (string, error)
 }
 
+func validBearerToken(token string) bool {
+	if len(token) == 0 || len(token) > 8192 {
+		return false
+	}
+	segments, size := 1, 0
+	for i := range len(token) {
+		c := token[i]
+		if c == '.' {
+			if size == 0 || size%4 == 1 || segments == 3 {
+				return false
+			}
+			segments++
+			size = 0
+			continue
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+		size++
+	}
+	return segments == 3 && size > 0 && size%4 != 1
+}
+
 func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	if !h.Limits.Auth() {
-		h.Logs.Inc(logx.Limited)
-		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
 	values := r.Header.Values("Authorization")
@@ -33,22 +51,33 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	parts := strings.Fields(values[0])
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 8192 {
+	value := values[0]
+	if len(value) < 8 || !strings.EqualFold(value[:6], "Bearer") || value[6] != ' ' {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	token := strings.TrimLeft(value[7:], " ")
+	if !validBearerToken(token) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	isDelete := r.URL.Path == "/v1/delete"
 	verifier := h.ClaimVerifier
-	if r.URL.Path == "/v1/delete" {
+	if isDelete {
 		verifier = h.DeleteVerifier
 	}
 	if verifier == nil || h.Store == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if !h.Limits.Auth() {
+		h.Logs.Inc(logx.Limited)
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	repository, err := verifier.Verify(ctx, parts[1])
+	repository, err := verifier.Verify(ctx, token)
 	if errors.Is(err, oidc.ErrInvalid) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -56,6 +85,17 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.Logs.Inc(logx.Unavailable)
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	var allowed bool
+	if isDelete {
+		allowed = h.Limits.Delete()
+	} else {
+		allowed = h.Limits.Claim()
+	}
+	if !allowed {
+		h.Logs.Inc(logx.Limited)
+		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
 	project, err := identity.RepositoryProject(repository)

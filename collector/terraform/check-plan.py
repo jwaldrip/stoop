@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Reject collector plans that escape the reviewed resource and safety boundaries."""
+
+import argparse
+import json
+import re
+import sys
+
+
+ALLOWED = {
+    "bootstrap": {
+        "google_artifact_registry_repository",
+        "google_firestore_database",
+        "google_firestore_field",
+        "google_firebaserules_ruleset",
+        "google_firebaserules_release",
+        "google_logging_project_exclusion",
+        "google_secret_manager_secret_version",
+        "google_firebase_hosting_site",
+        "google_firebase_hosting_custom_domain",
+    },
+    "runtime": {
+        "google_cloud_run_v2_service",
+        "google_firebase_hosting_version",
+        "google_firebase_hosting_release",
+        "google_cloud_scheduler_job",
+        "google_firestore_index",
+    },
+}
+REPLACEABLE = {
+    "google_cloud_run_v2_service",
+    "google_firebase_hosting_version",
+    "google_firebase_hosting_release",
+    "google_firestore_index",
+}
+DELETABLE = {"google_firestore_index"}
+RULES = (
+    "rules_version = '2';\n"
+    "service cloud.firestore {\n"
+    "  match /databases/{database}/documents {\n"
+    "    match /{document=**} {\n"
+    "      allow read, write: if false;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def one(block, label):
+    require(isinstance(block, list) and len(block) == 1 and isinstance(block[0], dict),
+            f"{label} must contain exactly one block")
+    return block[0]
+
+
+def empty(value):
+    return value is None or value == [] or value == {} or value == ""
+
+
+def unknown_at(mask, *path):
+    for key in path:
+        if mask is True:
+            return True
+        if isinstance(mask, dict):
+            mask = mask.get(key, False)
+        elif isinstance(mask, list) and isinstance(key, int):
+            mask = mask[key] if key < len(mask) else False
+        else:
+            return False
+    if isinstance(mask, dict):
+        return any(unknown_at(value) for value in mask.values())
+    if isinstance(mask, list):
+        return any(unknown_at(value) for value in mask)
+    return mask is True
+
+
+def known(change, *path):
+    require(not unknown_at(change.get("after_unknown", {}), *path),
+            "security-sensitive plan value is unknown: " + ".".join(map(str, path)))
+
+
+def variable(plan, name):
+    variables = plan.get("variables")
+    require(isinstance(variables, dict) and isinstance(variables.get(name), dict)
+            and "value" in variables[name], f"missing plan variable {name}")
+    return variables[name]["value"]
+
+
+def has_managed_resources(module):
+    require(isinstance(module, dict), "invalid prior state module")
+    resources, children = module.get("resources", []), module.get("child_modules", [])
+    require(isinstance(resources, list) and isinstance(children, list), "invalid prior state resources")
+    return any(isinstance(item, dict) and item.get("mode") == "managed" for item in resources) or any(
+        has_managed_resources(child) for child in children
+    )
+
+
+def check_switches(plan, values):
+    names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "auth_routes_accepted")
+    current = {name: variable(plan, name) for name in names}
+    require(all(type(value) is bool for value in current.values()), "switches must be known booleans")
+    outputs = values.get("outputs")
+    if outputs is None:
+        outputs = {}
+    require(isinstance(outputs, dict), "invalid prior outputs")
+    for name in names:
+        prior = outputs.get(name, {"value": False})
+        require(isinstance(prior, dict) and type(prior.get("value")) is bool,
+                f"invalid prior {name} output")
+    require(not current["reports_accepted"] and not current["developer_reports_accepted"],
+            "report intake stays disabled until verified project attribution and repository-ID scoping land (STOOP-REPORT-01, STOOP-DELETE-01)")
+    require(not current["reads_accepted"],
+            "uncached reads stay disabled until privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory are complete (STOOP-READ-01, STOOP-LOGS-01)")
+    require(not current["auth_routes_accepted"],
+            "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)")
+    planned = plan.get("planned_values")
+    require(isinstance(planned, dict) and isinstance(planned.get("outputs"), dict),
+            "missing planned outputs")
+    auth_output = planned["outputs"].get("auth_routes_accepted")
+    require(isinstance(auth_output, dict) and type(auth_output.get("value")) is bool
+            and auth_output["value"] is current["auth_routes_accepted"],
+            "planned auth_routes_accepted output must match the configured switch")
+    return current
+
+
+def check_run(after, change, project, switches):
+    for key in ("project", "name", "location", "ingress", "invoker_iam_disabled", "default_uri_disabled"):
+        known(change, key)
+    require(after.get("project") == project and after.get("name") == "stoop-metrics"
+            and after.get("location") == "us-central1", "unexpected Cloud Run service")
+    require(after.get("ingress") == "INGRESS_TRAFFIC_ALL" and after.get("invoker_iam_disabled") is True
+            and after.get("default_uri_disabled") is False, "incorrect Cloud Run ingress or public URL")
+    template = one(after.get("template"), "Cloud Run template")
+    for key in ("service_account", "containers", "scaling", "volumes"):
+        # Image and environment are checked separately; unrelated computed container fields may be unknown.
+        if key not in ("containers", "scaling"):
+            known(change, "template", 0, key)
+    require(template.get("service_account") == f"stoop-metrics-run@{project}.iam.gserviceaccount.com",
+            "incorrect Cloud Run runtime identity")
+    require(empty(template.get("volumes")), "Cloud Run volumes are not allowed")
+    scaling = one(template.get("scaling"), "Cloud Run scaling")
+    known(change, "template", 0, "scaling", 0, "max_instance_count")
+    maximum = scaling.get("max_instance_count")
+    require(type(maximum) is int and 1 <= maximum <= 3, "Cloud Run maximum instances must be 1 to 3")
+    container = one(template.get("containers"), "Cloud Run containers")
+    for key in ("image", "env", "volume_mounts"):
+        known(change, "template", 0, "containers", 0, key)
+    pattern = rf"us-central1-docker\.pkg\.dev/{re.escape(project)}/collector/stoop-metrics@sha256:[0-9a-f]{{64}}"
+    require(isinstance(container.get("image"), str) and re.fullmatch(pattern, container["image"]),
+            "Cloud Run image must be this project's digest-pinned collector image")
+    require(empty(container.get("volume_mounts")), "Cloud Run volume mounts are not allowed")
+    env = container.get("env")
+    require(isinstance(env, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
+                                          for item in env), "invalid Cloud Run environment")
+    by_name = {item["name"]: item for item in env}
+    expected = {
+        "GOOGLE_CLOUD_PROJECT": project,
+        "FIRESTORE_DATABASE": "(default)",
+        "REPORTS_ACCEPTED": str(switches["reports_accepted"]).lower(),
+        "DEVELOPER_REPORTS_ACCEPTED": str(switches["developer_reports_accepted"]).lower(),
+        "READS_ACCEPTED": str(switches["reads_accepted"]).lower(),
+        "AUTH_ROUTES_ACCEPTED": str(switches["auth_routes_accepted"]).lower(),
+        "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+        "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
+    }
+    require(len(env) == len(by_name) and set(by_name) == set(expected) | {"PKEY_SECRET"},
+            "Cloud Run environment names must match the contract exactly")
+    for name, value in expected.items():
+        entry = by_name[name]
+        require(entry.get("value") == value and empty(entry.get("value_source")),
+                f"incorrect Cloud Run environment value: {name}")
+    secret = by_name["PKEY_SECRET"]
+    require(empty(secret.get("value")), "PKEY_SECRET must use a secret reference")
+    source = one(secret.get("value_source"), "PKEY_SECRET source")
+    key = one(source.get("secret_key_ref"), "PKEY_SECRET reference")
+    require(key.get("secret") == "stoop-metrics-pkey" and key.get("version") == "1",
+            "PKEY_SECRET must use collector secret version 1")
+
+
+def check_scheduler(after, change, project):
+    for key in ("project", "name", "region", "schedule", "time_zone", "attempt_deadline"):
+        known(change, key)
+    require(after.get("project") == project and after.get("name") == "stoop-metrics-totals-refresh"
+            and after.get("region") == "us-central1", "unexpected scheduler job")
+    require(after.get("schedule") == "*/15 * * * *" and after.get("time_zone") == "Etc/UTC"
+            and after.get("attempt_deadline") == "30s", "incorrect scheduler cadence")
+    retry = one(after.get("retry_config"), "scheduler retry config")
+    known(change, "retry_config", 0, "retry_count")
+    require(retry.get("retry_count") == 0, "scheduler must not retry")
+    target = one(after.get("http_target"), "scheduler target")
+    for key in ("http_method", "oidc_token", "oauth_token"):
+        known(change, "http_target", 0, key)
+    require(target.get("http_method") == "GET" and empty(target.get("oidc_token"))
+            and empty(target.get("oauth_token")), "scheduler must use an unauthenticated GET")
+    uri = target.get("uri")
+    if unknown_at(change.get("after_unknown", {}), "http_target", 0, "uri"):
+        require(uri is None, "unknown scheduler URI has a conflicting value")
+    else:
+        require(isinstance(uri, str) and re.fullmatch(r"https://[^/?#]+/v1/totals", uri),
+                "scheduler URI must use HTTPS and end in /v1/totals")
+
+
+def check_hosting_version(after, change, project):
+    known(change, "site_id")
+    known(change, "config", 0, "rewrites")
+    require(after.get("site_id") == f"{project}-metrics", "incorrect Hosting site")
+    config = one(after.get("config"), "Hosting config")
+    require(empty(config.get("redirects")), "Hosting redirects are not allowed")
+    rewrite = one(config.get("rewrites"), "Hosting rewrites")
+    run = one(rewrite.get("run"), "Hosting rewrite target")
+    require(rewrite.get("glob") == "**" and run.get("service_id") == "stoop-metrics"
+            and run.get("region") == "us-central1", "Hosting must rewrite all paths to the collector")
+    require(empty(rewrite.get("function")) and empty(rewrite.get("dynamic_links")),
+            "unexpected Hosting rewrite target")
+
+
+def check_registry(after, change, project):
+    for key in ("project", "location", "repository_id", "format", "deletion_policy", "docker_config",
+                "cleanup_policy_dry_run", "cleanup_policies"):
+        known(change, key)
+    require(after.get("project") == project and after.get("location") == "us-central1"
+            and after.get("repository_id") == "collector" and after.get("format") == "DOCKER"
+            and after.get("deletion_policy") == "PREVENT", "incorrect protected collector registry")
+    require(one(after.get("docker_config"), "registry Docker config").get("immutable_tags") is False
+            and after.get("cleanup_policy_dry_run") is False, "registry protection tags must be movable and cleanup enforced")
+    policies = after.get("cleanup_policies")
+    require(isinstance(policies, list) and len(policies) == 3 and all(isinstance(p, dict) for p in policies),
+            "registry must have exactly three cleanup policies")
+    by_id = {p.get("id"): p for p in policies}
+    require(set(by_id) == {"keep-recent", "keep-protected", "delete-untagged"}, "unexpected registry cleanup policies")
+    keep, protected, delete = by_id["keep-recent"], by_id["keep-protected"], by_id["delete-untagged"]
+    recent = one(keep.get("most_recent_versions"), "registry recent versions")
+    condition = one(delete.get("condition"), "registry delete condition")
+    tagged = one(protected.get("condition"), "registry protection condition")
+    require(keep.get("action") == "KEEP" and recent.get("keep_count") == 10
+            and empty(recent.get("package_name_prefixes")) and empty(keep.get("condition")),
+            "registry must keep the 10 most recent versions")
+    require(protected.get("action") == "KEEP" and tagged.get("tag_state") == "TAGGED"
+            and isinstance(tagged.get("tag_prefixes"), list)
+            and sorted(tagged["tag_prefixes"]) == ["candidate", "rollback", "serving"]
+            and empty(protected.get("most_recent_versions"))
+            and all(empty(tagged.get(key)) for key in
+                    ("version_name_prefixes", "package_name_prefixes", "older_than", "newer_than")),
+            "registry must keep the protection tags")
+    require(delete.get("action") == "DELETE" and condition.get("tag_state") == "UNTAGGED"
+            and condition.get("older_than") == "604800s" and empty(delete.get("most_recent_versions"))
+            and all(empty(condition.get(key)) for key in
+                    ("tag_prefixes", "version_name_prefixes", "package_name_prefixes", "newer_than")),
+            "registry may delete only untagged versions older than seven days")
+
+
+def check_after(kind, after, change, project, switches):
+    require(isinstance(after, dict), "managed resource is missing planned values")
+    if kind == "google_cloud_run_v2_service":
+        check_run(after, change, project, switches)
+    elif kind == "google_cloud_scheduler_job":
+        check_scheduler(after, change, project)
+    elif kind == "google_firebase_hosting_version":
+        check_hosting_version(after, change, project)
+    elif kind == "google_artifact_registry_repository":
+        check_registry(after, change, project)
+    elif kind == "google_firestore_database":
+        for key in ("project", "name", "location_id", "type", "delete_protection_state", "deletion_policy"):
+            known(change, key)
+        require(after.get("project") == project and after.get("name") == "(default)"
+                and after.get("location_id") == "us-central1" and after.get("type") == "FIRESTORE_NATIVE"
+                and after.get("delete_protection_state") == "DELETE_PROTECTION_ENABLED"
+                and after.get("deletion_policy") == "PREVENT", "incorrect protected Firestore database")
+    elif kind == "google_firestore_index":
+        for key in ("project", "database", "query_scope"):
+            known(change, key)
+        require(after.get("project") == project and after.get("database") == "(default)"
+                and after.get("query_scope") == "COLLECTION", "index must target the default database and COLLECTION scope")
+    elif kind == "google_firestore_field":
+        for key in ("project", "database", "collection", "field", "index_config"):
+            known(change, key)
+        require(after.get("project") == project and after.get("database") == "(default)"
+                and after.get("collection") in {"jobs", "projects"} and after.get("field") == "expire_at",
+                "incorrect TTL field")
+        # The provider computes TTL state and offset, but the block itself must be present.
+        mask = change.get("after_unknown") or {}
+        require(isinstance(mask, dict) and mask.get("ttl_config") is not True, "TTL configuration is unknown")
+        ttl = one(after.get("ttl_config"), "TTL config")
+        require(empty(ttl.get("expiration_offset")), "TTL expiration offset must not be set")
+        require(empty(one(after.get("index_config"), "TTL index config").get("indexes")),
+                "TTL fields must not be indexed")
+    elif kind == "google_secret_manager_secret_version":
+        for key in ("secret", "deletion_policy", "secret_data_wo_version", "is_secret_data_base64", "secret_data", "enabled"):
+            known(change, key)
+        require(after.get("secret") in {"stoop-metrics-pkey", f"projects/{project}/secrets/stoop-metrics-pkey"}
+                and after.get("deletion_policy") == "PREVENT" and after.get("secret_data_wo_version") == "1"
+                and after.get("is_secret_data_base64") is False and empty(after.get("secret_data"))
+                and after.get("enabled") is True,
+                "collector secret must be protected and written only as base64 text")
+        require(after.get("version") in (None, "1"), "collector secret must be version 1")
+        if change.get("actions") != ["create"]:
+            known(change, "version")
+            require(after.get("version") == "1", "existing collector secret must be version 1")
+    elif kind == "google_firebase_hosting_site":
+        for key in ("project", "site_id", "deletion_policy"):
+            known(change, key)
+        require(after.get("project") == project and after.get("site_id") == f"{project}-metrics"
+                and after.get("deletion_policy") == "PREVENT", "incorrect protected Hosting site")
+    elif kind == "google_firebase_hosting_custom_domain":
+        for key in ("project", "site_id", "custom_domain", "deletion_policy"):
+            known(change, key)
+        require(after.get("project") == project and after.get("site_id") == f"{project}-metrics"
+                and after.get("custom_domain") == "metrics.stoop.build"
+                and after.get("deletion_policy") == "PREVENT", "incorrect protected Hosting domain")
+    elif kind == "google_firebase_hosting_release":
+        known(change, "site_id")
+        require(after.get("site_id") == f"{project}-metrics", "incorrect Hosting release site")
+    elif kind == "google_firebaserules_ruleset":
+        known(change, "project")
+        known(change, "source")
+        source = one(after.get("source"), "Firestore rules source")
+        file = one(source.get("files"), "Firestore rules file")
+        require(after.get("project") == project and file.get("name") == "firestore.rules"
+                and file.get("content") == RULES, "Firestore rules must deny all client access")
+    elif kind == "google_firebaserules_release":
+        known(change, "project")
+        known(change, "name")
+        require(after.get("project") == project and after.get("name") == "cloud.firestore",
+                "incorrect Firestore rules release")
+    elif kind == "google_logging_project_exclusion":
+        for key in ("project", "name", "filter", "disabled"):
+            known(change, key)
+        expected = 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-metrics" AND log_id("run.googleapis.com/requests")'
+        require(after.get("project") == project and after.get("name") == "stoop-metrics-requests"
+                and after.get("filter") == expected and after.get("disabled") in (False, None),
+                "incorrect Cloud Run request log exclusion")
+
+
+def check_plan(root, plan):
+    require(isinstance(plan, dict) and plan.get("errored") is False,
+            "plan errored or is missing its error status")
+    require(plan.get("complete") is True and not plan.get("deferred_changes"),
+            "plan is incomplete or has deferred changes")
+    project = variable(plan, "project_id")
+    require(isinstance(project, str) and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project),
+            "invalid project_id")
+    prior = plan.get("prior_state")
+    require(prior is None or isinstance(prior, dict), "invalid prior state")
+    values = (prior or {}).get("values") or {}
+    require(isinstance(values, dict), "invalid prior state values")
+    first_plan = not has_managed_resources(values.get("root_module") or {})
+    switches = check_switches(plan, values) if root == "runtime" else None
+    changes = plan.get("resource_changes", [])
+    require(isinstance(changes, list), "invalid resource changes")
+    count = 0
+    singletons = set()
+    rules = {}
+    for resource in changes:
+        require(isinstance(resource, dict) and resource.get("mode") in {"data", "managed"},
+                "invalid resource change")
+        change = resource.get("change")
+        require(isinstance(change, dict), "invalid resource action")
+        require(change.get("importing") is None, "imports require a separate reviewed change")
+        if resource["mode"] == "data":
+            continue
+        kind, actions = resource.get("type"), change.get("actions")
+        require(kind in ALLOWED[root], "resource type is not allowed")
+        require(isinstance(actions, list), "invalid resource action")
+        if kind not in {"google_firestore_field", "google_firestore_index"}:
+            require(kind not in singletons, "duplicate singleton resource type is not allowed")
+            singletons.add(kind)
+        if kind in {"google_firebaserules_ruleset", "google_firebaserules_release"}:
+            rules[kind] = change
+        count += 1
+        if first_plan:
+            require(actions == ["create"], "an initial plan may only create managed resources")
+        elif actions in (["no-op"], ["create"], ["update"]):
+            pass
+        elif actions in (["delete", "create"], ["create", "delete"]):
+            require(kind in REPLACEABLE, "replacement of this resource type is not allowed")
+        elif actions == ["delete"]:
+            require(kind in DELETABLE, "deletion of this resource type is not allowed")
+        else:
+            raise ValueError("unknown resource action")
+        if actions != ["delete"]:
+            check_after(kind, change.get("after"), change, project, switches)
+    if root == "bootstrap":
+        require(set(rules) == {"google_firebaserules_ruleset", "google_firebaserules_release"},
+                "Firestore ruleset and release are both required")
+        ruleset, release = rules["google_firebaserules_ruleset"], rules["google_firebaserules_release"]
+        ruleset_name = ruleset["after"].get("name")
+        release_name = release["after"].get("ruleset_name")
+        if ruleset_name is None and release_name is None:
+            require(ruleset.get("actions") == ["create"] and release.get("actions") == ["create"]
+                    and unknown_at(ruleset.get("after_unknown", {}), "name")
+                    and unknown_at(release.get("after_unknown", {}), "ruleset_name"),
+                    "unknown Firestore ruleset binding")
+        else:
+            require(isinstance(ruleset_name, str) and ruleset_name and ruleset_name == release_name,
+                    "Firestore release must reference the managed ruleset")
+    return count, first_plan
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", choices=sorted(ALLOWED))
+    parser.add_argument("plan", help="Terraform plan JSON file, or - for stdin")
+    args = parser.parse_args()
+    try:
+        if args.plan == "-":
+            plan = json.load(sys.stdin)
+        else:
+            with open(args.plan, encoding="utf-8") as plan_file:
+                plan = json.load(plan_file)
+        count, first_plan = check_plan(args.root, plan)
+    except (OSError, json.JSONDecodeError, TypeError, AttributeError, ValueError) as error:
+        print(f"plan rejected: {error}", file=sys.stderr)
+        return 1
+    print(f"plan accepted: {args.root}, {count} managed changes, {'initial' if first_plan else 'existing'} state")
+    actions = {"create": 0, "update": 0, "replace": 0, "delete": 0, "no-op": 0}
+    for resource in plan.get("resource_changes", []):
+        if resource.get("mode") != "managed":
+            continue
+        change = resource["change"]["actions"]
+        label = "replace" if len(change) == 2 else change[0]
+        actions[label] += 1
+    print("actions: " + ", ".join(f"{name}={count}" for name, count in actions.items()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -10,10 +10,12 @@ permissions:
 
 env:
   STOOP_REPORT: "off"
+  # Main deployment gates execute on the commit being deployed.
+  STOOP_FULL: ${{ github.event_name == 'push' && '1' || '0' }}
 
 concurrency:
-  group: collector-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('collector-pr-{0}', github.ref) || format('collector-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -21,6 +23,8 @@ jobs:
       STOOP_REPORT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,12 +40,14 @@ jobs:
           if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
             echo 'Running: base unavailable.'
-          elif git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/ src/metrics/ .github/workflows/collector.yml; then
-            echo 'run=false' >> "$GITHUB_OUTPUT"
-            echo 'Skipped: collector inputs unchanged.'
           else
-            echo 'run=true' >> "$GITHUB_OUTPUT"
-            echo 'Running: collector inputs changed.'
+            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/ src/metrics/ .github/workflows/collector.yml .github/workflows/collector-deploy.yml .github/test-collector-deploy.py; then
+              echo 'run=false' >> "$GITHUB_OUTPUT"
+              echo 'Skipped: collector inputs unchanged.'
+            else
+              echo 'run=true' >> "$GITHUB_OUTPUT"
+              echo 'Running: collector inputs changed.'
+            fi
           fi
       - uses: actions/setup-go@v5
         if: steps.scope.outputs.run == 'true'
@@ -80,7 +86,7 @@ jobs:
           set -euo pipefail
           gcloud beta emulators firestore start --project=stoop-ci --host-port=127.0.0.1:18547 --quiet > "$RUNNER_TEMP/firestore.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/firestore.pid"
-          for n in {1..60}; do
+          for ((n=0; n<60; n++)); do
             if nc -z 127.0.0.1 18547; then exit 0; fi
             sleep 1
           done
@@ -90,8 +96,11 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         working-directory: collector
         run: |
+          # The substitution runs inside the traced shell, not this shell.
+          # shellcheck disable=SC2016
           stoop run -- sh -c 'test -z "$(gofmt -l .)"'
           stoop run -- go vet ./...
+          stoop run -- sh -n scripts/live-proof.sh
       - name: Store and handler tests
         if: steps.scope.outputs.run == 'true'
         working-directory: collector
@@ -114,3 +123,75 @@ jobs:
         if: always() && steps.scope.outputs.run == 'true'
         run: |
           if test -f "$RUNNER_TEMP/firestore.pid"; then kill "$(cat "$RUNNER_TEMP/firestore.pid")" || true; fi
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide affected scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+            echo 'Running: base unavailable.'
+          elif git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- collector/ src/metrics/ .github/workflows/collector.yml .github/workflows/collector-deploy.yml .github/test-collector-deploy.py; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            echo 'Skipped: infrastructure inputs unchanged.'
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+            echo 'Running: infrastructure inputs changed.'
+          fi
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        if: steps.scope.outputs.run == 'true'
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+      - uses: jwaldrip/stoop@v0.4.0
+        if: steps.scope.outputs.run == 'true'
+      - name: Initialize provider plugins
+        if: steps.scope.outputs.run == 'true'
+        # Initialization fills the provider cache, a setup side effect.
+        run: |
+          terraform -chdir=collector/terraform/bootstrap init -backend=false -lockfile=readonly
+          terraform -chdir=collector/terraform/runtime init -backend=false -lockfile=readonly
+      - name: Check Terraform
+        if: steps.scope.outputs.run == 'true'
+        # Terraform starts provider plugins over local sockets.
+        run: |
+          stoop run -- terraform fmt -check -recursive collector/terraform
+          stoop run --allow-network -- terraform -chdir=collector/terraform/bootstrap validate
+          stoop run --allow-network -- terraform -chdir=collector/terraform/runtime validate
+          stoop run --allow-network -- terraform -chdir=collector/terraform/bootstrap test
+          stoop run --allow-network -- terraform -chdir=collector/terraform/runtime test
+          stoop run -- python3 .github/test-collector-deploy.py
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_plan_test.py'
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_trust_test.py'
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'owner_setup_test.py'
+          stoop run -- python3 collector/scripts/test-check-secret-version.py
+          stoop run -- bash -n collector/scripts/validate-ci-context.sh collector/scripts/preflight-release.sh collector/scripts/serving-image.sh collector/scripts/protect-image.sh collector/scripts/verify-cloud-trust.sh collector/scripts/plan-readonly.sh collector/terraform/owner-setup.sh
+
+  # Dormant until a separately approved activation change.
+  release:
+    needs: [test, terraform]
+    if: >-
+      false && !cancelled() && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && github.repository_id == '1461965814' &&
+      needs.test.result == 'success' && needs.terraform.result == 'success' &&
+      needs.test.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/collector-deploy.yml
+    secrets:
+      METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}
