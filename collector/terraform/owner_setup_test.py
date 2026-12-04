@@ -57,6 +57,8 @@ if name == "curl":
     elif url in (f"https://storage.googleapis.com/storage/v1/b/{data['bucket']}/managedFolders",
                  f"https://storage.googleapis.com/storage/v1/projects/{data['project']}/hmacKeys"):
         kind = "managed_folders" if url.endswith("/managedFolders") else "hmac_keys"
+        if "maxResults=100" not in args or any(arg.startswith("pageSize=") for arg in args):
+            sys.exit(22)
         if os.environ.get("FAKE_STORAGE_LIST_ERROR") in ("all", kind):
             sys.exit(22)
         page = next((x for x in args if x.startswith("pageToken=")), "pageToken=").split("=", 1)[1]
@@ -67,12 +69,17 @@ if name == "curl":
             result = {"items": [], "nextPageToken": "second-page"}
         else:
             result = {"items": items} if items else {}
+        result["kind"] = "storage#managedFolders" if kind == "managed_folders" else "storage#hmacKeysMetadata"
         if os.environ.get("FAKE_STORAGE_MALFORMED") == "items":
             result["items"] = None
         elif os.environ.get("FAKE_STORAGE_MALFORMED") == "token":
             result["nextPageToken"] = None
         elif os.environ.get("FAKE_STORAGE_MALFORMED") == "repeated-token":
             result["nextPageToken"] = "second-page"
+        elif os.environ.get("FAKE_STORAGE_MALFORMED") == "kind":
+            result["kind"] = "unexpected"
+        elif os.environ.get("FAKE_STORAGE_MALFORMED") == "missing-kind":
+            del result["kind"]
         output.write_text(json.dumps(result))
     elif (url.startswith(f"https://storage.googleapis.com/storage/v1/b/{data['bucket']}/managedFolders/")
           and url.endswith("/iam")):
@@ -570,7 +577,7 @@ class OwnerSetupTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 self.rail = FakeRail(directory)
                 self.assertNotEqual(self.rail.trust(FAKE_STORAGE_LIST_ERROR=field).returncode, 0)
-        for malformed in ("items", "token", "repeated-token"):
+        for malformed in ("items", "token", "repeated-token", "kind", "missing-kind"):
             with self.subTest(malformed=malformed), tempfile.TemporaryDirectory() as directory:
                 self.rail = FakeRail(directory)
                 self.assertNotEqual(self.rail.trust(FAKE_STORAGE_MALFORMED=malformed).returncode, 0)

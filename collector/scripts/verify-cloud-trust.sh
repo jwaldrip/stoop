@@ -82,12 +82,13 @@ done < "$dir/scopes"
 # List the raw Storage API pages: gcloud's formatted list output cannot prove
 # that there are no omitted managed folders or HMAC credentials.
 storage_inventory() {
-  local kind=$1 url=$2 output=$3 page='' next
+  local kind=$1 url=$2 output=$3 page='' next expected_kind
   local -a query
+  if [[ $kind == managed-folders ]]; then expected_kind='storage#managedFolders'; else expected_kind='storage#hmacKeysMetadata'; fi
   : > "$dir/$kind-pages"
   : > "$dir/$kind-tokens"
   while :; do
-    query=(--data-urlencode 'pageSize=100')
+    query=(--data-urlencode 'maxResults=100')
     if [[ $kind == hmac-keys ]]; then query+=(--data-urlencode 'showDeletedKeys=false'); fi
     if [[ -n $page ]]; then query+=(--data-urlencode "pageToken=$page"); fi
     if ! curl --silent --show-error --fail --get \
@@ -95,7 +96,8 @@ storage_inventory() {
       "${query[@]}" --output "$dir/$kind-page.json" "$url" 2>"$dir/error"; then
       echo 'Storage inventory could not be read.' >&2; return 1
     fi
-    valid 'type == "object" and ((has("items") | not) or (.items | type == "array")) and
+    valid --arg expected_kind "$expected_kind" 'type == "object" and .kind == $expected_kind and
+      ((has("items") | not) or (.items | type == "array")) and
       ((has("nextPageToken") | not) or (.nextPageToken | type == "string"))' "$dir/$kind-page.json"
     jq -c . "$dir/$kind-page.json" >> "$dir/$kind-pages"
     next=$(jq -r '.nextPageToken // ""' "$dir/$kind-page.json")
