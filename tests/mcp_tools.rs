@@ -551,7 +551,7 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
     let words = [
         "sh",
         "-c",
-        "for f in \"$@\"; do cat \"$f\" > /dev/null; done",
+        "if [ \"$#\" -eq 0 ]; then set -- tests/*.t; fi; for f in \"$@\"; do cat \"$f\" > /dev/null; done",
         "sh",
         "{changed:**/*.t}",
     ];
@@ -585,6 +585,10 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
     let res = result(&r);
     assert_eq!(res["isError"], false, "{r}");
     assert_eq!(sc(res)["decision"], "run", "{r}");
+    assert!(
+        sc(res)["changed"].to_string().contains("tests/a.t"),
+        "the edited file caused the miss: {r}"
+    );
     assert!(
         sc(res)["lines"]
             .to_string()
