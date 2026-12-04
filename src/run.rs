@@ -3531,7 +3531,7 @@ fn lookup_worker(
                 let (diffs, count) = environment_differences(
                     &env.saved,
                     &env.current,
-                    if explain && !o.quiet { 20 } else { 1 },
+                    if explain && !o.quiet { usize::MAX } else { 1 },
                 );
                 omitted_environment_differences = count - diffs.len();
                 diffs
@@ -3655,7 +3655,11 @@ fn lookup_worker(
                             shown_text(&o.restore.join(", "))
                         );
                     }
-                    for (path, w) in diffs.iter().take(20) {
+                    for (path, w) in diffs.iter().take(if candidate_reason == "environment" {
+                        usize::MAX
+                    } else {
+                        20
+                    }) {
                         let reason = environment.as_ref().and_then(|env| {
                             env.reasons
                                 .iter()

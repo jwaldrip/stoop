@@ -1,12 +1,12 @@
 //! Environment names that can affect a recorded command.
 //!
-//! Input files are scanned once, as ASCII words, while recording. A variable first
+//! Input files are scanned once for candidate names while recording. A variable first
 //! seen later is checked against those files before it can be treated as irrelevant.
 
 use crate::input::Input;
 use crate::pathutil::from_key;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
@@ -31,51 +31,129 @@ pub(crate) struct EnvRelevance {
 
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
 pub(crate) fn implicit(name: &str) -> bool {
+    if name.starts_with("CI_") {
+        return false;
+    }
     const EXACT: &[&str] = &[
+        // Executable, home, temporary, and platform configuration paths.
         "PATH",
-        "NODE_OPTIONS",
-        "NODE_ENV",
-        "NODE_PATH",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONHASHSEED",
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-        "LANG",
-        "LC_ALL",
-        "TZ",
+        "PATHEXT",
         "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
         "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TEMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "SYSTEMROOT",
+        "COMSPEC",
+        // Locale and tools that switch behavior in CI.
+        "CI",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TZDIR",
+        // Go runtime, compiler, and module configuration.
         "GOFLAGS",
         "GOPATH",
         "GOROOT",
         "GOOS",
         "GOARCH",
-        "CGO_ENABLED",
+        "GOENV",
+        "GOWORK",
+        "GOTOOLCHAIN",
+        "GOEXPERIMENT",
+        "GOMODCACHE",
+        "GOCACHE",
+        "GOPROXY",
+        "GOSUMDB",
+        "GOPRIVATE",
+        "GONOPROXY",
+        "GONOSUMDB",
+        "GOINSECURE",
+        "GOAMD64",
+        "GOARM",
+        "GOARM64",
+        "GO386",
+        "GOMIPS",
+        "GOMIPS64",
+        "GOPPC64",
+        "GORISCV64",
+        "GOWASM",
+        // Rust compiler flags and wrapper selection.
         "RUSTFLAGS",
-        "RUSTUP_TOOLCHAIN",
-        "RUSTUP_HOME",
+        "RUSTDOCFLAGS",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        // Java and make configuration.
         "JAVA_HOME",
         "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "CLASSPATH",
+        "MAKEFLAGS",
+        "MFLAGS",
+        "MAKELEVEL",
+        // Native compilers, linkers, headers, and Apple SDK selection.
         "CC",
         "CXX",
+        "AR",
+        "AS",
+        "LD",
+        "RANLIB",
+        "STRIP",
         "CFLAGS",
+        "CXXFLAGS",
+        "CPPFLAGS",
         "LDFLAGS",
-        "PKG_CONFIG_PATH",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "DEVELOPER_DIR",
+        // Proxy, TLS trust, and reproducible-build settings.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
         "SOURCE_DATE_EPOCH",
     ];
-    EXACT.contains(&name)
-        || name.starts_with("LC_")
-        || name.starts_with("CARGO_")
-        || name.starts_with("GIT_CONFIG_")
-}
-
-fn word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    const PREFIXES: &[&str] = &[
+        "LC_",
+        "CARGO_",
+        "RUSTUP_",
+        "NODE_",
+        "PYTHON",
+        "CGO_",
+        "PKG_CONFIG_",
+        "CMAKE_",
+        "GIT_",
+        "SSL_CERT_",
+        "LD_",
+        "DYLD_",
+    ];
+    EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn scannable(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(word_byte)
+    // Non-UTF-8 names are encoded with a leading NUL by run::env_key.
+    !name.is_empty() && !name.contains('\0')
 }
 
 fn open_input(path: &Path) -> std::io::Result<File> {
@@ -94,24 +172,30 @@ struct Scan {
     complete: bool,
 }
 
-/// Read each regular input once, with a single candidate lookup per word. Oversized,
-/// unreadable, or changed text inputs leave the scan incomplete. Binary inputs are skipped.
+/// Read each regular input once, checking all candidate substrings in one pass.
+/// Oversized, unreadable, or changed text inputs leave the scan incomplete. Binary inputs are skipped.
 fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     let mut result = Scan {
         reasons: BTreeMap::new(),
         complete: true,
     };
-    let mut wanted = HashMap::with_capacity(candidates.len());
+    let mut wanted = Vec::with_capacity(candidates.len());
     for name in candidates {
         if scannable(name) {
-            wanted.insert(name.as_bytes(), name.as_str());
+            wanted.push(name.as_str());
         } else {
-            result.reasons.insert(
-                name.clone(),
-                "name cannot be scanned as a whole word".into(),
-            );
+            result
+                .reasons
+                .insert(name.clone(), "name cannot be scanned as text".into());
         }
     }
+    let matcher = match regex::bytes::RegexSet::new(wanted.iter().map(|name| regex::escape(name))) {
+        Ok(matcher) => matcher,
+        Err(_) => {
+            result.complete = false;
+            return result;
+        }
+    };
     let mut bytes = Vec::new();
     for input in inputs {
         let hash = input
@@ -167,16 +251,11 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             result.complete = false;
             break;
         }
-        for word in bytes
-            .split(|byte| !word_byte(*byte))
-            .filter(|word| !word.is_empty())
-        {
-            if let Some(name) = wanted.get(word) {
-                result
-                    .reasons
-                    .entry((*name).to_owned())
-                    .or_insert_with(|| format!("named in file {}", input.path));
-            }
+        for index in matcher.matches(&bytes).iter() {
+            result
+                .reasons
+                .entry(wanted[index].to_owned())
+                .or_insert_with(|| format!("named in file {}", input.path));
         }
     }
     result
@@ -392,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn read_file_words_match_only_whole_names() {
+    fn read_file_substrings_count_even_inside_a_longer_name() {
         let fixture = Fixture::new();
         let input = fixture.file("script", b"CI_MODE OTHER_SETTING FOO_EXTRA");
         let candidates = names(&["CI_MODE", "OTHER_SETTING", "FOO", "UNKNOWN"]);
@@ -400,9 +479,10 @@ mod tests {
         assert!(proof.complete);
         assert_eq!(proof.reasons["CI_MODE"], "named in file script");
         assert_eq!(proof.reasons["OTHER_SETTING"], "named in file script");
-        assert_eq!(proof.ignored, names(&["FOO", "UNKNOWN"]));
+        assert_eq!(proof.reasons["FOO"], "named in file script");
+        assert_eq!(proof.ignored, names(&["UNKNOWN"]));
         let actual = current(&fixture.0, &[], &proof, &candidates, "run", &[]).unwrap();
-        assert!(!actual.contains_key("FOO") && !actual.contains_key("UNKNOWN"));
+        assert!(actual.contains_key("FOO") && !actual.contains_key("UNKNOWN"));
     }
 
     #[test]
@@ -439,6 +519,91 @@ mod tests {
         for name in &candidates[..5] {
             assert_eq!(proof.reasons[name], "allowlisted");
         }
+    }
+
+    #[test]
+    fn runtime_environment_families_count_without_a_mention() {
+        let expected = [
+            "CI",
+            "LANGUAGE",
+            "LC_TIME",
+            "TZDIR",
+            "TMP",
+            "TEMP",
+            "USERPROFILE",
+            "CARGO_BUILD_TARGET",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTDOCFLAGS",
+            "RUSTC_WRAPPER",
+            "NODE_OPTIONS",
+            "NODE_ENV",
+            "PYTHONUTF8",
+            "PYTHONWARNINGS",
+            "GOFLAGS",
+            "GOPATH",
+            "GOTOOLCHAIN",
+            "CGO_CFLAGS",
+            "JAVA_TOOL_OPTIONS",
+            "MAKEFLAGS",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "CC",
+            "CXX",
+            "GIT_DIR",
+            "SOURCE_DATE_EPOCH",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "DYLD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+        ];
+        for name in expected {
+            assert!(implicit(name), "{name} affects runtime behavior");
+        }
+        for name in [
+            "CI_CARGO_BUILD_TARGET",
+            "CI_DEBUG",
+            "UNRELATED_ENV",
+            "GOOGLE_PROJECT",
+        ] {
+            assert!(!implicit(name), "{name} is not an implicit runtime input");
+        }
+    }
+
+    #[test]
+    fn overlapping_substrings_and_non_word_names_in_read_files_count() {
+        let fixture = Fixture::new();
+        let input = fixture.file(
+            "settings",
+            "PREFIX_CI_SWITCH_SUFFIX HAS-DASH café_MODE".as_bytes(),
+        );
+        let candidates = names(&["CI_SWITCH", "SWITCH", "HAS-DASH", "café_MODE", "ABSENT"]);
+        let proof = record(&fixture.0, &[input], &candidates, "run", &[]);
+        for name in &candidates[..4] {
+            assert_eq!(
+                proof.reasons.get(name).map(String::as_str),
+                Some("named in file settings"),
+                "{name}"
+            );
+        }
+        assert!(!proof.reasons.contains_key("ABSENT"));
+    }
+
+    #[test]
+    fn ci_name_in_command_counts_even_without_a_read_file() {
+        let candidates = names(&["CI_DEBUG", "CI_UNUSED"]);
+        let proof = record(Path::new("."), &[], &candidates, "echo $CI_DEBUG", &[]);
+        assert_eq!(
+            proof.reasons.get("CI_DEBUG").map(String::as_str),
+            Some("named in command")
+        );
+        assert!(!proof.reasons.contains_key("CI_UNUSED"));
     }
 
     #[test]
@@ -495,7 +660,7 @@ mod tests {
         assert!(proof.complete);
         assert!(!proof.reasons.contains_key("CI_VAR"));
         assert!(proof.reasons.contains_key("\0ff"));
-        assert!(proof.reasons.contains_key("HAS-DASH"));
+        assert!(!proof.reasons.contains_key("HAS-DASH"));
     }
 
     #[test]

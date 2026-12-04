@@ -742,9 +742,20 @@ fn an_unmentioned_environment_change_skips() {
 }
 
 fn env_case(w: &Ws, name: &str, value: &str, extra: &[&str], subcommand: &str) -> String {
+    env_case_script(w, name, value, extra, subcommand, "cat in.txt > /dev/null")
+}
+
+fn env_case_script(
+    w: &Ws,
+    name: &str,
+    value: &str,
+    extra: &[&str],
+    subcommand: &str,
+    script: &str,
+) -> String {
     let mut args = vec![subcommand, "--root", ".", "--key", "case"];
     args.extend(extra);
-    args.extend(["--", "sh", "-c", "cat in.txt > /dev/null"]);
+    args.extend(["--", "sh", "-c", script]);
     let out = support::stoop()
         .args(args)
         .current_dir(&w.root)
@@ -770,7 +781,10 @@ fn an_unmentioned_ci_environment_change_skips() {
 #[test]
 fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
     let w = Ws::new("env-in-file");
-    w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");
+    w.write(
+        "in.txt",
+        "Use prefix_CI_VARIANT_suffix when selecting a build.\n",
+    );
     assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("recorded"));
     let output = env_case(&w, "CI_VARIANT", "two", &[], "explain");
     assert!(
@@ -782,6 +796,47 @@ fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
         !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
         "{output}"
     );
+}
+
+#[test]
+fn a_ci_variable_named_in_the_command_counts() {
+    let w = Ws::new("ci-env-in-command");
+    let script = "echo CI_VARIANT > /dev/null; cat in.txt > /dev/null";
+    assert!(env_case_script(&w, "CI_VARIANT", "one", &[], "run", script).contains("recorded"));
+    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "explain", script);
+    assert!(
+        output.contains("env `CI_VARIANT` changed") && output.contains("named in command"),
+        "{output}"
+    );
+    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "run", script);
+    assert!(
+        !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
+        "{output}"
+    );
+}
+
+#[test]
+fn explicitly_forcing_or_ignoring_a_ci_variable_takes_precedence() {
+    let forced = Ws::new("ci-env-forced");
+    let options = ["--ignore-env", "CI_VARIANT", "--env", "CI_VARIANT"];
+    assert!(env_case(&forced, "CI_VARIANT", "one", &options, "run").contains("recorded"));
+    let output = env_case(&forced, "CI_VARIANT", "two", &options, "run");
+    assert!(
+        !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
+        "{output}"
+    );
+
+    let ignored = Ws::new("ci-env-ignored");
+    ignored.write("in.txt", "CI_VARIANT");
+    let options = ["--ignore-env", "CI_VARIANT"];
+    assert!(env_case(&ignored, "CI_VARIANT", "one", &options, "run").contains("recorded"));
+    assert!(skipped(&env_case(
+        &ignored,
+        "CI_VARIANT",
+        "two",
+        &options,
+        "run"
+    )));
 }
 
 #[test]
@@ -951,7 +1006,7 @@ fn environment_diagnostic_reports_a_removed_variable() {
 }
 
 #[test]
-fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
+fn environment_diagnostic_explain_lists_each_name_without_values() {
     let w = Ws::new("env-diagnostic-explain");
     w.write("in.txt", "DIAG_ALPHA DIAG_BETA DIAG_CHARLIE");
     let old = [
@@ -1007,15 +1062,12 @@ fn environment_diagnostic_explain_lists_each_name_and_caps_the_list() {
         .lines()
         .filter(|line| line.starts_with("  changed") && line.contains("env `"))
         .collect();
-    assert_eq!(lines.len(), 20, "{output}");
+    assert_eq!(lines.len(), 25, "{output}");
     assert!(
-        lines.contains(&"  changed (added): env `DIAG_19` (named in file in.txt)"),
+        lines.contains(&"  changed (added): env `DIAG_24` (named in file in.txt)"),
         "{output}"
     );
-    assert!(
-        !output.contains("DIAG_20") && !output.contains("secret"),
-        "{output}"
-    );
+    assert!(!output.contains("secret"), "{output}");
 }
 
 #[test]

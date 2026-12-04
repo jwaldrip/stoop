@@ -212,16 +212,17 @@ fn a_failing_unit_gets_no_proof_and_the_invocation_fails() {
 #[test]
 fn sigkill_during_a_launch_leaves_that_unit_unproven() {
     let s = Suite::new();
-    success(&s.hook(&[]));
-    edit(&s, 2);
     let fifo = s.fifo();
-    let mut child = spawn_hook(
-        &s,
-        &[
-            ("T_FIFO", fifo.to_str().unwrap()),
-            ("T_FIFO_AT", "tests/b.t"),
-        ],
-    );
+    let armed = s.outside.join("armed");
+    let env = [
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/b.t"),
+        ("T_FIFO_IF", armed.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&armed, "armed").unwrap();
+    edit(&s, 2);
+    let mut child = spawn_hook(&s, &env);
     let writer = meet(&fifo);
     child.kill().unwrap();
     child.wait().unwrap();
@@ -244,17 +245,18 @@ fn sigkill_during_a_launch_leaves_that_unit_unproven() {
 #[test]
 fn an_edit_during_a_unit_launch_leaves_that_unit_unproven() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let fifo = s.fifo();
+    let armed = s.outside.join("armed");
+    let env = [
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/a.t"),
+        ("T_FIFO_IF", armed.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&armed, "armed").unwrap();
     edit(&s, 2);
     s.age("src/shared.src");
-    let fifo = s.fifo();
-    let child = spawn_hook(
-        &s,
-        &[
-            ("T_FIFO", fifo.to_str().unwrap()),
-            ("T_FIFO_AT", "tests/a.t"),
-        ],
-    );
+    let child = spawn_hook(&s, &env);
     let writer = meet(&fifo);
     edit(&s, 5);
     release(writer);
@@ -508,10 +510,11 @@ fn an_unreadable_bundle_never_starts_a_pass() {
 #[test]
 fn a_launch_that_never_reads_its_unit_gets_no_proof() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_IGNORE", "1")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_IGNORE", "1")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert!(
         err.contains("stoop: no proof for tests/a.t: the launch never read it"),
@@ -525,10 +528,11 @@ fn a_launch_that_never_reads_its_unit_gets_no_proof() {
 #[test]
 fn a_stat_of_its_unit_is_not_evidence() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_STAT_UNIT", "1")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_STAT_UNIT", "1")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert!(
         err.contains("stoop: no proof for tests/a.t: the launch never read it"),
@@ -572,8 +576,6 @@ fn unit_launches_print_no_runner_diagnostic() {
 #[test]
 fn a_launch_that_cannot_be_traced_runs_untraced_once() {
     let s = Suite::new();
-    success(&s.hook(&[]));
-    edit(&s, 2);
     let source = s.outside.join("fork-shim.c");
     let library = s.outside.join("fork-shim.so");
     fs::write(&source, FORK_SHIM).unwrap();
@@ -588,17 +590,18 @@ fn a_launch_that_cannot_be_traced_runs_untraced_once() {
     .unwrap();
     assert!(built.status.success(), "{}", text(&built.stderr));
     let marker = s.outside.join("marker");
+    let armed = s.outside.join("armed");
+    let env = [
+        ("LD_PRELOAD", library.to_str().unwrap()),
+        ("STOOP_TEST_FORK_MARKER", marker.to_str().unwrap()),
+        ("T_WRITE", marker.to_str().unwrap()),
+        ("T_IF", armed.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&armed, "armed").unwrap();
+    edit(&s, 2);
     s.clear_log();
-    let out = s.run(
-        &s.root,
-        &[],
-        &["./t", HOOK],
-        &[
-            ("LD_PRELOAD", library.to_str().unwrap()),
-            ("STOOP_TEST_FORK_MARKER", marker.to_str().unwrap()),
-            ("T_WRITE", marker.to_str().unwrap()),
-        ],
-    );
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert!(err.contains("running tests/b.t without a proof"), "{err}");
     assert_eq!(code(&out), 125, "{err}");
