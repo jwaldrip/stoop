@@ -658,11 +658,17 @@ class GcpTrustTest(unittest.TestCase):
                            "iam.googleapis.com/serviceAccounts.getAccessToken",
                            "iam.googleapis.com/serviceAccounts.getOpenIdToken",
                            "iam.googleapis.com/workloadIdentityPools.viewAndModify",
-                           "storage.googleapis.com/objects.create"):
+                           "storage.googleapis.com/objects.create",
+                           "cloudonefs.isiloncloud.com/clusters.create",
+                           "cloudonefs.isiloncloud.com/clusters.updateAdvancedSettings"):
             with self.subTest(permission=permission):
                 self.assertEqual(trust.dangerous_permissions({permission}), {permission})
-        for permission in ("iam.googleapis.com/", "iam.googleapis.com/pools", "evil.example.com/pools.get",
-                           "iam.googleapis.com/pools.get/extra", "iam.googleapis.com//pools.get", "a/b.c", ""):
+        third_party = trust.role_index([role("roles/editor", ["cloudonefs.isiloncloud.com/clusters.get",
+                                                             "cloudonefs.isiloncloud.com/clusters.list"])], P, N)
+        self.assertEqual(trust.dangerous_permissions(third_party["roles/editor"]), set())
+        for permission in ("iam.googleapis.com/", "iam.googleapis.com/pools", "nodot/pools.get",
+                           "Evil.example.com/pools.get", "iam.googleapis.com/pools.get/extra",
+                           "iam.googleapis.com//pools.get", "a/b.c", ""):
             with self.subTest(rejected=permission), self.assertRaisesRegex(trust.Invalid, "invalid role permissions"):
                 trust.role_index([role("roles/viewer", [permission])], P, N)
 
@@ -1037,6 +1043,8 @@ class GcpTrustTest(unittest.TestCase):
                 ("roles/storage.objectUser", "storage.objects.setIamPolicy"),
                 ("roles/storage.objectUser", "storage.managedFolders.setIamPolicy"),
                 ("roles/storage.objectUser", "iam.serviceAccounts.signBlob"),
+                ("roles/storage.objectUser", "storage.objects.example.invalid/buckets.update"),
+                ("roles/storage.objectUser", "storage.folders.example.invalid/folders.delete"),
             ):
                 data = make()
                 next(item for item in data["role_definitions"] if item["name"] == role_name)["includedPermissions"].append(permission)
