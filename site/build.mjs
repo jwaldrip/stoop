@@ -77,7 +77,7 @@ const SUMMARY = {
   "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   roadmap: "Where stoop is going. Nothing on it is built yet.",
-  privacy: "What a metrics report holds, how to keep it off, what is kept, and how to delete it.",
+  privacy: "What a metrics report holds, what the collector checks and keeps, and how to keep it off.",
 };
 
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied

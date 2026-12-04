@@ -1,19 +1,20 @@
-<!--meta {"title": "Privacy", "description": "What a stoop metrics report holds, how to keep reporting off, what the collector keeps and for how long, and how to delete a project's records.", "lede": "Reporting is off unless a job turns it on. Here is every field a report sends, what the collector keeps, and how to delete it.", "image": "06-hood", "alt": "A leather falconry hood, glove, jesses and a brass bell on a wooden perch."}-->
+<!--meta {"title": "Privacy", "description": "What a stoop metrics report holds, what the collector checks and keeps, how to keep reporting off, and what the home page reads.", "lede": "Reporting is off unless a job turns it on. Here is every field a report sends, what the collector checks, what it keeps, and what it cannot do yet.", "image": "06-hood", "alt": "A leather falconry hood, glove, jesses and a brass bell on a wooden perch."}-->
 <h2 id="when">When stoop reports</h2>
 <p>Reporting is off by default. A job reports only when <code>STOOP_REPORT</code> is <code>on</code>, <code>1</code>, <code>true</code> or <code>yes</code>, which sends the job's totals after each check, or <code>end</code>, which holds them until <code>stoop report</code> runs.</p>
 <p>Only GitHub Actions jobs on Linux report. stoop sends nothing from other CI services, from <code>act</code>, from a developer's machine, or from macOS and Windows, where it does not trace. <code>STOOP_OFF=1</code> sends nothing either.</p>
+<p>The job also needs <code>permissions: id-token: write</code>. Before each send, stoop asks GitHub for an OIDC token whose audience is the report address, and sends it with the report. A job without that permission has no token: stoop prints a message, sends nothing, and turns reporting off for the rest of the job.</p>
 <p>When stoop sends a report it prints the body in the job log. <code>stoop report --dry-run</code> prints what it would send, without sending it.</p>
 
 <h2 id="report">What a report holds</h2>
-<p>A report is one JSON object of at most 1,024 bytes, posted to <code>https://metrics.stoop.build/v1/reports</code>, or to <code>STOOP_REPORT_URL</code> when that is set. It has these fields and no others.</p>
+<p>A report is one JSON object of at most 1,024 bytes, posted to <code>https://metrics.stoop.build/v1/reports</code>, or to <code>STOOP_REPORT_URL</code> when that is set, with the token in its <code>Authorization</code> header. The object has these fields and no others.</p>
 <table>
   <thead><tr><th>Field</th><th>What it holds</th></tr></thead>
   <tbody>
     <tr><td><code>v</code></td><td>The format version, 1.</td></tr>
     <tr><td><code>source</code></td><td>Always <code>github-actions</code>.</td></tr>
-    <tr><td><code>report</code></td><td>A random 128-bit ID made for the job, so a later report from the same job updates the first one.</td></tr>
+    <tr><td><code>report</code></td><td>A random 128-bit ID made for the job. The collector does not use it; it makes the job's ID from the token instead.</td></tr>
     <tr><td><code>seq</code></td><td>A count that rises each time the job's totals change.</td></tr>
-    <tr><td><code>project</code></td><td>A SHA-256 hash of the repository's host, owner and name in lower case, such as <code>github.com/owner/repo</code>. It is not salted, so anyone who can guess the repository, the collector included, can compute it.</td></tr>
+    <tr><td><code>project</code></td><td>A SHA-256 hash of the repository's host, owner and name in lower case, such as <code>github.com/owner/repo</code>. It is not salted, so anyone who can guess the repository, the collector included, can compute it. The collector compares it with the token and does not keep it.</td></tr>
     <tr><td><code>checks</code>, <code>skipped</code>, <code>skipped_unknown</code></td><td>The checks the job made, how many it skipped, and how many of those skips had no recorded duration.</td></tr>
     <tr><td><code>saved_ms</code>, <code>overhead_ms</code></td><td>Milliseconds the skips saved, and milliseconds of stoop's own time.</td></tr>
     <tr><td><code>largest_saved_ms</code></td><td>The largest saving from a single skip.</td></tr>
@@ -21,59 +22,51 @@
     <tr><td><code>inputs_checked</code></td><td>How many inputs the skips hashed.</td></tr>
   </tbody>
 </table>
-<p>A report carries no paths, commands, proof keys, environment values, or branch, commit or user names.</p>
+<p>A report carries no paths, commands, proof keys, environment values, or branch, commit or user names. The token carries the claims GitHub puts in every Actions OIDC token, the repository, workflow, branch and actor among them; the collector reads only those listed below.</p>
+
+<h2 id="checks">What the collector checks</h2>
+<p>A report is accepted only when its token passes every check:</p>
+<ul>
+  <li>The signature verifies against GitHub's published signing keys, and the issuer is <code>https://token.actions.githubusercontent.com</code>.</li>
+  <li>The audience is <code>https://metrics.stoop.build/v1/reports</code>.</li>
+  <li>The token has not expired and is already valid, allowing a minute of clock difference.</li>
+  <li>It names the repository and carries GitHub's numeric <code>repository_id</code>, <code>repository_owner_id</code> and <code>check_run_id</code>.</li>
+  <li>The report's <code>project</code> is the hash of the repository the token names.</li>
+</ul>
+<p>A report without a token, or with one that fails a check, is refused and nothing from it is kept.</p>
+<p>The checks prove which repository and job sent a report. They do not prove its numbers. stoop counts them inside the job, and whoever controls a repository's workflows can send any counts they like. Any repository on GitHub can report, so the totals are self-reported and could be inflated.</p>
 
 <h2 id="off">Turning it off</h2>
 <ul>
   <li>Leave <code>STOOP_REPORT</code> unset, or set it to <code>off</code>, <code>0</code>, <code>false</code> or <code>no</code>. A value stoop does not recognize also keeps reporting off, with a warning.</li>
   <li><code>DO_NOT_TRACK=1</code> turns reporting off whatever <code>STOOP_REPORT</code> says. Setting or clearing it changes the environment stoop compares, so proofs that matched no longer do and the command can run. A new proof is recorded only where recording is allowed and succeeds.</li>
   <li>In a GitHub Actions job, the first stoop command that sees either opt-out turns reporting off for the rest of that job, even if a later step turns it on.</li>
-  <li>A job stops sending when the collector answers 400, 410 or 413. After any other failure, such as a timeout or a busy collector, later sends in the job try again, and it stops once two in a row have failed.</li>
+  <li>A job stops sending when the collector answers 400, 410 or 413. After any other failure, such as a timeout, a busy collector or a failed token request, later sends in the job try again, and it stops once two in a row have failed.</li>
 </ul>
 
 <h2 id="kept">What the collector keeps</h2>
-<p>The collector does not store the <code>project</code> hash. It keys records by a project key: an HMAC of that hash under a secret only the collector holds, cut to 26 characters. The same key is the project's badge ID.</p>
+<p>The collector keeps nothing of the token: not the token, the repository name, the owner ID or the check run ID. It does not keep the report's own <code>report</code> and <code>project</code> values either. It keeps two values made from the token:</p>
+<ul>
+  <li>A repository key: an HMAC, under a secret only the collector holds, of a SHA-256 hash of the repository's numeric ID, cut to 26 characters. It comes from the ID rather than the name, so a renamed or transferred repository keeps its key.</li>
+  <li>A job ID: the first 128 bits of a SHA-256 hash of the repository ID and the check run ID, so a later report from the same job updates the first. It is not keyed, so anyone who knows both IDs can compute it.</li>
+</ul>
 <table>
   <thead><tr><th>Record</th><th>What it holds</th><th>How long</th></tr></thead>
   <tbody>
-    <tr><td>One per job</td><td>The report ID, the project key, the source, the UTC day it arrived and the time it was accepted, the sequence number and counters, and whether it counts toward the public totals.</td><td>Expires 35 days after the day it arrived.</td></tr>
-    <tr><td>One per project</td><td>The last two UTC days it reported.</td><td>Expires 35 days after its last report.</td></tr>
-    <tr><td>Site-wide</td><td>The day reports began, a sum for each day, and a running total. None of them has a project key.</td><td>Kept for the since-launch totals.</td></tr>
+    <tr><td>One per job</td><td>The job ID, the repository key, the source, the UTC day it arrived and the time it was accepted, the sequence number and counters, and whether it counts toward the public totals.</td><td>Expires 35 days after the day it arrived.</td></tr>
+    <tr><td>One per repository</td><td>The last two UTC days it reported.</td><td>Expires 35 days after its last report.</td></tr>
+    <tr><td>Site-wide</td><td>The day reports began, a sum for each day, and a running total. None of them has a repository key.</td><td>Kept for the since-launch totals.</td></tr>
   </tbody>
 </table>
-<p>The database deletes expired job and project records through its time-to-live policy, which runs some time after the expiry date rather than at it. The collector's code never reads the address a request comes from, and the only request information it logs is a periodic count of accepted, ignored, rejected and failed requests. Cloud Run's request logs for the collector, which record addresses, are excluded from the project's default log storage.</p>
+<p>The database deletes expired job and repository records through its time-to-live policy, which runs some time after the expiry date rather than at it. The collector's code never reads the address a request comes from, and the only request information it logs is a periodic count of accepted, ignored, rejected and failed requests. Cloud Run's request logs for the collector, which record addresses, are excluded from the project's default log storage.</p>
 
-<h2 id="badges">Badges</h2>
-<p>The totals on <a href="../index.html#totals">the home page</a> are sums across projects. One project's numbers are readable only with its badge ID, though when few projects report, the sums come close to one project's own.</p>
-<p>A badge shows a project's net time saved over the last 30 days. It is served at <code>https://metrics.stoop.build/b/ID.svg</code>, and <code>/b/ID.json</code> returns the numbers behind it. The ID is the project key, which cannot be worked out from the repository name without the collector's secret. Anyone with the ID can read those numbers, so a badge in a public README makes them public. An ID that no project reports under reads as no reports, the same as a project with none.</p>
-<p>A workflow in the repository asks for the ID. Its job needs <code>id-token: write</code>: it requests a GitHub OIDC token whose audience is <code>https://metrics.stoop.build</code> and posts it to <code>/v1/claim</code>. The answer is <code>{"badge":"ID"}</code>. Keep the token out of the log; it is a credential while the collector accepts it.</p>
-<pre><code><span class="k">name</span>: stoop badge
-<span class="k">on</span>: workflow_dispatch
-<span class="k">jobs</span>:
-  <span class="k">claim</span>:
-    <span class="k">runs-on</span>: ubuntu-latest
-    <span class="k">permissions</span>:
-      <span class="k">id-token</span>: write
-    <span class="k">steps</span>:
-      - <span class="k">run</span>: |
-          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&amp;audience=https://metrics.stoop.build" | jq -r .value)
-          curl -fsS -X POST -H "Authorization: Bearer $token" https://metrics.stoop.build/v1/claim</code></pre>
-<p>Claims and deletion work for repositories on github.com. To see a badge and the numbers behind it, enter the ID under <a href="../index.html#badge">a project's badge</a> on the home page.</p>
+<h2 id="unavailable">Badges and deletion</h2>
+<p>The collector serves no per-repository numbers. Its badge routes, and its routes for claiming a badge and deleting records, are switched off and answer 410.</p>
+<p>So a repository's records cannot be deleted yet. Turn reporting off to stop adding to them, and they expire 35 days after its last report. Daily sums that already include its jobs stay as they are, since they hold no repository key.</p>
 
-<h2 id="delete">Deleting a project's records</h2>
-<p>A workflow in the repository deletes them the same way, with the audience <code>https://metrics.stoop.build/v1/delete</code>, posting to that address:</p>
-<pre><code>      - <span class="k">run</span>: |
-          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&amp;audience=https://metrics.stoop.build/v1/delete" | jq -r .value)
-          curl -fsS -X POST -H "Authorization: Bearer $token" https://metrics.stoop.build/v1/delete</code></pre>
-<p>The answer counts the job records deleted and says whether deletion finished. One call deletes at most 10,000, so run it again until <code>complete</code> is <code>true</code>. The project record goes with the last of them.</p>
-<ul>
-  <li>Turn reporting off first. A job that reports afterwards starts new records.</li>
-  <li>Daily sums that already include the project's jobs stay as they are, since they hold no project key.</li>
-  <li>Records follow the name a job reported under. After a rename or transfer, a token carries the new name, so records under the old name cannot be deleted this way. They expire 35 days after their last report, and a repository that takes the old name meanwhile inherits them.</li>
-  <li>A badge image can stay cached for up to an hour, and badge numbers and totals for ten minutes, so old numbers can show for that long.</li>
-</ul>
+<h2 id="totals">The totals on the home page</h2>
+<p>The <a href="../index.html#totals">home page</a> reads <code>https://metrics.stoop.build/v1/totals</code> each time it loads: one GET with no cookies, no added headers and no query string, so the browser can answer it from its cache. The answer can be up to ten minutes old. It holds only site-wide sums, though when few repositories report, the sums come close to one repository's own. Without JavaScript the page makes no request.</p>
+<p>Like any request, it comes from your browser's address. The collector treats it as above: its code does not read the address, and the request logs that record it are excluded from the project's default log storage.</p>
 
 <h2 id="local">Local statistics</h2>
 <p>stoop also keeps statistics in its store, in <code>&lt;store&gt;/metrics/v1/days.json</code>, for <code>stoop stats</code> and <code>stoop badge</code>. It keeps them whether or not reporting is on, and never sends them. The GitHub Action leaves them out of the caches it uploads; a copy or cache of the whole store that you manage includes them.</p>

@@ -74,26 +74,13 @@
 <section class="ledger live" id="live">
   <div>
     <h3 id="totals">From jobs that report</h3>
-    <p>Totals from GitHub Actions jobs that turned reporting on, read from the collector each time this page loads. A job counts only when its project also reported on one of the 29 days before, so a project's first day of reports never counts.</p>
-    <p>Read <a href="https://metrics.stoop.build/v1/totals">the same totals as JSON</a>, or <a href="docs/privacy.html">what a report holds</a>.</p>
+    <p>Totals from GitHub Actions jobs that turned reporting on, read from the collector each time this page loads. A job counts only when its repository also reported on one of the 29 days before, so a repository's first day of reports never counts.</p>
+    <p>Any repository on GitHub can report. Each report carries a GitHub token that proves which repository and job sent it, but the numbers are the job's own count. The collector cannot check them, so a repository could inflate them.</p>
+    <p>Read <a href="https://metrics.stoop.build/v1/totals">the same totals as JSON</a>, or <a href="docs/privacy.html">what a report holds and what the collector checks</a>.</p>
   </div>
   <div class="tally" data-live="totals">
     <noscript><p class="live-state">These totals are read with JavaScript.</p></noscript>
   </div>
-  <div>
-    <h3 id="badge">A project's badge</h3>
-    <p>A badge shows one project's net time saved over the last 30 days. Its ID comes from a claim that only a workflow in that repository can make.</p>
-    <p><a href="docs/privacy.html#badges">How to claim a badge ID</a></p>
-  </div>
-  <form class="lookup" data-live="badge" hidden>
-    <label for="badge-id">Badge ID</label>
-    <div class="lookup-row">
-      <input id="badge-id" name="id" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" aria-describedby="badge-hint">
-      <button type="submit">Show the badge</button>
-    </div>
-    <p class="hint" id="badge-hint">26 characters: letters a to z and digits 2 to 7.</p>
-    <div class="lookup-result" data-live-result aria-live="polite"></div>
-  </form>
 </section>
 
 <section class="watch" id="how">

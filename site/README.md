@@ -44,13 +44,13 @@ The build also writes:
 
 `site/static/AGENTS.md` is the agent guide. It is copied verbatim, and the build needs it. The build checks every same-site link in these files, that each link naming an anchor finds it, that the sitemap and canonical links agree, and that no en or em dash appears in generated text.
 
-## Live totals and badges
+## Live totals
 
-`static/live.js`, loaded only by the home page, reads the metrics collector at https://metrics.stoop.build. When the page loads it fetches `/v1/totals` once, and when someone enters a badge ID it fetches `/b/ID.json` and shows `/b/ID.svg` as an ordinary image. Both fetches are plain GETs with no credentials, no added headers and no query string, so they need no preflight and the browser cache can answer them. The collector must send `Access-Control-Allow-Origin: *` on every response from those read routes, 410, 429 and 503 included, or the page cannot tell a paused collector from an unreachable one.
+`static/live.js`, loaded only by the home page, reads the metrics collector at https://metrics.stoop.build. When the page loads it fetches `/v1/totals` once. The fetch is a plain GET with no credentials, no added headers and no query string, so it needs no preflight and the browser cache can answer it. The collector must send `Access-Control-Allow-Origin: *` on every response from that route, 410, 429 and 503 included, or the page cannot tell a paused collector from an unreachable one.
 
-Every number on the page comes from a response. A response is shown only when it has the collector's shape; otherwise the page says why there are no numbers: nothing counted yet, reading paused (410), busy (429), another status, unreachable, or an answer it cannot read. Since-launch totals with missing days say so, with the day from which they hold. A badge ID comes from a claim, described on the privacy page, and the lookup refuses anything but 26 characters of `a` to `z` and `2` to `7` before making a request.
+Every number on the page comes from the response. It is shown only when it has the collector's shape; otherwise the page says why there are no numbers: nothing counted yet, reading paused (410), busy (429), another status, unreachable, or an answer it cannot read. Since-launch totals with missing days say so, with the day from which they hold. The collector's developer counters are checked as part of the shape and not shown, since developer machines do not report. The section says the numbers are self-reported: any GitHub repository can report, and its token proves who sent a report, not what it counts. The collector serves no badges and takes no claims or deletions, so the site offers none.
 
-The live section and the badge form carry `data-live`, so they are left out of the twins. The twin keeps the section's prose, with the link to the JSON totals.
+The live totals carry `data-live`, so they are left out of the twins. The twin keeps the section's prose, with the link to the JSON totals.
 
 ## WebMCP
 
@@ -69,4 +69,4 @@ The token is public, since it is served on every page. Do not put anything secre
 
 The discovery and WebMCP tests read the built output. The unit tests check the converter, the token rules and each guard against a broken copy of the script, so a green run means each guard can fail. The browser tests run the shipped script in an isolated headless Chrome against the built site, with a stub `modelContext`, and check every tool's output against the budget and the expected content.
 
-`test/live.browser.test.mjs` loads the home page with every request to the collector answered inside the browser by the DevTools Fetch domain, so none reaches the network. The answers come from `test/fixtures/collector`: responses the collector's own code produced (`collector/internal/totals`, from reports accepted through its ingest path, with the clock at 2026-12-03T18:20:05Z), each sent with the collector's CORS header. The test checks the exact text for full, empty and incomplete totals, every failure state, the badge lookup, and that the totals are one plain GET per load.
+`test/live.browser.test.mjs` loads the home page with every request to the collector answered inside the browser by the DevTools Fetch domain, so none reaches the network. The answers come from `test/fixtures/collector`: responses the collector's own code produced (`collector/internal/totals`, from reports accepted through its ingest path, with the clock at 2026-12-03T18:20:05Z), each sent with the collector's CORS header. The test checks the exact text while the request is pending and for full, empty and incomplete totals, every failure state, that developer counters stay hidden, and that the totals are one plain GET per load.

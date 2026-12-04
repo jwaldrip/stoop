@@ -1,6 +1,6 @@
-// The live totals and the badge lookup on the home page, in an isolated headless Chrome on the
-// built site. Requests to the collector never leave the browser: the DevTools Fetch domain answers
-// them from test/fixtures/collector. Those files are responses the collector's own code produced
+// The live totals on the home page, in an isolated headless Chrome on the built site. Requests to
+// the collector never leave the browser: the DevTools Fetch domain answers them from
+// test/fixtures/collector. Those files are responses the collector's own code produced
 // (collector/internal/totals, from reports accepted through its ingest path, with the clock at
 // 2026-12-03T18:20:05Z), and every answer carries the collector's CORS header, so the page reads
 // them as it would read https://metrics.stoop.build. Expected text is written out by hand, so a
@@ -15,14 +15,13 @@ import { findChrome, launchChrome, newTarget, serveSite } from "./support/chrome
 const COLLECTOR = "https://metrics.stoop.build";
 const FIXTURES = join(SITE, "test", "fixtures", "collector");
 const fixture = (name) => readFileSync(join(FIXTURES, name), "utf8");
-// The badge ID the badge fixtures were produced for.
-const BADGE = "5ohw2r3fybbui5o2aowjbdjyvj";
 const T = "\u2009";
 
 const json = (body, status = 200) => ({ status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" }, body });
 const bare = (status) => ({ status, headers: { "access-control-allow-origin": "*" }, body: "" });
-const image = (body) => ({ status: 200, headers: { "content-type": "image/svg+xml" }, body });
 const totalsAnswer = (reply) => (request) => (request.url === `${COLLECTOR}/v1/totals` ? reply : null);
+// Leaves the totals request pending, so the page stays in its loading state.
+const held = (request) => (request.url === `${COLLECTOR}/v1/totals` ? undefined : null);
 
 let chrome;
 let site;
@@ -36,8 +35,9 @@ after(async () => {
   await chrome?.close();
 });
 
-// Opens the home page with the collector answered by `answer`, and waits for the totals to settle.
-async function openHome(answer, { scripts = true } = {}) {
+// Opens the home page with the collector answered by `answer`, and waits for the totals to settle
+// unless `settle` is false.
+async function openHome(answer, { scripts = true, settle = true } = {}) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -47,7 +47,7 @@ async function openHome(answer, { scripts = true } = {}) {
   const loaded = cdp.nextEvent("Page.loadEventFired");
   await cdp.send("Page.navigate", { url: `${site.origin}/index.html` });
   await loaded;
-  const state = scripts ? await settled(cdp, '[data-live="totals"]', ["loading"]) : null;
+  const state = scripts && settle ? await settled(cdp, '[data-live="totals"]', ["loading"]) : null;
   return { cdp, problems, requests, state };
 }
 
@@ -70,6 +70,27 @@ const ledger = (cdp) => cdp.evaluate(`[...document.querySelectorAll('[data-live=
 }))`);
 const hasTable = (cdp) => cdp.evaluate(`Boolean(document.querySelector('[data-live="totals"] table'))`);
 
+test("while the totals are being read the region says so and is busy", async () => {
+  const { cdp, problems, requests } = await openHome(held, { settle: false });
+  assert.equal(await settled(cdp, '[data-live="totals"]', []), "loading");
+  assert.equal(await textOf(cdp, '[data-live="totals"]'), "Reading the totals from the collector.");
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="totals"]').getAttribute("aria-busy")`), "true");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("the section says the numbers are self-reported, and the page offers no badge, claim or deletion", async () => {
+  const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
+  const intro = await textOf(cdp, "#live > div:first-child");
+  assert.match(intro, /Any repository on GitHub can report\./);
+  assert.match(intro, /the numbers are the job's own count\. The collector cannot check them, so a repository could inflate them\./);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll("form, input, #badge").length`), 0);
+  assert.doesNotMatch(await textOf(cdp, "main"), /badge ID|claim|Show the badge/i);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
 test("the totals are read once with a plain GET, and every number shown comes from the response", async () => {
   const { cdp, problems, requests, state } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   assert.equal(state, "ready");
@@ -87,7 +108,7 @@ test("the totals are read once with a plain GET, and every number shown comes fr
         [`219${T}h`, `Net time saved: 224${T}h saved by skips, less 4.3${T}h of stoop's own time.`],
         ["7,419", "Checks, in 933 jobs."],
         ["5,553", "Skipped, in 933 jobs. Each skip hashed its inputs first: 1,763,820 in all."],
-        ["5", "Projects that reported on two or more of these days."],
+        ["5", "Repositories that reported on two or more of these days."],
       ],
     },
     {
@@ -131,9 +152,10 @@ test("since-launch totals with gaps are marked incomplete, with the day from whi
   cdp.close();
 });
 
-test("small, negative and developer numbers keep their units and signs", async () => {
+test("small and negative numbers keep their units and signs, and developer counters stay hidden", async () => {
   // The populated response with the 30-day counters changed to cover the remaining formats. The
-  // developer counters are the ones the collector's read contract test produces.
+  // developer counters are the ones the collector's read contract test produces; developer
+  // machines do not report, so the page shows none of them.
   const body = JSON.parse(fixture("totals-populated.json"));
   Object.assign(body.last_30_days, { saved_ms: 45_000, overhead_ms: 125_000, net_saved_ms: -80_000, skipped_unknown: 2 });
   body.last_30_days.developer = { checks: 3, skipped: 2, skipped_unknown: 0, saved_ms: 90_000, overhead_ms: 10_000, net_saved_ms: 80_000, largest_saved_ms: 90_000, longest_unchanged_s: 17, inputs_checked: 7 };
@@ -141,7 +163,8 @@ test("small, negative and developer numbers keep their units and signs", async (
   assert.equal(state, "ready");
   const [last] = await ledger(cdp);
   assert.deepEqual(last.rows[0], [`\u22121${T}min`, `Net time saved: 45${T}s saved by skips, less 2${T}min of stoop's own time. Skips with no recorded duration count as no saving: 2 of them.`]);
-  assert.deepEqual(last.rows.at(-1), [`1${T}min`, "Net time saved on developer machines, in 3 checks, 2 of them skipped."]);
+  assert.equal(last.rows.length, 4);
+  assert.doesNotMatch(await textOf(cdp, '[data-live="totals"]'), /developer/i);
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -179,88 +202,8 @@ test("a paused, failing or unreachable collector, or an answer of the wrong shap
   }
 });
 
-// Enters a value in the badge form, submits it, and waits for the lookup to settle.
-async function lookUp(cdp, value) {
-  await cdp.evaluate(`(() => {
-    const form = document.querySelector('form[data-live="badge"]');
-    form.querySelector("input").value = ${JSON.stringify(value)};
-    form.requestSubmit();
-  })()`);
-  const state = await settled(cdp, 'form[data-live="badge"]', ["idle", "loading"]);
-  await cdp.evaluate(`(() => {
-    const img = document.querySelector('form[data-live="badge"] img');
-    return !img || img.complete ? true : new Promise((resolve) => { img.onload = img.onerror = () => resolve(true); });
-  })()`);
-  return state;
-}
-
-const badgeAnswer = (reply, svg) => (request) => {
-  if (request.url === `${COLLECTOR}/v1/totals`) return json(fixture("totals-populated.json"));
-  if (request.url.endsWith(".json")) return reply;
-  if (request.url.endsWith(".svg")) return image(svg);
-  return null;
-};
-const result = (cdp) => textOf(cdp, 'form[data-live="badge"] [data-live-result]');
-
-test("a badge ID shows the collector's badge, its numbers and the Markdown to embed it", async () => {
-  const { cdp, problems, requests } = await openHome(badgeAnswer(json(fixture("badge-populated.json")), fixture("badge-populated.svg")));
-  assert.equal(await cdp.evaluate(`document.querySelector('form[data-live="badge"]').hidden`), false, "the script shows the form");
-  assert.equal(await lookUp(cdp, `  ${BADGE.toUpperCase()} `), "ready");
-  assert.deepEqual(requests.map((r) => r.url).slice(1), [`${COLLECTOR}/b/${BADGE}.json`, `${COLLECTOR}/b/${BADGE}.svg`]);
-  const shown = await cdp.evaluate(`(() => { const img = document.querySelector('form[data-live="badge"] img'); return { src: img.src, width: img.naturalWidth, height: img.naturalHeight }; })()`);
-  assert.deepEqual(shown, { src: `${COLLECTOR}/b/${BADGE}.svg`, width: 195, height: 20 });
-  assert.equal(await result(cdp), [
-    `Last 30 days, 4 Nov 2026 to 3 Dec 2026, UTC: 24.3${T}h net saved, from 816 checks in 102 jobs, 612 of them skipped.`,
-    "As of 3 Dec 2026, 18:20 UTC.",
-    "Markdown for a README:",
-    `[![stoop](${COLLECTOR}/b/${BADGE}.svg)](https://stoop.build/)`,
-  ].join("\n"));
-  assert.deepEqual(problems, []);
-  cdp.close();
-});
-
-test("an ID with no reports reads as none, and anything that is not an ID is refused before any request", async () => {
-  const { cdp, problems, requests } = await openHome(badgeAnswer(json(fixture("badge-empty.json")), fixture("badge-empty.svg")));
-  assert.equal(await lookUp(cdp, "not a badge id"), "invalid");
-  assert.equal(await cdp.evaluate(`document.querySelector("#badge-id").getAttribute("aria-invalid")`), "true");
-  assert.equal(await result(cdp), "That is not a badge ID. Check it against the format above.");
-  assert.equal(requests.length, 1, "only the totals were requested");
-  const none = "a".repeat(26);
-  assert.equal(await lookUp(cdp, none), "empty");
-  assert.equal(await cdp.evaluate(`document.querySelector("#badge-id").hasAttribute("aria-invalid")`), false);
-  assert.ok((await result(cdp)).startsWith("No reports counted under this ID in the last 30 days. An ID that no project reports under reads the same way."));
-  assert.equal(requests.at(-2).url, `${COLLECTOR}/b/${none}.json`);
-  assert.deepEqual(problems, []);
-  cdp.close();
-});
-
-test("a paused or unreachable collector, or a badge answer with an impossible date, shows no badge", async () => {
-  const badgeWith = (change) => {
-    const body = JSON.parse(fixture("badge-populated.json"));
-    change(body);
-    return json(JSON.stringify(body));
-  };
-  const unreadable = "The collector's answer could not be read, so the badge cannot be shown.";
-  for (const [reply, expected, message] of [
-    [bare(410), "paused", "Reading is paused on the collector, so the badge cannot be shown."],
-    [null, "unavailable", "The collector could not be reached, so the badge cannot be shown."],
-    [badgeWith((b) => { b.last_30_days.to = "2026-13-01"; }), "unavailable", unreadable],
-    [badgeWith((b) => { b.last_30_days.from = "2026-11-31"; }), "unavailable", unreadable],
-    [badgeWith((b) => { b.as_of = "2026-12-32T18:20:05Z"; }), "unavailable", unreadable],
-  ]) {
-    const { cdp, problems } = await openHome(badgeAnswer(reply, fixture("badge-populated.svg")));
-    assert.equal(await lookUp(cdp, BADGE), expected, message);
-    assert.equal(await result(cdp), message);
-    assert.equal(await cdp.evaluate(`document.querySelectorAll('form[data-live="badge"] img').length`), 0);
-    assert.equal(await cdp.evaluate(`document.querySelector('form[data-live="badge"] button').disabled`), false, "the button works again");
-    assert.deepEqual(problems, []);
-    cdp.close();
-  }
-});
-
-test("without scripts the page asks for none of it and keeps the lookup hidden", async () => {
+test("without scripts the page asks for nothing", async () => {
   const { cdp, requests } = await openHome(() => null, { scripts: false });
   assert.equal(requests.length, 0);
-  assert.equal(await cdp.evaluate(`document.querySelector('form[data-live="badge"]').hidden`), true);
   cdp.close();
 });

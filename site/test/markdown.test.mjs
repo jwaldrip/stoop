@@ -98,7 +98,7 @@ test("chrome is removed, and only chrome", () => {
 });
 
 test("a live region is left out of the twin and of the words it is checked against", () => {
-  const html = '<h3 id="totals">From jobs that report</h3><p>Read when the page loads.</p><div data-live="totals"><noscript><p>Read with JavaScript.</p></noscript></div><form data-live="badge" hidden><label for="i">Badge ID</label><input id="i"><button type="submit">Show</button></form>';
+  const html = '<h3 id="totals">From jobs that report</h3><p>Read when the page loads.</p><div data-live="totals"><noscript><p>Read with JavaScript.</p></noscript></div>';
   const twin = convert(html);
   assert.equal(twin, '### From jobs that report <a id="totals"></a>\n\nRead when the page loads.\n');
   const root = parseHtml(`<main>${html}</main>`, "fixture.html");

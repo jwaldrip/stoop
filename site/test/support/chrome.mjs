@@ -209,9 +209,9 @@ export class Cdp {
   }
 
   // Answers the page's requests to URLs matching urlPattern inside the browser, so none reaches
-  // the network. answer(request) returns { status, headers, body } to fulfil a request, or null
-  // to fail it as a refused connection. Resolves with the requests seen; the list grows as the
-  // page makes more.
+  // the network. answer(request) returns { status, headers, body } to fulfil a request, null to
+  // fail it as a refused connection, or undefined to leave it pending. Resolves with the requests
+  // seen; the list grows as the page makes more.
   async intercept(urlPattern, answer) {
     const seen = [];
     this.listeners.push((message) => {
@@ -219,6 +219,7 @@ export class Cdp {
       const { requestId, request } = message.params;
       seen.push(request);
       const reply = answer(request);
+      if (reply === undefined) return;
       const sent = reply
         ? this.send("Fetch.fulfillRequest", {
           requestId,
