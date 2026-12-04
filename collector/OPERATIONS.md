@@ -101,12 +101,12 @@ For review, this is the conditional Firebase initialization write and operation 
 
 ```bash
 token=$(gcloud auth print-access-token)
-status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$token") --request POST --data '{}' --output "$tmp/firebase-operation.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase")
+status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\nheader = "Content-Type: application/json"\n' "$token" "$project") --request POST --data '{}' --output "$tmp/firebase-operation.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase")
 [[ "$status" == 200 ]]
 operation=$(jq -er '.name | select(type == "string" and test("^operations/[A-Za-z0-9_-]+$"))' "$tmp/firebase-operation.json")
 done=false
 for attempt in {1..60}; do
-  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --output "$tmp/firebase-poll.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/$operation")
+  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\n' "$token" "$project") --output "$tmp/firebase-poll.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/$operation")
   [[ "$status" == 200 ]]
   jq -e '.error == null' "$tmp/firebase-poll.json" >/dev/null
   if jq -e '.done == true and (.response | type) == "object"' "$tmp/firebase-poll.json" >/dev/null; then done=true; break; fi
