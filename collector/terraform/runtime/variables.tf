@@ -51,3 +51,10 @@ variable "reads_accepted" {
   nullable    = false
   default     = false
 }
+
+variable "auth_routes_accepted" {
+  description = "Accept authenticated claim and delete requests; set false to return 410."
+  type        = bool
+  nullable    = false
+  default     = false
+}

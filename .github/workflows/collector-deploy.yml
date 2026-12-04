@@ -33,6 +33,9 @@ on:
       developer_reports_accepted:
         description: Whether developer reports are accepted
         value: ${{ jobs.deploy.outputs.developer_reports_accepted }}
+      auth_routes_accepted:
+        description: Whether authenticated claim and delete requests are accepted
+        value: ${{ jobs.deploy.outputs.auth_routes_accepted }}
 
 permissions: {}
 
@@ -305,6 +308,7 @@ jobs:
       reports_accepted: ${{ steps.publish.outputs.reports_accepted }}
       developer_reports_accepted: ${{ steps.publish.outputs.developer_reports_accepted }}
       reads_accepted: ${{ steps.publish.outputs.reads_accepted }}
+      auth_routes_accepted: ${{ steps.publish.outputs.auth_routes_accepted }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -503,14 +507,15 @@ jobs:
           reports="$(terraform -chdir="$root" output -raw reports_accepted)"
           developer="$(terraform -chdir="$root" output -raw developer_reports_accepted)"
           reads="$(terraform -chdir="$root" output -raw reads_accepted)"
-          if [[ ! "$hosting" =~ ^https://[a-z0-9][a-z0-9.-]+$ || "$public" != 'https://metrics.stoop.build' || ! "$service" =~ ^https://[a-z0-9][a-z0-9.-]+$ || ( "$reports" != 'true' && "$reports" != 'false' ) || ( "$developer" != 'true' && "$developer" != 'false' ) || ( "$reads" != 'true' && "$reads" != 'false' ) ]]; then
+          auth_routes="$(terraform -chdir="$root" output -raw auth_routes_accepted)"
+          if [[ ! "$hosting" =~ ^https://[a-z0-9][a-z0-9.-]+$ || "$public" != 'https://metrics.stoop.build' || ! "$service" =~ ^https://[a-z0-9][a-z0-9.-]+$ || ( "$reports" != 'true' && "$reports" != 'false' ) || ( "$developer" != 'true' && "$developer" != 'false' ) || ( "$reads" != 'true' && "$reads" != 'false' ) || ( "$auth_routes" != 'true' && "$auth_routes" != 'false' ) ]]; then
             echo 'Unexpected deployment output.' >&2
             exit 1
           fi
           {
             echo 'deployed=true'
             printf 'image_digest=%s\nhosting_origin=%s\npublic_origin=%s\nservice_uri=%s\n' "$IMAGE_DIGEST" "$hosting" "$public" "$service"
-            printf 'reports_accepted=%s\ndeveloper_reports_accepted=%s\nreads_accepted=%s\n' "$reports" "$developer" "$reads"
+            printf 'reports_accepted=%s\ndeveloper_reports_accepted=%s\nreads_accepted=%s\nauth_routes_accepted=%s\n' "$reports" "$developer" "$reads" "$auth_routes"
           } >> "$GITHUB_OUTPUT"
 
   proof:
@@ -638,14 +643,17 @@ jobs:
         env:
           HOSTING_ORIGIN: ${{ needs.deploy.outputs.hosting_origin }}
           PUBLIC_ORIGIN: ${{ needs.deploy.outputs.public_origin }}
+          SERVICE_URI: ${{ needs.deploy.outputs.service_uri }}
           REPORTS_ACCEPTED: ${{ needs.deploy.outputs.reports_accepted }}
           READS_ACCEPTED: ${{ needs.deploy.outputs.reads_accepted }}
+          AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}
         # stoop: unwrapped -- exercises read-only and deliberately rejected requests
         run: |
           set -euo pipefail
           printf 'started=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
-          collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED"
-          collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"
+          collector/scripts/live-proof.sh -origin "$SERVICE_URI" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"
+          collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"
+          collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"
       - name: Check project-scoped request logs
         shell: bash
         env:

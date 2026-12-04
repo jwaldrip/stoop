@@ -355,8 +355,8 @@ func TestCORSExcludedFromOtherRoutesAndMethods(t *testing.T) {
 		{http.MethodGet, "/v1/totals/extra", http.StatusNotFound},
 		{http.MethodGet, "/unknown", http.StatusNotFound},
 		{http.MethodPost, "/v1/reports", http.StatusGone},
-		{http.MethodPost, "/v1/claim", http.StatusUnauthorized},
-		{http.MethodPost, "/v1/delete", http.StatusUnauthorized},
+		{http.MethodPost, "/v1/claim", http.StatusGone},
+		{http.MethodPost, "/v1/delete", http.StatusGone},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			req, err := http.NewRequest(tc.method, server.URL+tc.path, nil)

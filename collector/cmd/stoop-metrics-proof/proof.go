@@ -23,13 +23,14 @@ import (
 
 type tokenSource func(context.Context, string) (string, error)
 type runner struct {
-	client        *http.Client
-	origin        *url.URL
-	audience      string
-	accepted      bool
-	readsAccepted bool
-	token         tokenSource
-	out           io.Writer
+	client             *http.Client
+	origin             *url.URL
+	audience           string
+	accepted           bool
+	readsAccepted      bool
+	authRoutesAccepted bool
+	token              tokenSource
+	out                io.Writer
 }
 type badgeDocument struct {
 	V      int           `json:"v"`
@@ -210,13 +211,46 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			return err
 		}
 	}
-	for _, x := range []struct{ label, path, token string }{{"claim authorization", "/v1/claim", ""}, {"delete authorization", "/v1/delete", ""}, {"invalid delete token", "/v1/delete", "not-a-token"}} {
-		if _, err = p.check(ctx, x.label, http.MethodPost, x.path, "", x.token, nil, 401, "no-store", ""); err != nil {
-			return err
+	if p.authRoutesAccepted {
+		for _, x := range []struct{ label, path, token string }{{"claim authorization", "/v1/claim", ""}, {"delete authorization", "/v1/delete", ""}, {"invalid delete token", "/v1/delete", "not-a-token"}} {
+			if _, err = p.check(ctx, x.label, http.MethodPost, x.path, "", x.token, nil, 401, "no-store", ""); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, path := range []string{"/v1/claim", "/v1/delete"} {
+			for _, x := range []struct {
+				label, method, contentType, token string
+				body                              []byte
+			}{
+				{"GET", http.MethodGet, "", "", nil},
+				{"missing token", http.MethodPost, "application/json", "", []byte("{}")},
+				{"malformed token", http.MethodPost, "application/json", "not-a-token", []byte("{}")},
+				{"valid-looking token", http.MethodPost, "application/json", "e30.e30.AA", []byte("{}")},
+			} {
+				label := "disabled " + path + " " + x.label
+				status, headers, response, err := p.request(ctx, x.method, path, x.contentType, x.token, x.body)
+				if err != nil || status != http.StatusGone {
+					return fmt.Errorf("%s: unexpected response", label)
+				}
+				if headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" {
+					return fmt.Errorf("%s: invalid headers", label)
+				}
+				if _, ok := headers["Allow"]; ok {
+					return fmt.Errorf("%s: unexpected Allow header", label)
+				}
+				if len(response) != 0 {
+					return fmt.Errorf("%s: unexpected error body", label)
+				}
+			}
 		}
 	}
 	fmt.Fprintln(p.out, "ok safe endpoint checks")
 	if !claim {
+		return nil
+	}
+	if !p.authRoutesAccepted {
+		fmt.Fprintln(p.out, "ok claim checks skipped: auth routes disabled")
 		return nil
 	}
 	if p.token == nil {

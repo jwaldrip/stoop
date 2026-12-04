@@ -29,7 +29,7 @@ import (
 type config struct {
 	key                                             []byte
 	project, database, origin, port, deleteAudience string
-	reports, developer, reads                       bool
+	reports, developer, reads, authRoutes           bool
 }
 
 func readConfig() (config, error) {
@@ -37,7 +37,7 @@ func readConfig() (config, error) {
 	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
 		return c, errors.New("emulator configuration is forbidden")
 	}
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -63,6 +63,10 @@ func readConfig() (config, error) {
 	c.reads, err = strconv.ParseBool(os.Getenv("READS_ACCEPTED"))
 	if err != nil {
 		return config{}, errors.New("invalid reads switch")
+	}
+	c.authRoutes, err = strconv.ParseBool(os.Getenv("AUTH_ROUTES_ACCEPTED"))
+	if err != nil {
+		return config{}, errors.New("invalid auth route switch")
 	}
 	origin, err := url.Parse(c.origin)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
@@ -98,7 +102,7 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, AuthRoutesAccepted: cfg.authRoutes}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	handler.Reads = totals.New(db, nil)
 	ticker := time.NewTicker(time.Minute)

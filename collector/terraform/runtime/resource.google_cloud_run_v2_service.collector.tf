@@ -52,6 +52,10 @@ resource "google_cloud_run_v2_service" "collector" {
         value = tostring(var.reads_accepted)
       }
       env {
+        name  = "AUTH_ROUTES_ACCEPTED"
+        value = tostring(var.auth_routes_accepted)
+      }
+      env {
         name  = "PUBLIC_ORIGIN"
         value = module.contract.public_origin
       }

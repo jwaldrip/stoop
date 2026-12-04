@@ -266,10 +266,102 @@ esac
             self.assertIn(argument, runtime)
         self.assertNotIn("reports_accepted", runtime)
         self.assertNotIn("developer_reports_accepted", runtime)
+        self.assertNotIn("auth_routes_accepted", runtime)
+        reusable = TEXT.partition("\npermissions: {}")[0]
+        self.assertIn(
+            "      auth_routes_accepted:\n"
+            "        description: Whether authenticated claim and delete requests are accepted\n"
+            "        value: ${{ jobs.deploy.outputs.auth_routes_accepted }}",
+            reusable,
+        )
+        deploy = re.search(r"(?ms)^  deploy:\n(.*?)(?=^  proof:\n)", TEXT)
+        self.assertIsNotNone(deploy)
+        self.assertIn("      auth_routes_accepted: ${{ steps.publish.outputs.auth_routes_accepted }}", deploy.group(1))
+        proof_section = TEXT.partition("      - name: Exercise public endpoints\n")[2].partition("      - name: ")[0]
+        self.assertIn("          SERVICE_URI: ${{ needs.deploy.outputs.service_uri }}", proof_section)
+        self.assertIn("          AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}", proof_section)
         proof = step_script("Exercise public endpoints")
-        self.assertIn('collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED"', proof)
-        self.assertIn('collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"', proof)
+        commands = [line.strip() for line in proof.splitlines() if line.strip().startswith("collector/scripts/live-proof.sh ")]
+        self.assertEqual(commands, [
+            'collector/scripts/live-proof.sh -origin "$SERVICE_URI" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim -claim-audience "$PUBLIC_ORIGIN"',
+        ])
         self.assertNotIn("/v1/totals", TEXT)
+
+    def test_publish_validates_and_exports_auth_route_output(self):
+        self._fake(
+            "terraform",
+            r'''#!/usr/bin/env bash
+set -eu
+[[ "$2" == output && "$3" == -raw ]] || exit 90
+case "$4" in
+  hosting_origin) printf '%s' 'https://stoop-example-metrics.web.app' ;;
+  public_origin) printf '%s' 'https://metrics.stoop.build' ;;
+  service_uri) printf '%s' 'https://stoop-metrics-test.run.app' ;;
+  reports_accepted|developer_reports_accepted|reads_accepted) printf '%s' 'false' ;;
+  auth_routes_accepted)
+    [[ "${MOCK_AUTH_MISSING:-false}" != true ]] || exit 91
+    printf '%s' "${MOCK_AUTH_VALUE-false}" ;;
+  *) exit 92 ;;
+esac
+''',
+        )
+        common = {"SHOULD_DEPLOY": "true", "IMAGE_DIGEST": "sha256:" + "a" * 64}
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                self.output.unlink(missing_ok=True)
+                result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_VALUE": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("deployed=true\n", self.output_text())
+                self.assertIn(f"auth_routes_accepted={value}\n", self.output_text())
+
+        for value in ("", "FALSE", "1", "null", "false\ntrue"):
+            with self.subTest(invalid=value):
+                self.output.unlink(missing_ok=True)
+                result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_VALUE": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output_text(), "")
+                self.assertNotIn("deployed=true", result.stdout)
+
+        self.output.unlink(missing_ok=True)
+        result = self.run_step("Publish deployment outputs", **(common | {"MOCK_AUTH_MISSING": "true"}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output_text(), "")
+        self.assertNotIn("deployed=true", result.stdout)
+
+    def test_all_proof_commands_receive_deployed_auth_switch(self):
+        self._fake(
+            "proof",
+            r'''#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$PROOF_CALLS"
+''',
+        )
+        calls = self.directory / "proof-calls"
+        script = step_script("Exercise public endpoints").replace("collector/scripts/live-proof.sh", '"$PROOF_STUB"')
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                calls.unlink(missing_ok=True)
+                env = self.env | {
+                    "SERVICE_URI": "https://stoop-metrics-test.run.app",
+                    "HOSTING_ORIGIN": "https://stoop-example-metrics.web.app",
+                    "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+                    "REPORTS_ACCEPTED": "false",
+                    "READS_ACCEPTED": "false",
+                    "AUTH_ROUTES_ACCEPTED": value,
+                    "PROOF_STUB": str(self.directory / "proof"),
+                    "PROOF_CALLS": str(calls),
+                }
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True,
+                                        text=True, timeout=20, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                common = f"-reports-accepted false -reads-accepted false -auth-routes-accepted {value}"
+                self.assertEqual(calls.read_text().splitlines(), [
+                    f"-origin https://stoop-metrics-test.run.app {common}",
+                    f"-origin https://stoop-example-metrics.web.app {common}",
+                    f"-origin https://metrics.stoop.build {common} -claim -claim-audience https://metrics.stoop.build",
+                ])
 
     def test_environment_identity_pairing(self):
         for job, account, environment in (
@@ -502,7 +594,7 @@ esac
         activation = "### 7. Activate, verify deployment and read back DNS"
         required = (
             "Before removing the dormant `false` guard",
-            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all three switches false.",
+            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all four switches false.",
             'gcloud logging sinks list --project="$project"',
             'gcloud logging sinks list --folder="$folder"',
             'gcloud logging sinks list --organization="$org"',

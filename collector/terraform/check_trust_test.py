@@ -345,6 +345,119 @@ class GcpTrustTest(unittest.TestCase):
             with self.subTest(member=member):
                 trust.check_gcp(**data)
 
+    MOVER_PERMISSIONS = (
+        "resourcemanager.projects.move",
+        "resourcemanager.folders.move",
+    )
+    MOVER_MODES = (
+        (trust.check_preflight, fresh_preflight_fixture),
+        (trust.check_preflight, preflight_fixture),
+        (trust.check_gcp, fixture),
+    )
+
+    @staticmethod
+    def _mover_fixture(make):
+        data = make()
+        add_ancestor_chain(data)
+        if make is fresh_preflight_fixture:
+            data["ancestors"][-1]["policy"] = policy(set())
+        return data
+
+    def test_mover_permissions_are_explicitly_dangerous(self):
+        self.assertIn("resourcemanager.projects.move", trust.DANGEROUS_PERMISSIONS)
+        self.assertIn("resourcemanager.folders.move", trust.DANGEROUS_PERMISSIONS)
+        self.assertEqual(trust.dangerous_permissions({"resourcemanager.projects.move"}),
+                         {"resourcemanager.projects.move"})
+        self.assertEqual(trust.dangerous_permissions({"resourcemanager.folders.move"}),
+                         {"resourcemanager.folders.move"})
+
+    def test_inherited_movers_refuse_non_owner_principals(self):
+        role_name = "organizations/22/roles/mover"
+        members = ("group:operators@example.invalid", "user:other@example.invalid",
+                   "serviceAccount:outside@other.iam.gserviceaccount.com")
+        for check, make in self.MOVER_MODES:
+            for permission in self.MOVER_PERMISSIONS:
+                baseline = self._mover_fixture(make)
+                baseline["role_definitions"].append(role(role_name, {permission}))
+                with self.subTest(mode=make.__name__, permission=permission, case="baseline"):
+                    check(**baseline)
+                for scope, index in (("folder", 1), ("organization", 2)):
+                    for member in members:
+                        data = copy.deepcopy(baseline)
+                        data["ancestors"][index]["policy"]["bindings"].extend(policy({
+                            (role_name, member, None),
+                        })["bindings"])
+                        with self.subTest(mode=make.__name__, permission=permission, scope=scope, member=member):
+                            with self.assertRaisesRegex(
+                                    trust.Invalid, f"untrusted principal has dangerous {scope} permissions"):
+                                check(**data)
+
+    def test_owner_movers_require_unconditional_bindings(self):
+        role_name = "organizations/22/roles/mover"
+        for check, make in self.MOVER_MODES:
+            for permission in self.MOVER_PERMISSIONS:
+                for scope, index in (("project", 0), ("folder", 1), ("organization", 2)):
+                    with self.subTest(mode=make.__name__, permission=permission, scope=scope):
+                        data = self._mover_fixture(make)
+                        data["role_definitions"].append(role(role_name, {permission}))
+                        target = data["ancestors"][index]["policy"]
+                        target["bindings"].extend(policy({(role_name, OWNER, None)})["bindings"])
+                        check(**data)
+                        conditional = copy.deepcopy(data)
+                        binding = next(item for item in conditional["ancestors"][index]["policy"]["bindings"]
+                                       if item["role"] == role_name)
+                        binding["condition"] = {"title": "temporary", "expression": "true"}
+                        with self.assertRaisesRegex(trust.Invalid, f"conditional dangerous {scope} IAM binding"):
+                            check(**conditional)
+
+    def test_movers_are_not_exempt_for_service_agents_or_sdk(self):
+        for check, make in self.MOVER_MODES:
+            for permission in self.MOVER_PERMISSIONS:
+                with self.subTest(mode=make.__name__, permission=permission, principal="sdk"):
+                    data = make()
+                    add_sdk_account(data)
+                    check(**data)
+                    sdk_role = next(item for item in data["role_definitions"] if item["name"] == trust.SDK_ROLE)
+                    sdk_role["includedPermissions"].append(permission)
+                    with self.assertRaisesRegex(trust.Invalid, "untrusted principal has dangerous project permissions"):
+                        check(**data)
+                for domain, (role_name, permissions) in trust.SERVICE_AGENT_ROLES.items():
+                    with self.subTest(mode=make.__name__, permission=permission, principal=domain):
+                        data = make()
+                        member = f"serviceAccount:service-{N}@{domain}.iam.gserviceaccount.com"
+                        add_project_binding(data, member, role_name, permissions)
+                        check(**data)
+                        definition = next(item for item in data["role_definitions"] if item["name"] == role_name)
+                        definition["includedPermissions"].append(permission)
+                        with self.assertRaisesRegex(trust.Invalid, "untrusted principal has dangerous project permissions"):
+                            check(**data)
+
+    def test_private_inventory_names_inherited_movers_and_redacts_owner(self):
+        role_name = "organizations/22/roles/mover"
+        member = "group:untrusted-mover@example.invalid"
+        for permission in self.MOVER_PERMISSIONS:
+            for scope, index in (("folder/11", 1), ("organization/22", 2)):
+                with self.subTest(permission=permission, scope=scope):
+                    data = self._mover_fixture(fixture)
+                    data["role_definitions"].append(role(role_name, {permission}))
+                    data["ancestors"][index]["policy"]["bindings"].extend(policy({
+                        (role_name, member, None), (role_name, OWNER, None),
+                    })["bindings"])
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        trust.report_state_authorities(
+                            P, N, OWNER_HASH, data["project_policy"], data["ancestors"], B,
+                            data["bucket_policy"], data["accounts"], data["account_policies"],
+                            data["role_definitions"], data["managed_folders"],
+                            data["managed_folder_policies"], data["hmac_keys"])
+                    text = output.getvalue()
+                    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+                    for principal in (member, "<pinned owner>"):
+                        self.assertIn({"scope": scope, "role": role_name, "principal": principal,
+                                       "conditional": False, "possible_state_authority": True}, rows)
+                    self.assertNotIn(OWNER.casefold(), text.casefold())
+                    self.assertNotIn(OWNER_HASH, text)
+
     def test_every_dangerous_permission_is_classified_and_conditions_refuse(self):
         for permission in trust.DANGEROUS_PERMISSIONS:
             data = fixture()

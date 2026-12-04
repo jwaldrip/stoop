@@ -35,10 +35,10 @@ func (proofVerifier) Verify(_ context.Context, token string) (string, error) {
 	}
 	return "", oidc.ErrInvalid
 }
-func proofServer(t *testing.T, accepted, readsAccepted bool, mutate string) (*httptest.Server, *bytes.Buffer) {
+func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool, mutate string) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	db := memory.New()
-	h := &httpapi.Handler{Reads: totals.New(db, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted}
+	h := &httpapi.Handler{Reads: totals.New(db, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted, AuthRoutesAccepted: authRoutesAccepted}
 	output := &bytes.Buffer{}
 	var claims atomic.Int64
 	var claimComplete atomic.Bool
@@ -68,6 +68,12 @@ func proofServer(t *testing.T, accepted, readsAccepted bool, mutate string) (*ht
 			http.Redirect(w, r, "/elsewhere", http.StatusFound)
 			return
 		}
+		authRequestKey := ""
+		if strings.HasPrefix(mutate, "auth-") && (r.URL.Path == "/v1/claim" || r.URL.Path == "/v1/delete") {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			authRequestKey = strings.Join([]string{r.URL.Path, r.Method, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}, "|")
+		}
 		capture := httptest.NewRecorder()
 		h.ServeHTTP(capture, r)
 		for k, v := range capture.Header() {
@@ -77,6 +83,20 @@ func proofServer(t *testing.T, accepted, readsAccepted bool, mutate string) (*ht
 			w.Header().Set("Cache-Control", "public, max-age=600")
 		}
 		data := capture.Body.Bytes()
+		switch mutate {
+		case "auth-status|" + authRequestKey:
+			capture.Code = http.StatusUnauthorized
+		case "auth-body|" + authRequestKey:
+			data = []byte("unexpected")
+		case "auth-cache|" + authRequestKey:
+			w.Header().Set("Cache-Control", "public, max-age=600")
+		case "auth-nosniff|" + authRequestKey:
+			w.Header().Del("X-Content-Type-Options")
+		case "auth-allow|" + authRequestKey:
+			w.Header().Set("Allow", http.MethodPost)
+		case "auth-empty-allow|" + authRequestKey:
+			w.Header().Set("Allow", "")
+		}
 		if mutate == "disabled-body" && capture.Code == http.StatusGone && strings.HasPrefix(r.URL.Path, "/b/") {
 			data = []byte("unexpected")
 		}
@@ -100,36 +120,56 @@ func proofServer(t *testing.T, accepted, readsAccepted bool, mutate string) (*ht
 	}))
 	return server, output
 }
-func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accepted, readsAccepted, claim bool) error {
+func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accepted, readsAccepted, authRoutesAccepted, claim bool) error {
 	t.Helper()
 	base, err := parseOrigin(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	client := &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	p := runner{client: client, origin: base, audience: "https://metrics.stoop.build", accepted: accepted, readsAccepted: readsAccepted, out: output, token: func(_ context.Context, audience string) (string, error) {
+	tokenCalls := 0
+	p := runner{client: client, origin: base, audience: "https://metrics.stoop.build", accepted: accepted, readsAccepted: readsAccepted, authRoutesAccepted: authRoutesAccepted, out: output, token: func(_ context.Context, audience string) (string, error) {
+		tokenCalls++
 		if audience == "https://metrics.stoop.build" {
 			return proofToken, nil
 		}
 		return wrongAudienceToken, nil
 	}}
-	return p.run(context.Background(), claim)
+	err = p.run(context.Background(), claim)
+	if !authRoutesAccepted && tokenCalls != 0 {
+		t.Errorf("disabled auth routes minted %d tokens", tokenCalls)
+	}
+	if authRoutesAccepted && claim && err == nil && tokenCalls != 2 {
+		t.Errorf("enabled claim minted %d tokens, want 2", tokenCalls)
+	}
+	return err
 }
 func TestSafeProofAgainstRealHandler(t *testing.T) {
 	for _, accepted := range []bool{true, false} {
 		for _, readsAccepted := range []bool{true, false} {
-			server, out := proofServer(t, accepted, readsAccepted, "")
-			err := runProof(t, server, out, accepted, readsAccepted, true)
-			server.Close()
-			if err != nil {
-				t.Fatalf("reports=%t reads=%t: %v", accepted, readsAccepted, err)
-			}
-			if strings.Contains(out.String(), proofToken) {
-				t.Fatal("token leaked")
-			}
-			skipped := strings.Contains(out.String(), "ok claimed badge read skipped")
-			if skipped == readsAccepted {
-				t.Fatalf("reads=%t output=%q", readsAccepted, out.String())
+			for _, authRoutesAccepted := range []bool{true, false} {
+				server, out := proofServer(t, accepted, readsAccepted, authRoutesAccepted, "")
+				err := runProof(t, server, out, accepted, readsAccepted, authRoutesAccepted, true)
+				server.Close()
+				if err != nil {
+					t.Fatalf("reports=%t reads=%t auth=%t: %v", accepted, readsAccepted, authRoutesAccepted, err)
+				}
+				if strings.Contains(out.String(), proofToken) {
+					t.Fatal("token leaked")
+				}
+				if !strings.Contains(out.String(), "ok safe endpoint checks\n") {
+					t.Fatalf("missing safe checks: %q", out.String())
+				}
+				if !authRoutesAccepted {
+					if !strings.Contains(out.String(), "ok claim checks skipped: auth routes disabled\n") || strings.Contains(out.String(), "ok claimed badge read skipped") {
+						t.Fatalf("disabled auth output=%q", out.String())
+					}
+					continue
+				}
+				skipped := strings.Contains(out.String(), "ok claimed badge read skipped")
+				if skipped == readsAccepted || !strings.Contains(out.String(), "ok claim checks\n") {
+					t.Fatalf("reads=%t output=%q", readsAccepted, out.String())
+				}
 			}
 		}
 	}
@@ -137,9 +177,9 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 func TestProofRejectsBrokenResponses(t *testing.T) {
 	for _, kind := range []string{"media", "svg", "redirect", "json", "claim"} {
 		t.Run(kind, func(t *testing.T) {
-			server, out := proofServer(t, true, true, kind)
+			server, out := proofServer(t, true, true, true, kind)
 			defer server.Close()
-			if err := runProof(t, server, out, true, true, kind == "claim"); err == nil {
+			if err := runProof(t, server, out, true, true, true, kind == "claim"); err == nil {
 				t.Fatal("bad response accepted")
 			}
 		})
@@ -148,9 +188,9 @@ func TestProofRejectsBrokenResponses(t *testing.T) {
 func TestProofRejectsBrokenDisabledReads(t *testing.T) {
 	for _, kind := range []string{"disabled-status", "disabled-cache", "disabled-body"} {
 		t.Run(kind, func(t *testing.T) {
-			server, out := proofServer(t, false, false, kind)
+			server, out := proofServer(t, false, false, true, kind)
 			defer server.Close()
-			if err := runProof(t, server, out, false, false, false); err == nil {
+			if err := runProof(t, server, out, false, false, true, false); err == nil {
 				t.Fatal("bad disabled read response accepted")
 			}
 		})
@@ -159,25 +199,78 @@ func TestProofRejectsBrokenDisabledReads(t *testing.T) {
 
 func TestProofRejectsMismatchedReadSwitch(t *testing.T) {
 	for _, readsAccepted := range []bool{true, false} {
-		server, out := proofServer(t, false, readsAccepted, "")
-		if err := runProof(t, server, out, false, !readsAccepted, false); err == nil {
+		server, out := proofServer(t, false, readsAccepted, true, "")
+		if err := runProof(t, server, out, false, !readsAccepted, true, false); err == nil {
 			t.Fatalf("incorrect read switch accepted: %t", readsAccepted)
 		}
 		server.Close()
 	}
 }
 
-func TestProofCLIReadSwitch(t *testing.T) {
-	if os.Getenv("STOOP_PROOF_TEST_PROCESS") == "1" {
-		for i, arg := range os.Args {
-			if arg == "--" {
-				os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
-				flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-				main()
-				return
+func TestProofRejectsMismatchedAuthRoutesSwitch(t *testing.T) {
+	for _, authRoutesAccepted := range []bool{true, false} {
+		server, out := proofServer(t, false, false, authRoutesAccepted, "")
+		if err := runProof(t, server, out, false, false, !authRoutesAccepted, false); err == nil {
+			t.Fatalf("incorrect auth routes switch accepted: %t", authRoutesAccepted)
+		}
+		server.Close()
+	}
+}
+
+func TestProofRejectsBrokenDisabledAuthRoutes(t *testing.T) {
+	variants := []struct {
+		name, label, method, authorization, contentType, body string
+	}{
+		{"get", "GET", http.MethodGet, "", "", ""},
+		{"missing-token", "missing token", http.MethodPost, "", "application/json", "{}"},
+		{"malformed-token", "malformed token", http.MethodPost, "Bearer not-a-token", "application/json", "{}"},
+		{"valid-looking-token", "valid-looking token", http.MethodPost, "Bearer e30.e30.AA", "application/json", "{}"},
+	}
+	faults := []struct{ name, message string }{
+		{"status", "unexpected response"},
+		{"body", "unexpected error body"},
+		{"cache", "invalid headers"},
+		{"nosniff", "invalid headers"},
+		{"allow", "unexpected Allow header"},
+		{"empty-allow", "unexpected Allow header"},
+	}
+	for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		for _, variant := range variants {
+			for _, fault := range faults {
+				t.Run(strings.TrimPrefix(path, "/")+"/"+variant.name+"/"+fault.name, func(t *testing.T) {
+					mutate := strings.Join([]string{"auth-" + fault.name, path, variant.method, variant.authorization, variant.contentType, variant.body}, "|")
+					server, out := proofServer(t, false, false, false, mutate)
+					defer server.Close()
+					want := "disabled " + path + " " + variant.label + ": " + fault.message
+					if err := runProof(t, server, out, false, false, false, false); err == nil || err.Error() != want {
+						t.Fatalf("got %v, want %q", err, want)
+					}
+				})
 			}
 		}
-		t.Fatal("missing child arguments")
+	}
+}
+
+func runProofCLIChild(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv("STOOP_PROOF_TEST_PROCESS") != "1" {
+		return false
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
+			flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+			main()
+			return true
+		}
+	}
+	t.Fatal("missing child arguments")
+	return false
+}
+
+func TestProofCLIReadSwitch(t *testing.T) {
+	if runProofCLIChild(t) {
+		return
 	}
 	for _, tc := range []struct {
 		name, value string
@@ -190,9 +283,9 @@ func TestProofCLIReadSwitch(t *testing.T) {
 		{"malformed", "maybe", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, _ := proofServer(t, false, tc.reads, "")
+			server, _ := proofServer(t, false, tc.reads, false, "")
 			defer server.Close()
-			args := []string{"-test.run=^TestProofCLIReadSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false"}
+			args := []string{"-test.run=^TestProofCLIReadSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-auth-routes-accepted", "false"}
 			if tc.value != "" {
 				args = append(args, "-reads-accepted", tc.value)
 			}
@@ -207,6 +300,53 @@ func TestProofCLIReadSwitch(t *testing.T) {
 				exit, ok := err.(*exec.ExitError)
 				if !ok || exit.ExitCode() != 2 || !strings.Contains(string(out), "reads-accepted must be true or false") {
 					t.Fatalf("invalid switch accepted: %v, output=%s", err, out)
+				}
+			}
+		})
+	}
+}
+
+func TestProofCLIAuthRoutesSwitch(t *testing.T) {
+	if runProofCLIChild(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name, value           string
+		provided, auth, valid bool
+	}{
+		{"enabled", "true", true, true, true},
+		{"disabled", "false", true, false, true},
+		{"missing", "", false, false, false},
+		{"empty", "", true, false, false},
+		{"malformed", "maybe", true, false, false},
+		{"uppercase", "TRUE", true, false, false},
+		{"numeric", "1", true, false, false},
+		{"whitespace", " true", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := proofServer(t, false, false, tc.auth, "")
+			defer server.Close()
+			args := []string{"-test.run=^TestProofCLIAuthRoutesSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-reads-accepted", "false"}
+			if tc.provided {
+				args = append(args, "-auth-routes-accepted", tc.value)
+			}
+			if tc.valid && !tc.auth {
+				args = append(args, "-claim", "-claim-audience", server.URL)
+			}
+			cmd := exec.Command(os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "STOOP_PROOF_TEST_PROCESS=1", "ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1:9/token", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=")
+			out, err := cmd.CombinedOutput()
+			if tc.valid {
+				if err != nil || !strings.Contains(string(out), "ok safe endpoint checks") {
+					t.Fatalf("proof CLI: %v, output=%s", err, out)
+				}
+				if !tc.auth && !strings.Contains(string(out), "ok claim checks skipped: auth routes disabled") {
+					t.Fatalf("disabled claim was not skipped: %s", out)
+				}
+			} else {
+				exit, ok := err.(*exec.ExitError)
+				if !ok || exit.ExitCode() != 2 || !strings.Contains(string(out), "proof: auth-routes-accepted must be true or false") {
+					t.Fatalf("invalid auth routes switch accepted: %v, output=%s", err, out)
 				}
 			}
 		})

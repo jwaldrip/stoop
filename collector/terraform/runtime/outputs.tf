@@ -27,3 +27,8 @@ output "reads_accepted" {
   description = "Whether uncached reads are accepted."
   value       = var.reads_accepted
 }
+
+output "auth_routes_accepted" {
+  description = "Whether authenticated claim and delete requests are accepted."
+  value       = var.auth_routes_accepted
+}

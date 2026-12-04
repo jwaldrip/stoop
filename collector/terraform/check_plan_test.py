@@ -65,7 +65,8 @@ def fixtures():
     ]
     env_values = {
         "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "false",
-        "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "false", "PUBLIC_ORIGIN": "https://metrics.stoop.build",
+        "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false",
+        "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
@@ -101,11 +102,13 @@ def plan(root, *, existing=False, **overrides):
     variables = {"project_id": {"value": PROJECT}}
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
-                          "reads_accepted": {"value": False}})
+                          "reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
-                        "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False}}}} if existing else None
+                        "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
+                                    "auth_routes_accepted": {"value": False}}}} if existing else None
+    planned = {"outputs": {"auth_routes_accepted": {"value": False, "type": "bool", "sensitive": False}}} if root == "runtime" else {}
     return {"errored": False, "complete": True, "variables": variables, "prior_state": prior,
-            "resource_changes": resources, **overrides}
+            "planned_values": planned, "resource_changes": resources, **overrides}
 
 
 def resource(candidate, kind):
@@ -200,8 +203,8 @@ class PlanGuardTest(unittest.TestCase):
             (run, ["template", 0, "containers", 0, "image"], f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics:latest"),
             (run, ["template", 0, "containers", 0, "env", 0, "name"], "EXTRA"),
             (run, ["template", 0, "containers", 0, "env", 2, "value"], "true"),
-            (run, ["template", 0, "containers", 0, "env", 7, "value_source", 0, "secret_key_ref", 0, "secret"], "other"),
-            (run, ["template", 0, "containers", 0, "env", 7, "value_source", 0, "secret_key_ref", 0, "version"], "latest"),
+            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "secret"], "other"),
+            (run, ["template", 0, "containers", 0, "env", 8, "value_source", 0, "secret_key_ref", 0, "version"], "latest"),
             (sched, ["http_target", 0, "http_method"], "POST"),
             (sched, ["http_target", 0, "oidc_token"], [{"service_account_email": "other"}]),
             (sched, ["http_target", 0, "oauth_token"], [{"service_account_email": "other"}]),
@@ -277,6 +280,7 @@ class PlanGuardTest(unittest.TestCase):
             ("reports_accepted", 2, "STOOP-REPORT-01"),
             ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
             ("reads_accepted", 4, "STOOP-READ-01"),
+            ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
         ):
             with self.subTest(switch=name):
                 candidate = plan("runtime", existing=True)
@@ -295,6 +299,82 @@ class PlanGuardTest(unittest.TestCase):
         malformed = plan("runtime", existing=True)
         malformed["prior_state"]["values"]["outputs"] = []
         self.assert_rejects("runtime", malformed)
+
+    def test_auth_routes_plan_lock_and_wiring(self):
+        lock = "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                candidate = plan("runtime", existing=existing)
+                candidate["variables"]["auth_routes_accepted"]["value"] = True
+                env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+                next(item for item in env if item["name"] == "AUTH_ROUTES_ACCEPTED")["value"] = "true"
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(lock, result.stderr)
+
+        candidate = plan("runtime", existing=True)
+        del candidate["prior_state"]["values"]["outputs"]["auth_routes_accepted"]
+        self.assert_accepts("runtime", candidate)
+
+        for value in (None, "false", 0, 1, [], {}):
+            with self.subTest(invalid_variable=value):
+                candidate = plan("runtime")
+                candidate["variables"]["auth_routes_accepted"]["value"] = value
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("switches must be known booleans", result.stderr)
+
+        for missing in ("variable", "value"):
+            with self.subTest(missing=missing):
+                candidate = plan("runtime")
+                if missing == "variable":
+                    del candidate["variables"]["auth_routes_accepted"]
+                else:
+                    del candidate["variables"]["auth_routes_accepted"]["value"]
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("missing plan variable auth_routes_accepted", result.stderr)
+
+        candidate = plan("runtime", existing=True)
+        candidate["prior_state"]["values"]["outputs"]["auth_routes_accepted"] = {"value": "false"}
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("invalid prior auth_routes_accepted output", result.stderr)
+
+        candidate = plan("runtime")
+        env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "AUTH_ROUTES_ACCEPTED")["value"] = "true"
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("incorrect Cloud Run environment value: AUTH_ROUTES_ACCEPTED", result.stderr)
+
+        candidate = plan("runtime")
+        env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
+        env[:] = [item for item in env if item["name"] != "AUTH_ROUTES_ACCEPTED"]
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Cloud Run environment names must match the contract exactly", result.stderr)
+
+        for value in (True, "false", None):
+            with self.subTest(invalid_output=value):
+                candidate = plan("runtime")
+                candidate["planned_values"]["outputs"]["auth_routes_accepted"]["value"] = value
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("planned auth_routes_accepted output must match the configured switch", result.stderr)
+
+        for missing in ("planned_values", "outputs", "auth_routes_accepted", "value"):
+            with self.subTest(missing_output=missing):
+                candidate = plan("runtime")
+                if missing == "planned_values":
+                    del candidate["planned_values"]
+                elif missing == "outputs":
+                    del candidate["planned_values"]["outputs"]
+                elif missing == "auth_routes_accepted":
+                    del candidate["planned_values"]["outputs"]["auth_routes_accepted"]
+                else:
+                    del candidate["planned_values"]["outputs"]["auth_routes_accepted"]["value"]
+                self.assert_rejects("runtime", candidate)
 
     def test_unknown_values_and_scheduler_uri(self):
         candidate = plan("runtime")

@@ -44,6 +44,7 @@ DANGEROUS_PERMISSIONS = {
     "iam.workloadIdentityPoolProviders.undelete",
     "orgpolicy.policies.create", "orgpolicy.policies.delete", "orgpolicy.policies.update",
     "orgpolicy.policy.set",
+    "resourcemanager.projects.move", "resourcemanager.folders.move",
     "resourcemanager.projects.setIamPolicy", "resourcemanager.folders.setIamPolicy",
     "resourcemanager.organizations.setIamPolicy",
 }
