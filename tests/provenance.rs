@@ -42,8 +42,21 @@ impl Workspace {
             "allow_network": false,
             "probes": {}
         });
-        let version = if provenance.is_some() { 4 } else { 1 };
+        let version = if provenance.is_some() {
+            tracer_version::PROOF_VERSION
+        } else {
+            1
+        };
         if let Some(provenance) = provenance {
+            let mention = format!("sh -c {SCRIPT} ");
+            proof["env_relevance"] = serde_json::json!({
+                "reasons": {"PATH": "allowlisted"},
+                "ignored": [],
+                "complete": true,
+                "mention_hash": blake3::hash(mention.as_bytes()).to_hex().to_string(),
+                "full_environment": false
+            });
+            proof["env_learned"] = serde_json::json!([]);
             proof["provenance"] = provenance;
         }
         let file = dir.join(format!("{key}.json"));
@@ -96,6 +109,19 @@ fn run(w: &Workspace) -> Output {
 
 fn assert_cold(provenance: Option<serde_json::Value>, linux_reason: &str) {
     let w = Workspace::new();
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        w.proof("spike", Some(current()));
+        let warm = explanation(&w);
+        assert_eq!(
+            warm.status.code(),
+            Some(0),
+            "current fixture is cold: {}",
+            stderr(&warm)
+        );
+    }
     w.proof("spike", provenance);
     let out = explanation(&w);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -228,6 +254,18 @@ fn matching_platform_still_uses_a_proof() {
 fn legacy_proof_without_network_option_is_cold() {
     let w = Workspace::new();
     let path = w.proof("spike", Some(current()));
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        let warm = explanation(&w);
+        assert_eq!(
+            warm.status.code(),
+            Some(0),
+            "current fixture is cold: {}",
+            stderr(&warm)
+        );
+    }
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     value["proofs"][0]
         .as_object_mut()

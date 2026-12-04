@@ -127,8 +127,13 @@ impl Fixture {
             .join("proof.json");
         let proof_key = if case == "sed-exec" { "sed-exec" } else { "t" };
         let store = Store::new(root.join("store"));
+        // Preserve the historical recorder inputs while testing current planner semantics.
+        // The original version-four envelope is deliberately cold in the proof store.
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&fs::read(proof_file).unwrap()).unwrap();
+        fixture["v"] = crate::trace::version::PROOF_VERSION.into();
         store
-            .import(proof_key, &fs::read(proof_file).unwrap())
+            .import(proof_key, &serde_json::to_vec(&fixture).unwrap())
             .unwrap();
         let mut proof = store.load(proof_key).remove(0);
         if current_semantics {

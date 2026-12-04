@@ -334,7 +334,8 @@ fn legacy_attribution_refuses_socket_backed_and_missing_whole_proofs() {
 #[test]
 fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     let source = Suite::new();
-    let relocated = Suite::new();
+    let mut relocated = Suite::new();
+    relocated.log.clone_from(&source.log);
     let runner = runner_with_whole_socket_check();
     for s in [&source, &relocated] {
         s.executable("t", &runner);
@@ -361,6 +362,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
     let store = source.outside.join("shared-store");
     let socket = source.outside.join("missing.sock");
     let env = [
+        ("HOME", source.outside.to_str().unwrap()),
         ("STOOP_STORE", store.to_str().unwrap()),
         ("STOOP_DEFAULT_BRANCH", "main"),
         ("SOCKET_PATH", socket.to_str().unwrap()),
@@ -380,6 +382,7 @@ fn legacy_attribution_refuses_a_socket_proof_from_another_checkout() {
         .args(["--", "./t", HOOK])
         .env("STOOP_STORE", &store)
         .env("STOOP_DEFAULT_BRANCH", "main")
+        .env("HOME", &source.outside)
         .env("SOCKET_PATH", &socket)
         .output()
         .unwrap();

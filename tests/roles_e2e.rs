@@ -329,6 +329,26 @@ fn opted_in_failure_with_changed_inputs_drops_proofs() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
+fn a_whole_command_recorded_under_shadow_skips_without_it() {
+    let work = Workspace::new();
+    let first = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
+    assert!(
+        first.status.success() && stderr(&first).contains("recorded"),
+        "{}",
+        stderr(&first)
+    );
+    fs::remove_file(work.root.join("marker")).unwrap();
+    let second = work.run(&[], SCRIPT, &[]);
+    assert!(
+        second.status.success() && stderr(&second).contains("stoop: skip"),
+        "{}",
+        stderr(&second)
+    );
+    assert!(!work.root.join("marker").exists());
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
 fn failed_forced_matching_runs_drop_refuted_proofs() {
     for switch in ["STOOP_FULL", "STOOP_SHADOW"] {
         let work = Workspace::new();
@@ -544,6 +564,95 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
         "hook-forced failure dropped a proof: {err}"
     );
     assert_eq!(snapshot(&work.store.join("proofs")), proofs, "{err}");
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn hook_shadow_reuses_the_old_full_environment_guard() {
+    let work = Workspace::new();
+    fs::write(work.root.join(".stoop.toml"), "[invalid").unwrap();
+    let first = work
+        .command("run", &[], SCRIPT)
+        .args(["stoop-shell", "{changed}"])
+        .env("STOOP_SHADOW", "1")
+        .env("RUNNER_EPHEMERAL", "old")
+        .env("CI_JOB_ID", "100")
+        .env("ORDINARY_INPUT", "stable")
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success() && stderr(&first).contains("recorded"),
+        "{}",
+        stderr(&first)
+    );
+    let shadow = |stoop: &str, runner: &str, job: &str, ordinary: &str| {
+        work.command("run", &["--no-record"], SCRIPT)
+            .args(["stoop-shell", "{changed}"])
+            .env("STOOP_SHADOW", stoop)
+            .env("RUNNER_EPHEMERAL", runner)
+            .env("CI_JOB_ID", job)
+            .env("ORDINARY_INPUT", ordinary)
+            .output()
+            .unwrap()
+    };
+    let mut decisions = Vec::new();
+    let mut details = String::new();
+    for (stoop, runner, job) in [
+        ("2", "old", "100"),
+        ("1", "new", "100"),
+        ("1", "old", "101"),
+    ] {
+        let unchanged = shadow(stoop, runner, job, "stable");
+        let text = stderr(&unchanged);
+        decisions.push(text.contains("stoop: would skip"));
+        details.push_str(&text);
+    }
+    assert_eq!(decisions, [true, true, true], "{details}");
+    let changed = shadow("1", "old", "100", "changed");
+    assert!(
+        !stderr(&changed).contains("stoop: would skip"),
+        "{}",
+        stderr(&changed)
+    );
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[test]
+fn hook_force_includes_a_noisy_environment_name() {
+    let work = Workspace::new();
+    fs::write(work.root.join(".stoop.toml"), "[invalid").unwrap();
+    let first = work
+        .command("run", &["--env", "RUNNER_EPHEMERAL"], SCRIPT)
+        .args(["stoop-shell", "{changed}"])
+        .env("STOOP_SHADOW", "1")
+        .env("RUNNER_EPHEMERAL", "old")
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success() && stderr(&first).contains("recorded"),
+        "{}",
+        stderr(&first)
+    );
+    let shadow = |value: &str| {
+        work.command("run", &["--no-record", "--env", "RUNNER_EPHEMERAL"], SCRIPT)
+            .args(["stoop-shell", "{changed}"])
+            .env("STOOP_SHADOW", "1")
+            .env("RUNNER_EPHEMERAL", value)
+            .output()
+            .unwrap()
+    };
+    let unchanged = shadow("old");
+    assert!(
+        stderr(&unchanged).contains("stoop: would skip"),
+        "{}",
+        stderr(&unchanged)
+    );
+    let changed = shadow("new");
+    assert!(
+        !stderr(&changed).contains("stoop: would skip"),
+        "{}",
+        stderr(&changed)
+    );
 }
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]

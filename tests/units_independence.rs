@@ -173,10 +173,17 @@ fn i0_the_glued_value_form_launches_each_unit_on_its_own() {
 #[test]
 fn i1a_a_unit_writing_what_a_later_unit_reads_disables_the_suite_at_the_reader() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_WRITE", "src/c.src"),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "src/c.src"), ("T_WRITE_AT", "tests/a.t")]);
+    let out = s.hook(&env);
     success(&out);
     one_per_unit(&s.launches(), &ROSTER);
     let (reason, label) = disabled(&s);
@@ -186,7 +193,7 @@ fn i1a_a_unit_writing_what_a_later_unit_reads_disables_the_suite_at_the_reader()
     assert!(err.contains(&disabled_line(&suite_id(&s), &label)), "{err}");
     assert_eq!(proven(&s), ["tests/a.t", "tests/b.t"]);
     // A disabled suite counts no proof, though two of its units hold one (cli.html).
-    let explained = explain_with(&s, &[]);
+    let explained = explain_with(&s, &env);
     assert_eq!(code(&explained), 1, "{}", text(&explained.stderr));
     let stderr = text(&explained.stderr);
     let lines: Vec<&str> = stderr.lines().collect();
@@ -204,10 +211,17 @@ fn i1a_a_unit_writing_what_a_later_unit_reads_disables_the_suite_at_the_reader()
 #[test]
 fn i1b_a_unit_writing_an_input_of_an_earlier_proof_disables_the_suite_at_the_writer() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_WRITE", "src/shared.src"),
+        ("T_WRITE_AT", "tests/c.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "src/shared.src"), ("T_WRITE_AT", "tests/c.t")]);
+    let out = s.hook(&env);
     success(&out);
     one_per_unit(&s.launches(), &ROSTER);
     let (reason, label) = disabled(&s);
@@ -227,10 +241,11 @@ fn i1b_a_unit_writing_an_input_of_an_earlier_proof_disables_the_suite_at_the_wri
 #[test]
 fn i2_a_unit_reading_another_units_file_stops_the_pass_with_no_verdict() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_READ_OTHER", "tests/b.t")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_READ_OTHER", "tests/b.t")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 125, "{err}");
     one_per_unit(&s.launches(), &["tests/a.t"]);
@@ -250,10 +265,11 @@ fn i2_a_unit_reading_another_units_file_stops_the_pass_with_no_verdict() {
 #[test]
 fn i3_a_stat_of_another_units_file_is_not_a_read() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_STAT_OTHER", "tests/b.t")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_STAT_OTHER", "tests/b.t")]);
+    let out = s.hook(&env);
     success(&out);
     one_per_unit(&s.launches(), &ROSTER);
     assert_eq!(state(&s)["status"], "ready", "{}", bundle(&s));
@@ -267,8 +283,8 @@ fn i3_a_stat_of_another_units_file_is_not_a_read() {
 #[test]
 fn i4_a_disabled_suite_takes_the_full_form_until_forget() {
     let s = Suite::new();
-    success(&s.hook(&[]));
     let knob = [("T_READ_OTHER", "tests/b.t")];
+    success(&s.hook(&knob));
     edit(&s, 2);
     s.clear_log();
     assert_eq!(code(&s.hook(&knob)), 125);
@@ -384,10 +400,17 @@ fn i9_a_shell_hook_that_does_not_pass_its_unit_reads_every_unit() {
 #[test]
 fn i5_a_unit_writing_another_units_file_stops_at_the_writer() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_WRITE", "tests/b.t"),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "tests/b.t"), ("T_WRITE_AT", "tests/a.t")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 125, "{err}");
     one_per_unit(&s.launches(), &["tests/a.t"]);
@@ -403,10 +426,13 @@ fn i5_a_unit_writing_another_units_file_stops_at_the_writer() {
 #[test]
 fn i6_two_units_writing_one_output_stops_at_the_second() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [("T_WRITE", "out.txt"), ("T_IF", gate.to_str().unwrap())];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "out.txt")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 125, "{err}");
     one_per_unit(&s.launches(), &["tests/a.t", "tests/b.t"]);
@@ -422,10 +448,11 @@ fn i6_two_units_writing_one_output_stops_at_the_second() {
 #[test]
 fn i7_a_launch_that_exits_zero_without_reading_its_unit_disables_the_suite() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_IGNORE", "1")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_IGNORE", "1")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 125, "{err}");
     assert!(
@@ -445,11 +472,12 @@ fn i7_a_launch_that_exits_zero_without_reading_its_unit_disables_the_suite() {
 #[test]
 fn i8_a_failing_unit_that_reads_another_fails_the_run_and_disables_the_suite() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_READ_OTHER", "tests/b.t")];
+    success(&s.hook(&env));
     s.write("tests/a.flag", "fail\n");
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_READ_OTHER", "tests/b.t")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 1, "{err}");
     one_per_unit(&s.launches(), &["tests/a.t"]);
@@ -490,20 +518,22 @@ fn i11_a_bundle_of_an_earlier_generation_is_not_used() {
 #[test]
 fn i12_a_top_level_name_created_during_a_launch_refuses_that_unit_even_when_the_launch_wrote_one() {
     let s = Suite::new();
-    success(&s.hook(&[("T_LS_ROOT", "1")]));
-    edit(&s, 2);
     let top = s.root.join("top.out");
     let fifo = s.fifo();
-    let child = spawn_hook(
-        &s,
-        &[
-            ("T_LS_ROOT", "1"),
-            ("T_WRITE", top.to_str().unwrap()),
-            ("T_WRITE_AT", "tests/a.t"),
-            ("T_FIFO", fifo.to_str().unwrap()),
-            ("T_FIFO_AT", "tests/a.t"),
-        ],
-    );
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_LS_ROOT", "1"),
+        ("T_WRITE", top.to_str().unwrap()),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/a.t"),
+        ("T_FIFO_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
+    edit(&s, 2);
+    let child = spawn_hook(&s, &env);
     let writer = meet(&fifo);
     s.write("new.txt", "new\n");
     release(writer);
@@ -528,12 +558,13 @@ fn i12_a_top_level_name_created_during_a_launch_refuses_that_unit_even_when_the_
 #[test]
 fn i14_explain_names_a_disabled_suite_after_the_tracked_line() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_IGNORE", "1")];
+    success(&s.hook(&env));
     edit(&s, 2);
-    assert_eq!(code(&s.hook(&[("T_IGNORE", "1")])), 125);
+    assert_eq!(code(&s.hook(&env)), 125);
     let id = suite_id(&s);
     edit(&s, 3);
-    let out = explain_with(&s, &[]);
+    let out = explain_with(&s, &env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 1, "{err}");
     let lines: Vec<&str> = err.lines().collect();
@@ -559,11 +590,18 @@ fn i14_explain_names_a_disabled_suite_after_the_tracked_line() {
 #[test]
 fn i5b_a_failing_unit_that_writes_another_units_file_is_still_a_writer_side_breach() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_WRITE", "tests/b.t"),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     s.write("tests/a.flag", "fail\n");
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "tests/b.t"), ("T_WRITE_AT", "tests/a.t")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 1, "{err}");
     let launches = s.launches();
@@ -584,11 +622,18 @@ fn i5b_a_failing_unit_that_writes_another_units_file_is_still_a_writer_side_brea
 #[test]
 fn i1c_a_failing_units_writes_still_reach_the_later_units() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_WRITE", "src/c.src"),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     s.write("tests/a.flag", "fail\n");
     edit(&s, 2);
     s.clear_log();
-    let out = s.hook(&[("T_WRITE", "src/c.src"), ("T_WRITE_AT", "tests/a.t")]);
+    let out = s.hook(&env);
     let err = text(&out.stderr);
     assert_eq!(code(&out), 1, "{err}");
     one_per_unit(&s.launches(), &ROSTER);
@@ -605,10 +650,11 @@ fn i1c_a_failing_units_writes_still_reach_the_later_units() {
 #[test]
 fn i15_a_full_run_under_another_provenance_keeps_the_suite_disabled() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let env = [("T_READ_OTHER", "tests/b.t")];
+    success(&s.hook(&env));
     edit(&s, 2);
     s.clear_log();
-    assert_eq!(code(&s.hook(&[("T_READ_OTHER", "tests/b.t")])), 125);
+    assert_eq!(code(&s.hook(&env)), 125);
     let (reason, label) = disabled(&s);
     let path = s.bundle_path().unwrap();
     let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -616,7 +662,7 @@ fn i15_a_full_run_under_another_provenance_keeps_the_suite_disabled() {
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     edit(&s, 3);
     s.clear_log();
-    success(&s.hook(&[]));
+    success(&s.hook(&env));
     full_form(&s.launches());
     assert_eq!(disabled(&s), (reason, label));
 }
@@ -631,18 +677,19 @@ fn i15_a_full_run_under_another_provenance_keeps_the_suite_disabled() {
 #[test]
 fn i10_an_unlaunched_unit_does_not_outrank_a_later_failing_launch() {
     let s = Suite::new();
-    success(&s.hook(&[]));
+    let fifo = s.fifo();
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/a.t"),
+        ("T_FIFO_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     s.write("tests/c.flag", "fail\n");
     edit(&s, 2);
     s.clear_log();
-    let fifo = s.fifo();
-    let child = spawn_hook(
-        &s,
-        &[
-            ("T_FIFO", fifo.to_str().unwrap()),
-            ("T_FIFO_AT", "tests/a.t"),
-        ],
-    );
+    let child = spawn_hook(&s, &env);
     let writer = meet(&fifo);
     // a's launch is held, so its directory exists, and no other launch directory does.
     let area = s.root.join(".stoop/units/v1");

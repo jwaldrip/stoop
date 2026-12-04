@@ -833,6 +833,7 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: None,
+            env_relevance: None,
         };
         let store = root.join(".stoop");
         proof::Store::new(store.clone())

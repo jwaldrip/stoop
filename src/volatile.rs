@@ -493,7 +493,7 @@ pub const GROUPS: &[Group] = &[
 ];
 
 /// The marker variables the environment sets, out of every marker a group names.
-fn markers_set() -> BTreeSet<String> {
+pub(crate) fn markers_set() -> BTreeSet<String> {
     all_markers()
         .into_iter()
         .filter(|marker| std::env::var_os(marker).is_some())
@@ -524,6 +524,39 @@ pub fn curated_reason(name: &str, markers: &BTreeSet<String>) -> Option<&'static
                         .any(|marker| markers.contains(*marker)))
         })
         .map(|group| group.why)
+}
+
+/// Whether a non-runner name is curated only when a provider marker is present.
+pub(crate) fn marker_gated(name: &str) -> bool {
+    const NOISY: &[&str] = &["CI_", "GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STOOP_"];
+    if NOISY.iter().any(|prefix| name.starts_with(prefix)) {
+        return false;
+    }
+    let mut gated = false;
+    for group in GROUPS {
+        if group.names.contains(&name) || group.prefixes.iter().any(|p| name.starts_with(p)) {
+            if group.requires.is_empty() {
+                return false;
+            }
+            gated = true;
+        }
+    }
+    gated
+}
+
+pub(crate) const UNVOUCHED: &str =
+    "curated for a provider whose marker is absent; counted until learned";
+
+/// Until learned, an opaque provider-specific value without its marker needs a witness.
+pub(crate) fn unvouched(
+    name: &str,
+    value: Option<&std::ffi::OsStr>,
+    markers: &BTreeSet<String>,
+) -> bool {
+    marker_gated(name)
+        && curated_reason(name, markers).is_none()
+        && !never_learn(name)
+        && value.is_some_and(identifier)
 }
 
 /// Whether the command text names the variable. A name it names always counts.
@@ -2586,5 +2619,25 @@ mod review_tests {
             learned.plan
         );
         std::env::remove_var(name);
+    }
+}
+
+#[cfg(test)]
+mod relevance_marker_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn marker_gated_identifiers_need_a_witness_until_learned() {
+        let no_marker = BTreeSet::new();
+        let namespace = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_owned()]);
+        let opaque = Some(OsStr::new("c0ffee00000001"));
+        assert!(unvouched("NSC_VM_ID", opaque, &no_marker));
+        assert!(!unvouched("NSC_VM_ID", opaque, &namespace));
+        assert!(!unvouched("NSC_VM_ID", Some(OsStr::new("101")), &no_marker));
+        assert!(!unvouched("NSC_VM_ID", None, &no_marker));
+        assert!(!unvouched("CI_JOB_ID", opaque, &no_marker));
+        assert!(!unvouched("UNRELATED_VALUE", opaque, &no_marker));
+        assert!(!unvouched("GIT_COMMIT", opaque, &no_marker));
     }
 }

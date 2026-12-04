@@ -1666,7 +1666,7 @@ fn r10x_run_e3(
                     assert_eq!(code(&subject), 1, "{}", stderr(&subject));
                     assert_eq!(launches, [""], "the actual CLI must run full");
                     let reason = match case {
-                        R10Case::HeldEnv => "the environment changed since the last full run",
+                        R10Case::HeldEnv => "env `FOO` changed",
                         R10Case::HeldSetup => "setup.src changed and every unit reads it",
                         R10Case::HeldRoster => {
                             "tests/r11-new.t was not on the roster of the last full run"

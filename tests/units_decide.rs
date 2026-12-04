@@ -253,17 +253,24 @@ fn t4_residue_takes_the_full_form_and_names_it() {
 /// T5 (D5), replaced for W7-3. On the base, a unit that fails in the pass keeps no proof, so the residue is not matched
 /// to the units, and the next change takes the full form with the reason "not matched yet". With the switch on there is
 /// no pass, and a failing full run records nothing (C1 and C2 in units_completion.rs pin the failing cases). This test
-/// reaches the same reason another way: a recorded run in CI learns nothing, and a unit that joined the roster after the
-/// last proof has no proof to measure the residue with.
+/// reaches the same reason another way: a forced full run with the switch off learns nothing,
+/// and a unit that joined the roster after the last proof has no proof to measure the residue with.
 #[test]
 fn t5_a_recorded_run_that_learns_nothing_leaves_the_residue_unmatched() {
     let s = Suite::new();
     success(&passed(&s, &[], &[SPLIT]));
-    // A unit joins the roster, and the change leaves the whole proof behind. The CI run takes the full form and records
-    // the whole proof, but learns no unit proof, so the new unit has none.
+    // A unit joins the roster, and the change leaves the whole proof behind. The forced full
+    // run records the whole proof without learning a proof for the new unit.
     s.write("tests/d.t", "src/c.src\n");
     edit(&s, 3);
-    success(&split(&s, &[("CI", "true")]));
+    let recorded = s.hook(&[("STOOP_FULL", "1")]);
+    success(&recorded);
+    assert!(
+        stderr(&recorded).contains("stoop: recorded "),
+        "{}",
+        stderr(&recorded)
+    );
+    assert!(s.bundle().unwrap()["units"].get("tests/d.t").is_none());
     // Another change leaves the recorded whole proof behind, and its residue is unknown. The run takes the full form and
     // says so. Its completion then learns a, b and d, the units with no current proof.
     edit(&s, 4);
@@ -305,17 +312,17 @@ fn t6_a_change_every_unit_reads_takes_the_full_form() {
     );
 }
 
-/// T7 (D7): a new environment variable changes every unit's environment. The full form runs, and the reason says so.
+/// T7 (D7): an allowlisted environment variable changes every unit's environment.
 #[test]
-fn t7_a_new_environment_variable_takes_the_full_form() {
+fn t7_a_new_relevant_environment_variable_takes_the_full_form() {
     let s = Suite::new();
     success(&passed(&s, &[], &[SPLIT]));
     s.clear_log();
-    let out = split(&s, &[("FOO", "1")]);
+    let out = split(&s, &[("NODE_ENV", "test")]);
     success(&out);
     assert_eq!(decision(&out), "full", "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("the environment changed since the last full run"),
+        stderr(&out).contains("env `NODE_ENV` changed"),
         "{}",
         stderr(&out)
     );
@@ -324,6 +331,41 @@ fn t7_a_new_environment_variable_takes_the_full_form() {
         4,
         "the full form launches once, then completion relaunches the three units"
     );
+}
+
+#[test]
+fn unrelated_environment_changes_skip_whole_commands_but_run_hooks_in_full() {
+    for switch in [false, true] {
+        let s = Suite::new();
+        let words = ["sh", "-c", "cat src/c.src >/dev/null"];
+        let first = s.run(&s.root, &[], &words, &[("UNRELATED_ENV", "first")]);
+        success(&first);
+        let second = s.run(&s.root, &[], &words, &[("UNRELATED_ENV", "second")]);
+        success(&second);
+        assert!(
+            stderr(&second).contains("stoop: skip"),
+            "{}",
+            stderr(&second)
+        );
+
+        let switches = if switch { vec![SPLIT] } else { vec![] };
+        let first = s.hook(&with(&[("UNRELATED_ENV", "first")], &switches));
+        success(&first);
+        s.clear_log();
+        let second = s.hook(&with(&[("UNRELATED_ENV", "second")], &switches));
+        success(&second);
+        assert!(
+            stderr(&second).contains("env `UNRELATED_ENV` changed")
+                && !stderr(&second).contains("stoop: skip"),
+            "{}",
+            stderr(&second)
+        );
+        let launches = s.launches();
+        assert!(
+            !launches.is_empty() && launches[0].args.is_empty(),
+            "{launches:?}"
+        );
+    }
 }
 
 /// T8 (D8): a unit's own output that a later run deletes is not kept, so the next run is not a skip.

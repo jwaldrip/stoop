@@ -401,6 +401,7 @@ fn basic_scenarios() {
         &pair.run("D3 removed", "output", &[], "cat in.txt > built", &[]),
         "output built missing",
     );
+    pair.write("in.txt", "FOO\n");
 
     contains(
         &pair.run("D4 env record", "env", &[], script, &[("FOO", "a")]),
@@ -428,7 +429,7 @@ fn basic_scenarios() {
             script,
             &[("FOO", "a")],
         ),
-        "env `FOO` changed (removed)",
+        "stoop: skip",
     );
     pair.edit_proof("excluded", |v| {
         v["proofs"][0]["env_excluded"]

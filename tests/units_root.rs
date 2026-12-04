@@ -261,17 +261,18 @@ fn r5u_a_root_given_through_a_symlink_records_dot() {
 #[test]
 fn r6u_a_top_level_name_created_during_a_launch_refuses_that_unit() {
     let s = Suite::new();
-    success(&s.hook(&[("T_LS_ROOT", "1")]));
-    edit(&s, 2);
     let fifo = s.fifo();
-    let child = spawn_hook(
-        &s,
-        &[
-            ("T_LS_ROOT", "1"),
-            ("T_FIFO", fifo.to_str().unwrap()),
-            ("T_FIFO_AT", "tests/a.t"),
-        ],
-    );
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_LS_ROOT", "1"),
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/a.t"),
+        ("T_FIFO_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
+    edit(&s, 2);
+    let child = spawn_hook(&s, &env);
     let writer = meet(&fifo);
     s.write("new.txt", "new\n");
     release(writer);
@@ -299,16 +300,19 @@ fn r6u_a_top_level_name_created_during_a_launch_refuses_that_unit() {
 #[test]
 fn r7u_a_launch_that_creates_its_own_root_entry_keeps_a_stable_proof() {
     let s = Suite::new();
-    success(&s.hook(&[("T_LS_ROOT", "1")]));
     let written = s.root.join("launch.out");
-    let written = written.to_str().unwrap();
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_LS_ROOT", "1"),
+        ("T_WRITE", written.to_str().unwrap()),
+        ("T_WRITE_AT", "tests/a.t"),
+        ("T_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.hook(&env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    success(&s.hook(&[
-        ("T_LS_ROOT", "1"),
-        ("T_WRITE", written),
-        ("T_WRITE_AT", "tests/a.t"),
-    ]));
+    success(&s.hook(&env));
     one_per_unit(&s.launches(), &ROSTER);
     let recorded = bundle(&s);
     let first = root_id(&recorded, "tests/a.t").expect("a root input");
@@ -322,18 +326,10 @@ fn r7u_a_launch_that_creates_its_own_root_entry_keeps_a_stable_proof() {
     }
     forget_units(&s);
     edit(&s, 3);
-    success(&s.hook(&[
-        ("T_LS_ROOT", "1"),
-        ("T_WRITE", written),
-        ("T_WRITE_AT", "tests/a.t"),
-    ]));
+    success(&s.hook(&env));
     edit(&s, 4);
     s.clear_log();
-    success(&s.hook(&[
-        ("T_LS_ROOT", "1"),
-        ("T_WRITE", written),
-        ("T_WRITE_AT", "tests/a.t"),
-    ]));
+    success(&s.hook(&env));
     one_per_unit(&s.launches(), &ROSTER);
     assert_eq!(
         root_id(&bundle(&s), "tests/a.t").as_deref(),

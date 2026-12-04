@@ -999,11 +999,18 @@ fn evaluate(
         for (name, hash) in &proof.env {
             if known_github(name) {
                 let value = if name == "GITHUB_JOB" {
-                    spec.job.as_str()
+                    Some(spec.job.as_str())
                 } else {
-                    ctx.github_vars.get(name).map(String::as_str).unwrap_or("")
+                    ctx.github_vars.get(name).map(String::as_str)
                 };
-                if &crate::run::env_hash(name, value, ctx.salt.as_deref()) != hash {
+                let matches = match value {
+                    None => hash == crate::run::ENV_UNSET,
+                    Some(value) => {
+                        hash != crate::run::ENV_UNSET
+                            && &crate::run::env_hash(name, value, ctx.salt.as_deref()) == hash
+                    }
+                };
+                if !matches {
                     stop!(decision(
                         Code::EnvChanged,
                         format!("step {index}: {name} changed or unavailable"),
@@ -1485,6 +1492,7 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: Some(vec![]),
+            env_relevance: None,
         }
     }
 
@@ -2756,7 +2764,7 @@ mod tests {
             check: &Accept,
             now: 100,
             max_age: 50,
-            github_vars: BTreeMap::new(),
+            github_vars: BTreeMap::from([("GITHUB_REF".into(), "".into())]),
             salt: Some(b"salt".to_vec()),
             event_path: Some("/tmp/plan-event".into()),
             event: Some(file_id(b"bad")),
@@ -2768,6 +2776,34 @@ mod tests {
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::Proved);
         ctx.salt = None;
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::EnvChanged);
+    }
+
+    #[test]
+    fn planner_distinguishes_forced_unset_from_empty_and_present() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env.insert("GITHUB_HEAD_REF".into(), "u".into());
+        f.install(vec![p.clone()]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        for value in ["", "feature"] {
+            let vars = BTreeMap::from([("GITHUB_HEAD_REF".to_string(), value.to_string())]);
+            assert_eq!(f.decide(vars).code, Code::EnvChanged);
+        }
+        p.env.insert(
+            "GITHUB_HEAD_REF".into(),
+            crate::run::env_hash("GITHUB_HEAD_REF", "", None),
+        );
+        replace_first(&mut f, p.clone());
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::EnvChanged);
+        assert_eq!(
+            f.decide(BTreeMap::from([("GITHUB_HEAD_REF".into(), "".into())]))
+                .code,
+            Code::Proved
+        );
+        p.env.clear();
+        p.env.insert("GITHUB_JOB".into(), "u".into());
+        replace_first(&mut f, p);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::EnvChanged);
     }
     #[cfg(unix)]
     #[test]

@@ -808,6 +808,8 @@ pub(crate) enum Refusal {
     NoProof,
     /// The bundle's whole proof is missing, foreign, or depends on a socket.
     SocketProof,
+    /// A changed environment requires the full command before unit proofs are refreshed.
+    Environment,
     /// A CI job keeps the full command, and a CI reader never writes a suite.
     Ci,
     /// A descriptor inherited by the command can supply data that a file trace cannot see.
@@ -850,6 +852,7 @@ impl fmt::Display for Refusal {
                 "no earlier run left a proof for this command, so the first run is the full command"
             }
             Self::SocketProof => "the saved whole proof is missing, foreign, or depends on a socket",
+            Self::Environment => "the environment changed since the last full run",
             Self::Ci => "CI is set, so the run keeps the full command",
             Self::Descriptor(inherited) => return write!(f, "{inherited}"),
             Self::Disabled => "splitting is turned off by enabled = false",
@@ -975,6 +978,9 @@ pub(crate) fn explain_lines(
             &admission_proofs(cx.store, key),
             cx.root,
         )?;
+        if lookup.reason_code == "environment" {
+            return Err(Refusal::Environment);
+        }
         if !super::engine::singleton_fit(
             cx,
             pending,

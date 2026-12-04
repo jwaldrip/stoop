@@ -44,7 +44,8 @@ note() {
 
 # The FIFO hold: one read per launch, at the unit named by T_FIFO_AT or at the first unit.
 hold() {
-	if [ -n "${T_FIFO:-}" ] && [ -z "$HELD" ]; then
+	if [ -n "${T_FIFO:-}" ] && [ -z "$HELD" ] \
+		&& { [ -z "${T_FIFO_IF:-}" ] || [ -e "$T_FIFO_IF" ]; }; then
 		if [ -z "${T_FIFO_AT:-}" ] || [ "$T_FIFO_AT" = "$1" ]; then
 			HELD=1
 			read -r _ < "$T_FIFO" || true
@@ -538,15 +539,18 @@ fn a5_a_failing_unit_leaves_no_launch_directory_and_the_invocation_fails() {
 #[test]
 fn a6_a_killed_launch_leaves_its_directory_until_the_next_run_takes_the_lock() {
     let s = list_suite();
-    success(&s.run(&s.root, &[], &["./list-runner", FILE], &[]));
+    let fifo = s.fifo();
+    let gate = s.outside.join("armed");
+    let env = [
+        ("T_FIFO", fifo.to_str().unwrap()),
+        ("T_FIFO_AT", "tests/b.t"),
+        ("T_FIFO_IF", gate.to_str().unwrap()),
+    ];
+    success(&s.run(&s.root, &[], &["./list-runner", FILE], &env));
+    fs::write(&gate, b"").unwrap();
     edit(&s, 2);
     s.clear_log();
-    let fifo = s.fifo();
-    let fifo_text = fifo.to_str().unwrap().to_owned();
-    let mut child = spawn_list(
-        &s,
-        &[("T_FIFO", fifo_text.as_str()), ("T_FIFO_AT", "tests/b.t")],
-    );
+    let mut child = spawn_list(&s, &env);
     let writer = meet(&fifo);
     child.kill().unwrap();
     drop(writer);
@@ -556,8 +560,9 @@ fn a6_a_killed_launch_leaves_its_directory_until_the_next_run_takes_the_lock() {
     let bundle = bundle_in(&store);
     assert!(bundle["units"]["tests/a.t"][0].is_object(), "{bundle}");
     assert!(bundle["units"].get("tests/b.t").is_none(), "{bundle}");
+    fs::remove_file(&gate).unwrap();
     s.clear_log();
-    success(&s.run(&s.root, &[], &["./list-runner", FILE], &[]));
+    success(&s.run(&s.root, &[], &["./list-runner", FILE], &env));
     assert!(
         scratch_dirs(&store).is_empty(),
         "{:?}",
@@ -947,15 +952,11 @@ fn a9b_only_this_suites_launch_folders_are_removed_and_no_link_target_is() {
 #[test]
 fn a5b_a_file_the_runner_leaves_beside_its_list_goes_with_the_launch_folder() {
     let s = list_suite();
-    success(&s.run(&s.root, &[], &["./list-runner", FILE], &[]));
+    let env = [("T_EXTRA", "file")];
+    success(&s.run(&s.root, &[], &["./list-runner", FILE], &env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.run(
-        &s.root,
-        &[],
-        &["./list-runner", FILE],
-        &[("T_EXTRA", "file")],
-    );
+    let out = s.run(&s.root, &[], &["./list-runner", FILE], &env);
     success(&out);
     assert_eq!(s.launches().len(), 3, "{:?}", s.launches());
     let store = s.root.join(".stoop");
@@ -973,15 +974,11 @@ fn a5b_a_file_the_runner_leaves_beside_its_list_goes_with_the_launch_folder() {
 #[test]
 fn a5c_a_folder_the_runner_leaves_beside_its_list_goes_without_following_its_links() {
     let s = list_suite();
-    success(&s.run(&s.root, &[], &["./list-runner", FILE], &[]));
+    let env = [("T_EXTRA", "dir")];
+    success(&s.run(&s.root, &[], &["./list-runner", FILE], &env));
     edit(&s, 2);
     s.clear_log();
-    let out = s.run(
-        &s.root,
-        &[],
-        &["./list-runner", FILE],
-        &[("T_EXTRA", "dir")],
-    );
+    let out = s.run(&s.root, &[], &["./list-runner", FILE], &env);
     success(&out);
     assert_eq!(s.launches().len(), 3, "{:?}", s.launches());
     let store = s.root.join(".stoop");
@@ -1005,7 +1002,14 @@ fn a5c_a_folder_the_runner_leaves_beside_its_list_goes_without_following_its_lin
 #[test]
 fn a5d_a_directory_link_the_runner_leaves_is_removed_as_itself_and_never_entered() {
     let s = list_suite();
-    success(&s.run(&s.root, &[], &["./list-runner", FILE], &[]));
+    let outside = s.outside.join("linked");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "keep\n").unwrap();
+    let env = [
+        ("T_EXTRA", "dirlink"),
+        ("T_OUTSIDE", outside.to_str().unwrap()),
+    ];
+    success(&s.run(&s.root, &[], &["./list-runner", FILE], &env));
     let store = s.root.join(".stoop");
     let id = suite_id(&s);
     // Another suite's launch folder, which this suite's cleanup must leave alone.
@@ -1013,18 +1017,9 @@ fn a5d_a_directory_link_the_runner_leaves_is_removed_as_itself_and_never_entered
     fs::create_dir(&other).unwrap();
     fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(other.join("keep"), "left\n").unwrap();
-    let outside = s.outside.join("linked");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("keep.txt"), "keep\n").unwrap();
-    let outside_text = outside.to_str().unwrap().to_owned();
     edit(&s, 2);
     s.clear_log();
-    let out = s.run(
-        &s.root,
-        &[],
-        &["./list-runner", FILE],
-        &[("T_EXTRA", "dirlink"), ("T_OUTSIDE", outside_text.as_str())],
-    );
+    let out = s.run(&s.root, &[], &["./list-runner", FILE], &env);
     success(&out);
     assert_eq!(s.launches().len(), 3, "{:?}", s.launches());
     let left: Vec<String> = scratch_dirs(&store)
