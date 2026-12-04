@@ -150,8 +150,12 @@ func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accep
 	}}
 	err = p.run(context.Background(), claim)
 	wantTokens := 0
-	if accepted { wantTokens += 2 }
-	if authRoutesAccepted && claim { wantTokens += 2 }
+	if accepted {
+		wantTokens += 2
+	}
+	if authRoutesAccepted && claim {
+		wantTokens += 2
+	}
 	if err == nil && tokenCalls != wantTokens {
 		t.Errorf("minted %d tokens, want %d", tokenCalls, wantTokens)
 	}
@@ -239,8 +243,8 @@ func TestProofCLIBadgeAndReportFlags(t *testing.T) {
 		return
 	}
 	for _, tc := range []struct {
-		name string
-		args []string
+		name    string
+		args    []string
 		message string
 	}{
 		{"missing badge switch", nil, "badge-reads-accepted must be true or false"},

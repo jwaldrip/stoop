@@ -297,6 +297,70 @@ fn missing_oidc_disables_reporting_without_network() {
 }
 
 #[test]
+fn dry_run_and_send_reject_malformed_oidc_credentials_without_network() {
+    let oversized = "x".repeat(8193);
+    for (endpoint, token, reason) in [
+        (
+            "https://evil.example/token",
+            "request-secret-token",
+            "invalid token request URL",
+        ),
+        (
+            "https://pipelines.actions.githubusercontent.com/token",
+            "bad secret",
+            "invalid token request credentials",
+        ),
+        (
+            "https://pipelines.actions.githubusercontent.com/token",
+            "bad\nsecret",
+            "invalid token request credentials",
+        ),
+        (
+            "https://pipelines.actions.githubusercontent.com/token",
+            oversized.as_str(),
+            "invalid token request credentials",
+        ),
+    ] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        let before = fs::read(fixture.state()).unwrap();
+        let spy = fixture.root.join("spy");
+        fs::create_dir(&spy).unwrap();
+        let curl = spy.join("curl");
+        fs::write(&curl, b"#!/bin/sh\nexit 77\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        for dry in [true, false] {
+            let mut command = fixture.command(&server.url);
+            command
+                .env("PATH", &spy)
+                .env("ACTIONS_ID_TOKEN_REQUEST_URL", endpoint)
+                .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", token)
+                .env("STOOP_REPORT", "end")
+                .arg("report");
+            if dry {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            success(&output);
+            let message = stderr(&output);
+            assert!(
+                message.contains(&format!("OIDC token request failed: {reason}")),
+                "{message}"
+            );
+            assert!(!message.contains("would send"));
+            assert!(!message.contains(token));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+            assert!(server.requests().is_empty());
+            assert!(fixture.oidc.requests().is_empty());
+            if dry {
+                assert_eq!(fs::read(fixture.state()).unwrap(), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn untrusted_oidc_endpoints_never_receive_credentials() {
     for endpoint in [
         "http://127.0.0.1:12345/token",

@@ -108,6 +108,22 @@ pub(crate) struct Credentials {
     url: String,
     token: String,
 }
+impl Credentials {
+    pub(crate) fn validate(&self) -> Result<(), Response> {
+        if !valid_token_url(&self.url) {
+            return Err(Response::Invalid("invalid token request URL"));
+        }
+        if self.token.len() > 8192
+            || self
+                .token
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Response::Invalid("invalid token request credentials"));
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn credentials() -> Option<Credentials> {
     Some(Credentials {
@@ -145,17 +161,7 @@ pub(crate) fn token(
     audience: &str,
     deadline: Instant,
 ) -> Result<String, Response> {
-    if !valid_token_url(&credentials.url) {
-        return Err(Response::Invalid("invalid token request URL"));
-    }
-    if credentials.token.len() > 8192
-        || credentials
-            .token
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(Response::Invalid("invalid token request credentials"));
-    }
+    credentials.validate()?;
     let separator = if credentials.url.contains('?') {
         '&'
     } else {

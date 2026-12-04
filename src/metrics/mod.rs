@@ -222,6 +222,9 @@ fn update(contribution: measure::Counters) -> Result<(), &'static str> {
 
 #[cfg(unix)]
 const NO_TOKEN: &str = "stoop: metrics: not sent: this job has no GitHub OIDC token; grant id-token: write to report (https://stoop.build/docs/privacy.html)";
+#[cfg(unix)]
+const HINT: &str =
+    "STOOP_REPORT=off or DO_NOT_TRACK=1 stops this (https://stoop.build/docs/privacy.html)";
 
 #[cfg(unix)]
 fn preview(quiet: bool) {
@@ -238,14 +241,21 @@ fn preview(quiet: bool) {
         state.body().ok_or("invalid metrics")
     })();
     match (body, send::url()) {
-        (Ok(body), Some((url, _))) => {
-            if send::credentials().is_some() {
-                eprintln!("stoop: metrics: would send to {url} with a GitHub OIDC token: {body}");
-            } else {
+        (Ok(body), Some((url, _))) => match send::credentials() {
+            Some(credentials) => match credentials.validate() {
+                Ok(()) => eprintln!(
+                    "stoop: metrics: would send to {url} with a GitHub OIDC token: {body}"
+                ),
+                Err(error) => eprintln!(
+                    "stoop: metrics: not sent (OIDC token request failed: {}): {body}; {HINT}",
+                    error.reason()
+                ),
+            },
+            None => {
                 set_off();
                 eprintln!("{NO_TOKEN}");
             }
-        }
+        },
         (Ok(_), None) => eprintln!("stoop: metrics: not sent: invalid reporting URL"),
         (Err("metrics are off"), _) => {}
         (Err(_), _) if !quiet => eprintln!("stoop: metrics: nothing to send for this job"),
@@ -337,7 +347,6 @@ fn transmit(explicit: bool) {
                 directory.write(&state)?;
                 values
             };
-            const HINT: &str = "STOOP_REPORT=off or DO_NOT_TRACK=1 stops this (https://stoop.build/docs/privacy.html)";
             match response {
                 _ if token_failed => {
                     let suffix = if failures >= 2 { "; no more attempts in this job" } else { "" };
