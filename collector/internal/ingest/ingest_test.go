@@ -42,7 +42,7 @@ func get(t *testing.T, s store.Store, id string) store.Job {
 }
 func accept(t *testing.T, s *Service, r schema.Report, want bool) {
 	t.Helper()
-	got, err := s.Accept(context.Background(), r)
+	got, err := s.Accept(context.Background(), r, r.Project)
 	if err != nil || got != want {
 		t.Fatalf("changed=%v err=%v", got, err)
 	}
@@ -149,7 +149,7 @@ func TestDeveloperSequentialCapIsExact(t *testing.T) {
 	}
 	accept(t, s, base, true)
 	next := report(20_002, schema.Developer)
-	if _, err := s.Accept(context.Background(), next); !errors.Is(err, ErrCap) {
+	if _, err := s.Accept(context.Background(), next, next.Project); !errors.Is(err, ErrCap) {
 		t.Fatalf("cap error=%v", err)
 	}
 	accept(t, s, base, false)
@@ -180,7 +180,7 @@ func TestCISequentialCapIsExact(t *testing.T) {
 	}
 	accept(t, s, base, true)
 	next := report(30_002, schema.GitHubActions)
-	if _, err := s.Accept(context.Background(), next); !errors.Is(err, ErrCap) {
+	if _, err := s.Accept(context.Background(), next, next.Project); !errors.Is(err, ErrCap) {
 		t.Fatalf("cap error=%v", err)
 	}
 	accept(t, s, base, false)

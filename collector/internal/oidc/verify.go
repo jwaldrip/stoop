@@ -97,83 +97,112 @@ func integerClaim(fields map[string]json.RawMessage, name string) (int64, error)
 	return value, nil
 }
 
-func (v *Verifier) Verify(ctx context.Context, token string) (string, error) {
+type Identity struct {
+	Repository, RepositoryID, OwnerID, CheckRunID string
+}
+
+func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
+	var zero Identity
 	if len(token) == 0 || len(token) > maxToken {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	enc := base64.RawURLEncoding.Strict()
 	header, err := enc.DecodeString(parts[0])
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	claims, err := enc.DecodeString(parts[1])
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	signature, err := enc.DecodeString(parts[2])
 	if err != nil || len(signature) == 0 {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	head, err := object(header)
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	algorithm, err := stringClaim(head, "alg")
 	if err != nil || algorithm != "RS256" {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	kid, err := stringClaim(head, "kid")
 	if err != nil || len(kid) > 128 {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	fields, err := object(claims)
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	iss, err := stringClaim(fields, "iss")
 	if err != nil || iss != issuer {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	aud, err := stringClaim(fields, "aud")
 	if err != nil || aud != v.audience {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	repo, err := stringClaim(fields, "repository")
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	if _, err = identity.RepositoryProject(repo); err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
+	}
+	repoID, err := stringClaim(fields, "repository_id")
+	if err != nil {
+		return zero, ErrInvalid
+	}
+	if _, err = identity.RepositoryIDProject(repoID); err != nil {
+		return zero, ErrInvalid
+	}
+	ownerID, err := stringClaim(fields, "repository_owner_id")
+	if err != nil {
+		return zero, ErrInvalid
+	}
+	if _, err = identity.RepositoryIDProject(ownerID); err != nil {
+		return zero, ErrInvalid
+	}
+	checkRunID := ""
+	if _, exists := fields["check_run_id"]; exists {
+		checkRunID, err = stringClaim(fields, "check_run_id")
+		if err != nil {
+			return zero, ErrInvalid
+		}
+		if _, err = identity.RepositoryIDProject(checkRunID); err != nil {
+			return zero, ErrInvalid
+		}
 	}
 	exp, err := integerClaim(fields, "exp")
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	nbf, err := integerClaim(fields, "nbf")
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	iat, err := integerClaim(fields, "iat")
 	if err != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	now := v.now().UTC().Unix()
 	if exp <= now-60 || nbf > now+60 || iat > now+60 {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
 	key, err := v.key(ctx, kid)
 	if err != nil {
-		return "", err
+		return zero, err
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
-		return "", ErrInvalid
+		return zero, ErrInvalid
 	}
-	return repo, nil
+	return Identity{Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID}, nil
 }
 
 type jwk struct {

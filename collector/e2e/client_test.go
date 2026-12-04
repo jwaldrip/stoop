@@ -4,7 +4,12 @@ package e2e
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,10 +25,31 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	"github.com/jwaldrip/stoop/collector/internal/store/memory"
 )
+
+type audienceVerifier struct{ audience string }
+
+func (v audienceVerifier) Verify(_ context.Context, token string) (oidc.Identity, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] != "eyJhbGciOiJub25lIn0" || parts[2] != "dGVzdA" {
+		return oidc.Identity{}, oidc.ErrInvalid
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return oidc.Identity{}, oidc.ErrInvalid
+	}
+	var claims struct {
+		Audience string `json:"aud"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Audience != v.audience {
+		return oidc.Identity{}, oidc.ErrInvalid
+	}
+	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}, nil
+}
 
 func TestClientReportsRealChecks(t *testing.T) {
 	root, err := filepath.Abs("../..")
@@ -38,18 +64,63 @@ func TestClientReportsRealChecks(t *testing.T) {
 	binary := filepath.Join(root, "target/debug/stoop")
 	db := memory.New()
 	key := make([]byte, 32)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true, ReportRepositories: map[string]struct{}{"1296269": {}}}
 	var mu sync.Mutex
 	var bodies [][]byte
+	var statuses []int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		mu.Lock()
 		bodies = append(bodies, append([]byte(nil), b...))
 		mu.Unlock()
-		handler.ServeHTTP(w, r)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, r)
+		mu.Lock()
+		statuses = append(statuses, recorder.Code)
+		mu.Unlock()
+		for name, values := range recorder.Header() {
+			for _, value := range values {
+				w.Header().Add(name, value)
+			}
+		}
+		w.WriteHeader(recorder.Code)
+		_, _ = w.Write(recorder.Body.Bytes())
 	}))
 	defer server.Close()
+	audience := server.URL + "/v1/reports"
+	handler.ReportVerifier = audienceVerifier{audience: audience}
+	var tokenMu sync.Mutex
+	var tokenRequests int
+	var tokenError error
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenMu.Lock()
+		defer tokenMu.Unlock()
+		tokenRequests++
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer request-secret" || r.URL.Query().Get("audience") != audience {
+			tokenError = errors.New("token request did not carry the expected credentials and audience")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		claims, _ := json.Marshal(map[string]string{"aud": audience})
+		token := "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString(claims) + ".dGVzdA"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"value": token})
+	}))
+	defer tokenServer.Close()
+	wrapperDir := t.TempDir()
+	wrapper := `#!/bin/sh
+IFS= read -r first || exit 1
+case "$first" in
+  'url = "https://token.actions.githubusercontent.com/token?'*)
+    first="url = \"$LOOPBACK_TOKEN_URL?${first#*'/token?'}"
+    ;;
+esac
+{ printf '%s\n' "$first"; cat; } | /usr/bin/curl "$@" --proto '=http,https'
+`
+	if err := os.WriteFile(filepath.Join(wrapperDir, "curl"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
 	work := t.TempDir()
 	if err := os.Mkdir(filepath.Join(work, ".git"), 0700); err != nil {
 		t.Fatal(err)
@@ -58,7 +129,7 @@ func TestClientReportsRealChecks(t *testing.T) {
 	for range 2 {
 		cmd := exec.Command(binary, "run", "--key", "sample", "--", "sh", "-c", "sleep 1")
 		cmd.Dir = work
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "GITHUB_ACTIONS=true", "RUNNER_TEMP=" + runner, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=Example/Repo", "STOOP_REPORT=on", "STOOP_REPORT_URL=" + server.URL + "/v1/reports"}
+		cmd.Env = []string{"PATH=" + wrapperDir + ":/usr/bin:/bin", "GITHUB_ACTIONS=true", "RUNNER_TEMP=" + runner, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=Example/Repo", "STOOP_REPORT=on", "STOOP_REPORT_URL=" + audience, "ACTIONS_ID_TOKEN_REQUEST_URL=https://token.actions.githubusercontent.com/token", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-secret", "LOOPBACK_TOKEN_URL=" + tokenServer.URL + "/token"}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("stoop: %v %s", err, out)
@@ -76,6 +147,7 @@ func TestClientReportsRealChecks(t *testing.T) {
 	}
 	mu.Lock()
 	count := len(bodies)
+	gotStatuses := append([]int(nil), statuses...)
 	var last []byte
 	if count == 2 {
 		last = append([]byte(nil), bodies[1]...)
@@ -84,6 +156,15 @@ func TestClientReportsRealChecks(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("requests=%d", count)
 	}
+	if len(gotStatuses) != 2 || gotStatuses[0] != http.StatusNoContent || gotStatuses[1] != http.StatusNoContent {
+		t.Fatalf("report statuses=%v", gotStatuses)
+	}
+	tokenMu.Lock()
+	gotTokenRequests, gotTokenError := tokenRequests, tokenError
+	tokenMu.Unlock()
+	if gotTokenError != nil || gotTokenRequests != 2 {
+		t.Fatalf("token requests=%d err=%v", gotTokenRequests, gotTokenError)
+	}
 	var report schema.Report
 	if err := json.Unmarshal(last, &report); err != nil {
 		t.Fatal(err)
@@ -91,13 +172,19 @@ func TestClientReportsRealChecks(t *testing.T) {
 	if report.Checks != 2 || report.Skipped != 1 || report.SavedMS <= 0 {
 		t.Fatalf("counters=%+v", report.Counters)
 	}
-	want, err := identity.PKey(key, "d5ff5842e5e50453552bd60a9cc2518eb1ee4b6458f0b51ffaf35990b010eaa1")
+	project, err := identity.RepositoryIDProject("1296269")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := identity.PKey(key, project)
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := false
+	jobSum := sha256.Sum256([]byte("stoop metrics job v1\n1296269\n123"))
+	jobID := hex.EncodeToString(jobSum[:16])
 	err = db.Update(t.Context(), func(tx store.Tx) error {
-		job, ok, err := tx.Job(report.Report)
+		job, ok, err := tx.Job(jobID)
 		if err != nil {
 			return err
 		}
@@ -112,7 +199,7 @@ func TestClientReportsRealChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != 204 {
-		t.Fatalf("duplicate status=%d", response.StatusCode)
+	if response.StatusCode != http.StatusGone {
+		t.Fatalf("unauthenticated replay status=%d", response.StatusCode)
 	}
 }

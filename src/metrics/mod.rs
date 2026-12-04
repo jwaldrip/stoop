@@ -221,6 +221,9 @@ fn update(contribution: measure::Counters) -> Result<(), &'static str> {
 }
 
 #[cfg(unix)]
+const NO_TOKEN: &str = "stoop: metrics: not sent: this job has no GitHub OIDC token; grant id-token: write to report (https://stoop.build/docs/privacy.html)";
+
+#[cfg(unix)]
 fn preview(quiet: bool) {
     let body = (|| {
         let directory = job::Directory::open(false)?.ok_or("no metrics")?;
@@ -235,8 +238,16 @@ fn preview(quiet: bool) {
         state.body().ok_or("invalid metrics")
     })();
     match (body, send::url()) {
-        (Ok(body), Some((url, _))) => eprintln!("stoop: metrics: would send to {url}: {body}"),
+        (Ok(body), Some((url, _))) => {
+            if send::credentials().is_some() {
+                eprintln!("stoop: metrics: would send to {url} with a GitHub OIDC token: {body}");
+            } else {
+                set_off();
+                eprintln!("{NO_TOKEN}");
+            }
+        }
         (Ok(_), None) => eprintln!("stoop: metrics: not sent: invalid reporting URL"),
+        (Err("metrics are off"), _) => {}
         (Err(_), _) if !quiet => eprintln!("stoop: metrics: nothing to send for this job"),
         _ => {}
     }
@@ -256,9 +267,10 @@ fn transmit(explicit: bool) {
         let mut retried = false;
         let mut sent = false;
         loop {
-            let (body, seq) = {
+            let (body, seq, credentials) = {
                 let _lock = directory.lock()?;
                 if directory.is_off()? {
+                    sent = true;
                     break;
                 }
                 let mut state = directory.read()?.ok_or("no metrics")?;
@@ -278,11 +290,19 @@ fn transmit(explicit: bool) {
                 let Some(body) = state.body() else {
                     break;
                 };
+                let Some(credentials) = send::credentials() else {
+                    state.off = true;
+                    directory.mark_off()?;
+                    directory.write(&state)?;
+                    eprintln!("{NO_TOKEN}");
+                    sent = true;
+                    break;
+                };
                 let seq = state.seq;
                 state.attempts = state.attempts.saturating_add(1);
                 state.last_attempt = now;
                 directory.write(&state)?;
-                (body, seq)
+                (body, seq, credentials)
             };
             if directory.is_off()? || Instant::now() >= deadline {
                 break;
@@ -290,8 +310,14 @@ fn transmit(explicit: bool) {
             sent = true;
             let started = Instant::now();
             let attempt_deadline = deadline.min(started + Duration::from_millis(2500));
-            let response = send::post(&url, loopback, &body, attempt_deadline);
-            if matches!(response, send::Response::Http(400 | 410 | 413)) {
+            let (response, token_failed) = match send::token(&credentials, &url, attempt_deadline) {
+                Ok(token) => (
+                    send::post(&url, loopback, &body, &token, attempt_deadline),
+                    false,
+                ),
+                Err(response) => (response, true),
+            };
+            if !token_failed && matches!(response, send::Response::Http(400 | 410 | 413)) {
                 directory.mark_off()?;
             }
             let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -300,11 +326,11 @@ fn transmit(explicit: bool) {
                 let mut state = directory.read()?.ok_or("no metrics")?;
                 state.counters.overhead_ms = state.counters.overhead_ms.saturating_add(elapsed);
                 match response {
-                    send::Response::Http(200..=299) => {
+                    send::Response::Http(200..=299) if !token_failed => {
                         state.acked = state.acked.max(seq);
                         state.failures = 0;
                     }
-                    send::Response::Http(400 | 410 | 413) => state.off = true,
+                    send::Response::Http(400 | 410 | 413) if !token_failed => state.off = true,
                     _ => state.failures = state.failures.saturating_add(1),
                 }
                 let values = (state.off, state.failures);
@@ -313,6 +339,10 @@ fn transmit(explicit: bool) {
             };
             const HINT: &str = "STOOP_REPORT=off or DO_NOT_TRACK=1 stops this (https://stoop.build/docs/privacy.html)";
             match response {
+                _ if token_failed => {
+                    let suffix = if failures >= 2 { "; no more attempts in this job" } else { "" };
+                    eprintln!("stoop: metrics: not sent (OIDC token request failed: {}): {body}; {HINT}{suffix}", response.reason());
+                }
                 send::Response::Http(200..=299) => eprintln!("stoop: metrics: sent to {url}: {body}; {HINT}"),
                 send::Response::Http(410) => eprintln!("stoop: metrics: not sent: the collector is not accepting reports; no more attempts in this job"),
                 _ => {

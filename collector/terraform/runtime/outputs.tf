@@ -24,8 +24,18 @@ output "developer_reports_accepted" {
 }
 
 output "reads_accepted" {
-  description = "Whether uncached reads are accepted."
+  description = "Whether uncached totals reads are accepted."
   value       = var.reads_accepted
+}
+
+output "badge_reads_accepted" {
+  description = "Whether uncached badge reads are accepted."
+  value       = var.badge_reads_accepted
+}
+
+output "report_audience" {
+  description = "GitHub OIDC audience for report intake."
+  value       = module.contract.report_audience
 }
 
 output "auth_routes_accepted" {

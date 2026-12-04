@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
-	"github.com/jwaldrip/stoop/collector/internal/limits"
-	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	"github.com/jwaldrip/stoop/collector/internal/store/memory"
@@ -38,16 +36,22 @@ func (s *blockedBadges) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 }
 func TestTotalsRemainAvailableAfterAbandonedBadgeRequests(t *testing.T) {
 	backend := &blockedBadges{Store: memory.New(), started: make(chan struct{}, 8), release: make(chan struct{})}
-	h := &Handler{Ingest: ingest.New(backend, make([]byte, 32), nil), Reads: totals.New(backend, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, ReadsAccepted: true}
+	h := fixture()
+	h.Ingest = ingest.New(backend, make([]byte, 32), nil)
+	h.Reads = totals.New(backend, nil)
+	h.ReadsAccepted = true
+	h.BadgeReadsAccepted = true
 	server := httptest.NewServer(h)
 	defer server.Close()
 	defer close(backend.release)
-	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("1", 32), Seq: 1, Project: strings.Repeat("a", 64), Counters: schema.Counters{Checks: 1}}
-	payload, err := json.Marshal(report)
+	payload := sample(schema.GitHubActions)
+	reportReq, err := http.NewRequest(http.MethodPost, server.URL+"/v1/reports", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := server.Client().Post(server.URL+"/v1/reports", "application/json", bytes.NewReader(payload))
+	reportReq.Header.Set("Content-Type", "application/json")
+	reportReq.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+	res, err := server.Client().Do(reportReq)
 	if err != nil {
 		t.Fatal(err)
 	}

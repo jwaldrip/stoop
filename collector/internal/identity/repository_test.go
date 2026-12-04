@@ -13,3 +13,20 @@ func TestRepositoryProject(t *testing.T) {
 		}
 	}
 }
+
+func TestRepositoryIDProject(t *testing.T) {
+	for id, want := range map[string]string{
+		"1461965814": "b7252d3d84088b91f178d16ec466c7600b5bdb842fe49d1a4b26b4b16730e700",
+		"1296269": "a3bf9391bf9672d65bf7b98c0ab2a3e51fe9553e59a4dc913ea96953e4098232",
+	} {
+		got, err := RepositoryIDProject(id)
+		if err != nil || got != want {
+			t.Fatalf("id=%q got=%q err=%v", id, got, err)
+		}
+	}
+	for _, id := range []string{"", "0", "01", "-1", " 1", "123456789012345678901"} {
+		if _, err := RepositoryIDProject(id); err == nil {
+			t.Fatalf("accepted %q", id)
+		}
+	}
+}

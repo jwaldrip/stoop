@@ -82,7 +82,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	if err = db.MarkLaunch(ctx, store.Developer, "2026-12-01"); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true}
+	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -175,7 +175,7 @@ func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
 	db := &readSwitchStore{Store: memory.New()}
 	reads := totals.New(db, func() time.Time { return time.Unix(clock.Load(), 0) })
 	limiter := limits.New(func() time.Time { return fixed })
-	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
+	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
 	defer enabled.Close()
 	disabled := httptest.NewServer(&Handler{Reads: reads, Limits: limiter, Logs: &logx.Counters{}})
 	defer disabled.Close()
@@ -275,7 +275,7 @@ func TestPublicReadCORS(t *testing.T) {
 		setup  func(*Handler)
 	}{
 		{"ok", http.StatusOK, func(*Handler) {}},
-		{"disabled", http.StatusGone, func(h *Handler) { h.ReadsAccepted = false }},
+		{"disabled", http.StatusGone, func(h *Handler) { h.ReadsAccepted = false; h.BadgeReadsAccepted = false }},
 		{"limited", http.StatusTooManyRequests, func(h *Handler) {
 			for range 300 {
 				if !h.Limits.Totals() || !h.Limits.Badge() {
@@ -289,6 +289,7 @@ func TestPublicReadCORS(t *testing.T) {
 			h := &Handler{
 				Reads:         totals.New(memory.New(), func() time.Time { return now }),
 				ReadsAccepted: true,
+				BadgeReadsAccepted: true,
 				Limits:        limits.New(func() time.Time { return now }),
 				Logs:          &logx.Counters{},
 			}
@@ -314,6 +315,17 @@ func TestPublicReadCORS(t *testing.T) {
 	}
 }
 
+func TestTotalsAndBadgesHaveSeparateSwitches(t *testing.T) {
+	h := &Handler{Reads: totals.New(memory.New(), nil), ReadsAccepted: true, BadgeReadsAccepted: false, Limits: limits.New(nil), Logs: &logx.Counters{}}
+	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".json": http.StatusGone} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: got %d want %d", path, w.Code, want)
+		}
+	}
+}
+
 func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	limiter := limits.New(func() time.Time { return now })
@@ -322,7 +334,7 @@ func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 			t.Fatal("badge quota exhausted early")
 		}
 	}
-	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }), ReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
+	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
 	if w.Code != http.StatusTooManyRequests {

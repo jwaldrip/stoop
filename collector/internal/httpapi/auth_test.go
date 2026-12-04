@@ -46,7 +46,7 @@ func signedToken(t *testing.T, key *rsa.PrivateKey, audience string) string {
 	t.Helper()
 	now := time.Now().Unix()
 	head, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "test"})
-	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": audience, "repository": "Example/Repo", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
+	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": audience, "repository": "Example/Repo", "repository_id": "1296269", "repository_owner_id": "42", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
 	enc := base64.RawURLEncoding
 	input := enc.EncodeToString(head) + "." + enc.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
@@ -82,11 +82,8 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	for i := range key {
 		key[i] = byte(i)
 	}
-	project, _ := identity.RepositoryProject("Example/Repo")
+	project, _ := identity.RepositoryIDProject("1296269")
 	pkey, _ := identity.PKey(key, project)
-	if pkey != "xcgtpn6acuqzp2t6vefz63r7ar" {
-		t.Fatalf("pkey=%s", pkey)
-	}
 	db := memory.New()
 	ctx := context.Background()
 	err = db.Update(ctx, func(tx store.Tx) error {
@@ -157,7 +154,7 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	}
 	for range 2 {
 		w := call("/v1/claim", token)
-		if w.code != 200 || w.body != `{"badge":"xcgtpn6acuqzp2t6vefz63r7ar"}` {
+		if w.code != 200 || w.body != `{"badge":"`+pkey+`"}` {
 			t.Fatalf("claim=%d %s", w.code, w.body)
 		}
 	}
@@ -196,7 +193,7 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 
 type fakeVerifier struct{ err error }
 
-func (v fakeVerifier) Verify(context.Context, string) (string, error) { return "", v.err }
+func (v fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) { return oidc.Identity{}, v.err }
 func TestVerifierFailureClasses(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -215,9 +212,9 @@ type countingVerifier struct {
 	err   error
 }
 
-func (v *countingVerifier) Verify(context.Context, string) (string, error) {
+func (v *countingVerifier) Verify(context.Context, string) (oidc.Identity, error) {
 	v.calls++
-	return "Example/Repo", v.err
+	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42"}, v.err
 }
 
 func TestMalformedAuthorizationDoesNotSpendAuthCapacity(t *testing.T) {

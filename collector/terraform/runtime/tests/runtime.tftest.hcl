@@ -33,13 +33,17 @@ run "runtime_resources" {
   }
   assert {
     condition = toset([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env.name]) == toset([
-      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "PKEY_SECRET"
+      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_REPOSITORY_IDS", "PKEY_SECRET"
     ]) && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).secret == "stoop-metrics-pkey" && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).version == "1"
     error_message = "Cloud Run must receive the exact configuration and secret version 1."
   }
   assert {
     condition     = !var.reports_accepted && !var.developer_reports_accepted && !var.reads_accepted && !var.auth_routes_accepted && !output.auth_routes_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "AUTH_ROUTES_ACCEPTED"]).value == "false"
     error_message = "All reporting, read, and authenticated route switches must default off."
+  }
+  assert {
+    condition     = !var.badge_reads_accepted && !output.badge_reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "BADGE_READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_REPOSITORY_IDS"]).value == "*" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_AUDIENCE"]).value == "https://metrics.stoop.build/v1/reports" && output.report_audience == "https://metrics.stoop.build/v1/reports"
+    error_message = "Badge reads default off and report authentication uses the reviewed audience and all-repositories policy."
   }
   assert {
     condition     = google_cloud_scheduler_job.totals_refresh.schedule == "*/15 * * * *" && google_cloud_scheduler_job.totals_refresh.time_zone == "Etc/UTC" && google_cloud_scheduler_job.totals_refresh.attempt_deadline == "30s" && one(google_cloud_scheduler_job.totals_refresh.retry_config).retry_count == 0 && one(google_cloud_scheduler_job.totals_refresh.http_target).http_method == "GET" && one(google_cloud_scheduler_job.totals_refresh.http_target).uri == "${google_cloud_run_v2_service.collector.uri}/v1/totals" && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oidc_token) == 0 && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oauth_token) == 0
@@ -59,6 +63,17 @@ run "reads_on" {
   assert {
     condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "true" && output.reads_accepted == true
     error_message = "The reads switch must reach Cloud Run and the output."
+  }
+}
+
+run "badge_reads_on" {
+  command = plan
+  variables {
+    badge_reads_accepted = true
+  }
+  assert {
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "BADGE_READS_ACCEPTED"]).value == "true" && output.badge_reads_accepted == true
+    error_message = "The badge read switch must reach Cloud Run and the output."
   }
 }
 

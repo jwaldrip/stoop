@@ -103,7 +103,7 @@ func TestDeleteRetainsMarkerForConcurrentIngest(t *testing.T) {
 		t.Fatal("delete batch did not complete")
 	}
 	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("2", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 1}}
-	accepted, err := ingest.New(db, key, nil).Accept(ctx, report)
+	accepted, err := ingest.New(db, key, nil).Accept(ctx, report, project)
 	if err != nil || !accepted {
 		t.Fatalf("concurrent report accepted=%v err=%v", accepted, err)
 	}

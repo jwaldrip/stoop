@@ -11,6 +11,7 @@ pub(crate) enum Response {
     Connect,
     MissingCurl,
     Curl(Option<i32>),
+    Invalid(&'static str),
 }
 
 impl Response {
@@ -24,6 +25,7 @@ impl Response {
             Self::Connect => "could not connect".into(),
             Self::MissingCurl => "curl not found".into(),
             Self::Curl(Some(code)) => format!("curl failed (exit {code})"),
+            Self::Invalid(reason) => (*reason).into(),
             Self::Curl(None) => "curl failed (terminated)".into(),
         }
     }
@@ -79,127 +81,273 @@ fn valid_url(value: &str) -> Option<bool> {
     }
     Some(loopback && scheme == "http")
 }
-
-pub(crate) fn post(url: &str, loopback_http: bool, body: &str, deadline: Instant) -> Response {
-    if Instant::now() >= deadline {
-        return Response::Timeout;
+fn valid_token_url(value: &str) -> bool {
+    if valid_url(value).is_none() || value.contains('#') {
+        return false;
     }
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let Some(prefix) = host.strip_suffix(".actions.githubusercontent.com") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+pub(crate) struct Credentials {
+    url: String,
+    token: String,
+}
+
+pub(crate) fn credentials() -> Option<Credentials> {
+    Some(Credentials {
+        url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL")?,
+        token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?,
+    })
+}
+
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn valid_jwt(value: &str) -> bool {
+    value.len() <= 8192
+        && value.split('.').count() == 3
+        && value.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+pub(crate) fn token(
+    credentials: &Credentials,
+    audience: &str,
+    deadline: Instant,
+) -> Result<String, Response> {
+    if !valid_token_url(&credentials.url) {
+        return Err(Response::Invalid("invalid token request URL"));
+    }
+    if credentials.token.len() > 8192
+        || credentials
+            .token
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(Response::Invalid("invalid token request credentials"));
+    }
+    let separator = if credentials.url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let url = format!(
+        "{}{separator}audience={}",
+        credentials.url,
+        encode_query(audience)
+    );
+    let config = format!(
+        "url = {}\nheader = {}\nuser-agent = \"stoop\"\n",
+        crate::http::quote(&url),
+        crate::http::quote(&format!("Authorization: Bearer {}", credentials.token))
+    );
+    let (response, output) = curl(&config, false, deadline, true);
+    match response {
+        Response::Http(200..=299) => {
+            let value = serde_json::from_slice::<serde_json::Value>(&output)
+                .ok()
+                .and_then(|json| {
+                    json.get("value")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                })
+                .filter(|value| valid_jwt(value))
+                .ok_or(Response::Invalid("invalid token response"))?;
+            Ok(value)
+        }
+        other => Err(other),
+    }
+}
+
+pub(crate) fn post(
+    url: &str,
+    loopback_http: bool,
+    body: &str,
+    token: &str,
+    deadline: Instant,
+) -> Response {
+    let config = format!("url = {}\nheader = \"Content-Type: application/json\"\nheader = {}\nuser-agent = \"stoop\"\ndata-binary = {}\n",
+        crate::http::quote(url),
+        crate::http::quote(&format!("Authorization: Bearer {token}")),
+        crate::http::quote(body));
+    curl(&config, loopback_http, deadline, false).0
+}
+
+fn curl(
+    config: &str,
+    loopback_http: bool,
+    deadline: Instant,
+    capture_body: bool,
+) -> (Response, Vec<u8>) {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .as_secs_f64()
         .min(2.0);
     if remaining <= 0.0 {
-        return Response::Timeout;
+        return (Response::Timeout, Vec::new());
     }
     let mut command = Command::new("curl");
     crate::journal::configure_locked_helper(&mut command);
-    use std::os::unix::process::CommandExt;
     command.process_group(0);
+    command.args([
+        "-q",
+        "--proto",
+        if loopback_http {
+            "=http,https"
+        } else {
+            "=https"
+        },
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        "1",
+        "--max-time",
+        &format!("{remaining:.3}"),
+        "--max-redirs",
+        "0",
+        "--max-filesize",
+        if capture_body { "16384" } else { "8192" },
+    ]);
+    if !capture_body {
+        command.args(["--output", "/dev/null"]);
+    }
     command
-        .args([
-            "-q",
-            "--proto",
-            if loopback_http {
-                "=http,https"
-            } else {
-                "=https"
-            },
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            "1",
-            "--max-time",
-            &format!("{remaining:.3}"),
-            "--max-redirs",
-            "0",
-            "--max-filesize",
-            "8192",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}",
-            "--config",
-            "-",
-        ])
+        .args(["--write-out", "\n%{http_code}", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Response::MissingCurl,
-        Err(_) => return Response::Curl(None),
-    };
-    let config = format!("url = {}\nheader = \"Content-Type: application/json\"\nuser-agent = \"stoop\"\ndata-binary = {}\n", crate::http::quote(url), crate::http::quote(body));
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut input| input.write_all(config.as_bytes()).is_ok());
-    if !written {
-        terminate(&mut child);
-        return Response::Curl(None);
-    }
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(
-                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-            ),
-            Ok(None) => {
-                terminate(&mut child);
-                return Response::Timeout;
-            }
-            Err(_) => {
-                terminate(&mut child);
-                return Response::Curl(None);
-            }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Response::MissingCurl, Vec::new())
         }
+        Err(_) => return (Response::Curl(None), Vec::new()),
     };
-    match status.code() {
-        Some(0) => {
-            use std::os::unix::io::AsRawFd;
-            let Some(mut stdout) = child.stdout.take() else {
-                return Response::Curl(None);
-            };
-            // SAFETY: stdout is an open pipe owned by this process.
-            let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
-            if flags < 0
-                || unsafe {
-                    libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
-                } < 0
-            {
-                return Response::Curl(None);
-            }
-            let mut bytes = [0u8; 3];
-            let mut read = 0;
-            while read < bytes.len() {
-                match stdout.read(&mut bytes[read..]) {
-                    Ok(0) => return Response::Curl(Some(0)),
-                    Ok(n) => read += n,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(
-                            Duration::from_millis(5)
-                                .min(deadline.saturating_duration_since(Instant::now())),
-                        );
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    for fd in [input.as_raw_fd(), output.as_raw_fd()] {
+        // SAFETY: the descriptors are owned, open pipes.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            terminate(&mut child);
+            return (Response::Curl(None), Vec::new());
+        }
+    }
+    let mut written = 0;
+    let mut bytes = Vec::new();
+    let mut eof = false;
+    let mut status = None;
+    loop {
+        {
+            match input.write(&config.as_bytes()[written..]) {
+                Ok(n) => {
+                    written += n;
+                    if written == config.len() {
+                        drop(input);
+                        break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        terminate(&mut child);
-                        return Response::Timeout;
-                    }
-                    Err(_) => return Response::Curl(Some(0)),
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    terminate(&mut child);
+                    return (Response::Curl(None), Vec::new());
                 }
             }
-            std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|value| value.parse::<u16>().ok())
-                .map(Response::Http)
-                .unwrap_or(Response::Curl(Some(0)))
         }
-        Some(28) => Response::Timeout,
-        Some(5..=7) => Response::Connect,
-        code => Response::Curl(code),
+        if Instant::now() >= deadline {
+            terminate(&mut child);
+            return (Response::Timeout, Vec::new());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    loop {
+        let mut chunk = [0u8; 4096];
+        match output.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > 16388 {
+                    terminate(&mut child);
+                    return (Response::Curl(Some(63)), Vec::new());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                terminate(&mut child);
+                return (Response::Curl(None), Vec::new());
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(_) => {
+                    terminate(&mut child);
+                    return (Response::Curl(None), Vec::new());
+                }
+            }
+        }
+        if let Some(exit) = status {
+            if !exit.success() {
+                let response = match exit.code() {
+                    Some(28) => Response::Timeout,
+                    Some(5..=7) => Response::Connect,
+                    code => Response::Curl(code),
+                };
+                return (response, Vec::new());
+            }
+            if eof {
+                if bytes.len() < 4 || bytes[bytes.len() - 4] != b'\n' {
+                    return (Response::Curl(Some(0)), Vec::new());
+                }
+                let code = std::str::from_utf8(&bytes[bytes.len() - 3..])
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok());
+                bytes.truncate(bytes.len() - 4);
+                return (
+                    code.map(Response::Http).unwrap_or(Response::Curl(Some(0))),
+                    bytes,
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            terminate(&mut child);
+            return (Response::Timeout, Vec::new());
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
@@ -215,6 +363,50 @@ fn terminate(child: &mut std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn token_url_accepts_only_github_actions_hosts() {
+        for value in [
+            "https://pipelines.actions.githubusercontent.com/token?api-version=2",
+            "https://a.b.actions.githubusercontent.com:443/token",
+        ] {
+            assert!(valid_token_url(value), "{value}");
+        }
+        for value in [
+            "http://127.0.0.1:1234/token",
+            "https://evil.example/token",
+            "https://actions.githubusercontent.com/token",
+            "https://pipelines.actions.githubusercontent.com.evil.example/token",
+            "https://evil.example@pipelines.actions.githubusercontent.com/token",
+            "https://pipelines.actions.githubusercontent.com@evil.example/token",
+            "https://pipelines.actions.githubusercontent.com:8443/token",
+            "https://pipelines.actions.githubusercontent.com/token#fragment",
+            "https://-bad.actions.githubusercontent.com/token",
+            "https://a..actions.githubusercontent.com/token",
+        ] {
+            assert!(!valid_token_url(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn jwt_and_audience_validation() {
+        assert!(valid_jwt("header.payload.signature"));
+        for token in [
+            "",
+            "a.b",
+            "a..c",
+            "a.b.c.d",
+            "a.b.c=",
+            "a.\nb.c",
+            &format!("a.b.{}", "x".repeat(8192)),
+        ] {
+            assert!(!valid_jwt(token));
+        }
+        assert_eq!(
+            encode_query("https://example.com/v1/reports?a=b&x=+"),
+            "https%3A%2F%2Fexample.com%2Fv1%2Freports%3Fa%3Db%26x%3D%2B"
+        );
+    }
+
     #[test]
     fn url_admission_is_exact() {
         for value in [

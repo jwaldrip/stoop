@@ -19,6 +19,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture {
     root: PathBuf,
     temp: PathBuf,
+    oidc: Capture,
 }
 impl Fixture {
     fn new() -> Self {
@@ -30,19 +31,43 @@ impl Fixture {
         let temp = root.join("runner");
         fs::create_dir_all(root.join("work/.git")).unwrap();
         fs::create_dir(&temp).unwrap();
-        Self { root, temp }
+        let bin = root.join("fixture-curl");
+        fs::create_dir(&bin).unwrap();
+        let curl = bin.join("curl");
+        fs::write(&curl, r##"#!/bin/bash
+args=()
+for arg in "$@"; do
+    if [ "$arg" = "=https" ]; then args+=("=http,https"); else args+=("$arg"); fi
+done
+/usr/bin/sed "s|https://pipelines.actions.githubusercontent.com/token|${STOOP_TEST_OIDC_ENDPOINT}|g" | /usr/bin/curl "${args[@]}"
+"##).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            root,
+            temp,
+            oidc: Capture::new(200),
+        }
     }
     fn command(&self, url: &str) -> Command {
         let mut command = support::stoop();
         command
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("fixture-curl").display()),
+            )
             .env("HOME", &self.root)
             .current_dir(self.root.join("work"))
             .env("GITHUB_ACTIONS", "true")
             .env("RUNNER_TEMP", &self.temp)
             .env("GITHUB_SERVER_URL", "https://planted-host.example")
             .env("GITHUB_REPOSITORY", "planted-owner/planted-repo")
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://pipelines.actions.githubusercontent.com/token?api-version=2",
+            )
+            .env("STOOP_TEST_OIDC_ENDPOINT", &self.oidc.url)
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-secret-token")
             .env("STOOP_REPORT_URL", url)
             .env("PLANTED_ENV_NAME", "planted-env-value");
         command
@@ -127,6 +152,10 @@ impl Capture {
                         } else {
                             let body = if code == 201 {
                                 vec![b'x'; 9000]
+                            } else if code == 200 {
+                                br#"{"value":"header.payload.signature"}"#.to_vec()
+                            } else if code == 203 {
+                                br#"{"value":"request-secret-token.invalid.jwt.extra"}"#.to_vec()
                             } else {
                                 Vec::new()
                             };
@@ -185,9 +214,25 @@ fn end_sends_once_with_exact_body_and_no_private_data() {
     let dry = fixture.cli(&server, &["report", "--dry-run"]);
     success(&dry);
     assert!(server.requests().is_empty());
+    assert!(fixture.oidc.requests().is_empty());
+    assert!(stderr(&dry).contains("with a GitHub OIDC token"));
     let sent = fixture.cli(&server, &["report"]);
     success(&sent);
     let requests = server.requests();
+    let token_requests = fixture.oidc.requests();
+    assert_eq!(token_requests.len(), 1);
+    let token_request = String::from_utf8_lossy(&token_requests[0]);
+    assert!(token_request.contains("api-version=2&audience=http%3A%2F%2F127.0.0.1%3A"));
+    assert!(token_request.contains("%2Fv1%2Freports"));
+    assert!(token_request.contains("Authorization: Bearer request-secret-token"));
+    assert!(String::from_utf8_lossy(&requests[0])
+        .contains("Authorization: Bearer header.payload.signature"));
+    for output in [&dry, &sent] {
+        for secret in ["request-secret-token", "header.payload.signature"] {
+            assert!(!stderr(output).contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        }
+    }
     assert_eq!(requests.len(), 1);
     let payload = body(&requests[0]);
     assert!(stderr(&dry).contains(payload));
@@ -223,6 +268,105 @@ fn end_sends_once_with_exact_body_and_no_private_data() {
     success(&second);
     assert!(stderr(&second).contains("nothing to send"));
     assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn missing_oidc_disables_reporting_without_network() {
+    for dry in [false, true] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        let mut command = fixture.command(&server.url);
+        command
+            .env("STOOP_REPORT", "end")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .arg("report");
+        if dry {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        success(&output);
+        assert_eq!(stderr(&output), "stoop: metrics: not sent: this job has no GitHub OIDC token; grant id-token: write to report (https://stoop.build/docs/privacy.html)\n");
+        assert!(server.requests().is_empty());
+        assert!(fixture.oidc.requests().is_empty());
+        let later = fixture.cli(&server, &["report"]);
+        success(&later);
+        assert!(stderr(&later).is_empty());
+        assert!(fixture.oidc.requests().is_empty());
+    }
+}
+
+#[test]
+fn untrusted_oidc_endpoints_never_receive_credentials() {
+    for endpoint in [
+        "http://127.0.0.1:12345/token",
+        "https://evil.example/token",
+        "https://pipelines.actions.githubusercontent.com.evil.example/token",
+        "https://pipelines.actions.githubusercontent.com@evil.example/token",
+        "https://pipelines.actions.githubusercontent.com:8443/token",
+    ] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        let spy = fixture.root.join("spy");
+        fs::create_dir(&spy).unwrap();
+        let curl = spy.join("curl");
+        fs::write(&curl, b"#!/bin/sh\nexit 77\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = fixture
+            .command(&server.url)
+            .env("PATH", &spy)
+            .env("ACTIONS_ID_TOKEN_REQUEST_URL", endpoint)
+            .env("STOOP_REPORT", "end")
+            .arg("report")
+            .output()
+            .unwrap();
+        success(&output);
+        assert!(stderr(&output).contains("OIDC token request failed: invalid token request URL"));
+        assert!(!stderr(&output).contains("request-secret-token"));
+        assert!(fixture.oidc.requests().is_empty());
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[test]
+fn oidc_failure_does_not_send_or_retry_http_errors() {
+    for (code, reason) in [
+        (401, "HTTP 401"),
+        (202, "invalid token response"),
+        (203, "invalid token response"),
+        (201, "invalid token response"),
+    ] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        fixture.oidc.status.store(code, Ordering::Relaxed);
+        let output = fixture.cli(&server, &["report"]);
+        success(&output);
+        assert!(stderr(&output).contains(&format!("OIDC token request failed: {reason}")));
+        assert!(!stderr(&output).contains("request-secret-token"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("request-secret-token"));
+        assert_eq!(fixture.oidc.requests().len(), 1);
+        assert!(server.requests().is_empty());
+        let state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+        assert_eq!(state["failures"], 1);
+        assert_eq!(state["acked"], 0);
+    }
+}
+
+#[test]
+fn oidc_timeout_is_bounded_and_retried() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    fixture.oidc.status.store(0, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let output = fixture.cli(&server, &["report"]);
+    success(&output);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(stderr(&output).contains("OIDC token request failed: timed out after 2s"));
+    assert_eq!(fixture.oidc.requests().len(), 2);
+    assert!(server.requests().is_empty());
 }
 
 #[test]
@@ -343,6 +487,24 @@ fn report_rejects_bad_arguments() {
 #[cfg(target_os = "linux")]
 mod traced {
     use super::*;
+    #[test]
+    fn automatic_token_timeout_respects_job_deadline() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.oidc.status.store(0, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let output = fixture
+            .command(&server.url)
+            .env("STOOP_REPORT", "on")
+            .args(["run", "--key", "oidc-timeout", "--", "true"])
+            .output()
+            .unwrap();
+        success(&output);
+        assert!(started.elapsed() < Duration::from_millis(3000));
+        assert!(stderr(&output).contains("OIDC token request failed: timed out after 2s"));
+        assert_eq!(fixture.oidc.requests().len(), 1);
+        assert!(server.requests().is_empty());
+    }
 
     #[test]
     fn on_reports_record_and_skip_with_project_hash() {

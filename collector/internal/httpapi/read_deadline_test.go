@@ -28,7 +28,7 @@ func (s stalledReadStore) Aggregate(ctx context.Context, _ store.Filter) (store.
 func TestReadDeadlineCancelsStalledBackend(t *testing.T) {
 	cancelled := make(chan struct{})
 	db := stalledReadStore{memory.New(), cancelled}
-	h := &Handler{Reads: totals.New(db, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true}
+	h := &Handler{Reads: totals.New(db, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	w := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".svg", nil))

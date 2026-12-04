@@ -100,7 +100,7 @@ def has_managed_resources(module):
 
 
 def check_switches(plan, values):
-    names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "auth_routes_accepted")
+    names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted")
     current = {name: variable(plan, name) for name in names}
     require(all(type(value) is bool for value in current.values()), "switches must be known booleans")
     outputs = values.get("outputs")
@@ -115,6 +115,8 @@ def check_switches(plan, values):
             "report intake stays disabled until verified project attribution and repository-ID scoping land (STOOP-REPORT-01, STOOP-DELETE-01)")
     require(not current["reads_accepted"],
             "uncached reads stay disabled until privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory are complete (STOOP-READ-01, STOOP-LOGS-01)")
+    require(not current["badge_reads_accepted"],
+            "badge reads stay disabled until a reviewed change removes this lock")
     require(not current["auth_routes_accepted"],
             "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)")
     planned = plan.get("planned_values")
@@ -124,6 +126,13 @@ def check_switches(plan, values):
     require(isinstance(auth_output, dict) and type(auth_output.get("value")) is bool
             and auth_output["value"] is current["auth_routes_accepted"],
             "planned auth_routes_accepted output must match the configured switch")
+    badge_output = planned["outputs"].get("badge_reads_accepted")
+    require(isinstance(badge_output, dict) and type(badge_output.get("value")) is bool
+            and badge_output["value"] is current["badge_reads_accepted"],
+            "planned badge_reads_accepted output must match the configured switch")
+    audience = planned["outputs"].get("report_audience")
+    require(isinstance(audience, dict) and audience.get("value") == "https://metrics.stoop.build/v1/reports",
+            "planned report_audience output must match the report endpoint")
     return current
 
 
@@ -163,9 +172,12 @@ def check_run(after, change, project, switches):
         "REPORTS_ACCEPTED": str(switches["reports_accepted"]).lower(),
         "DEVELOPER_REPORTS_ACCEPTED": str(switches["developer_reports_accepted"]).lower(),
         "READS_ACCEPTED": str(switches["reads_accepted"]).lower(),
+        "BADGE_READS_ACCEPTED": str(switches["badge_reads_accepted"]).lower(),
         "AUTH_ROUTES_ACCEPTED": str(switches["auth_routes_accepted"]).lower(),
         "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
+        "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
+        "REPORT_REPOSITORY_IDS": "*",
     }
     require(len(env) == len(by_name) and set(by_name) == set(expected) | {"PKEY_SECRET"},
             "Cloud Run environment names must match the contract exactly")
