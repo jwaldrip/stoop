@@ -555,11 +555,10 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
         "sh",
         "{changed:**/*.t}",
     ];
-    let run = support::stoop()
+    let mut command = support::stoop();
+    clear_env(&mut command);
+    let run = command
         .current_dir(&dir)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &dir)
         .env("STOOP_LEARN_VOLATILE", "0")
         .args(["run", "--root"])
         .arg(&dir)
@@ -581,7 +580,7 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
     let proof: Value = serde_json::from_slice(&fs::read(&proofs[0]).unwrap()).unwrap();
     let key = proof["key"].as_str().unwrap().to_owned();
     fs::write(dir.join("tests/a.t"), "one, edited\n").unwrap();
-    let mut m = Mcp::spawn(&[], &dir);
+    let mut m = Mcp::spawn_env(&[], &dir, &[("STOOP_LEARN_VOLATILE", "0")]);
     let r = call(&mut m, 1, "explain", json!({ "argv": words }));
     let res = result(&r);
     assert_eq!(res["isError"], false, "{r}");
