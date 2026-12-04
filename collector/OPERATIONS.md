@@ -1,6 +1,6 @@
 # Collector operations
 
-The collector deployment is dormant. Owner setup does not activate it.
+The main-branch deployment rail is enabled for an all-off first deployment. Owner setup alone does not deploy it.
 
 ## Trust and approval
 
@@ -39,7 +39,7 @@ The report replaces the authorized human principal with `<pinned owner>` in dire
 
 `METRICS_OWNER_PRINCIPAL_SHA256` pins the authorized human user for both setup and CI. It is lowercase SHA-256 of UTF-8 `user:` followed by the case-folded active account email. The digest is a stable comparison token stored as a GitHub Actions repository secret. Setup derives it locally without printing the email or digest. GitHub does not return existing secret values, so secret metadata alone cannot prove a match. At the inspected scopes, CI rejects a different user or a group or external principal holding impersonation-capable authority, unreadable roles and unsafe grants.
 
-The dormant same-repository `workflow_call` explicitly passes this secret from the caller to the reusable workflow. GitHub documents [declared and passed secrets in reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow) and [the caller's GitHub context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#github-context). GitHub masks registered secret values in workflow logs, and the step disables shell tracing and prints neither the digest nor its input. The step rejects a missing or malformed digest. The secret wiring and log masking remain unverified in a real GitHub run.
+The same-repository `workflow_call` explicitly passes this secret from the caller to the reusable workflow. GitHub documents [declared and passed secrets in reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow) and [the caller's GitHub context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#github-context). GitHub masks registered secret values in workflow logs, and the step disables shell tracing and prints neither the digest nor its input. The step rejects a missing or malformed digest. The secret wiring and log masking remain unverified in a real GitHub run.
 
 The checks read project and ancestor IAM, both effective key restrictions and the unfiltered, paginated source organization policies at every scope, every listed service-account policy and user-managed key inventory, and current role definitions on project, ancestor and service-account bindings. Planned project and account roles are also read and checked before grant, even when no binding exists yet. Effective policies alone can omit conditions, so conditional source policies are rejected. They inspect the reviewed secret, state bucket, custom role and complete provider configuration. These are point-in-time observations, not protection against subsequent changes by the trusted owner, Google or other authorities. The checks do not enumerate all resource-level data-plane grants or indirect authority outside the inspected policies. An unreadable role or policy fails closed.
 
@@ -291,14 +291,14 @@ Also verify the owner has configured the intended $25 budget alert, project filt
 ```bash
 billing_account=$(gcloud billing projects describe "$project" --format='value(billingAccountName)')
 [[ "$billing_account" == billingAccounts/* ]]
-gcloud billing budgets list --billing-account="${billing_account#billingAccounts/}" --format=json > "$tmp/budgets.json"
+gcloud billing budgets list --billing-project="$project" --billing-account="${billing_account#billingAccounts/}" --format=json > "$tmp/budgets.json"
 ```
 
 #### STOOP-LOGS-01: prerequisite before first deploy
 
-Before removing the dormant `false` guard, inventory and read back the project, folder and organization sinks, their destinations, `_Default` bucket retention, and Firebase Hosting `webrequests`. The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all five switches false. Review aggregated sinks, filters and exclusions, and determine every destination that can store or export request logs and its retention.
+Before approving bootstrap, inventory and read back the project, folder and organization sinks, their destinations and `_Default` bucket retention. The direct Cloud Run and Firebase Hosting routes are public on first deploy. Before approving production, verify Firebase Hosting `webrequests` logging after bootstrap creates the site. Review aggregated sinks, filters and exclusions, and determine every destination that can store or export request logs and its retention.
 
-Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the first site does not exist yet, verify its initial logging configuration and destinations before activation, or keep the guard. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, stop activation.
+Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the site does not exist yet, verify its configuration and destinations after bootstrap and before production approval. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, do not approve production.
 
 The commands below collect evidence for that review. Successful commands alone do not establish that every page was inventoried, that all destination retention is acceptable, or that Hosting logging is disabled.
 
@@ -327,13 +327,13 @@ gcloud logging read 'logName:"firebasehosting.googleapis.com%2Fwebrequests"' --p
 jq -e 'type == "array"' "$tmp/hosting-webrequests.json" >/dev/null
 ```
 
-All five switches remain false and plan-locked. Uncached totals and badge reads have separate switches; neither is authorized for activation by this change. Known and unknown badge IDs with the same public result must be indistinguishable in status, body, cache behavior and timing class, including backend failures. Privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory remain activation gates (STOOP-READ-01, STOOP-LOGS-01; [issue 194](https://github.com/jwaldrip/stoop/issues/194)).
+All five switches default to false. The plan checker requires reports and totals off on service creation or replacement; developer reports, badge reads and auth routes remain locked off on every plan. A separate reviewed change is required before enabling reports and totals on an existing service. Badge privacy controls, separate refresh capacity and log-sink inventory remain gates for badge activation (STOOP-READ-01, STOOP-LOGS-01; [issue 194](https://github.com/jwaldrip/stoop/issues/194)).
 
 Report intake requires a GitHub Actions OIDC token with audience `https://metrics.stoop.build/v1/reports`. The configured repository policy is `*`: any authenticated GitHub repository may report, not only this repository. A repository can exaggerate its own contributions, so public totals represent self-reported jobs, not independently verified savings. Report identity uses immutable repository and check-run IDs, with a per-repository limit of 60 requests per minute per instance. Authentication and limits do not establish the accuracy of the submitted measurements.
 
 ### 7. Activate, verify deployment and read back DNS
 
-Only after the public-route, budget, log inventory, trust and independent review gates pass may a separately approved PR remove the dormant `false` guard in `.github/workflows/collector.yml`. The push to `main` runs the plans and protected applies. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
+The push to `main` runs plans and protected applies. Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates. After bootstrap, verify Hosting logging and domain readiness before approving production. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
 
 ```bash
 gh run list --repo "$repo" --workflow collector.yml --branch main --limit 10
@@ -391,7 +391,7 @@ After containment and DNS readiness, restore through a reviewed main-branch chan
 
 ### 8. Start or stop CI reporting
 
-Do not enable reporting while the report switches are locked. Only after STOOP-REPORT-01, STOOP-DELETE-01, STOOP-LIMIT-01 and STOOP-LOGS-01 are resolved and a reviewed change removes the corresponding plan locks may the owner enable the applicable capabilities and opt-in variable. The reporting change limits reports to default-branch push jobs.
+Do not enable reporting until the all-off baseline has passed its deployment and logging proof and a separately reviewed change enables authenticated reports and totals on the existing service. Keep the CI opt-in unset until that change is proven. Reporting jobs have token permission only on default-branch pushes.
 
 ```bash
 gh variable set METRICS_CI_REPORT --repo jwaldrip/stoop --body on
@@ -410,9 +410,11 @@ jq -e '.total_count == (.variables | length) and all(.variables[]; .name != "MET
 
 The owner is responsible for configuring and handling the $25 alert. It is an alert, not a hard spending cap. Cloud Run is public at its `run.app` address because Firebase Hosting rewrites require ingress `ALL`. The per-instance request limits and maximum instance count limit load; they do not make requests free. Scheduled requests also continue unless the owner changes the schedule through the approved deployment path.
 
-The runtime Terraform switches are `reports_accepted`, `developer_reports_accepted`, `reads_accepted`, `badge_reads_accepted`, and `auth_routes_accepted`. All five default to `false` and are plan-locked. Do not enable them until their stated findings are resolved. `reads_accepted` gates uncached totals; `badge_reads_accepted` gates uncached badges. Disabled claim and delete routes return an empty, `no-store` 410 before authentication, rate limits, datastore access or body reads. A disabled report switch returns 410 for that class. A disabled read returns an empty, `no-store` 410 for cache misses before a Firestore read. A fresh in-process cache hit can still be served while reads are disabled. A new Cloud Run revision starts with an empty process cache.
+The runtime Terraform switches are `reports_accepted`, `developer_reports_accepted`, `reads_accepted`, `badge_reads_accepted`, and `auth_routes_accepted`. All five default to `false`. The first two public switches may change only on an existing service; developer reports, badges and auth routes remain plan-locked off. `reads_accepted` gates uncached totals; `badge_reads_accepted` gates uncached badges. Disabled claim and delete routes return an empty, `no-store` 410 before authentication, rate limits, datastore access or body reads. A disabled report switch returns 410 for that class. A disabled read returns an empty, `no-store` 410 for cache misses before a Firestore read. A fresh in-process cache hit can still be served while reads are disabled. A new Cloud Run revision starts with an empty process cache.
 
 Firebase Hosting's CDN can continue serving prior cached responses after the read switch changes: badge responses advertise up to 3,600 seconds and JSON totals up to 600 seconds. A disabled uncached read returns `no-store`. Scheduler requests to `/v1/totals` can receive 410 while reads are disabled. If reads remain disabled beyond the 35-day job retention period, the aggregate can retain unverified days in `since_launch` when the expired jobs can no longer be reconciled.
+
+After baseline proof, a separate reviewed change may turn on reports and totals on the existing service. To roll that change back, merge a main-descendant revert through the protected production rail and verify the new revision has 100% of traffic and uncached reports and totals return 410 on all three origins. The rollback tag retains an image but does not move traffic. Cached totals can remain available for up to 600 seconds. An all-off revert does not remove prior data, provider logs or public ingress; contain logging failures at the receiving sink or Hosting integration. If public withdrawal is needed, a separately reviewed plan must permit restricted ingress and verify each route.
 
 The request-log exclusion applies only to the project's `_Default` sink. It does not apply to other project sinks, folder or organization sinks, or other logging charges. Check those sinks separately.
 

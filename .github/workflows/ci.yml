@@ -17,12 +17,12 @@ env:
 
 jobs:
   lint:
+    if: github.event_name == 'pull_request'
     name: fmt and clippy (Linux)
     runs-on: ubuntu-latest
     env:
-      # Only default-branch jobs opt in, and only after the collector is active.
-      STOOP_REPORT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
-    steps:
+      STOOP_REPORT: "off"
+    steps: &lint_steps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,7 +36,7 @@ jobs:
         run: install -d -m 0700 "$RUNNER_TEMP/stoop"
       - name: Set up stoop
         id: stoop_setup
-        uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963 # v0.5.0
+        uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
         with:
           scope: linux-lint
       - run: stoop run -- cargo fmt --check
@@ -45,6 +45,17 @@ jobs:
         if: ${{ always() && !cancelled() && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
         # stoop: unwrapped -- sending a report is a side effect
         run: stoop report
+
+  lint_main:
+    name: fmt and clippy (Linux main)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: ${{ vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
+    steps: *lint_steps
 
   linux:
     name: tests (Linux)

@@ -298,10 +298,31 @@ class PlanGuardTest(unittest.TestCase):
         self.assert_rejects("bootstrap", candidate)
 
     def test_public_switches_remain_locked_and_can_be_disabled(self):
+        for name, env_index in (("reports_accepted", 2), ("reads_accepted", 4)):
+            for actions in (["create"], ["delete", "create"], ["create", "delete"], ["update"], ["no-op"]):
+                for enabled in (False, True):
+                    with self.subTest(switch=name, actions=actions, enabled=enabled):
+                        candidate = plan("runtime", existing=True)
+                        candidate["variables"][name]["value"] = enabled
+                        change = resource(candidate, "google_cloud_run_v2_service")["change"]
+                        change["actions"] = actions
+                        change["after"]["template"][0]["containers"][0]["env"][env_index]["value"] = str(enabled).lower()
+                        if enabled and "create" in actions:
+                            self.assert_rejects("runtime", candidate)
+                        else:
+                            self.assert_accepts("runtime", candidate)
+            candidate = plan("runtime")
+            candidate["variables"][name]["value"] = True
+            resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"][env_index]["value"] = "true"
+            self.assert_rejects("runtime", candidate)
+            candidate = plan("runtime", existing=True)
+            candidate["variables"][name]["value"] = True
+            candidate["resource_changes"] = [item for item in candidate["resource_changes"]
+                                               if item["type"] != "google_cloud_run_v2_service"]
+            self.assert_rejects("runtime", candidate)
+
         for name, env_index, finding in (
-            ("reports_accepted", 2, "STOOP-REPORT-01"),
             ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
-            ("reads_accepted", 4, "STOOP-READ-01"),
             ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
         ):
             with self.subTest(switch=name):

@@ -1,6 +1,6 @@
 name: Collector deploy
 
-# Called only by the dormant same-SHA-tested main-branch caller.
+# Called only by the same-SHA-tested main-branch caller.
 # Production requires a protected environment and a separately scoped identity.
 # WIF also binds the caller and reusable workflow references.
 on:
@@ -660,7 +660,7 @@ jobs:
           BADGE_READS_ACCEPTED: ${{ needs.deploy.outputs.badge_reads_accepted }}
           REPORT_AUDIENCE: ${{ needs.deploy.outputs.report_audience }}
           AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}
-        # stoop: unwrapped -- exercises read-only and deliberately rejected requests
+        # stoop: unwrapped -- probes rejected reports and totals; totals may update aggregate checkpoints
         run: |
           set -euo pipefail
           printf 'started=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
@@ -668,6 +668,7 @@ jobs:
           collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"
           collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -report-token -report-audience "$REPORT_AUDIENCE" -claim -claim-audience "$PUBLIC_ORIGIN"
       - name: Check project-scoped request logs
+        if: ${{ always() && steps.endpoints.outputs.started != '' }}
         shell: bash
         env:
           PROOF_STARTED: ${{ steps.endpoints.outputs.started }}
