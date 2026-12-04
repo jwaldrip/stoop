@@ -25,6 +25,14 @@ PROJECT_ROLES = {
         "roles/iam.workloadIdentityPoolViewer", "roles/firebasehosting.viewer",
     },
 }
+# Google role definitions list permissions as `service.resource.verb` and, for
+# newer services, as `service.googleapis.com/resource.verb`. Both forms are
+# accepted; the second form is dangerous unless its verb is on an exact read-only
+# allowlist (prefix matching would pass getAccessToken and similar).
+PERMISSION_FORMAT = re.compile(
+    r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}"
+    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.googleapis\.com/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
+SLASH_FORM_READ_VERBS = {"get", "list", "getIamPolicy", "getAttestationRules"}
 IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply", "run")
 WIF_IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply")
 RETIRED_IDENTITIES = ("apply", "bootstrap", "deploy", "proof")
@@ -128,9 +136,8 @@ def require_principal(ok, reason, principal):
 def state_authority(permissions):
     result = set()
     for permission in permissions:
-        require(isinstance(permission, str) and re.fullmatch(
-            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}", permission) is not None,
-            "invalid role permissions")
+        require(isinstance(permission, str) and PERMISSION_FORMAT.fullmatch(permission) is not None,
+                "invalid role permissions")
         if (permission.startswith("storage.") and permission != "storage.buckets.create"
                 and not permission.rsplit(".", 1)[-1].startswith(("get", "list", "view"))):
             result.add(permission)
@@ -139,7 +146,9 @@ def state_authority(permissions):
 
 def dangerous_permissions(permissions):
     authority = state_authority(permissions)
-    return (set(permissions) & DANGEROUS_PERMISSIONS) | authority
+    unclassified = {permission for permission in permissions if "/" in permission
+                    and permission.rsplit(".", 1)[-1] not in SLASH_FORM_READ_VERBS}
+    return (set(permissions) & DANGEROUS_PERMISSIONS) | authority | unclassified
 
 
 def check_bucket_metadata(number, bucket, metadata):
@@ -425,8 +434,7 @@ def role_index(definitions, project, number):
             "invalid role definition name")
         name = canonical_proof_role(name, project, number)
         permissions = array(definition.get("includedPermissions"), "role permissions")
-        require(all(isinstance(permission, str) and re.fullmatch(
-            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2,}", permission) is not None
+        require(all(isinstance(permission, str) and PERMISSION_FORMAT.fullmatch(permission) is not None
                     for permission in permissions) and len(permissions) == len(set(permissions)),
                 "invalid role permissions")
         require(name not in result, "duplicate role definition")

@@ -648,6 +648,24 @@ class GcpTrustTest(unittest.TestCase):
                 with self.assertRaises(trust.Invalid):
                     check(**data)
 
+    def test_resource_type_permission_names_are_read_but_only_read_verbs_are_safe(self):
+        read_only = ["iam.googleapis.com/workloadIdentityPools.get", "iam.googleapis.com/workloadIdentityPools.list",
+                     "iam.googleapis.com/workloadIdentityPools.getIamPolicy", "resourcemanager.projects.get"]
+        indexed = trust.role_index([role("roles/iam.workloadIdentityPoolViewer", read_only)], P, N)
+        self.assertEqual(trust.dangerous_permissions(indexed["roles/iam.workloadIdentityPoolViewer"]), set())
+        for permission in ("iam.googleapis.com/workloadIdentityPools.update",
+                           "iam.googleapis.com/workloadIdentityPools.setIamPolicy",
+                           "iam.googleapis.com/serviceAccounts.getAccessToken",
+                           "iam.googleapis.com/serviceAccounts.getOpenIdToken",
+                           "iam.googleapis.com/workloadIdentityPools.viewAndModify",
+                           "storage.googleapis.com/objects.create"):
+            with self.subTest(permission=permission):
+                self.assertEqual(trust.dangerous_permissions({permission}), {permission})
+        for permission in ("iam.googleapis.com/", "iam.googleapis.com/pools", "evil.example.com/pools.get",
+                           "iam.googleapis.com/pools.get/extra", "iam.googleapis.com//pools.get", "a/b.c", ""):
+            with self.subTest(rejected=permission), self.assertRaisesRegex(trust.Invalid, "invalid role permissions"):
+                trust.role_index([role("roles/viewer", [permission])], P, N)
+
     def test_incomplete_or_drifted_inventory_refuses(self):
         cases = {
             "missing role definition": lambda f: f["role_definitions"].__delitem__(0),
