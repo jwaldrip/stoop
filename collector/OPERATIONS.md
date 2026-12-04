@@ -335,14 +335,17 @@ Report intake requires a GitHub Actions OIDC token with audience `https://metric
 
 The push to `main` runs plans and protected applies. Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates. After bootstrap, verify Hosting logging and domain readiness before approving production. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
 
+Set `rollout_pr` to the reviewed rollout PR number (for the all-off baseline, `200`). The merge OID, not the current main tip, selects the run. If the merge was superseded, stop and review the later change before using its run.
+
 ```bash
-gh run list --repo "$repo" --workflow collector.yml --branch main --limit 10
-gh pr view 180 --repo "$repo" --json state,headRefOid,mergeCommit
-main_sha=$(gh api "$api/commits/main" --jq .sha)
+: "${rollout_pr:?set to the reviewed rollout PR number}"
+gh pr view "$rollout_pr" --repo "$repo" --json state,mergeCommit > "$tmp/rollout-pr.json"
+jq -e '.state == "MERGED" and (.mergeCommit.oid | type == "string" and test("^[0-9a-f]{40}$"))' "$tmp/rollout-pr.json" >/dev/null
+main_sha=$(jq -r '.mergeCommit.oid' "$tmp/rollout-pr.json")
 export main_sha
 run_id=$(gh run list --repo "$repo" --workflow collector.yml --branch main --limit 100 --json databaseId,headSha,event --jq '.[] | select(.headSha == env.main_sha and .event == "push") | .databaseId' | head -n 1)
 [[ "$run_id" =~ ^[0-9]+$ ]]
-gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
+gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha'
 gh api "$api/actions/runs/$run_id/pending_deployments"
 ```
 
@@ -370,14 +373,14 @@ Use the DNS owner's approved change path for exactly the records in `requiredDns
 
 ```bash
 gh run watch "$run_id" --repo "$repo" --exit-status
-gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha and .conclusion == "success"'
+gh run view "$run_id" --repo "$repo" --json headSha,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha and .conclusion == "success" and any(.jobs[]; .name == "release / deploy" and .conclusion == "success") and any(.jobs[]; .name == "release / proof" and .conclusion == "success")'
 gcloud run services describe stoop-metrics --project="$project" --region=us-central1 --format=json
 gcloud firestore fields ttls list --project="$project" --database='(default)' --format=json
 gcloud artifacts docker tags list "us-central1-docker.pkg.dev/$project/collector/stoop-metrics" --project="$project" --format=json
 curl --silent --show-error --include -H 'Origin: https://stoop.build' https://metrics.stoop.build/v1/totals
 ```
 
-Match the run to the reviewed main commit and inspect its checks, environment approvals and deploy proof. While auth routes are disabled, the proof verifies both routes return 410 and skips the claim flow without minting a token. Before reads are enabled, an uncached totals request should return 410 with `Access-Control-Allow-Origin: *`. A 410 does not prove data collection. Badge IDs come only from an authenticated claim; never invent one for a probe.
+Record the exact run, merge OID, serving revision, image digest and traffic split; confirm the digest matches the successful deploy's image output and 100% of traffic serves the revision. The proof uses a fresh Firebase Hosting `__session` cache key when reads are off, so its 410 tests the uncached route; the canonical URL can still return a previously cached 200 for up to 600 seconds. Track that expiry separately. While auth routes are disabled, the proof verifies both routes return 410 and skips the claim flow without minting a token. A 410 does not prove data collection. Badge IDs come only from an authenticated claim; never invent one for a probe.
 
 If the first public proof already failed, treat the deployed revision as unverified. Revert to a known-good revision through the reviewed CI path before investigating. On the first deployment there may be no previous collector revision: reverting the workflow's activation guard alone does not withdraw the deployed service. Keep all switches off and arrange a reviewed CI change that contains public serving before retrying; the current rail has no automatic first-deployment withdrawal. Read the failed run and serving revision without modifying them:
 

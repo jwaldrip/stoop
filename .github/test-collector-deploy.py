@@ -646,6 +646,16 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
             with self.subTest(missing=marker), self.assertRaises(AssertionError):
                 require_gate(document[:start] + section.replace(marker, "", 1) + document[end:])
 
+    def test_runbook_binds_approval_to_reviewed_merge_and_proof(self):
+        document = (ROOT / "collector/OPERATIONS.md").read_text()
+        self.assertIn('gh pr view "$rollout_pr" --repo "$repo" --json state,mergeCommit', document)
+        self.assertIn("main_sha=$(jq -r '.mergeCommit.oid'", document)
+        self.assertNotIn('main_sha=$(gh api "$api/commits/main"', document)
+        for job in ("release / deploy", "release / proof"):
+            self.assertIn(f'.name == "{job}" and .conclusion == "success"', document)
+        self.assertIn("100% of traffic serves the revision", document)
+        self.assertIn("Track that expiry separately", document)
+
     def test_registry_protection_tag_is_read_back(self):
         marker = self.directory / "tag-added"
         self._fake(

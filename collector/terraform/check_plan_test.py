@@ -150,6 +150,16 @@ class PlanGuardTest(unittest.TestCase):
         candidate = plan("runtime")
         candidate["variables"]["badge_reads_accepted"]["value"] = True
         self.assert_rejects("runtime", candidate)
+        candidate = plan("runtime", existing=True)
+        candidate["variables"]["badge_reads_accepted"]["value"] = True
+        candidate["planned_values"]["outputs"]["badge_reads_accepted"]["value"] = True
+        change = resource(candidate, "google_cloud_run_v2_service")["change"]
+        change["actions"] = ["update"]
+        env = change["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "BADGE_READS_ACCEPTED")["value"] = "true"
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("badge reads stay disabled until a reviewed change removes this lock", result.stderr)
         for name, value in (("REPORT_AUDIENCE", "https://example.com/v1/reports"),
                             ("REPORT_REPOSITORY_IDS", "1461965814"),
                             ("BADGE_READS_ACCEPTED", "true")):
