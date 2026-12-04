@@ -379,6 +379,12 @@ fn c12_explain_with_a_bundle_and_no_unit_proof_names_the_full_form() {
         stderr(&explained)
     );
     assert!(
+        stderr(&explained)
+            .contains("no attribution pass: the environment changed since the last full run"),
+        "{}",
+        stderr(&explained)
+    );
+    assert!(
         !stderr(&explained).contains("would run an attribution pass"),
         "{}",
         stderr(&explained)
