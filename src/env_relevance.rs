@@ -58,6 +58,12 @@ pub(crate) fn implicit(name: &str) -> bool {
         "LANGUAGE",
         "TZ",
         "TZDIR",
+        // Shell startup variables and exported functions affect commands implicitly.
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASH_ENV",
+        "ENV",
+        "PS4",
         // Go runtime, compiler, and module configuration.
         "GOFLAGS",
         "GOPATH",
@@ -147,6 +153,7 @@ pub(crate) fn implicit(name: &str) -> bool {
         "SSL_CERT_",
         "LD_",
         "DYLD_",
+        "BASH_FUNC_",
     ];
     EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -232,6 +239,14 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             break;
         }
         if bytes.contains(&0) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&bytes);
+            if hasher.update_reader(&mut file).is_err()
+                || hasher.finalize().to_hex().as_str() != expected_hash
+            {
+                result.complete = false;
+                break;
+            }
             continue;
         }
         if metadata.len() > MAX_TEXT_BYTES
@@ -244,12 +259,12 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             result.complete = false;
             break;
         }
-        if bytes.contains(&0) {
-            continue;
-        }
         if blake3::hash(&bytes).to_hex().as_str() != expected_hash {
             result.complete = false;
             break;
+        }
+        if bytes.contains(&0) {
+            continue;
         }
         for index in matcher.matches(&bytes).iter() {
             result
@@ -562,6 +577,12 @@ mod tests {
             "SSL_CERT_DIR",
             "DYLD_LIBRARY_PATH",
             "LD_LIBRARY_PATH",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "BASH_ENV",
+            "ENV",
+            "PS4",
+            "BASH_FUNC_fixture%%",
         ];
         for name in expected {
             assert!(implicit(name), "{name} affects runtime behavior");
@@ -661,6 +682,39 @@ mod tests {
         assert!(!proof.reasons.contains_key("CI_VAR"));
         assert!(proof.reasons.contains_key("\0ff"));
         assert!(!proof.reasons.contains_key("HAS-DASH"));
+    }
+
+    #[test]
+    fn binary_classification_requires_the_recorded_content_hash() {
+        let fixture = Fixture::new();
+        let candidates = names(&["NEEDED_VARIABLE"]);
+        for late_nul in [false, true] {
+            let input = fixture.file("changed-binary", b"NEEDED_VARIABLE");
+            let old = record(&fixture.0, std::slice::from_ref(&input), &[], "run", &[]);
+            let mut changed = vec![b'x'; if late_nul { BINARY_SAMPLE_BYTES } else { 0 }];
+            changed.push(0);
+            fs::write(fixture.0.join("changed-binary"), changed).unwrap();
+            let proof = record(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &candidates,
+                "run",
+                &[],
+            );
+            assert!(!proof.complete, "late NUL: {late_nul}");
+            assert!(proof.reasons.contains_key("NEEDED_VARIABLE"));
+            let decision = current(&fixture.0, &[input], &old, &candidates, "run", &[]).unwrap();
+            assert!(decision.contains_key("NEEDED_VARIABLE"));
+        }
+    }
+
+    #[test]
+    fn an_unchanged_large_binary_can_be_excluded() {
+        let fixture = Fixture::new();
+        let input = fixture.file("large-binary", &vec![0; MAX_TEXT_BYTES as usize + 1]);
+        let proof = record(&fixture.0, &[input], &names(&["NOT_IN_TEXT"]), "run", &[]);
+        assert!(proof.complete);
+        assert!(!proof.reasons.contains_key("NOT_IN_TEXT"));
     }
 
     #[test]

@@ -683,6 +683,9 @@ fn kill_group(pid: u32) {
 /// cannot match and the command runs. The salt itself is never hashed in.
 pub const SALT_VAR: &str = "STOOP_ENV_SALT";
 
+/// Reserved proof value for a variable that was explicitly tracked while unset.
+pub(crate) const ENV_UNSET: &str = "u";
+
 pub fn env_hash(name: &str, value: &str, salt: Option<&[u8]>) -> String {
     env_hash_bytes(name, value.as_bytes(), salt)
 }
@@ -705,12 +708,12 @@ pub fn env_hash_bytes(name: &str, value: &[u8], salt: Option<&[u8]>) -> String {
 fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String> {
     names
         .iter()
-        .filter_map(|name| {
-            let value = std::env::var_os(env_name(name))?;
-            Some((
-                name.clone(),
-                env_hash_bytes(name, value.as_encoded_bytes(), salt),
-            ))
+        .map(|name| {
+            let hash = std::env::var_os(env_name(name)).map_or_else(
+                || ENV_UNSET.to_string(),
+                |value| env_hash_bytes(name, value.as_encoded_bytes(), salt),
+            );
+            (name.clone(), hash)
         })
         .collect()
 }
@@ -750,7 +753,12 @@ fn environment_differences(
                 if old == new {
                     continue;
                 }
-                (name, "changed")
+                let reason = match (old.as_str() == ENV_UNSET, new.as_str() == ENV_UNSET) {
+                    (true, false) => "changed (added)",
+                    (false, true) => "changed (removed)",
+                    _ => "changed",
+                };
+                (name, reason)
             }
             (Some(_), None) => (saved.next().unwrap().0, "changed (removed)"),
             (None, Some(_)) => (current.next().unwrap().0, "changed (added)"),
@@ -5264,10 +5272,11 @@ mod flag_tests {
         for salt in [None, Some("secret salt".as_bytes())] {
             let actual = super::env_hashes(&names, salt);
             assert_eq!(actual[&names[0]], super::env_hash(&names[0], "value", salt));
-            assert!(!actual.contains_key(&names[1]));
+            assert_eq!(actual[&names[1]], "u");
             std::env::set_var(&names[1], "");
             let with_empty = super::env_hashes(&names, salt);
             assert_eq!(with_empty[&names[1]], super::env_hash(&names[1], "", salt));
+            assert_ne!(with_empty[&names[1]], actual[&names[1]]);
             std::env::remove_var(&names[1]);
             let expected = match salt {
                 None => blake3::hash(b"value").to_hex().to_string(),

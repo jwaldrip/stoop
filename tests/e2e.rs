@@ -127,6 +127,39 @@ fn shell_steps_in_different_working_directories_do_not_share_proofs() {
 }
 
 #[test]
+fn shell_startup_options_invalidate_an_unmentioned_environment_change() {
+    let w = Ws::new("shell-startup-env");
+    let script = w.root.join("script.sh");
+    fs::write(&script, "printf '%s\\n' \"$MISSING_BY_DESIGN\"\n").unwrap();
+    let run = |shellopts: Option<&str>| {
+        let mut command = support::stoop();
+        command
+            .args(["sh", script.to_str().unwrap()])
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("shell-store"))
+            .env("STOOP_LEARN_VOLATILE", "0");
+        if let Some(value) = shellopts {
+            command.env("SHELLOPTS", value);
+        }
+        command.output().unwrap()
+    };
+    let first = run(None);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    let changed = run(Some("nounset"));
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    assert!(!changed.status.success() && !skipped(&stderr), "{stderr}");
+    assert!(stderr.contains("env `SHELLOPTS` changed"), "{stderr}");
+}
+
+#[test]
 fn unchanged_inputs_skip_and_a_changed_input_runs() {
     let w = Ws::new("basic");
     let (c, e) = w.sh("cat in.txt > /dev/null");
@@ -888,16 +921,106 @@ fn force_include_wins_when_both_environment_options_name_the_same_variable() {
 }
 
 #[test]
+fn ignored_value_cannot_match_a_newly_forced_unset_name() {
+    let w = Ws::new("env-ignore-then-force-unset");
+    let run = |option: &str, value: Option<&str>| {
+        let mut command = support::stoop();
+        command
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "case",
+                option,
+                "CI_VARIANT",
+                "--",
+            ])
+            .args(["sh", "-c", "test \"${CI_VARIANT-}\" = pass"])
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("case-store"))
+            .env("STOOP_LEARN_VOLATILE", "0");
+        if let Some(value) = value {
+            command.env("CI_VARIANT", value);
+        }
+        command.output().unwrap()
+    };
+    let first = run("--ignore-env", Some("pass"));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let changed = run("--env", None);
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    assert!(!changed.status.success() && !skipped(&stderr), "{stderr}");
+    assert!(stderr.contains("env `CI_VARIANT` changed"), "{stderr}");
+}
+
+#[test]
+fn a_forced_absent_name_tracks_empty_and_nonempty_values() {
+    let w = Ws::new("env-forced-absent");
+    let store = w.root.with_extension("case-store");
+    let run = |value: Option<&str>| {
+        let mut command = support::stoop();
+        command
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "case",
+                "--env",
+                "GITHUB_HEAD_REF",
+                "--",
+                "true",
+            ])
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0");
+        if let Some(value) = value {
+            command.env("GITHUB_HEAD_REF", value);
+        }
+        command.output().unwrap()
+    };
+    let first = run(None);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let proof: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.join("proofs/case.json")).unwrap()).unwrap();
+    assert_eq!(proof["proofs"][0]["env"]["GITHUB_HEAD_REF"], "u");
+    assert!(skipped(&String::from_utf8_lossy(&run(None).stderr)));
+    for value in ["", "feature"] {
+        let changed = run(Some(value));
+        let stderr = String::from_utf8_lossy(&changed.stderr);
+        assert!(changed.status.success() && !skipped(&stderr), "{stderr}");
+        assert!(stderr.contains("env `GITHUB_HEAD_REF` changed"), "{stderr}");
+    }
+}
+
+#[test]
 fn old_format_proof_is_cold_even_with_tracer_version_fifteen() {
     let w = Ws::new("env-old-format");
     assert!(env_case(&w, "UNUSED_ENV", "one", &[], "run").contains("recorded"));
     let path = w.root.with_extension("case-store").join("proofs/case.json");
-    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    proof["v"] = 4.into();
-    proof["proofs"][0]["provenance"]["version"] = 15.into();
-    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
-    let output = env_case(&w, "UNUSED_ENV", "one", &[], "run");
-    assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    let recorded = fs::read(&path).unwrap();
+    for version in [4, 5] {
+        let mut proof: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+        proof["v"] = version.into();
+        proof["proofs"][0]["provenance"]["version"] = 15.into();
+        fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        let output = env_case(&w, "UNUSED_ENV", "one", &[], "run");
+        assert!(!skipped(&output) && output.contains("recorded"), "{output}");
+    }
 }
 
 #[test]
