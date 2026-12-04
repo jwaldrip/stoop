@@ -234,13 +234,13 @@ environment_readback() {
 firebase_get() {
   if [[ $mode == print ]]; then
     echo '# token=$(gcloud auth print-access-token)'
-    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$token") --output %q --write-out '\''%%{http_code}'\'' %q\n' "$tmp/firebase.json" "https://firebase.googleapis.com/v1beta1/projects/$project"
+    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\nheader = "x-goog-user-project: %%s"\\n'\'' "$token" "$project") --output %q --write-out '\''%%{http_code}'\'' %q\n' "$tmp/firebase.json" "https://firebase.googleapis.com/v1beta1/projects/$project"
     return 0
   fi
   local token status
   token=$(gcloud auth print-access-token)
   [[ -n $token ]] || { echo 'failed to obtain Firebase access token' >&2; return 1; }
-  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --output "$tmp/firebase.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project")
+  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\n' "$token" "$project") --output "$tmp/firebase.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project")
   unset token
   printf '%s\n' "$status" > "$tmp/firebase-status"
 }
@@ -251,10 +251,10 @@ firebase_add_if_missing() {
   if [[ $mode == print ]]; then
     notice 'Only for HTTP 404, add Firebase and poll the returned operation; all other non-200 responses fail.'
     echo '# token=$(gcloud auth print-access-token)'
-    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\nheader = "Content-Type: application/json"\\n'\'' "$token") --request POST --data '\''{}'\'' --output %q --write-out '\''%%{http_code}'\'' %q\n' "$tmp/firebase-operation.json" "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase"
+    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\nheader = "x-goog-user-project: %%s"\\nheader = "Content-Type: application/json"\\n'\'' "$token" "$project") --request POST --data '\''{}'\'' --output %q --write-out '\''%%{http_code}'\'' %q\n' "$tmp/firebase-operation.json" "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase"
     printf '# operation=$(jq -er %q %q)\n' '.name | select(type == "string" and test("^operations/[A-Za-z0-9_-]+$"))' "$tmp/firebase-operation.json"
     echo '# Repeat this operation read until done; fail on an operation error:'
-    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$token") --output %q --write-out %%{http_code} "https://firebase.googleapis.com/v1beta1/$operation"\n' "$tmp/firebase-poll.json"
+    printf '# curl --silent --show-error --config <(printf '\''header = "Authorization: Bearer %%s"\\nheader = "x-goog-user-project: %%s"\\n'\'' "$token" "$project") --output %q --write-out %%{http_code} "https://firebase.googleapis.com/v1beta1/$operation"\n' "$tmp/firebase-poll.json"
     return 0
   fi
   local status token operation url attempt completed
@@ -266,13 +266,13 @@ firebase_add_if_missing() {
   [[ $status == 404 ]] || { echo "Firebase lookup failed with HTTP $status" >&2; return 1; }
   token=$(gcloud auth print-access-token)
   [[ -n $token ]] || return 1
-  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$token") --request POST --data '{}' --output "$tmp/firebase-operation.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase")
+  status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\nheader = "Content-Type: application/json"\n' "$token" "$project") --request POST --data '{}' --output "$tmp/firebase-operation.json" --write-out '%{http_code}' "https://firebase.googleapis.com/v1beta1/projects/$project:addFirebase")
   [[ $status == 200 ]] || { echo "Firebase initialization failed with HTTP $status" >&2; return 1; }
   operation=$(jq -er '.name | select(type == "string" and test("^operations/[A-Za-z0-9_-]+$"))' "$tmp/firebase-operation.json")
   url=https://firebase.googleapis.com/v1beta1/$operation
   completed=false
   for attempt in {1..60}; do
-    status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --output "$tmp/firebase-poll.json" --write-out '%{http_code}' "$url")
+    status=$(curl --silent --show-error --config <(printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\n' "$token" "$project") --output "$tmp/firebase-poll.json" --write-out '%{http_code}' "$url")
     [[ $status == 200 ]] || { echo "Firebase operation lookup failed with HTTP $status" >&2; return 1; }
     jq -e '.error == null' "$tmp/firebase-poll.json" >/dev/null || { echo 'Firebase operation reported an error' >&2; return 1; }
     if jq -e '.done == true and (.response | type) == "object"' "$tmp/firebase-poll.json" >/dev/null; then completed=true; break; fi
