@@ -2752,7 +2752,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let started = units::profile::start();
     // With `STOOP_SPLIT` on, the decision engine judges the run before any attribution pass (spec 3.10). Explain judges
     // the suite it names, because it takes no roster. A run judges the roster it took.
-    let named = (explain && split && !hook_env_miss)
+    let named = (explain && split)
         .then(|| {
             let refusal = units_refusal(&cx, config_invalid, independent_false);
             unit_suite(&cx, &config, refusal)
