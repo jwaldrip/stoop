@@ -6453,12 +6453,13 @@ mod lookup_seen_tests {
         assert_eq!(with_seen.seen.len(), 3);
         assert_eq!(with_seen.seen.get("a", false), Some(Some(a.id.as_str())));
         assert_eq!(with_seen.seen.get("b", false), None);
-        assert_eq!(reads.count(), 10);
+        // Both missed proofs also check their output to report every cause.
+        assert_eq!(reads.count(), 12);
         let without_seen = legacy_lookup(&cx, "mixed", false);
         assert_eq!(without_seen.hit_idx, with_seen.hit_idx);
         assert_eq!(without_seen.why, with_seen.why);
         assert_eq!(without_seen.seen.len(), 0);
-        assert_eq!(reads.count(), 17);
+        assert_eq!(reads.count(), 21);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
