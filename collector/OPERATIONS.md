@@ -300,6 +300,8 @@ Before approving bootstrap, inventory and read back the project, folder and orga
 
 Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the site does not exist yet, verify its configuration and destinations after bootstrap and before production approval. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, do not approve production.
 
+An integration that shows the first-run **Get started** onboarding wizard, rather than an existing product-export configuration, satisfies the Hosting configuration check as un-onboarded. Do not finish the wizard during verification.
+
 The commands below collect evidence for that review. Successful commands alone do not establish that every page was inventoried, that all destination retention is acceptable, or that Hosting logging is disabled.
 
 ```bash
