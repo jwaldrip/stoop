@@ -50,7 +50,8 @@ use version::TRACER_VERSION;
 pub fn supported() -> bool {
     #[cfg(target_os = "macos")]
     if macos::requested() {
-        return true;
+        // A recorded proof is trusted only where the tracer that made it can still run.
+        return macos::capability().is_ok();
     }
     cfg!(all(
         target_os = "linux",

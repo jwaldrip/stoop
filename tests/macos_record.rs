@@ -389,3 +389,57 @@ fn the_doctor_reports_that_tracing_works() {
     assert!(stdout.contains("tracing is off"), "{stdout}");
     assert_eq!(off.status.code(), Some(1));
 }
+
+#[test]
+fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() {
+    if skip("a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents") {
+        return;
+    }
+    let w = Work::new("eexist");
+    w.write("d/child.txt", "one");
+    let script = "mkdir d 2>/dev/null; cat d/child.txt > out.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("d/child.txt", "two");
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "two");
+}
+
+#[test]
+fn listing_the_repository_root_stops_the_recording() {
+    if skip("listing_the_repository_root_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("rootlist");
+    let (_, first) = w.sh("for f in *; do echo $f; done > out.txt");
+    assert!(!recorded(&first), "{first}");
+    assert!(first.contains("repository root"), "{first}");
+}
+
+#[test]
+fn input_inherited_on_standard_input_stops_the_recording() {
+    if skip("input_inherited_on_standard_input_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("stdin");
+    let out = w
+        .command(&[
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "t",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat in.txt > out.txt",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!recorded(&stderr), "{stderr}");
+    assert!(stderr.contains("standard input"), "{stderr}");
+}

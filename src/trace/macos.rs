@@ -71,6 +71,7 @@ const PTHREAD_CHDIR_LOST: &str =
 const AFTER_EXIT: &str = "the tracer reported an event after its process had exited";
 const PID_REUSED: &str = "a pid was reused before its exit was seen";
 const ROOT_EXIT_UNSEEN: &str = "the command's exit was not seen by the tracer";
+const TRACER_FAILED: &str = "the tracer exited with a failure status after it stopped";
 const NO_CLEAN_STOP: &str = "the tracer did not report a clean stop";
 const STILL_RUNNING: &str = "processes were still running when the tracer stopped";
 const INTERRUPTED: &str = "the tracer had to be interrupted to stop";
@@ -153,6 +154,8 @@ pub struct Diagnostic {
     pub unplaced: BTreeSet<(i32, String)>,
     /// Paths written through a call that follows a final symlink.
     pub follow_writes: HashSet<PathBuf>,
+    /// Directories a descriptor-relative lookup was resolved against.
+    pub fd_bases: HashSet<PathBuf>,
     /// Where the tree connected, as `address:port`, for the message.
     pub network: Vec<String>,
     /// When the command was released, for the change-time guard. `None` before it is set.
@@ -291,6 +294,11 @@ pub struct Observer {
     pending_paths: HashMap<(u32, u64), Vec<PathBuf>>,
     spawn_info: HashMap<(u32, u32), SpawnInfo>,
     follow_writes: HashSet<PathBuf>,
+    /// How many calls wrote each path, so a failed call's write can be taken back.
+    write_counts: HashMap<PathBuf, u32>,
+    /// The writes each call made, until its result says whether it failed.
+    pending_writes: HashMap<(u32, u64), Vec<(PathBuf, bool)>>,
+    fd_bases: HashSet<PathBuf>,
     census: BTreeMap<String, u64>,
     net_census: BTreeMap<String, u64>,
     network: Vec<String>,
@@ -349,6 +357,9 @@ impl Observer {
             pending_paths: HashMap::new(),
             spawn_info: HashMap::new(),
             follow_writes: HashSet::new(),
+            write_counts: HashMap::new(),
+            pending_writes: HashMap::new(),
+            fd_bases: HashSet::new(),
             census: BTreeMap::new(),
             net_census: BTreeMap::new(),
             network: Vec::new(),
@@ -733,13 +744,42 @@ impl Observer {
             } => self.path_event(pid, ts, &op, dirfd, value, &path),
             Record::Fail { errno, entry } => {
                 self.pending_opens.remove(&(pid, entry));
+                // A call that failed did not write or create anything: the paths it named were
+                // only looked at, so they are inputs again.
+                for (path, created) in self
+                    .pending_writes
+                    .remove(&(pid, entry))
+                    .unwrap_or_default()
+                {
+                    if created {
+                        if let Some(at) = self.trace.created_dirs.iter().rposition(|p| *p == path) {
+                            self.trace.created_dirs.remove(at);
+                        }
+                    }
+                    let count = self.write_counts.entry(path.clone()).or_insert(1);
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.trace.written.remove(&path);
+                        self.follow_writes.remove(&path);
+                    }
+                    self.read(path);
+                }
                 for path in self.pending_paths.remove(&(pid, entry)).unwrap_or_default() {
-                    self.errnos.insert(path.clone(), errno);
+                    // An error that depends on more than presence is never overwritten by a
+                    // later, tolerated one for the same path.
+                    let keep = self
+                        .errnos
+                        .get(&path)
+                        .is_some_and(|earlier| !TOLERATED_ERRNO.contains(earlier));
+                    if !keep {
+                        self.errnos.insert(path.clone(), errno);
+                    }
                     self.failed.insert(path);
                 }
             }
             Record::Ret { entry, fd } => {
                 self.pending_paths.remove(&(pid, entry));
+                self.pending_writes.remove(&(pid, entry));
                 let open = self.pending_opens.remove(&(pid, entry));
                 if let Some(member) = self.members.get_mut(&pid) {
                     match open {
@@ -811,6 +851,11 @@ impl Observer {
                 other,
                 aflags,
             } => {
+                // A spawn that replaces the calling process has no child to follow, so its file
+                // actions would apply to a process whose state this tracer still holds as before.
+                if aflags & POSIX_SPAWN_SETEXEC != 0 {
+                    self.flag(SPAWN_SETEXEC);
+                }
                 self.spawn_info.insert(
                     (pid, tid),
                     SpawnInfo {
@@ -1003,10 +1048,22 @@ impl Observer {
             self.pending_paths.clear();
             self.flag(TOO_MANY_CALLS);
         }
+        // Two calls that began at one instant in one process cannot be told apart in the
+        // records, so a failure could be matched to the wrong call.
+        if self.recording
+            && !op.ends_with(":2")
+            && self
+                .pending_paths
+                .get(&(pid, ts))
+                .is_some_and(|paths| !paths.is_empty())
+        {
+            self.flag(SAME_INSTANT);
+        }
         self.pending_paths
             .entry((pid, ts))
             .or_default()
             .push(resolved.clone());
+        let key = (pid, ts);
         let op = canonical_op(op);
         let op = op.as_str();
         match op {
@@ -1022,7 +1079,7 @@ impl Observer {
                 let writes = flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
                 let writable = flags & (O_WRONLY | O_RDWR | O_APPEND) != 0;
                 if writes {
-                    self.write(resolved.clone(), open_follows(flags));
+                    self.write_at(key, resolved.clone(), open_follows(flags), false);
                 } else {
                     self.content(resolved.clone(), flags & O_DIRECTORY != 0);
                 }
@@ -1050,10 +1107,12 @@ impl Observer {
             }
             "mkdir" => {
                 self.trace.created_dirs.push(resolved.clone());
-                self.write(resolved, false);
+                self.write_at(key, resolved, false, true);
             }
-            "rmdir" | "unlink" | "renamefrom" | "renameto" => self.write(resolved, false),
-            "wr" => self.write(resolved, true),
+            "rmdir" | "unlink" | "renamefrom" | "renameto" => {
+                self.write_at(key, resolved, false, false)
+            }
+            "wr" => self.write_at(key, resolved, true, false),
             _ => self.flag(format!(
                 "the tracer printed an operation this parser does not know: {}",
                 shown_text(op)
@@ -1072,7 +1131,17 @@ impl Observer {
         touch.content |= !directory;
     }
 
+    /// A write a system call made, kept until the call's result says it did not fail.
+    fn write_at(&mut self, key: (u32, u64), path: PathBuf, follows: bool, created: bool) {
+        self.pending_writes
+            .entry(key)
+            .or_default()
+            .push((path.clone(), created));
+        self.write(path, follows);
+    }
+
     fn write(&mut self, path: PathBuf, follows: bool) {
+        *self.write_counts.entry(path.clone()).or_insert(0) += 1;
         if follows {
             self.follow_writes.insert(path.clone());
         }
@@ -1096,6 +1165,7 @@ impl Observer {
             return match entry {
                 Some(entry) => {
                     let base = self.physical(&entry.path);
+                    self.fd_bases.insert(base.clone());
                     Some(join(&base, Path::new(path)))
                 }
                 None => {
@@ -1130,6 +1200,7 @@ impl Observer {
         if let Some(fd) = dirfd.filter(|fd| *fd != AT_FDCWD) {
             let entry = fds.get(&fd)?;
             let base = self.physical(&entry.path);
+            self.fd_bases.insert(base.clone());
             return Some(join(&base, Path::new(path)));
         }
         match cwd {
@@ -1178,6 +1249,7 @@ impl Observer {
             execs: self.execs,
             unplaced: self.unplaced,
             follow_writes: self.follow_writes,
+            fd_bases: self.fd_bases,
             network: self.network,
             started: None,
             trace: self.trace,
@@ -1321,7 +1393,17 @@ fn join(base: &Path, path: &Path) -> PathBuf {
         match part {
             Component::RootDir => out.push("/"),
             Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => out.push(".."),
+            // `..` is applied here only where the name before it is a real directory: through a
+            // symbolic link it leads somewhere else, so it stays for the recorder to resolve.
+            Component::ParentDir => {
+                let real_dir =
+                    std::fs::symlink_metadata(&out).is_ok_and(|md| md.file_type().is_dir());
+                if !real_dir {
+                    out.push("..");
+                } else if out != Path::new("/") {
+                    out.pop();
+                }
+            }
             Component::Normal(name) => out.push(name),
         }
     }
@@ -1910,6 +1992,12 @@ fn run_controlled(
     };
     if !gone {
         observer.push_reason(LEFT_RUNNING);
+    } else if stopped_by_itself {
+        if let Ok(Some(status)) = tracing.try_wait() {
+            if !status.success() {
+                observer.push_reason(TRACER_FAILED);
+            }
+        }
     }
     if code.is_none() {
         observer.push_reason(STATUS_UNKNOWN);
@@ -1917,6 +2005,21 @@ fn run_controlled(
     let mut diagnostic = observer.finish(code.unwrap_or(1));
     diagnostic.started = Some(started);
     Ok(diagnostic)
+}
+
+/// Whether standard input is `/dev/null` (or closed), which supplies nothing to the command.
+fn stdin_is_empty() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(0, &mut stat) } != 0 {
+        return true;
+    }
+    let Ok(null) = std::fs::metadata("/dev/null") else {
+        return false;
+    };
+    null.file_type().is_char_device()
+        && u64::try_from(stat.st_rdev).is_ok_and(|rdev| rdev == null.rdev())
+        && (stat.st_mode & libc::S_IFMT) == libc::S_IFCHR
 }
 
 /// The opt-in for recording on macOS: `STOOP_MACOS_TRACE=dtrace`.
@@ -2021,6 +2124,7 @@ pub fn record(
     capability().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
     let program = script::build(&available_syscalls()?);
     dump_program(&program);
+    let inherits_input = !stdin_is_empty();
     let mut diagnostic = run_controlled(
         dtrace_command(),
         &program,
@@ -2032,6 +2136,12 @@ pub fn record(
         Control::for_run(),
         Mode::Record { allow_network },
     )?;
+    if inherits_input {
+        diagnostic.trace.unsound.push(
+            "the command inherited standard input that is not /dev/null, and what it reads from a descriptor it did not open is not traced"
+                .into(),
+        );
+    }
     finalize(&mut diagnostic, scope);
     Ok(diagnostic.trace)
 }
@@ -2199,11 +2309,63 @@ fn finalize(d: &mut Diagnostic, scope: &Scope<'_>) {
                 if t.written.contains(path) || t.is_output(path) {
                     continue;
                 }
-                if let Ok(md) = std::fs::symlink_metadata(path) {
-                    let skip =
-                        md.file_type().is_dir() && (!touch.listed || own_parents.contains(path));
-                    if !skip && changed(&md) {
-                        moved.push(shown_text(&path.to_string_lossy()));
+                if path.components().any(|c| c == Component::ParentDir) {
+                    reasons.push(format!(
+                        "it named {} through `..` after a symbolic link or a name that is not there, which a proof cannot place",
+                        shown_text(&path.to_string_lossy())
+                    ));
+                }
+                if touch.listed && (path == scope.root || *path == scope.real_root) {
+                    reasons.push(
+                        "it listed the repository root, which a whole-command proof does not fingerprint"
+                            .into(),
+                    );
+                }
+                let shown = || shown_text(&path.to_string_lossy());
+                match std::fs::symlink_metadata(path) {
+                    Ok(md) => {
+                        // A directory used only to look things up, or listed by the command's own
+                        // writes, changes without the command having depended on it; one a
+                        // descriptor-relative lookup was resolved against is the route to what
+                        // was read.
+                        let skip = md.file_type().is_dir()
+                            && (!(touch.listed || d.fd_bases.contains(path))
+                                || own_parents.contains(path));
+                        if !skip && changed(&md) {
+                            moved.push(shown());
+                        }
+                        if md.file_type().is_symlink() {
+                            // What the link led to is what was read.
+                            match std::fs::metadata(path) {
+                                Ok(target) => {
+                                    let skip_target = target.is_dir()
+                                        && (!(touch.listed || d.fd_bases.contains(path))
+                                            || own_parents.contains(path));
+                                    if !skip_target && changed(&target) {
+                                        moved.push(shown());
+                                    }
+                                }
+                                Err(_) if touch.content && !d.failed.contains(path) => {
+                                    reasons.push(format!(
+                                        "{} was read through a link that no longer leads anywhere",
+                                        shown()
+                                    ));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        // A path the command found must still be there. One it looked for and did
+                        // not find is allowed to stay missing.
+                        if touch.read && !d.failed.contains(path) {
+                            let why = if error.kind() == io::ErrorKind::NotFound {
+                                "disappeared while the command ran or is no longer where it was read"
+                            } else {
+                                "could not be examined after the run"
+                            };
+                            reasons.push(format!("{} {why}", shown()));
+                        }
                     }
                 }
                 let mut parent = path.parent();
@@ -3590,6 +3752,78 @@ mod tests {
         );
         let d = finished(o);
         assert!(reasons(&d).iter().any(|r| r.contains("did not see opened")));
+    }
+
+    #[test]
+    fn a_failed_mkdir_does_not_turn_an_existing_directory_into_an_output() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ev_at(10, 100, "mkdir", "-", "-", "/work/existing"),
+                &fail_with(100, 17, 10, "/work/existing"),
+                &ev_at(20, 100, "mkdir", "-", "-", "/work/fresh"),
+            ],
+        );
+        let d = finished(o);
+        assert_eq!(d.trace.created_dirs, [PathBuf::from("/work/fresh")]);
+        assert!(!d.trace.written.contains(Path::new("/work/existing")));
+        assert!(d.trace.written.contains(Path::new("/work/fresh")));
+        assert!(d.trace.touched.contains_key(Path::new("/work/existing")));
+    }
+
+    #[test]
+    fn a_tolerated_error_does_not_erase_an_earlier_permission_error_for_the_same_path() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ev_at(10, 100, "access", "-", "-", "/work/file"),
+                &fail_with(100, 13, 10, "/work/file"),
+                &ev_at(20, 100, "readlink", "-", "-", "/work/file"),
+                &fail_with(100, 22, 20, "/work/file"),
+            ],
+        );
+        let d = finished(o);
+        assert!(
+            reasons(&d).iter().any(|r| r.contains("error 13")),
+            "{:?}",
+            reasons(&d)
+        );
+    }
+
+    #[test]
+    fn a_setexec_spawn_is_refused_without_any_child_edge() {
+        let mut o = recorder();
+        feed(&mut o, &["SFAH\t0.5\t100\t7\t0\t0\t0\t64"]);
+        let d = finished(o);
+        assert!(reasons(&d).iter().any(|r| r.contains("replaced itself")));
+    }
+
+    #[test]
+    fn two_calls_that_began_at_one_instant_are_refused_when_recording() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ev_at(10, 100, "stat", "-", "-", "/work/a"),
+                &ev_at(10, 100, "stat", "-", "-", "/work/b"),
+            ],
+        );
+        let d = finished(o);
+        assert!(reasons(&d).iter().any(|r| r.contains("same instant")));
+    }
+
+    #[test]
+    fn dot_dot_is_applied_after_a_real_directory_and_kept_after_anything_else() {
+        assert_eq!(
+            join(Path::new("/"), Path::new("/usr/bin/../lib")),
+            PathBuf::from("/usr/lib")
+        );
+        assert_eq!(
+            join(Path::new("/"), Path::new("/no/such/dir/../x")),
+            PathBuf::from("/no/such/dir/../x")
+        );
     }
 
     #[test]

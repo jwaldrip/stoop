@@ -467,7 +467,21 @@ pub(super) enum Class {
     Unmodelled,
 }
 
+/// Calls that return values a proof cannot compare later: per-entry attributes of a directory
+/// listing and extended attribute contents. A run that makes one is not recorded.
+const REFUSED: &[&str] = &[
+    "getattrlistbulk",
+    "getdirentriesattr",
+    "getxattr",
+    "fgetxattr",
+    "listxattr",
+    "flistxattr",
+];
+
 pub(super) fn classify(name: &str) -> Class {
+    if REFUSED.contains(&name) {
+        return Class::Unmodelled;
+    }
     if NETWORK_CALLS.contains(&name) && !OTHER_MODELLED.contains(&name) {
         return Class::Network;
     }
@@ -838,6 +852,10 @@ mod tests {
     #[test]
     fn every_modelled_call_is_classified_known_and_the_unknown_stays_unknown() {
         for name in every_name() {
+            if REFUSED.contains(&name.as_str()) {
+                assert_eq!(classify(&name), Class::Unmodelled, "{name}");
+                continue;
+            }
             assert_ne!(classify(&name), Class::Unmodelled, "{name}");
         }
         assert_eq!(classify("connect"), Class::Network);
