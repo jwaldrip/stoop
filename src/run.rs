@@ -4293,6 +4293,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
+            if std::env::var_os("STOOP_DEBUG").is_some() {
+                eprintln!(
+                    "stoop: debug: environment policy hook={} full_read={}",
+                    hook.is_some(),
+                    trace.reads_full_environment
+                );
+            }
             let mut relevance = if hook.is_some() || trace.reads_full_environment {
                 crate::env_relevance::record_all(&env_candidates, &mention)
             } else {
