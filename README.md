@@ -117,25 +117,24 @@ Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop runs commands
 
 ### Wrapper status protocol
 
-On Unix, `stoop run --status-fd N -- command ...` writes JSON lines to an inherited, writable descriptor numbered 3 or higher. Use a fresh private pipe or file, drain it concurrently, and preserve every byte through EOF. Stoop sets close-on-exec so the command cannot write to that descriptor. Windows does not support this option.
+On Unix, `stoop run --status-fd N -- command ...` writes JSON lines to an inherited writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, and preserve the complete stream through EOF. Close all aliases visible to the child. Close-on-exec prevents direct inheritance, but does not protect a reachable file or another process's descriptor from same-user access. Windows does not support this option.
 
-`{"event":"launched"}` is written before stoop attempts to start the command. It can precede a failed spawn, so it means the command **may** have started. A final `event: "result"` object contains `decision` (`ran`, `skipped`, or `refused`), `how`, `key`, `traced`, `exit`, and `started`. A successful restore adds `restored` with `entries` and `bytes`. A hook refusal can include `reason`. `exit` is the process exit status; a command that exits 2 still has `started: true`. Existing exit codes do not change.
-`how` is `recorded`, `unrecorded`, `failed`, `untraced`, `units`, `skipped`, or `refused`. `key` is the selected proof key, or null on a hook refusal. `traced` is a boolean on ordinary outcomes and null on a refusal. `started` means the launch event was written, so it may be true even if the spawn failed. A result describes the completed decision; the launch event is the conservative source for retry safety.
+`{"event":"launched"}` precedes an attempt to start the command; it can also precede a failed spawn. A final `event: "result"` object contains `decision` (`ran`, `skipped`, `refused`, or `error`), `how`, `key`, `traced`, `exit`, and `started`. A restore can add `restored` with `entries` and `bytes`. `started` means the launch event was written, not that spawn succeeded. A command exiting 2 reports `exit: 2` and `started: true`. Exit status semantics are unchanged. `how` is recorded, unrecorded, failed, untraced, units, skipped, or refused. The key can be empty or null when no proof was selected. The `traced` field reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.
 
-After stoop has exited and the complete, intact stream has been read, a wrapper may retry plainly only if there is no `launched` event and no `skipped` result. If `launched` is present without a result, the outcome is unknown: do not retry. Treat a truncated, lost, replaced, or otherwise untrustworthy stream as unknown too. The command or a helper may have had side effects even when stoop exits abnormally. A skipped result is success, not a request to retry. The launch event is conservative and can appear even when a spawn fails or a diagnostic cannot start.
+After stoop exits and the complete, intact stream has been read, a wrapper may retry only on a trusted `result` with `decision: "refused"` and `retry_safe: true`, with no launch event. Empty, malformed, truncated, or inaccessible streams are unknown and never authorize a retry. A launch without a result is also unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The retry guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.
 
 | Path | Status and command |
 |---|---|
 | Unknown option, invalid `STOOP_PASS_ENV`, or refused descriptor | No line; command not started |
-| Hook refusal | Refused result; command not started |
-| Invalid restore or store route, conflicting hook configuration | Refused result; command not started |
+| Invalid hook syntax detected during preflight | Refused result with `retry_safe: true`; command not started |
+| Other hook refusal, invalid restore or store route | Error result; no automatic retry |
 | Unusable proof store | May run without recording; launch event before command |
-| Expanded or ambiguous hook shapes | May run the resolved full form; launch event before command |
+| Expanded or ambiguous hook shapes | Runs the recovered full form or the typed argv; launch event before command |
 | `STOOP_OFF` or untraced platform | Launch event before command, then result |
 | Stoop killed or crashes after launch | Launch event remains; result may be absent, so outcome is unknown |
 | Valid proof skip | Skipped result, no launch event; do not rerun |
 
-Helpers such as probes can run before the command and may have side effects. This contract covers the wrapped command, not those helpers. A wrapper must provide its own suitable plain command when hooks transform arguments. A separate `--status-file` option is not provided: callers can open a file and pass its descriptor, avoiding file ownership and replacement ambiguity.
+Probes and other helpers can run before the command and may have side effects. Hook transformations can change the correct plain argv and environment. No `--status-file` option is provided: a caller-visible file is not a trustworthy retry channel.
 
 Linux traces `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and `RESOLVE_NO_MAGICLINKS` for relative paths without `..` or followed symlinks. It refuses other resolution flags, paths beneath `/proc`, shared argument memory, shared descriptor tables or filesystem contexts, and detected resolution races. Creating a missing final component without `O_EXCL` is also refused.
 

@@ -182,13 +182,17 @@ fn read_report(mut file: File) -> Option<String> {
     set_flag(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK).ok()?;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
-    while bytes.len() < REPORT_CAP {
+    loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) if bytes.len() + n <= REPORT_CAP => bytes.extend_from_slice(&chunk[..n]),
+            Ok(_) => return None,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return None,
         }
+    }
+    if !bytes.ends_with(b"\n") {
+        return None;
     }
     let text = String::from_utf8(bytes).ok()?;
     text.lines().last().map(str::to_string)

@@ -206,7 +206,7 @@ fn run_def() -> Value {
             "type": "object",
             "required": ["decision", "how", "key", "exit_code", "signal", "timed_out", "traced", "stdout", "stderr"],
             "properties": {
-                "decision": {"type": "string", "enum": ["skipped", "ran", "refused", "unknown"], "description": "unknown: stoop did not report one (it was stopped, or crashed)."},
+                "decision": {"type": "string", "enum": ["skipped", "ran", "refused", "error", "unknown"], "description": "unknown: stoop did not report one (it was stopped, or crashed)."},
                 "how": {"type": "string"},
                 "key": {"type": ["string", "null"]},
                 "exit_code": {"type": ["integer", "null"]},
@@ -572,7 +572,10 @@ fn run_tool(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> St
         .report
         .as_deref()
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|value| value.get("decision").is_some());
+        .filter(|value| {
+            value.get("event").and_then(Value::as_str) == Some("result")
+                && value.get("decision").is_some()
+        });
     let field = |name: &str| {
         report
             .as_ref()
@@ -583,6 +586,7 @@ fn run_tool(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> St
     let decision = field("decision").as_str().unwrap_or("unknown").to_string();
     let is_error = decision == "unknown"
         || decision == "refused"
+        || decision == "error"
         || finished.timed_out
         || finished.code != Some(0);
     Ok((

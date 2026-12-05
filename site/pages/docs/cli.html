@@ -164,21 +164,21 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dd>Print nothing about the decision. The command's own output is untouched.</dd>
 </dl>
 <h2 id="wrapper-status">Wrapper status protocol</h2>
-<p>Pass <code>--status-fd N</code> before <code>--</code>, with an open writable descriptor numbered 3 or higher. Use a fresh private pipe or file, drain it concurrently, and retain the complete stream through EOF. Stoop closes the descriptor on exec so the command cannot write the report. Windows does not support this option.</p>
-<p><code>{"event":"launched"}</code> is written before attempting to start the command. It means the command may have started, even if the spawn later fails. A final <code>event: "result"</code> object has <code>decision</code> (ran, skipped, or refused), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>. A restore may add <code>restored</code> with <code>entries</code> and <code>bytes</code>; hook refusals can include <code>reason</code>. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>; exit status semantics are unchanged.</p>
-<p><code>how</code> is recorded, unrecorded, failed, untraced, units, skipped, or refused. <code>key</code> is the selected proof key, or null on hook refusal. <code>traced</code> is a boolean on ordinary outcomes and null on refusal. <code>started</code> means the launch event was written; it may be true even if spawn failed. Use the launch event for conservative retry safety.</p>
-<p>Once stoop exits and the complete, intact stream is read, a wrapper may retry plainly only when no launch event and no skipped result are present. A launch without a result has an unknown outcome and must not be retried. A truncated, lost, replaced, or untrustworthy stream is also unknown. A skipped result is success and must not be rerun.</p>
+<p>Pass <code>--status-fd N</code> before <code>--</code>, with an open writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, preserve the complete stream through EOF, and close child-visible aliases. Close-on-exec prevents direct inheritance but does not protect a reachable file or another process's descriptor. Windows does not support this option.</p>
+<p><code>{"event":"launched"}</code> precedes an attempt to start the command and may precede a failed spawn. A final <code>event: "result"</code> has <code>decision</code> (ran, skipped, refused, or error), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>. A restore can add <code>restored</code> with <code>entries</code> and <code>bytes</code>. <code>started</code> means the launch event was written. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>.</p>
+<p><code>how</code> is recorded, unrecorded, failed, untraced, units, skipped, or refused. The key can be empty or null when no proof was selected. <code>traced</code> reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.</p>
+<p>After stoop exits and the complete, intact stream is read, retry only on a trusted result with <code>decision: "refused"</code> and <code>retry_safe: true</code>, without a launch event. An empty, malformed, truncated, or inaccessible stream is unknown and never authorizes a retry. A launch without a result is unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.</p>
 <table><thead><tr><th>Path</th><th>Status and command</th></tr></thead><tbody>
 <tr><td>Unknown option, invalid STOOP_PASS_ENV, refused descriptor</td><td>No line; command not started</td></tr>
-<tr><td>Hook refusal</td><td>Refused result; command not started</td></tr>
-<tr><td>Invalid restore or store route, conflicting hook configuration</td><td>Refused result; command not started</td></tr>
+<tr><td>Invalid hook syntax detected during preflight</td><td>Refused result with retry_safe true; command not started</td></tr>
+<tr><td>Other hook refusal, invalid restore or store route</td><td>Error result; no automatic retry</td></tr>
 <tr><td>Unusable proof store</td><td>May run without recording; launch event before command</td></tr>
-<tr><td>Expanded or ambiguous hook shapes</td><td>May run the resolved full form; launch event before command</td></tr>
+<tr><td>Expanded or ambiguous hook shapes</td><td>Runs the recovered full form or typed argv; launch event before command</td></tr>
 <tr><td>STOOP_OFF or untraced platform</td><td>Launch event before command, then result</td></tr>
 <tr><td>Stoop killed or crashes after launch</td><td>Launch event remains; a missing result means unknown outcome</td></tr>
 <tr><td>Valid proof skip</td><td>Skipped result, no launch event; do not rerun</td></tr>
 </tbody></table>
-<p>Probes and other helpers can run before the wrapped command and may have side effects. Supply a suitable plain command when hooks transform arguments. There is no separate <code>--status-file</code>: open a file and pass its descriptor, avoiding file ownership and replacement ambiguity.</p>
+<p>Probes and other helpers can run before the command and may have side effects. Hook transformations can change the correct plain argv and environment. There is no separate <code>--status-file</code>: a caller-visible file is not a trustworthy retry channel.</p>
 
 
 <h2 id="environment">Environment</h2>

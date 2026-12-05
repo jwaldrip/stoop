@@ -1437,6 +1437,10 @@ fn check_status_fd(fd: i32) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err(format!("--status-fd {fd} is not writable"));
+    }
     Ok(())
 }
 
@@ -1465,7 +1469,7 @@ fn take_status_fd(_fd: i32) -> Result<(), String> {
     Ok(())
 }
 // A launch record is committed before any command can be started, including panic fallback.
-// A failed write refuses the launch, so an empty status stream remains safe to retry.
+// Failed delivery stops launch; a missing status stream is always an unknown outcome.
 #[cfg(unix)]
 static STATUS_LAUNCH: std::sync::Mutex<Option<(i32, bool)>> = std::sync::Mutex::new(None);
 
@@ -1490,7 +1494,12 @@ fn announce_status_launch() {
         {
             continue;
         }
-        eprintln!("stoop: cannot write launch status; refusing to start the command");
+        drop(state);
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "stoop: cannot write launch status; refusing to start the command"
+        );
         std::process::exit(2);
     }
 }
@@ -1526,11 +1535,21 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     {
         *STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, false));
     }
+    if !o.literal {
+        if let Err(error) = run::units::hook::parse(&o.argv) {
+            eprintln!("stoop: {}", safe_workflow(&error));
+            emit_decision(
+                fd,
+                serde_json::json!({"event":"result", "decision":"refused", "how":"refused", "key":null, "traced":null, "exit":2, "started":false, "reason":"invalid hook syntax; see stderr", "retry_safe":true}),
+            );
+            return 2;
+        }
+    }
     if let Some(error) = run::hook_refusal(&o) {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
-            serde_json::json!({"event":"result", "decision": "refused", "how": "refused", "key": null, "traced": null, "exit": 2, "started": false, "reason": error}),
+            serde_json::json!({"event":"result", "decision": "error", "how": "refused", "key": null, "traced": null, "exit": 2, "started": false, "reason": "hook refused; see stderr", "retry_safe": false}),
         );
         return 2;
     }
@@ -1547,12 +1566,12 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     };
     let started_command = status_launch_announced();
     let (decision, how) = if !started_command && decision == "ran" {
-        ("refused", "refused")
+        ("error", "refused")
     } else {
         (decision, how)
     };
     let mut status = serde_json::json!({"event": "result", "decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status, "started": started_command});
-    if decision == "refused" {
+    if decision == "error" {
         status["reason"] = serde_json::json!("command refused before launch; see stderr");
         status["traced"] = serde_json::Value::Null;
     }
@@ -1576,7 +1595,12 @@ fn emit_decision(fd: i32, value: serde_json::Value) {
     // SAFETY: the MCP server handed this descriptor over for the decision alone. The file takes
     // ownership and closes it.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let _ = writeln!(file, "{value}");
+    if writeln!(file, "{value}").is_err() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "stoop: cannot write status result; outcome is unknown"
+        );
+    }
 }
 
 #[cfg(windows)]

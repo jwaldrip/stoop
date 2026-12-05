@@ -55,7 +55,7 @@ fn command_exit_two_has_launch_and_result() {
 }
 
 #[test]
-fn early_parse_and_environment_errors_are_safe_to_retry() {
+fn early_parse_and_environment_errors_leave_unknown_status() {
     for (name, option, env) in [
         ("option", vec!["--unknown-option"], None),
         ("environment", vec![], Some("BAD_NAME")),
@@ -68,15 +68,19 @@ fn early_parse_and_environment_errors_are_safe_to_retry() {
         assert_eq!(cmd.output().unwrap().status.code(), Some(2));
         assert!(records(&dir).is_empty());
         assert!(!dir.join("ran").exists());
-        assert!(Command::new("sh")
-            .args(["-c", "touch ran"])
-            .current_dir(&dir)
-            .status()
-            .unwrap()
-            .success());
-        assert!(dir.join("ran").exists());
     }
 }
+#[test]
+fn an_accessible_status_file_can_be_erased_after_launch() {
+    let dir = temp_dir("status-untrusted-file");
+    let mut cmd = with_status(&dir, &[], ": > status; touch ran; kill -KILL \"$PPID\"");
+    cmd.env("STOOP_OFF", "1");
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    assert!(dir.join("ran").exists());
+    assert!(fs::read(dir.join("status")).unwrap().is_empty());
+}
+
 #[test]
 fn refused_hook_and_invalid_restore_never_launch() {
     for name in ["hook", "restore"] {
@@ -98,7 +102,18 @@ fn refused_hook_and_invalid_restore_never_launch() {
         assert!(!dir.join("ran").exists());
         let lines = records(&dir);
         assert!(lines.iter().all(|line| line["event"] != "launched"));
-        assert_eq!(lines.last().unwrap()["decision"], "refused");
+        assert_eq!(
+            lines.last().unwrap()["decision"],
+            if name == "hook" { "refused" } else { "error" }
+        );
+        assert_eq!(
+            lines.last().unwrap()["retry_safe"],
+            if name == "hook" {
+                serde_json::json!(true)
+            } else {
+                serde_json::Value::Null
+            }
+        );
         assert_eq!(lines.last().unwrap()["started"], false);
     }
 }
