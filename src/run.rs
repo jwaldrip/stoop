@@ -3718,7 +3718,11 @@ fn lookup_worker(
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
                         } else {
-                            eprintln!("  {w}: {}{}", shown_text(path), reason.unwrap_or_default());
+                            eprintln!(
+                                "  {w}: {}{}",
+                                shown_text(path.strip_prefix("input ").unwrap_or(path)),
+                                reason.unwrap_or_default()
+                            );
                         }
                     }
                     // Restore details are printed by the caller after it builds the plan.
