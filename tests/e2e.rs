@@ -1017,7 +1017,7 @@ fn hook_proofs_count_inherited_runner_and_stoop_names() {
 #[test]
 fn redacted_diagnostics_hide_environment_derived_paths() {
     let w = Ws::new("redacted-path");
-    let invoke = |value: &str| {
+    let invoke = |subcommand: &str, value: &str| {
         support::stoop()
             .current_dir(&w.root)
             .env_clear()
@@ -1027,7 +1027,7 @@ fn redacted_diagnostics_hide_environment_derived_paths() {
             .env("STOOP_REDACT_PATHS", "1")
             .env("GITHUB_SECRET_PATH", value)
             .args([
-                "run",
+                subcommand,
                 "--root",
                 ".",
                 "--key",
@@ -1042,10 +1042,20 @@ fn redacted_diagnostics_hide_environment_derived_paths() {
             .output()
             .unwrap()
     };
-    let first = invoke("secret-path-value");
+    let first = invoke("run", "secret-path-value");
     assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
     fs::remove_file(w.root.join("secret-path-value")).unwrap();
-    let second = invoke("another-path-value");
+    let explained = invoke("explain", "another-path-value");
+    let explanation = String::from_utf8_lossy(&explained.stderr);
+    assert!(
+        explanation.contains("output [path redacted]"),
+        "{explanation}"
+    );
+    assert!(
+        !explanation.contains("secret-path-value") && !explanation.contains("another-path-value"),
+        "{explanation}"
+    );
+    let second = invoke("run", "another-path-value");
     let output = String::from_utf8_lossy(&second.stderr);
     assert!(output.contains("output [path redacted]"), "{output}");
     assert!(

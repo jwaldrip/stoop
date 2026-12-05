@@ -2393,8 +2393,12 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let volatile_store = store_path.clone();
     let store = Store::new(store_path);
     if explain && !o.quiet {
-        let dir = if rel_cwd.is_empty() { "." } else { &rel_cwd };
-        eprintln!("stoop: dir {dir:?}");
+        if redact_paths() {
+            eprintln!("stoop: dir [path redacted]");
+        } else {
+            let dir = if rel_cwd.is_empty() { "." } else { &rel_cwd };
+            eprintln!("stoop: dir {dir:?}");
+        }
         if let Some(hook) = &hook {
             if hook.shell_env_code {
                 eprintln!("stoop: shell-operand filters are unavailable; use a quoted argv placeholder such as '{{changed:/foo}}'");
@@ -3017,8 +3021,12 @@ fn command_mentions(o: &Opts) -> String {
     )
 }
 
+fn redact_paths() -> bool {
+    std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|v| v == "1")
+}
+
 fn diagnostic_path(path: &str, explain: bool) -> String {
-    if std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|v| v == "1") {
+    if redact_paths() {
         if path.starts_with("input ") {
             return "input [path redacted]".into();
         }
@@ -3684,11 +3692,19 @@ fn lookup_worker(
                 if !diffs.is_empty() || different.is_some() {
                     eprintln!("proof {} ({}):", i + 1, ago(p.created));
                     if let Some(r) = different {
-                        eprintln!(
-                            "  roots: the proof restores {}; this run declares {}",
-                            shown_text(&r.roots.join(", ")),
-                            shown_text(&o.restore.join(", "))
-                        );
+                        if redact_paths() {
+                            eprintln!(
+                                "  roots: {} recorded, {} declared (paths redacted)",
+                                r.roots.len(),
+                                o.restore.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "  roots: the proof restores {}; this run declares {}",
+                                shown_text(&r.roots.join(", ")),
+                                shown_text(&o.restore.join(", "))
+                            );
+                        }
                     }
                     for (path, w) in &diffs {
                         let reason = environment.as_ref().and_then(|env| {
@@ -3709,10 +3725,7 @@ fn lookup_worker(
                                         .map(|_| volatile::UNVOUCHED)
                                 })
                                 .map(|why| {
-                                    if why.starts_with("named in file ")
-                                        && std::env::var_os("STOOP_REDACT_PATHS")
-                                            .is_some_and(|v| v == "1")
-                                    {
+                                    if why.starts_with("named in file ") && redact_paths() {
                                         " (named in redacted input)".to_string()
                                     } else {
                                         format!(" ({})", shown_text(why))
