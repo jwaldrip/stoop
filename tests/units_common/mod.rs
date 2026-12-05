@@ -686,6 +686,17 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
     if recorded_env.contains_key("STOOP_SPLIT") {
         values.insert("STOOP_SPLIT".to_owned(), "1".to_owned());
     }
+    for name in [
+        "STOOP_CHANGED",
+        "STOOP_CHANGED_FILE",
+        "STOOP_CHANGED_INPUTS",
+        "STOOP_CHANGED_INPUTS_FILE",
+        "STOOP_UNITS",
+    ] {
+        if recorded_env.contains_key(name) {
+            values.insert(name.to_owned(), String::new());
+        }
+    }
     for &(name, value) in extra {
         if !name.starts_with("STOOP_") || recorded_env.contains_key(name) {
             values.insert(name.to_owned(), value.to_owned());
