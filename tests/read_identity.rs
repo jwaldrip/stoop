@@ -282,7 +282,7 @@ fn a_file_modified_just_before_the_read_is_hashed_at_the_read_and_recorded() {
         "{}",
         stderr(&out)
     );
-    let again = run(&case, "t4", "cat src/a >/dev/null", &[]);
+    let again = run(&case, "t4", "cat src/a >/dev/null", debug);
     assert!(
         stderr(&again).contains("stoop: skip t4"),
         "{}",
