@@ -398,6 +398,7 @@ struct RunnerTally {
     no_verdict: usize,
     no_verdict_failing: usize,
     no_verdict_no_reader: usize,
+    full_runs: usize,
     group: ModelGroupTally,
 }
 
@@ -459,6 +460,9 @@ fn run_world(
         s.clear_log();
         let subject = split(&s, &subject_env);
         let launches = launched(&s);
+        if launches.iter().any(String::is_empty) {
+            tally.full_runs += 1;
+        }
         if grouped {
             tally.group.record(&s, &launches);
         }
@@ -600,13 +604,13 @@ fn model_seeds_that_found_issue_84_agree_with_the_runner() {
 }
 
 #[test]
-fn model_stat_only_refusals_require_no_current_content_reader() {
+fn model_appeared_inputs_take_a_safe_full_run() {
     for seed in [10069, 14015] {
         let mut tally = RunnerTally::default();
         if let Err(why) = run_world(seed, 8, false, &mut tally) {
             panic!("{why}");
         }
-        assert!(tally.no_verdict_no_reader > 0, "seed {seed}");
+        assert!(tally.full_runs > 0, "seed {seed}");
     }
 }
 
