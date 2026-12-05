@@ -4260,6 +4260,9 @@ impl Tracer<'_> {
             self.flag("it wrote a GitHub Actions file command");
         }
         if content && p.starts_with("/proc") && p.file_name() == Some(OsStr::new("environ")) {
+            if std::env::var_os("STOOP_DEBUG").is_some() {
+                eprintln!("stoop: debug: full environment read via {}", p.display());
+            }
             self.t.reads_full_environment = true;
         }
         if p == Path::new("/dev/userfaultfd") {
@@ -4807,6 +4810,12 @@ impl Tracer<'_> {
                                     .is_some_and(|arg| !arg.starts_with('-'))
                             }))
                     {
+                        if std::env::var_os("STOOP_DEBUG").is_some() {
+                            eprintln!(
+                                "stoop: debug: full environment dump via {}",
+                                requested.as_deref().unwrap_or(Path::new("?")).display()
+                            );
+                        }
                         self.t.reads_full_environment = true;
                     }
                     let empty_fd_exec = nr == libc::SYS_execveat

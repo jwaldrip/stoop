@@ -1089,6 +1089,7 @@ fn env_case_script(
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.with_extension("case-store"))
         .env("STOOP_LEARN_VOLATILE", "0")
+        .env("STOOP_DEBUG", "1")
         .env(name, value)
         .output()
         .unwrap();
