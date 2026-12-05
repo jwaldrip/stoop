@@ -812,12 +812,41 @@ fn an_unmentioned_ci_environment_change_skips() {
 }
 
 #[test]
+fn runner_variable_not_named_in_inputs_does_not_invalidate() {
+    for name in [
+        "GITHUB_OUTPUT",
+        "GITHUB_ARTIFACTS",
+        "ACTIONS_ORCHESTRATION_ID",
+        "RUNNER_TRACKING_ID",
+    ] {
+        let w = Ws::new(&format!("runner-env-unused-{name}"));
+        assert!(env_case(&w, name, "old", &[], "run").contains("recorded"));
+        assert!(skipped(&env_case(&w, name, "new", &[], "run")), "{name}");
+    }
+}
+
+#[test]
+fn runner_variable_read_by_script_invalidates_the_proof() {
+    let w = Ws::new("runner-env-read");
+    w.write("reader.sh", "printf '%s' \"$GITHUB_OUTPUT\" > result.txt\n");
+    let script = "sh reader.sh";
+    assert!(env_case_script(&w, "GITHUB_OUTPUT", "old", &[], "run", script).contains("recorded"));
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "old"
+    );
+    let result = env_case_script(&w, "GITHUB_OUTPUT", "new", &[], "run", script);
+    assert!(!skipped(&result), "{result}");
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
 fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
     let w = Ws::new("env-in-file");
-    w.write(
-        "in.txt",
-        "Use prefix_CI_VARIANT_suffix when selecting a build.\n",
-    );
+    w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");
     assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("recorded"));
     let output = env_case(&w, "CI_VARIANT", "two", &[], "explain");
     assert!(
@@ -1144,7 +1173,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
     assert_eq!(code, 1, "{output}");
     assert!(output.contains("proof 1 ("), "{output}");
     assert!(
-        output.contains("env `DIAG_ALPHA` changed (+2 more)"),
+        output.contains("env `DIAG_ALPHA` changed; env `DIAG_BETA` changed (added); env `DIAG_CHARLIE` changed (removed)"),
         "{output}"
     );
     let lines: Vec<_> = output
@@ -1178,7 +1207,8 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
     let (code, output) = environment_diagnostic(&capped, "explain", &vars);
     assert_eq!(code, 1, "{output}");
     assert!(
-        output.contains("env `DIAG_00` changed (added) (+24 more)"),
+        output.contains("env `DIAG_00` changed (added)")
+            && output.contains("env `DIAG_24` changed (added)"),
         "{output}"
     );
     let lines: Vec<_> = output
@@ -1191,6 +1221,16 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
         "{output}"
     );
     assert!(!output.contains("secret"), "{output}");
+    capped.write("in.txt", "changed input");
+    let (_, run_output) = environment_diagnostic(&capped, "run", &vars);
+    for name in &names {
+        assert!(
+            run_output.contains(&format!("env `{name}` changed (added)")),
+            "{run_output}"
+        );
+    }
+    assert!(run_output.contains("input in.txt changed"), "{run_output}");
+    assert!(!run_output.contains("secret"), "{run_output}");
 }
 
 #[test]

@@ -191,10 +191,10 @@ BLIND SPOTS
   which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
-  Environment names count when the command or a traced text input names them,
-  or when they are on the implicit runtime allowlist. Binary files are skipped;
-  unreadable or text files over 4 MiB make all candidates count. Names used
-  only implicitly by a library outside the allowlist can be missed. Pass
+  Environment names count when command text or traced input bytes name them,
+  or when they are on the implicit runtime allowlist. Unreadable or changed
+  files make all candidates count. Names assembled dynamically, encoded,
+  or read only by an untraced child may be missed. Pass
   --env NAME for those dependencies. --ignore-env NAME exempts one.
   An opaque provider-specific name without its provider marker counts until
   four consecutive distinct observations teach it to the local learner.
@@ -1536,11 +1536,8 @@ mod help_tests {
     #[test]
     fn the_help_names_relevance_and_the_conservative_fallback() {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(text.contains("a traced text input names them"), "{text}");
-        assert!(
-            text.contains("text files over 4 MiB make all candidates count"),
-            "{text}"
-        );
+        assert!(text.contains("traced input bytes name them"), "{text}");
+        assert!(text.contains("files make all candidates count"), "{text}");
         assert!(text.contains("--env NAME for those dependencies"), "{text}");
     }
 }

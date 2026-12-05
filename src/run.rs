@@ -3523,10 +3523,9 @@ fn lookup_worker(
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
             let mut candidate = None;
-            let mut omitted_environment_differences = 0;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
-            let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
+            let mut diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
                 vec![("provenance".to_string(), "changed")]
@@ -3549,12 +3548,23 @@ fn lookup_worker(
             {
                 candidate_reason = "environment";
                 let env = environment.as_ref().unwrap();
-                let (diffs, count) = environment_differences(
-                    &env.saved,
-                    &env.current,
-                    if explain && !o.quiet { usize::MAX } else { 1 },
+                let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
+                let input_diffs = if record {
+                    verify_seen(root, &p.inputs, true, &mut seen)
+                } else {
+                    verify(root, &p.inputs, true)
+                };
+                diffs.extend(
+                    input_diffs
+                        .into_iter()
+                        .map(|m| (format!("input {}", m.path), m.why)),
                 );
-                omitted_environment_differences = count - diffs.len();
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -3571,9 +3581,9 @@ fn lookup_worker(
                 vec![("options".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
-                    verify_seen(root, &p.inputs, explain, &mut seen)
+                    verify_seen(root, &p.inputs, true, &mut seen)
                 } else {
-                    verify(root, &p.inputs, explain)
+                    verify(root, &p.inputs, true)
                 };
                 if !input_diffs.is_empty() {
                     candidate_reason = "input";
@@ -3583,8 +3593,10 @@ fn lookup_worker(
                         .first()
                         .is_some_and(|mismatch| mismatch.why == "changed");
                 }
-                let mut d: Vec<(String, &'static str)> =
-                    input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
+                let mut d: Vec<(String, &'static str)> = input_diffs
+                    .into_iter()
+                    .map(|m| (format!("input {}", m.path), m.why))
+                    .collect();
                 if d.is_empty()
                     && cx.hook.is_none()
                     && p.restore
@@ -3627,7 +3639,7 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty() && candidate.is_none() {
-                    d = verify(root, &p.outputs, explain)
+                    d = verify(root, &p.outputs, true)
                         .into_iter()
                         .map(|m| {
                             (
@@ -3642,7 +3654,14 @@ fn lookup_worker(
                 }
                 d
             };
-            let mut diffs = diffs;
+            if candidate_reason == "input" {
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
+            }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
@@ -3676,11 +3695,7 @@ fn lookup_worker(
                             shown_text(&o.restore.join(", "))
                         );
                     }
-                    for (path, w) in diffs.iter().take(if candidate_reason == "environment" {
-                        usize::MAX
-                    } else {
-                        20
-                    }) {
+                    for (path, w) in &diffs {
                         let reason = environment.as_ref().and_then(|env| {
                             env.reasons
                                 .iter()
@@ -3716,21 +3731,26 @@ fn lookup_worker(
             }
             if i == 0 {
                 reason_code = candidate_reason;
-                let first = &diffs[0];
-                let count = diffs.len() + omitted_environment_differences;
-                let more = if count > 1 {
-                    format!(" (+{} more)", count - 1)
-                } else {
-                    String::new()
-                };
-                why = if first.1.is_empty() {
-                    format!("{}{more}", shown_text(&first.0))
-                } else {
-                    format!("{} {}{}", shown_text(&first.0), first.1, more)
-                };
+                why = diffs
+                    .iter()
+                    .map(|(path, reason)| {
+                        if reason.is_empty() {
+                            shown_text(path)
+                        } else {
+                            format!("{} {}", shown_text(path), reason)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
             }
             if i == 0 && first_is_changed_input {
-                first_changed_input = Some(std::mem::take(&mut diffs[0].0));
+                first_changed_input = Some(
+                    diffs[0]
+                        .0
+                        .strip_prefix("input ")
+                        .unwrap_or(&diffs[0].0)
+                        .to_owned(),
+                );
             }
         }
         if hit_idx.is_some()
@@ -6326,7 +6346,12 @@ mod lookup_seen_tests {
         assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
         let miss = legacy_lookup(&cx, "without-marker", false);
         assert_eq!(miss.hit_idx, None);
-        assert_eq!(miss.why, "env `NSC_INSTANCE_ID` changed (+2 more)");
+        assert!(
+            miss.why.contains("env `NSC_INSTANCE_ID` changed"),
+            "{}",
+            miss.why
+        );
+        assert!(!miss.why.contains("more)"), "{}", miss.why);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
