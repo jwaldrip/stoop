@@ -4792,14 +4792,19 @@ impl Tracer<'_> {
                     if program == Some("printenv")
                         || (program == Some("env")
                             && !argv.as_ref().is_some_and(|args| {
-                                args.len() >= 3
-                                    && matches!(
-                                        args[1].to_str(),
-                                        Some("-i" | "--ignore-environment")
-                                    )
-                                    && args[2].to_str().is_some_and(|arg| {
-                                        !arg.contains('=') && !arg.starts_with('-')
-                                    })
+                                let mut index = 1;
+                                while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+                                    if matches!(arg, "-i" | "--ignore-environment")
+                                        || (!arg.starts_with('-') && arg.contains('='))
+                                    {
+                                        index += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                args.get(index)
+                                    .and_then(|arg| arg.to_str())
+                                    .is_some_and(|arg| !arg.starts_with('-'))
                             }))
                     {
                         self.t.reads_full_environment = true;

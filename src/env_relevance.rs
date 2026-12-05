@@ -220,7 +220,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         }
     };
     let shell_dump = regex::bytes::Regex::new(
-        r"(?m)(?:^|[^A-Za-z0-9_])(?:export(?:[ \t]+-p)?|(?:declare|typeset)[ \t]+-[px]|compgen[ \t]+-e|printenv|env|set[ \t]*(?:[;|)&>`]|$)|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
+        r"(?m)(?:^|[^A-Za-z0-9_])(?:export(?:[ \t]+-[A-Za-z]*p[A-Za-z]*)?|(?:declare|typeset)[ \t]+-[A-Za-z]*[px][A-Za-z]*|compgen[ \t]+-e|set[ \t]*(?:[;|)&>`]|$)|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
     )
     .expect("constant shell dump pattern");
     let overlap = wanted
@@ -257,6 +257,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         tail.clear();
         let mut scan_shell = input.id.starts_with("f:");
         let mut first_chunk = true;
+        let mut skip_shebang = false;
         loop {
             let count = match file.read(&mut bytes) {
                 Ok(count) => count,
@@ -269,6 +270,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
                 break;
             }
             if first_chunk && bytes[..count].starts_with(b"#!") {
+                skip_shebang = true;
                 scan_shell = true;
             }
             first_chunk = false;
@@ -276,7 +278,14 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             window.clear();
             window.extend_from_slice(&tail);
             window.extend_from_slice(&bytes[..count]);
-            if scan_shell && shell_dump.is_match(&window) {
+            if skip_shebang {
+                if let Some(end) = window.iter().position(|byte| *byte == b'\n') {
+                    skip_shebang = false;
+                    if scan_shell && shell_dump.is_match(&window[end + 1..]) {
+                        result.shell_dump = true;
+                    }
+                }
+            } else if scan_shell && shell_dump.is_match(&window) {
                 result.shell_dump = true;
             }
             for index in matcher.matches(&window).iter() {
@@ -360,20 +369,26 @@ pub(crate) fn record(
         let program = word.rsplit('/').next();
         program == Some("printenv")
             || (program == Some("env")
-                && !words.get(i + 1).is_some_and(|arg| {
-                    matches!(*arg, "-i" | "--ignore-environment")
-                        && words
-                            .get(i + 2)
-                            .is_some_and(|next| !next.contains('=') && !next.starts_with('-'))
-                }))
+                && !{
+                    let mut index = i + 1;
+                    while words.get(index).is_some_and(|arg| {
+                        matches!(*arg, "-i" | "--ignore-environment")
+                            || (!arg.starts_with('-') && arg.contains('='))
+                    }) {
+                        index += 1;
+                    }
+                    words
+                        .get(index)
+                        .is_some_and(|arg| !arg.starts_with('-') && !arg.starts_with('>'))
+                })
             || (*word == "export"
-                && words
-                    .get(i + 1)
-                    .is_none_or(|arg| *arg == "-p" || arg.starts_with('>')))
+                && words.get(i + 1).is_none_or(|arg| {
+                    (arg.starts_with('-') && arg.contains('p')) || arg.starts_with('>')
+                }))
             || (matches!(*word, "declare" | "typeset")
-                && words
-                    .get(i + 1)
-                    .is_some_and(|arg| matches!(*arg, "-p" | "-x")))
+                && words.get(i + 1).is_some_and(|arg| {
+                    arg.starts_with('-') && (arg.contains('p') || arg.contains('x'))
+                }))
             || (*word == "compgen" && words.get(i + 1) == Some(&"-e"))
             || (*word == "set" && words.get(i + 1).is_none_or(|arg| arg.starts_with('>')))
             || (*word == "cat"
@@ -414,7 +429,7 @@ pub(crate) fn record(
         complete: scanned.complete,
         mention_hash: mention_hash(mention),
         full_environment: false,
-        write_targets: None,
+        write_targets: Some(Vec::new()),
     }
 }
 
@@ -435,7 +450,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         complete: false,
         mention_hash: mention_hash(mention),
         full_environment: true,
-        write_targets: None,
+        write_targets: Some(Vec::new()),
     }
 }
 
@@ -884,6 +899,41 @@ mod tests {
         input.id = input.id.replacen("f:", "x:", 1);
         let proof = record(&fixture.0, &[input], &names(&["GITHUB_UNUSED"]), "run", &[]);
         assert!(proof.full_environment);
+    }
+
+    #[test]
+    fn shell_dump_forms_and_clean_wrappers_are_distinguished() {
+        let fixture = Fixture::new();
+        for (index, text) in [
+            "(export -p)",
+            "{ declare -px; }",
+            "$(typeset -xp)",
+            "`export -pn`",
+            "compgen -e",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = fixture.file(&format!("dump-{index}"), text.as_bytes());
+            let proof = record(
+                &fixture.0,
+                &[input],
+                &names(&["GITHUB_UNUSED"]),
+                "sh script",
+                &[],
+            );
+            assert!(proof.full_environment, "{text}");
+        }
+        let mut script = fixture.file("wrapper", b"#!/usr/bin/env sh\nenv FIXED=value /bin/true\n");
+        script.id = script.id.replacen("f:", "x:", 1);
+        let proof = record(
+            &fixture.0,
+            &[script],
+            &names(&["GITHUB_UNUSED"]),
+            "sh wrapper",
+            &[],
+        );
+        assert!(!proof.full_environment);
     }
 
     #[test]

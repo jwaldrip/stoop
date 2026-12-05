@@ -1230,6 +1230,32 @@ fn newly_assigned_file_command_destination_blocks_an_old_proof() {
 }
 
 #[test]
+fn removed_write_target_does_not_block_unrelated_file_command_destination() {
+    let w = Ws::new("removed-write-target");
+    let dest = w.root.with_extension("runner-output");
+    fs::write(&dest, "").unwrap();
+    let script = "touch temporary; rm temporary";
+    let first = env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        dest.to_str().unwrap(),
+        &[],
+        "run",
+        script,
+    );
+    assert!(first.contains("recorded"), "{first}");
+    let second = env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        dest.to_str().unwrap(),
+        &[],
+        "run",
+        script,
+    );
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
 fn unmentioned_github_execution_context_changes_skip() {
     let w = Ws::new("cross-event-context");
     let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {
@@ -1382,6 +1408,25 @@ int main(void) {
 fn a_clean_env_wrapper_does_not_count_unread_runner_values() {
     let w = Ws::new("clean-env-wrapper");
     let script = "env -i /bin/true";
+    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
+    assert!(skipped(&env_case_script(
+        &w,
+        "GITHUB_UNUSED",
+        "new",
+        &[],
+        "run",
+        script
+    )));
+}
+
+#[test]
+fn nested_assignment_env_wrapper_is_not_an_environment_dump() {
+    let w = Ws::new("assignment-env-wrapper");
+    w.write(
+        "reader.sh",
+        "#!/usr/bin/env sh\nenv FIXED=value /bin/true\n",
+    );
+    let script = "sh reader.sh";
     assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
     assert!(skipped(&env_case_script(
         &w,

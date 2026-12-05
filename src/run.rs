@@ -7,7 +7,7 @@ pub(crate) use units::hook::safe;
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::metrics::measure::Measure;
-use crate::pathutil::{absolutize, cwd_key, from_key, is_git_name, to_key, Physical};
+use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 #[cfg(test)]
 use crate::proof::MAX_PROOFS;
 use crate::proof::{now, sanitize, Proof, SeenStat, Store};
@@ -3060,6 +3060,9 @@ fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::Env
     let Some(targets) = &relevance.write_targets else {
         return false;
     };
+    if targets.is_empty() {
+        return true;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3068,12 +3071,14 @@ fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::Env
                 return false;
             };
             for target in targets {
-                let path = from_key(root, target);
+                let path = crate::pathutil::from_key(root, target);
                 if path == dest {
                     return false;
                 }
-                let Ok(meta) = std::fs::metadata(path) else {
-                    return false;
+                let meta = match std::fs::metadata(path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return false,
                 };
                 if meta.dev() == dest_meta.dev() && meta.ino() == dest_meta.ino() {
                     return false;
