@@ -3779,6 +3779,9 @@ impl Tracer<'_> {
     }
 
     fn topology_changed(&mut self, pid: i32) {
+        if !self.pending_openat2.is_empty() {
+            self.flag("openat2 path resolution overlapped a filesystem topology change");
+        }
         self.clear_topology();
         self.pending_topology.insert(pid);
     }
@@ -4063,6 +4066,9 @@ impl Tracer<'_> {
             return;
         }
         if resolve != 0 {
+            if !self.pending_topology.is_empty() {
+                self.flag("openat2 path resolution overlapped a filesystem topology change");
+            }
             let Some(raw) = read_cstr(pid, args[1]) else {
                 self.flag("could not read a path from the traced process");
                 return;
@@ -4107,6 +4113,7 @@ impl Tracer<'_> {
                 result == -(libc::EXDEV as i64)
                     || result == -(libc::EAGAIN as i64)
                     || result == -(libc::ELOOP as i64) && !pending.walk.final_symlink
+                    || result >= 0 && pending.walk.missing.is_some()
                     || !openat2_walk_unchanged(&pending.walk)
             }
         };
@@ -5938,6 +5945,19 @@ for path in sys.argv[1:]:
         );
         tracer.finish_openat2(1, Some(-(libc::ELOOP as i64)));
         assert!(tracer.t.unsound.is_empty());
+        tracer.pending_openat2.insert(
+            1,
+            PendingOpenat2 {
+                walk: Openat2Walk {
+                    components: Vec::new(),
+                    missing: Some(PathBuf::from("/stoop-openat2-missing-component")),
+                    final_symlink: false,
+                },
+                exe: "fixture".to_string(),
+            },
+        );
+        tracer.finish_openat2(1, Some(3));
+        assert!(!tracer.t.unsound.is_empty());
     }
 
     #[test]

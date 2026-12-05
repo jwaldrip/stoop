@@ -325,6 +325,11 @@ fn openat2_tar_flags_and_supported_resolution_flags_record() {
     let (code, output) = w.sh(supported);
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("stoop: recorded"), "{output}");
+    std::os::unix::fs::symlink("sub/in.txt", w.root.join("link")).unwrap();
+    let nofollow = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_PATH|os.O_NOFOLLOW,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"link\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(nofollow);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
 }
 
 #[test]
@@ -352,6 +357,44 @@ fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
             "{cause}: {output}"
         );
     }
+}
+
+#[test]
+fn openat2_concurrent_link_swaps_never_record_an_exdev() {
+    let w = Ws::new("openat2-race");
+    w.write("sub/in.txt", "one");
+    w.write("other/in.txt", "one");
+    w.write(
+        "race.py",
+        r#"import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+how = (ctypes.c_ulonglong * 3)(0, 0, 8)
+child = os.fork()
+if child == 0:
+    for _ in range(200):
+        os.rename("sub", "saved")
+        os.symlink(os.path.abspath("other"), "sub")
+        os.unlink("sub")
+        os.rename("saved", "sub")
+    os._exit(0)
+exdev = False
+for _ in range(500):
+    fd = libc.syscall(437, -100, b"sub/in.txt", ctypes.byref(how), 24)
+    if fd >= 0:
+        os.close(fd)
+    elif ctypes.get_errno() == errno.EXDEV:
+        exdev = True
+os.waitpid(child, 0)
+if exdev:
+    os.write(2, b"saw-exdev\n")
+"#,
+    );
+    let (code, output) = w.sh("python3 race.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !output.contains("saw-exdev") || output.contains("not recorded"),
+        "{output}"
+    );
 }
 
 #[test]
