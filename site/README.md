@@ -27,7 +27,7 @@ The browser tests use Node's built-in WebSocket client, which needs Node 22. The
 
 ## Pages
 
-Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs`, and give it a one-line summary in `SUMMARY` (the build fails without one). Give every `h2` an `id`: the docs layout lists them beside the page on wide screens.
+Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs` and to `DOCS` in `src/mcp/content.rs` in the same order (`tests/mcp_drift.rs` checks they agree), and give it a one-line summary in `SUMMARY` (the build fails without one). Give every `h2` an `id`: the docs layout lists them beside the page on wide screens.
 
 The build also prepares markup for reading: each table cell gets a `data-label` with its column name, so a table stacked on a narrow screen keeps its headings, and short flags or bracketed options in inline code (`[--store DIR]`) are kept from breaking across lines.
 
@@ -39,7 +39,7 @@ Fonts: Bodoni Moda, IBM Plex Sans and IBM Plex Mono, all under the SIL Open Font
 
 ## Discovery files
 
-Every page is also served as Markdown at the same path with a `.md` suffix (`/index.md`, `/docs/cli.md`). Each HTML page advertises its twin with `<link rel="alternate" type="text/markdown">`. The twins are generated from the built HTML, never written by hand. The converter handles only the elements the pages use and fails the build on any other, so no text is dropped silently. The navigation, skip link, theme toggle, logo lockup and maker mark are chrome and are left out; everything else must appear in the twin, and a check compares the visible words of each page with its twin.
+Every page is also served as Markdown at the same path with a `.md` suffix (`/index.md`, `/docs/cli.md`). Each HTML page advertises its twin with `<link rel="alternate" type="text/markdown">`. The twins are generated from the built HTML, never written by hand. The converter handles only the elements the pages use and fails the build on any other, so no text is dropped silently. The navigation, skip link, theme toggle, logo lockup and maker mark are chrome and are left out, and so are live regions marked `data-live`, which a script fills in the browser; everything else must appear in the twin, and a check compares the visible words of each page with its twin.
 
 The build also writes:
 

@@ -2697,15 +2697,26 @@ fn r4_meet_observed(s: &Suite, fifo: &Path, child: &mut std::process::Child, sta
 fn r4_failed_due_write_still_carries_content_proof_to_the_next_write() {
     use std::process::Stdio;
     let s = zsuite();
-    s.executable("t", &r4_script(false, true));
+    let script = r4_script(false, true);
+    let hold = "then hold \"$1\"; fi";
+    assert_eq!(script.matches(hold).count(), 1);
+    // The first release keeps its writer open until A passes. If B opens that same FIFO before
+    // the writer closes, B pairs with A's writer and reads EOF without a release of its own.
+    let script = script.replace(
+        hold,
+        "then case \"$1\" in tests/b.t) T_FIFO=\"$R4_SECOND_FIFO\" hold \"$1\" ;; *) hold \"$1\" ;; esac; fi",
+    );
+    s.executable("t", &script);
     s.write("tests/a.t", "src/shared.src\ntests/z.u\ntests/z.flag\n");
     s.write("tests/c.t", "src/c.src\n");
     let fifo = s.fifo();
+    let second_fifo = s.fifo();
     let gate = s.outside.join("hold-trigger");
     let env = with(
         &TU,
         &[
             ("T_FIFO", fifo.to_str().unwrap()),
+            ("R4_SECOND_FIFO", second_fifo.to_str().unwrap()),
             ("R4_HOLD_GATE", gate.to_str().unwrap()),
         ],
     );
@@ -2737,7 +2748,7 @@ fn r4_failed_due_write_still_carries_content_proof_to_the_next_write() {
     // A cannot rename an encoded bundle over this directory. The suite's scratch folder still works for B.
     fs::create_dir(&path).unwrap();
     release(first);
-    let second = r4_meet_observed(&s, &fifo, &mut child, "second");
+    let second = r4_meet_observed(&s, &second_fifo, &mut child, "second");
     assert_eq!(launched(&s), ["tests/a.t", "tests/b.t"]);
     assert!(
         path.is_dir(),
