@@ -235,8 +235,8 @@ def check_registry(after, change, project):
     require(after.get("project") == project and after.get("location") == "us-central1"
             and after.get("repository_id") == "collector" and after.get("format") == "DOCKER"
             and after.get("deletion_policy") == "PREVENT", "incorrect protected collector registry")
-    require(one(after.get("docker_config"), "registry Docker config").get("immutable_tags") is False
-            and after.get("cleanup_policy_dry_run") is False, "registry protection tags must be movable and cleanup enforced")
+    require(empty(after.get("docker_config")) and after.get("cleanup_policy_dry_run") is False,
+            "registry protection tags must be movable and cleanup enforced")
     policies = after.get("cleanup_policies")
     require(isinstance(policies, list) and len(policies) == 3 and all(isinstance(p, dict) for p in policies),
             "registry must have exactly three cleanup policies")

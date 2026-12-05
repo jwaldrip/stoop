@@ -31,7 +31,7 @@ def fixtures():
         change("google_artifact_registry_repository", {
             "project": PROJECT, "location": "us-central1", "repository_id": "collector", "format": "DOCKER",
             "deletion_policy": "PREVENT", "cleanup_policy_dry_run": False,
-            "docker_config": [{"immutable_tags": False}],
+            "docker_config": [],
             "cleanup_policies": [
                 {"id": "keep-recent", "action": "KEEP", "most_recent_versions": [{"keep_count": 10}]},
                 {"id": "keep-protected", "action": "KEEP", "condition": [{"tag_state": "TAGGED", "tag_prefixes": ["serving", "rollback", "candidate"]}]},
@@ -271,7 +271,8 @@ class PlanGuardTest(unittest.TestCase):
         cases = [
             (repo, ["format"], "MAVEN"), (repo, ["repository_id"], "other"),
             (repo, ["deletion_policy"], "DELETE"), (repo, ["cleanup_policy_dry_run"], True),
-            (repo, ["docker_config", 0, "immutable_tags"], True),
+            (repo, ["docker_config"], [{"immutable_tags": True}]),
+            (repo, ["docker_config"], [{"immutable_tags": False}]),
             (repo, ["cleanup_policies", 0, "most_recent_versions", 0, "keep_count"], 9),
             (repo, ["cleanup_policies", 1, "condition", 0, "tag_prefixes"], ["serving"]),
             (repo, ["cleanup_policies", 2, "condition", 0, "tag_state"], "ANY"),
