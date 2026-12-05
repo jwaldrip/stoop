@@ -10,6 +10,7 @@
   <li>followed as a symlink,</li>
 </ul>
 <p>and every path it created, rewrote, renamed, removed or changed the mode of inside the repository.</p>
+<p>On macOS, with <code>STOOP_MACOS_TRACE=dtrace</code>, the same observation comes from DTrace instead. stoop starts the command blocked on a pipe, arms a generated DTrace program for its process tree through <code>sudo</code>, and releases the command only after the program reports that it is ready. The program reports the same kinds of path (opens, stats, executions, directory listings, renames, removals, spawns), what each call returned, and the descriptors the tree holds, so a path relative to a directory descriptor is placed. DTrace cannot stop a process at a call, so nothing is hashed at the moment of a read; after the run, any file it read whose change time falls inside the run makes stoop refuse to record. Anything that may make the observation incomplete, such as a DTrace drop or error, a system call the program does not model, a spawn it cannot follow or a connection to the network, voids the proof with a named reason. The proof format and the rules for skipping are the same as on Linux; a macOS proof names its tracer (<code>dtrace</code> and the OS build) and is never used by another platform or another OS build.</p>
 
 <h2 id="proof">The proof</h2>
 <p>For eligible input candidates, stoop compares the first observed identity with the state after exit before saving that proof. If it changed, the run is not recorded. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Paths affected by the command's own write footprint and other unprovable routes retain the earlier recorder behavior; the <a href="blind-spots.html#mid-run-edits">limits</a> matter. Threads that share a working directory or descriptor table can redirect a path between stoop's look and the kernel's lookup. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly.</p>
@@ -95,7 +96,7 @@
     <tr><td>A probe failed, or changed while the command ran</td><td>Not recorded.</td></tr>
     <tr><td>Declared output roots partly present or changed</td><td>Runs without overwriting the roots.</td></tr>
     <tr><td>A restore manifest or blob is missing, damaged, unsafe or cannot be installed</td><td>Runs after removing anything this restore created.</td></tr>
-    <tr><td>Tracing is unavailable (including macOS)</td><td>Runs untraced; never skips or records.</td></tr>
+    <tr><td>Tracing is unavailable (macOS without <code>STOOP_MACOS_TRACE=dtrace</code>, or without DTrace access; Windows)</td><td>Runs untraced; never skips or records.</td></tr>
     <tr><td><code>STOOP_OFF=1</code></td><td>Runs the command directly; no tracing, no skipping.</td></tr>
   </tbody>
 </table>

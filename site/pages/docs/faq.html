@@ -20,8 +20,8 @@
 <h2 id="monorepo">Monorepos?</h2>
 <p>Yes, and that's where it shines: wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>
 
-<h2 id="macos">Why Linux only?</h2>
-<p>The tracer is built on <code>ptrace</code> and seccomp. On macOS stoop still builds, and runs the command without tracing, so one workflow works on both; it just never skips there.</p>
+<h2 id="macos">Does it work on macOS or Windows?</h2>
+<p>On Linux the tracer is built on <code>ptrace</code> and seccomp. On macOS stoop can trace with DTrace when <code>STOOP_MACOS_TRACE=dtrace</code> is set, <code>sudo</code> needs no password, and DTrace is allowed to trace the command. GitHub-hosted macOS runners meet both. A Mac with System Integrity Protection fully on does not: <code>csrutil enable --without dtrace</code> from recovery mode changes that, and <code>stoop doctor</code> reports what your host allows. Without the opt-in, or where DTrace is unavailable, stoop runs the command untraced, so one workflow works everywhere; it just never skips there. macOS tracing has a blind spot that Linux does not: it cannot see Mach IPC, so a file or setting that a system service reads on the command's behalf is not recorded (<a href="blind-spots.html#platform">Platforms</a>). Windows runs commands untraced; a Windows tracer is not built because the observation it can give is not yet shown to be sound.</p>
 
 <h2 id="untrusted">Is it safe on pull requests from forks?</h2>
 <p>The GitHub Action runs pull requests in check mode and accepts a restored store only after verifying its attestation. The recording job needs <code>id-token: write</code>; without an attested store, check jobs run cold. A verified store may be up to seven days old, and any default-branch job with the permission on a trusted event can attest one. See <a href="ci.html#github-actions">the action's trust limits</a>.</p>
