@@ -972,6 +972,49 @@ fn nested_printenv_counts_runner_values() {
 }
 
 #[test]
+fn hook_proofs_count_inherited_runner_and_stoop_names() {
+    for name in ["GITHUB_HOOK_DEPENDENCY", "STOOP_HOOK_DEPENDENCY"] {
+        let w = Ws::new(&format!("hook-env-{name}"));
+        w.write(
+            "reader.sh",
+            &format!("printf '%s' \"${name}\" > result.txt\n"),
+        );
+        let invoke = |value: &str| {
+            let out = support::stoop()
+                .current_dir(&w.root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &w.root)
+                .env("STOOP_STORE", w.root.with_extension("hook-store"))
+                .env(name, value)
+                .args([
+                    "run",
+                    "--root",
+                    ".",
+                    "--key",
+                    "hook-env",
+                    "--",
+                    "sh",
+                    "-c",
+                    "sh reader.sh",
+                    "sh",
+                    "{changed:*.t}",
+                ])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        assert!(invoke("old").contains("recorded"));
+        let output = invoke("new");
+        assert!(!skipped(&output), "{output}");
+        assert_eq!(
+            fs::read_to_string(w.root.join("result.txt")).unwrap(),
+            "new"
+        );
+    }
+}
+
+#[test]
 fn redacted_diagnostics_hide_environment_derived_paths() {
     let w = Ws::new("redacted-path");
     let invoke = |value: &str| {
