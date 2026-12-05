@@ -74,6 +74,12 @@ SERVICE_AGENT_ROLES = {
     "gcp-sa-firestore": ("roles/firestore.serviceAgent", {
         "storage.objects.create", "storage.objects.delete",
     }),
+    # Jason accepted this risk on 2026-12-05: Firebase Rules can create,
+    # update and delete state objects, but its role cannot change bucket or
+    # object IAM or bucket configuration.
+    "firebase-rules": ("roles/firebaserules.system", {
+        "storage.objects.create", "storage.objects.delete", "storage.objects.update",
+    }),
 }
 ACCOUNT_ROLE_PERMISSIONS = {
     "roles/iam.workloadIdentityUser": {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken"},
