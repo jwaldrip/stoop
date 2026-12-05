@@ -1600,7 +1600,7 @@ fn jwt_b64(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn clean_children_still_publish_an_attestation_the_planner_verifies() {
+fn clean_children_publish_an_attestation_but_environment_dump_prevents_planning() {
     use std::os::unix::fs::PermissionsExt;
     let script = "env > \"$RUNNER_TEMP/child.env\"\n";
     let mut w = Ws::new("oidc-filter", &[script]);
@@ -1808,7 +1808,7 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
+    assert_eq!(result["jobs"][0]["code"], "env-changed", "{result}");
     fs::write(&jwks, r#"{"keys":[]}"#).unwrap();
     let output = plan.output().unwrap();
     assert!(output.status.success());
