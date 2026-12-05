@@ -330,7 +330,7 @@ fn openat2_missing_intermediate_is_a_nofollow_input() {
         let (code, changed) = w.sh(&script);
         assert_eq!(code, 1, "{changed}");
         assert!(
-            !skipped(&changed) && changed.contains("d/sub changed"),
+            !skipped(&changed) && changed.contains("d/sub appeared"),
             "{changed}"
         );
     }
@@ -361,7 +361,7 @@ fn openat2_nonexclusive_creation_is_refused() {
 #[test]
 fn openat2_refuses_a_shared_path_mapping() {
     let w = Ws::new("openat2-shared-path");
-    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.addressof(p),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.c_void_p(ctypes.addressof(p)),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
     let (code, output) = w.sh(script);
     assert_eq!(code, 0, "{output}");
     assert!(

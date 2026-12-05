@@ -4920,24 +4920,31 @@ impl Tracer<'_> {
                 Op::Unsound(why) => self.flag(why),
                 Op::Clone { modern } => {
                     let flags = if modern {
-                        (!self.shared_vm_tasks.contains(&pid)
-                            && self.pending_shared_clone.is_empty()
-                            && open_how_is_private(pid, args[0], 8))
-                        .then(|| read_mem(pid, args[0], 8))
-                        .flatten()
-                        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                        .map(u64::from_ne_bytes)
+                        read_mem(pid, args[0], 8)
+                            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                            .map(u64::from_ne_bytes)
                     } else {
                         Some(args[0])
                     };
-                    let path_shared =
-                        flags.is_none_or(|f| f & (libc::CLONE_FILES | libc::CLONE_FS) as u64 != 0);
+                    // An untrusted clone3 argument cannot establish that the
+                    // new task has independent VM, fd table, or fs context.
+                    let sharing_flags = if modern
+                        && (self.shared_vm_tasks.contains(&pid)
+                            || !self.pending_shared_clone.is_empty()
+                            || !open_how_is_private(pid, args[0], 8))
+                    {
+                        None
+                    } else {
+                        flags
+                    };
+                    let path_shared = sharing_flags
+                        .is_none_or(|f| f & (libc::CLONE_FILES | libc::CLONE_FS) as u64 != 0);
                     self.pending_path_shares.insert(pid, path_shared);
                     if flags.is_some_and(|f| f & libc::CLONE_UNTRACED as u64 != 0) {
                         self.flag("it attempted to create an untraced child");
                     }
                     if self.shared_vm_tasks.contains(&pid)
-                        || flags.is_none_or(|f| f & libc::CLONE_VM as u64 != 0)
+                        || sharing_flags.is_none_or(|f| f & libc::CLONE_VM as u64 != 0)
                     {
                         self.pending_shared_clone.insert(pid);
                     } else {
