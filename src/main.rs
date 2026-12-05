@@ -196,9 +196,6 @@ BLIND SPOTS
   extends this heuristic to other names. The scan cannot observe getenv:
   dynamically assembled or encoded names can be missed even by default.
   Use --env NAME for those dependencies. --ignore-env NAME exempts one.
-  An opaque provider-specific name without its provider marker counts until
-  four consecutive distinct observations teach it to the local learner.
-  Learned exclusions keep their provenance; the planner refuses them.
 ";
 
 fn main() {

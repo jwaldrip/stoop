@@ -109,7 +109,7 @@
       <tbody>
         <tr><th scope="row">Files read, executed, looked up or listed</th><td>Traced. Every byte hashed, inside the repository and out, so a changed compiler or lockfile counts.</td></tr>
         <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
-        <tr><th scope="row">The environment</th><td>Names in the command or its traced input bytes, plus implicit runtime variables. <code>--env NAME</code> forces a name to count; <code>--ignore-env NAME</code> exempts it.</td></tr>
+        <tr><th scope="row">The environment</th><td>Names count by default; selected runner names may be excluded by scanning traced inputs. <code>--env NAME</code> forces a name to count; <code>--ignore-env NAME</code> exempts it.</td></tr>
         <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>
