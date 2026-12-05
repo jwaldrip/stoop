@@ -57,6 +57,14 @@ impl Workspace {
                 "marker",
                 "--ignore-env",
                 "CONTROL",
+                "--ignore-env",
+                "STOOP_FULL",
+                "--ignore-env",
+                "STOOP_SHADOW",
+                "--ignore-env",
+                "STOOP_DROP_ON_FAILURE",
+                "--ignore-env",
+                "STOOP_NO_RECORD",
             ])
             .args(opts)
             .args(["--", "sh", "-c", script]);
