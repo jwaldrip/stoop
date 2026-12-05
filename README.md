@@ -115,6 +115,27 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop runs commands untraced, never records, and never skips. macOS has one opt-in diagnostic: set `STOOP_DTRACE_DIAGNOSTIC=1` on a macOS runner with passwordless `sudo` to run the command once under DTrace and print what it did; that report is never recorded. The blind spots section says what it cannot show. There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
 
+### Wrapper status protocol
+
+On Unix, `stoop run --status-fd N -- command ...` writes JSON lines to an inherited, writable descriptor numbered 3 or higher. Use a fresh private pipe or file, drain it concurrently, and preserve every byte through EOF. Stoop sets close-on-exec so the command cannot write to that descriptor. Windows does not support this option.
+
+`{"event":"launched"}` is written before stoop attempts to start the command. It can precede a failed spawn, so it means the command **may** have started. A final `event: "result"` object contains `decision` (`ran`, `skipped`, or `refused`), `how`, `key`, `traced`, `exit`, and `started`. A successful restore adds `restored` with `entries` and `bytes`. A hook refusal can include `reason`. `exit` is the process exit status; a command that exits 2 still has `started: true`. Existing exit codes do not change.
+
+After stoop has exited and the complete, intact stream has been read, a wrapper may retry plainly only if there is no `launched` event and no `skipped` result. If `launched` is present without a result, the outcome is unknown: do not retry. Treat a truncated, lost, replaced, or otherwise untrustworthy stream as unknown too. The command or a helper may have had side effects even when stoop exits abnormally. A skipped result is success, not a request to retry. The launch event is conservative and can appear even when a spawn fails or a diagnostic cannot start.
+
+| Path | Status and command |
+|---|---|
+| Unknown option, invalid `STOOP_PASS_ENV`, or refused descriptor | No line; command not started |
+| Hook refusal | Refused result; command not started |
+| Invalid restore or store route, conflicting hook configuration | Refused result; command not started |
+| Unusable proof store | May run without recording; launch event before command |
+| Expanded or ambiguous hook shapes | May run the resolved full form; launch event before command |
+| `STOOP_OFF` or untraced platform | Launch event before command, then result |
+| Stoop killed or crashes after launch | Launch event remains; result may be absent, so outcome is unknown |
+| Valid proof skip | Skipped result, no launch event; do not rerun |
+
+Helpers such as probes can run before the command and may have side effects. This contract covers the wrapped command, not those helpers. A wrapper must provide its own suitable plain command when hooks transform arguments. A separate `--status-file` option is not provided: callers can open a file and pass its descriptor, avoiding file ownership and replacement ambiguity.
+
 Linux traces `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and `RESOLVE_NO_MAGICLINKS` for relative paths without `..` or followed symlinks. It refuses other resolution flags, paths beneath `/proc`, shared argument memory, shared descriptor tables or filesystem contexts, and detected resolution races. Creating a missing final component without `O_EXCL` is also refused.
 
 The CI ledger, `stoop summary`, and `stoop prune --local` are not available on Windows. A Windows shell runs normally without publishing job records. Ledger rows are advisory because any process running as the same user can edit them. On macOS, extended ACLs inherited from the parent directory can widen read access despite private mode bits. Local pruning keeps locked keys and unrecognized files; the store can remain above its size limit when those files cannot be safely removed.

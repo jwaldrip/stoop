@@ -125,6 +125,7 @@ OPTIONS
   --no-record       check and run, but never write a proof (untrusted jobs)
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
+  --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
   --literal         treat placeholders as ordinary text (no changed-unit hooks)
   --quiet           print nothing about the decision
 
@@ -623,6 +624,7 @@ fn install_panic_hook() {
                     eprintln!("stoop: internal error before the command started: {message}; refusing to launch without a safe intent and journal");
                     std::process::exit(125);
                 }
+                announce_status_launch();
                 eprintln!("stoop: internal error before the command started: {message}; running it plainly");
                 let mut command = std::process::Command::new(&plain_argv[0]);
                 command.args(&plain_argv[1..]);
@@ -1456,6 +1458,39 @@ fn take_status_fd(fd: i32) {
 
 #[cfg(windows)]
 fn take_status_fd(_fd: i32) {}
+// A launch record is committed before any command can be started, including panic fallback.
+// A failed write refuses the launch, so an empty status stream remains safe to retry.
+#[cfg(unix)]
+static STATUS_LAUNCH: std::sync::Mutex<Option<(i32, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn announce_status_launch() {
+    let mut state = STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fd, announced)) = state.as_mut() else {
+        return;
+    };
+    if *announced {
+        return;
+    }
+    let line = b"{\"event\":\"launched\"}\n";
+    loop {
+        // SAFETY: the descriptor belongs to this process until the final report closes it.
+        let written = unsafe { libc::write(*fd, line.as_ptr().cast(), line.len()) };
+        if written == line.len() as isize {
+            *announced = true;
+            return;
+        }
+        if written < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        }
+        eprintln!("stoop: cannot write launch status; refusing to start the command");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(windows)]
+fn announce_status_launch() {}
 
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
@@ -1465,11 +1500,15 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         return 2;
     }
     take_status_fd(fd);
+    #[cfg(unix)]
+    {
+        *STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, false));
+    }
     if let Some(error) = run::hook_refusal(&o) {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
-            serde_json::json!({"decision": "refused", "how": "refused", "key": null, "traced": null, "exit": 2}),
+            serde_json::json!({"event":"result", "decision": "refused", "how": "refused", "key": null, "traced": null, "exit": 2, "started": false, "reason": error}),
         );
         return 2;
     }
@@ -1484,7 +1523,26 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         run::How::Units => ("ran", "units", true),
         run::How::UnitsSkipped => ("skipped", "units", true),
     };
-    let mut status = serde_json::json!({"decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status});
+    let started_command = matches!(
+        outcome.report.decision,
+        Some(
+            run::Decision::Ran
+                | run::Decision::Recorded
+                | run::Decision::Unrecorded
+                | run::Decision::Failed
+                | run::Decision::Untraced
+                | run::Decision::Plain
+                | run::Decision::Off
+                | run::Decision::WouldSkip
+                | run::Decision::WouldSkipFailed
+        )
+    );
+    let (decision, how) = if !started_command && decision == "ran" {
+        ("refused", "refused")
+    } else {
+        (decision, how)
+    };
+    let mut status = serde_json::json!({"event": "result", "decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status, "started": started_command});
     if let run::How::Skipped {
         restored: Some(restored),
         ..

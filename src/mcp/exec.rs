@@ -191,7 +191,7 @@ fn read_report(mut file: File) -> Option<String> {
         }
     }
     let text = String::from_utf8(bytes).ok()?;
-    text.lines().next().map(str::to_string)
+    text.lines().last().map(str::to_string)
 }
 
 /// SIGKILL the child's process group. Only called while the child is still unreaped, so its

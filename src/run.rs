@@ -1410,6 +1410,7 @@ fn milliseconds(started: Instant) -> u64 {
 }
 
 fn command_started() -> Instant {
+    crate::announce_status_launch();
     claim_launch();
     let key = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
