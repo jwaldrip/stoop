@@ -129,20 +129,23 @@ fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_record
     assert_eq!(fs::read_to_string(w.dir.join("runs.log")).unwrap(), "run");
     assert!(stderr.contains("stoop: DTrace diagnostic: "), "{stderr}");
     assert!(stderr.contains("not recorded"), "{stderr}");
-    // The verdict is UNSOUND. Its reasons are the descriptor-relative lookups the tracer cannot
-    // place, and DTrace's own report of a loss or an error when it made one.
+    // Descriptor-relative lookups (the system loader's) are placed now. A verdict of UNSOUND
+    // may only name DTrace's own loss or error, or a system call the program does not model; each
+    // reason is printed so a run that names an unexpected one can be read in the log.
     assert!(
-        stderr.contains("DTrace diagnostic verdict: UNSOUND ("),
+        stderr.contains(" 0 descriptor-relative path(s) not placed")
+            || stderr.contains("DTrace diagnostic verdict: no loss announced"),
         "{stderr}"
     );
     for line in stderr
         .lines()
         .filter(|line| line.starts_with("stoop: DTrace diagnostic UNSOUND: "))
     {
+        eprintln!("{line}");
         assert!(
-            line.contains("directory descriptor")
-                || line.contains("error stream")
-                || line.contains("loss or error"),
+            line.contains("error stream")
+                || line.contains("loss or error")
+                || line.contains("does not model"),
             "{line}"
         );
     }
@@ -365,8 +368,8 @@ int main(int argc, char **argv) {
 "#;
 
 #[test]
-fn a_child_started_by_posix_spawn_in_another_directory_makes_the_run_unsound() {
-    let name = "a_child_started_by_posix_spawn_in_another_directory_makes_the_run_unsound";
+fn a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_action() {
+    let name = "a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_action";
     if skip(name) {
         return;
     }
@@ -389,15 +392,17 @@ fn a_child_started_by_posix_spawn_in_another_directory_makes_the_run_unsound() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("stoop: DTrace diagnostic verdict: UNSOUND ("),
-        "{stderr}"
+        !stderr.contains("working directory is unknown"),
+        "the chdir file action was not read: {stderr}"
     );
     assert!(
-        stderr.contains(
-            "stoop: DTrace diagnostic UNSOUND: a relative path was used where the working directory is unknown"
-        ),
+        !stderr.contains("a spawn used file actions this tracer could not read"),
         "{stderr}"
     );
+    // The child read in.txt in the directory the file action gave it, not in the parent's.
+    let read = listed(&stderr, "read");
+    assert!(read.contains(&w.path("sub/in.txt")), "{read:?}");
+    assert!(!read.contains(&w.path("in.txt")), "{read:?}");
     w.no_proof_written();
 }
 
