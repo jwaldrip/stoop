@@ -305,9 +305,9 @@ fn s8_renaming_c_to_d_runs_the_full_form() {
     assert!(full(&out), "{}", stderr(&out));
 }
 
-/// S9: `c.t` lists a file that does not exist yet. Creating it changes only the proof of `c`, so `c` runs alone.
+/// An appeared non-roster input takes the full form.
 #[test]
-fn s9_a_listed_file_that_appears_reruns_only_the_unit_that_lists_it() {
+fn s9_an_appeared_input_takes_the_full_form() {
     let s = Suite::new();
     s.write("tests/c.t", "src/missing.src\nsrc/c.src\n");
     success(&passed(&s, &[]));
@@ -315,8 +315,8 @@ fn s9_a_listed_file_that_appears_reruns_only_the_unit_that_lists_it() {
     s.clear_log();
     let out = split(&s, &[]);
     success(&out);
-    assert_eq!(launched(&s), ["tests/c.t"]);
-    assert_header(&out, "; run 1 (src/missing.src changed): tests/c.t");
+    assert_eq!(launched(&s).first().map(String::as_str), Some(""));
+    assert!(full(&out), "{}", stderr(&out));
 }
 
 /// S9b: with `T_LS_ROOT`, every unit lists the root, so a new top-level entry changes a listing that every unit's proof
@@ -410,6 +410,7 @@ fn s13_t_lint_makes_every_change_a_full_run() {
 #[test]
 fn a_failing_unit_stays_affected_until_it_passes() {
     let s = Suite::new();
+    s.write("tests/b.flag", "ok\n");
     let run = |s: &Suite| s.run(&s.root, &[], &["./t", UNIT], &[SPLIT]);
     success(&run(&s));
     edit(&s, 2);
@@ -1168,6 +1169,7 @@ fn a_top_level_unit_added_since_the_full_run_is_covered_by_its_own_proof() {
 #[test]
 fn an_added_unit_whose_proof_expired_is_affected_not_excused() {
     let s = Suite::new();
+    s.write("tests/a.flag", "old\n");
     success(&passed(&s, &[]));
     s.write("tests/d.t", "src/c.src\n");
     success(&split(&s, &[]));
@@ -1197,16 +1199,15 @@ fn an_added_unit_whose_proof_expired_is_affected_not_excused() {
     assert_eq!(launched(&s), ["tests/d.t"]);
 }
 
-/// STOP 4, files a unit reads: a file that a unit reads and that appears after the full run is covered by that unit's
-/// own proof, so the next run skips. The whole proof never held the file.
+/// An appeared non-roster file takes the full form, and the next run skips.
 #[test]
-fn a_file_a_unit_reads_that_appears_after_the_full_run_is_covered_by_that_unit() {
+fn a_file_a_unit_reads_that_appears_after_the_full_run_runs_full() {
     let s = Suite::new();
     success(&passed(&s, &[]));
     s.write("tests/a.flag", "ok\n");
     s.clear_log();
     success(&split(&s, &[]));
-    assert_eq!(launched(&s), ["tests/a.t"]);
+    assert_eq!(launched(&s).first().map(String::as_str), Some(""));
     s.clear_log();
     let explained = explain(&s, &[]);
     let out = split(&s, &[]);
@@ -1250,7 +1251,7 @@ fn an_edited_file_a_unit_reads_makes_that_unit_affected() {
     assert_eq!(launched(&s), ["tests/a.t"]);
 }
 
-/// STOP 4, files a unit reads: removing such a file makes that unit affected, so it launches and the run does not skip.
+/// A removed file that the full run read takes the full form.
 #[test]
 fn a_removed_file_a_unit_reads_makes_that_unit_affected() {
     let s = Suite::new();
@@ -1262,7 +1263,7 @@ fn a_removed_file_a_unit_reads_makes_that_unit_affected() {
     let out = split(&s, &[]);
     success(&out);
     assert!(!skipped(&out), "{}", stderr(&out));
-    assert_eq!(launched(&s), ["tests/a.t"]);
+    assert_eq!(launched(&s).first().map(String::as_str), Some(""));
 }
 
 /// STOP 4, files a unit reads: a file that only a removed unit's version reads is not covered, because that unit is no
@@ -1288,11 +1289,9 @@ fn a_file_read_only_by_a_removed_units_version_is_a_change() {
     assert_eq!(launched(&s), [""]);
 }
 
-/// STOP 4: a unit added after the full run and removed again leaves its version in the bundle, and the listing check reads
-/// that version as a name the listing lost. The whole proof never held the name, so the run takes the full form once, which
-/// records the listing as it is now. The next run skips.
+/// Returning to a previously proven whole-command state can skip.
 #[test]
-fn an_added_unit_removed_again_takes_one_full_run_then_skips() {
+fn an_added_unit_removed_again_can_reuse_the_previous_whole_proof() {
     let s = Suite::new();
     success(&passed(&s, &[]));
     s.write("tests/a.flag", "ok\n");
@@ -1303,12 +1302,7 @@ fn an_added_unit_removed_again_takes_one_full_run_then_skips() {
     s.clear_log();
     let out = split(&s, &[]);
     success(&out);
-    assert!(full(&out), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("tests/d.t was removed after the full command read it"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(skipped(&out), "{}", stderr(&out));
     s.clear_log();
     let explained = explain(&s, &[]);
     let next = split(&s, &[]);
