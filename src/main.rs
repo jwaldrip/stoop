@@ -1497,6 +1497,19 @@ fn announce_status_launch() {
 
 #[cfg(windows)]
 fn announce_status_launch() {}
+#[cfg(unix)]
+fn status_launch_announced() -> bool {
+    STATUS_LAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(_, announced)| *announced)
+}
+
+#[cfg(windows)]
+fn status_launch_announced() -> bool {
+    false
+}
 
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
@@ -1532,20 +1545,7 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         run::How::Units => ("ran", "units", true),
         run::How::UnitsSkipped => ("skipped", "units", true),
     };
-    let started_command = matches!(
-        outcome.report.decision,
-        Some(
-            run::Decision::Ran
-                | run::Decision::Recorded
-                | run::Decision::Unrecorded
-                | run::Decision::Failed
-                | run::Decision::Untraced
-                | run::Decision::Plain
-                | run::Decision::Off
-                | run::Decision::WouldSkip
-                | run::Decision::WouldSkipFailed
-        )
-    );
+    let started_command = status_launch_announced();
     let (decision, how) = if !started_command && decision == "ran" {
         ("refused", "refused")
     } else {
