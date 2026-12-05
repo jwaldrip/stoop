@@ -136,7 +136,15 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
             .env("STOOP_LEARN_VOLATILE", "0")
             .env("CONTROL", control)
             .current_dir(&root)
-            .args(["run", "--key", "ledger-role", "--ignore-env", "CONTROL"]);
+            .args([
+                "run",
+                "--key",
+                "ledger-role",
+                "--ignore-env",
+                "CONTROL",
+                "--ignore-env",
+                "STOOP_SHADOW",
+            ]);
         if check {
             cmd.arg("--no-record");
         }
