@@ -323,7 +323,7 @@ fn stable_github_context(name: &str) -> bool {
         || name.starts_with("GITHUB_REF")
 }
 
-fn runner_volatile(name: &str) -> bool {
+pub(crate) fn runner_volatile(name: &str) -> bool {
     if stable_github_context(name) {
         return false;
     }

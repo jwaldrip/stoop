@@ -3107,7 +3107,8 @@ fn env_policy(
         full_environment,
         |name| {
             let value = std::env::var_os(env_name(name));
-            volatile::unvouched(name, value.as_deref(), &markers)
+            !crate::env_relevance::runner_volatile(name)
+                && volatile::unvouched(name, value.as_deref(), &markers)
         },
     )
 }
