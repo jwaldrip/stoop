@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile as execFileCallback} from 'node:child_process';
-import {access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
@@ -13,6 +13,7 @@ import {archiveFor} from '../fixtures/cache-plant/index.mjs';
 import {CacheUnavailable} from '../src/lib/cache-backend.js';
 import {unpack} from '../src/lib/unpack.js';
 import {resolveRole} from '../src/lib/role.js';
+import {fingerprint} from '../src/lib/store.js';
 import {runBinary} from '../src/lib/install.js';
 
 const execFile = promisify(execFileCallback);
@@ -321,6 +322,92 @@ test('post saves changed record stores only when cache writes are allowed', asyn
     await finish({...ctx, state});
     assert.equal(ctx.cacheApi.saves.length, expected, `${event} ${cacheMode} changed=${changed}`);
   }
+});
+
+test('post replaces an oversized store with a cached cold store even when unchanged', async () => {
+  for (const [cacheMode, pruneFails] of [['write', false], ['read', false], ['write', true]]) {
+    const ctx = await context({ACTIONS_CACHE_MODE: cacheMode, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example',
+      STUB_LOCAL_PRUNE_FAIL: pruneFails ? '1' : ''});
+    ctx.env.STUB_LOG = path.join(ctx.env.RUNNER_TEMP, 'commands.log');
+    const state = await setup(ctx);
+    await mkdir(path.join(state.store, 'nested'), {recursive: true});
+    const large = path.join(state.store, 'nested', 'unknown');
+    await writeFile(large, '');
+    await truncate(large, 256 * 1024 * 1024);
+    await writeFile(path.join(state.store, 'proof'), 'x');
+    state.fingerprint = await fingerprint(state.store);
+    ctx.cacheApi.save = async function(paths, key) {
+      assert.deepEqual(await readdir(state.store), ['.gitignore']);
+      assert.equal(await readFile(path.join(state.store, '.gitignore'), 'utf8'), '*\n');
+      this.saves.push({paths, key});
+      return 1;
+    };
+    await finish({...ctx, state});
+    assert.deepEqual(await readdir(state.store), ['.gitignore']);
+    assert.equal(ctx.cacheApi.saves.length, cacheMode === 'write' ? 1 : 0);
+    assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('store exceeds 256M')));
+    if (pruneFails) assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('stoop prune failed')));
+    const commands = (await readFile(ctx.env.STUB_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.ok(commands.some((args) => JSON.stringify(args) === JSON.stringify(['prune', '--local', '--max-age', '7d', '--max-size', '256M'])));
+    assert.ok(!commands.some((args) => args[0] === 'store' && args[1] === 'attest'));
+  }
+});
+
+test('post retains a store exactly at the limit but counts excluded local metrics', async () => {
+  for (const metrics of [false, true]) {
+    const ctx = await context();
+    const state = await setup(ctx);
+    const directory = path.join(state.store, metrics ? 'metrics' : 'proofs');
+    await mkdir(directory, {recursive: true});
+    const large = path.join(directory, 'large');
+    await writeFile(large, '');
+    await truncate(large, 256 * 1024 * 1024);
+    if (metrics) await writeFile(path.join(state.store, 'proof'), 'x');
+    await finish({...ctx, state});
+    assert.equal(ctx.cacheApi.saves.length, 1);
+    if (metrics) {
+      assert.deepEqual(await readdir(state.store), ['.gitignore']);
+    } else {
+      assert.equal((await lstat(large)).size, 256 * 1024 * 1024);
+      assert.ok(!ctx.coreApi.warnings.some((warning) => warning.includes('store exceeds')));
+    }
+  }
+});
+
+test('post replaces a store if the new attestation puts it over the limit', async () => {
+  const ctx = await context({ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example', STUB_ATTEST_SIZE: String(256 * 1024 * 1024)});
+  const state = await setup(ctx);
+  await mkdir(state.store, {recursive: true});
+  await writeFile(path.join(state.store, 'proof'), 'x');
+  await finish({...ctx, state});
+  assert.equal(ctx.cacheApi.saves.length, 1);
+  assert.deepEqual(await readdir(state.store), ['.gitignore']);
+  assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('store exceeds 256M')));
+});
+
+test('post refuses to cache a store whose size cannot be bounded safely', {skip: process.platform === 'win32'}, async () => {
+  const ctx = await context();
+  const state = await setup(ctx);
+  await mkdir(state.store, {recursive: true});
+  await writeFile(path.join(state.store, 'proof'), 'changed');
+  await symlink('proof', path.join(state.store, 'link'));
+  await finish({...ctx, state});
+  assert.equal(ctx.cacheApi.saves.length, 0);
+  assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('unsupported entry')));
+});
+
+test('bundled record post replaces an oversized store without cache write access', async () => {
+  const ctx = await context({ACTIONS_CACHE_MODE: 'read'});
+  const state = await setup(ctx);
+  await mkdir(state.store, {recursive: true});
+  const large = path.join(state.store, 'unknown');
+  await writeFile(large, '');
+  await truncate(large, 256 * 1024 * 1024 + 1);
+  const post = await execFile(process.execPath, [path.join(actionDir, 'dist', 'post.cjs')],
+    {env: {...ctx.env, STATE_stoop: JSON.stringify(state)}, timeout: 30000});
+  assert.match(post.stdout, /store exceeds 256M/);
+  assert.match(post.stdout, /cache is read-only/);
+  assert.deepEqual(await readdir(state.store), ['.gitignore']);
 });
 
 test('post refuses a metrics symlink instead of excluding it', {skip: process.platform === 'win32'}, async () => {
