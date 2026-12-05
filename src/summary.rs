@@ -153,6 +153,10 @@ fn report(rows: &[Row], totals: &Totals) -> String {
         totals.commands, totals.skipped, totals.would_skip, totals.would_skip_failed, totals.ran,
         totals.recorded, totals.unrecorded, totals.failed, totals.untraced, totals.plain, totals.off
     );
+    text.push_str(&format!(
+        "Lookup: {} ms. Command: {} ms. Estimated saved: {} ms.\n\n",
+        totals.lookup_ms, totals.command_ms, totals.saved_ms
+    ));
     let mut misses = BTreeMap::<&str, u64>::new();
     for row in rows {
         if matches!(
@@ -172,16 +176,19 @@ fn report(rows: &[Row], totals: &Totals) -> String {
         text.push('\n');
     }
     text.push_str(
-        "| Decision | Status | Directory | Command | Reason |\n| --- | ---: | --- | --- | --- |\n",
+        "| Decision | Status | Directory | Command | Lookup ms | Command ms | Estimated saved ms | Reason |\n| --- | ---: | --- | --- | ---: | ---: | ---: | --- |\n",
     );
     let mut included = 0;
     for row in rows {
         let line = format!(
-            "| {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
             markdown(&row.decision),
             row.status,
             markdown(&row.dir),
             markdown(&row.command),
+            row.lookup_ms,
+            row.command_ms,
+            row.saved_ms,
             markdown(&row.reason)
         );
         // Reserve enough room for a maximum-length count and the final newline.
