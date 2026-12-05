@@ -38,6 +38,8 @@ impl Ws {
             .args(args)
             .current_dir(self.repo())
             .env("STOOP_STORE", self.store())
+            // Exercise learned exclusions under the explicit broad-scan policy.
+            .env("STOOP_ENV_SCAN_ALL", "1")
             .env_remove("STOOP_FULL")
             .env_remove("STOOP_OFF")
             .env_remove("STOOP_LEARN_VOLATILE")

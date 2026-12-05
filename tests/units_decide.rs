@@ -334,7 +334,7 @@ fn t7_a_new_relevant_environment_variable_takes_the_full_form() {
 }
 
 #[test]
-fn unrelated_environment_changes_skip_whole_commands_but_run_hooks_in_full() {
+fn non_runner_environment_changes_run_whole_commands_and_hooks() {
     for switch in [false, true] {
         let s = Suite::new();
         let words = ["sh", "-c", "cat src/c.src >/dev/null"];
@@ -343,7 +343,8 @@ fn unrelated_environment_changes_skip_whole_commands_but_run_hooks_in_full() {
         let second = s.run(&s.root, &[], &words, &[("UNRELATED_ENV", "second")]);
         success(&second);
         assert!(
-            stderr(&second).contains("stoop: skip"),
+            !stderr(&second).contains("stoop: skip")
+                && stderr(&second).contains("env `UNRELATED_ENV` changed"),
             "{}",
             stderr(&second)
         );
