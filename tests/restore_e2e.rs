@@ -1336,8 +1336,15 @@ fn forced_restore_with_unreadable_store_runs_without_a_match() {
         );
         assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
         assert!(!err.contains("stoop: would skip"), "{switch}: {err}");
-        assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
-        assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+        if switch == "STOOP_FULL" {
+            assert!(
+                !proof_path.exists(),
+                "forced failure left a reusable proof: {err}"
+            );
+        } else {
+            assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
+            assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+        }
     }
 }
 
