@@ -175,7 +175,7 @@ fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() 
     }
     let w = Work::new("listing");
     w.write("dir/a.txt", "a");
-    let script = "ls dir > listing.txt";
+    let script = "for f in dir/*; do echo $f; done > listing.txt";
     let (_, first) = w.sh(script);
     assert!(recorded(&first), "{first}");
     w.write("dir/b.txt", "b");
@@ -183,7 +183,7 @@ fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() 
     assert!(!skipped(&second), "{second}");
     assert_eq!(
         fs::read_to_string(w.dir.join("listing.txt")).unwrap(),
-        "a.txt\nb.txt\n"
+        "dir/a.txt\ndir/b.txt\n"
     );
 }
 
@@ -245,6 +245,7 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
             "-c",
             "cat in.txt > out.txt; : > ready; sleep 3",
         ])
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
