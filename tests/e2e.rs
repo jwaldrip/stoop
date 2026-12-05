@@ -339,11 +339,23 @@ fn openat2_missing_intermediate_is_a_nofollow_input() {
 #[test]
 fn openat2_can_create_a_missing_final_component() {
     let w = Ws::new("openat2-create");
-    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.write(f,b\"created\"); os.close(f)'";
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.write(f,b\"created\"); os.close(f)'";
     let (code, output) = w.sh(script);
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("stoop: recorded"), "{output}");
     assert_eq!(fs::read(w.root.join("new.txt")).unwrap(), b"created");
+}
+
+#[test]
+fn openat2_nonexclusive_creation_is_refused() {
+    let w = Ws::new("openat2-nonexclusive-create");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("without O_EXCL"),
+        "{output}"
+    );
 }
 
 #[test]

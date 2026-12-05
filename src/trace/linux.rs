@@ -4144,6 +4144,13 @@ impl Tracer<'_> {
                     .missing
                     .as_ref()
                     .is_some_and(|missing| *missing == base.join(&path));
+            // Without O_EXCL another process can create the name after the walk.
+            // Matching the returned fd to the name cannot show whether the call
+            // created it or opened an existing file whose contents may be read.
+            if create_final && flags as i32 & libc::O_EXCL == 0 {
+                self.flag("it used openat2 to create a missing file without O_EXCL");
+                return;
+            }
             if let Some(missing) = walk.missing.as_ref().filter(|_| !create_final) {
                 self.touch(missing.clone(), true, false);
             }
