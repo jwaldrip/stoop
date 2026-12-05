@@ -43,7 +43,7 @@
         </div>
         <div class="panel" role="tabpanel" id="ip2" aria-labelledby="i2">
           <h3 class="vh">GitHub Actions</h3>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v{{version}}
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
 - <span class="k">run</span>: stoop run -- cargo test</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="ip3" aria-labelledby="i3">
@@ -228,7 +228,7 @@
         <span class="k">shell</span>: stoop sh {0}
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v{{version}}
+      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
         <span class="k">with</span>:
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check

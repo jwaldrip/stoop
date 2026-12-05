@@ -270,14 +270,20 @@ const collapse = (s) => s.replace(/\s+/g, " ").trim();
 // The home page's search lists every docs page with its one-line summary, so it never drifts
 // from DOCS. It sits in the top bar, which is chrome and stays out of the twin.
 const DOC_SEARCH = DOCS.map(([slug, title]) => `<li><a href="docs/${slug}.html">${title}<span>${SUMMARY[slug]}</span></a></li>`).join("\n        ");
+// The home page names the release from Cargo.toml and pins every action example to its tag. The
+// source carries a real release tag, so the docs-ref check (.github/check_doc_refs.py) can verify
+// it; the build moves each one to the current release.
 const home = (() => {
   const { meta, body } = readPage(join(here, "pages", "index.html"));
   const html = finish(head({ title: meta.title, description: meta.description, root: "", canonical: "", markdown: `${SITE}/index.md` }) +
     "\n" + body.replaceAll("{{logo}}", LOGO).replaceAll("{{toggle}}", TOGGLE).replaceAll("{{root}}", "")
       .replaceAll("{{version}}", VERSION).replaceAll("{{docsearch}}", DOC_SEARCH)
-      .replaceAll("{{collector}}", COLLECTOR ? ` data-collector="${COLLECTOR}"` : ""));
+      .replaceAll("{{collector}}", COLLECTOR ? ` data-collector="${COLLECTOR}"` : "")
+      .replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`));
   const left = /\{\{(?:logo|toggle|root|version|docsearch|collector)\}\}/.exec(html);
   if (left) throw new Error(`index.html: ${left[0]} was not filled in`);
+  const pin = /jwaldrip\/stoop@([^\s<"'&]*)/g;
+  for (const [, ref] of html.matchAll(pin)) if (ref !== `v${VERSION}`) throw new Error(`index.html: action pinned to ${ref}, expected the release tag v${VERSION}`);
   return { kind: "home", key: "index.html", path: "index.md", canonicalUrl: `${SITE}/`, meta, html };
 })();
 const docsPages = DOCS.map(([slug]) => {
