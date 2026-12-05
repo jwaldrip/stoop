@@ -1,0 +1,57 @@
+{
+  "url": "http://127.0.0.1:55936/",
+  "measuredAt": "2026-12-05T05:32:30.482Z",
+  "viewport": {
+    "w": 1440,
+    "h": 900
+  },
+  "tells": [],
+  "fingerprint": {
+    "typography": {
+      "h1Family": "Bodoni Moda",
+      "h1Class": "serif",
+      "h2Family": "Bodoni Moda",
+      "h2Class": "serif",
+      "bodyFamily": "IBM Plex Sans",
+      "bodyClass": "unknown"
+    },
+    "palette": {
+      "groundLightness": 0.95,
+      "groundWarmth": -0.03,
+      "ink": "rgb(21, 24, 28)",
+      "inkLightness": 0.09,
+      "accentHues": [
+        210,
+        45
+      ],
+      "darkBandCount": 2
+    },
+    "shape": {
+      "medianRadius": 0,
+      "pillCount": 0,
+      "shadowUsage": 0.05
+    },
+    "skeleton": {
+      "sections": [
+        "hero",
+        "list-grid",
+        "list-grid",
+        "list-grid",
+        "gallery",
+        "list-grid",
+        "list-grid",
+        "list-grid",
+        "list-grid",
+        "list-grid",
+        "footer"
+      ],
+      "eyebrowRatio": 0,
+      "twoToneHeadline": false,
+      "heroAlignment": "left"
+    },
+    "imagery": {
+      "photoAreaShare": 0.218,
+      "photoCount": 8
+    }
+  }
+}
