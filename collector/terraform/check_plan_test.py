@@ -70,7 +70,11 @@ def fixtures():
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "BADGE_READS_ACCEPTED": "false",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_REPOSITORY_IDS": "*",
+        "REPORT_REPOSITORY_IDS": "1461965814",
+        "REPORT_OWNER_ID": "43164",
+        "REPORT_CI_WORKFLOW": "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
+        "REPORT_COLLECTOR_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
+        "REPORT_PROOF_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
     env.append({"name": "PKEY_SECRET", "value_source": [{"secret_key_ref": [{"secret": "stoop-metrics-pkey", "version": "1"}]}]})
@@ -79,7 +83,7 @@ def fixtures():
             "project": PROJECT, "name": "stoop-metrics", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
             "invoker_iam_disabled": True, "default_uri_disabled": False,
             "template": [{"service_account": f"stoop-metrics-run@{PROJECT}.iam.gserviceaccount.com", "volumes": [],
-                          "scaling": [{"max_instance_count": 3}],
+                          "scaling": [{"max_instance_count": 2}],
                           "containers": [{"image": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}",
                                           "env": env, "volume_mounts": []}]}],
         }),
@@ -161,7 +165,7 @@ class PlanGuardTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("badge reads stay disabled until a reviewed change removes this lock", result.stderr)
         for name, value in (("REPORT_AUDIENCE", "https://example.com/v1/reports"),
-                            ("REPORT_REPOSITORY_IDS", "1461965814"),
+                            ("REPORT_REPOSITORY_IDS", "*"),
                             ("BADGE_READS_ACCEPTED", "true")):
             candidate = plan("runtime")
             env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
@@ -308,8 +312,8 @@ class PlanGuardTest(unittest.TestCase):
         candidate["resource_changes"].append(copy.deepcopy(resource(candidate, secret)))
         self.assert_rejects("bootstrap", candidate)
 
-    def test_public_switches_remain_locked_and_can_be_disabled(self):
-        for name, env_index in (("reports_accepted", 2), ("reads_accepted", 4)):
+    def test_report_switch_requires_existing_service_and_can_be_disabled(self):
+        for name, env_index in (("reports_accepted", 2),):
             for actions in (["create"], ["delete", "create"], ["create", "delete"], ["update"], ["no-op"]):
                 for enabled in (False, True):
                     with self.subTest(switch=name, actions=actions, enabled=enabled):
@@ -333,6 +337,7 @@ class PlanGuardTest(unittest.TestCase):
             self.assert_rejects("runtime", candidate)
 
         for name, env_index, finding in (
+            ("reads_accepted", 4, "public totals reads stay disabled"),
             ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
             ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
         ):

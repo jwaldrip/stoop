@@ -17,7 +17,7 @@ resource "google_cloud_run_v2_service" "collector" {
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 3
+      max_instance_count = 2
     }
 
     containers {
@@ -74,6 +74,22 @@ resource "google_cloud_run_v2_service" "collector" {
       env {
         name  = "REPORT_REPOSITORY_IDS"
         value = join(",", module.contract.report_repository_ids)
+      }
+      env {
+        name  = "REPORT_OWNER_ID"
+        value = "43164"
+      }
+      env {
+        name  = "REPORT_CI_WORKFLOW"
+        value = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
+      }
+      env {
+        name  = "REPORT_COLLECTOR_WORKFLOW"
+        value = "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main"
+      }
+      env {
+        name  = "REPORT_PROOF_WORKFLOW"
+        value = "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main"
       }
       env {
         name = "PKEY_SECRET"
