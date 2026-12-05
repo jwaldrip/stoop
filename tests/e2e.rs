@@ -406,6 +406,41 @@ os.waitpid(child, 0)
 }
 
 #[test]
+fn openat2_refuses_shared_filesystem_after_child_exec() {
+    let w = Ws::new("openat2-shared-fs-exec");
+    w.write(
+        "probe.py",
+        r#"import ctypes, os
+h = (ctypes.c_ulonglong * 3)(0, 0, 8)
+fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.read(fd, 100)
+os.close(fd)
+"#,
+    );
+    w.write(
+        "parent.py",
+        r#"import ctypes, os, platform, signal
+c = ctypes.CDLL(None, use_errno=True)
+nr = 220 if platform.machine() == "aarch64" else 56
+child = c.syscall(nr, 0x200 | signal.SIGCHLD, 0, 0, 0, 0)
+assert child >= 0, ctypes.get_errno()
+if child == 0:
+    os.execvp("python3", ["python3", "probe.py"])
+_, status = os.waitpid(child, 0)
+assert os.waitstatus_to_exitcode(status) == 0
+"#,
+    );
+    let (code, output) = w.sh("python3 parent.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded")
+            && output.contains("shared file descriptor table or filesystem context"),
+        "{output}"
+    );
+}
+
+#[test]
 fn openat2_after_vfork_child_exec_can_record() {
     let w = Ws::new("openat2-vfork");
     let script = "python3 -c 'import ctypes,os,subprocess; subprocess.run([\"true\"],check=True); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";

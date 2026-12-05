@@ -1148,7 +1148,7 @@ pub fn run<'a>(
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             tr.shared_vm_tasks.remove(&p);
-            tr.release_shared_task(p);
+            tr.release_shared_task(p, true);
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
@@ -1165,7 +1165,7 @@ pub fn run<'a>(
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             tr.shared_vm_tasks.remove(&p);
-            tr.release_shared_task(p);
+            tr.release_shared_task(p, true);
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
@@ -1252,7 +1252,7 @@ pub fn run<'a>(
                 tr.consumption_fds.retain(|(owner, _), _| *owner != p);
                 tr.pending_consumption.remove(&p);
                 tr.shared_vm_tasks.remove(&p);
-                tr.release_shared_task(p);
+                tr.release_shared_task(p, false);
                 tr.pending_shared_clone.remove(&p);
                 if p == pid {
                     root_execed = true;
@@ -2727,8 +2727,12 @@ impl Tracer<'_> {
         self.t.atomic_landings.clear();
         self.landing_inodes.clear();
     }
-    fn release_shared_task(&mut self, task: i32) {
-        self.shared_path_tasks.remove(&task);
+    fn release_shared_task(&mut self, task: i32, exited: bool) {
+        // CLONE_FS can survive exec. Retain the combined sharing mark there;
+        // this also conservatively retains CLONE_FILES until task exit.
+        if exited {
+            self.shared_path_tasks.remove(&task);
+        }
         self.pending_path_shares.remove(&task);
         if let Some((parent, was_shared)) = self.vfork_parents.remove(&task) {
             // A vfork parent is suspended until its child execs or exits. Keep
@@ -5946,12 +5950,12 @@ for path in sys.argv[1:]:
         assert!(tracer.shared_vm_tasks.contains(&11));
         tracer.shared_vm_tasks.remove(&11);
         assert!(!tracer.shared_vm_tasks.contains(&11));
-        tracer.release_shared_task(11);
+        tracer.release_shared_task(11, false);
         assert!(!tracer.shared_vm_tasks.contains(&10));
         tracer.shared_vm_tasks.insert(10);
         tracer.note_vm_fork(10, Some(12), true);
         tracer.shared_vm_tasks.remove(&12);
-        tracer.release_shared_task(12);
+        tracer.release_shared_task(12, false);
         assert!(tracer.shared_vm_tasks.contains(&10));
     }
 
@@ -5962,7 +5966,9 @@ for path in sys.argv[1:]:
         tracer.note_vm_fork(10, Some(11), false);
         assert!(tracer.shared_path_tasks.contains(&10));
         assert!(tracer.shared_path_tasks.contains(&11));
-        tracer.release_shared_task(11);
+        tracer.release_shared_task(11, false);
+        assert!(tracer.shared_path_tasks.contains(&11));
+        tracer.release_shared_task(11, true);
         assert!(tracer.shared_path_tasks.contains(&10));
         assert!(!tracer.shared_path_tasks.contains(&11));
     }
