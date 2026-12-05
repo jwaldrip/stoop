@@ -1728,18 +1728,13 @@ fn r10x_run_e3(
             assert_eq!(model_identity(&s, &flag, false).as_deref(), Some("a"));
             assert_eq!(
                 (code(&subject), code(&oracle)),
-                (0, 1),
+                (1, 1),
                 "{}",
                 stderr(&subject)
             );
+            assert_eq!(launches.first().map(String::as_str), Some(""));
             assert_eq!(failed.as_slice(), std::slice::from_ref(&test));
             assert!(policy_failures.is_empty());
-            assert!(e3_launched_content_path(
-                &e3_listings(&s, &world.units),
-                &launched_units,
-                &test
-            ));
-            eprintln!("R12 exact appeared test, absent flag: exit=0 oracle=1 failed={failed:?} decision={decision:?} launches={launches:?}");
         }
         tally.steps += 1;
         let report = |why: &str| {
@@ -2972,7 +2967,7 @@ fn r4_retry_after_each_input_refusal_and_round_trip_switch() {
         }
         let (_, initial, run, oracle) = judge(mode, &s, &TU, true);
         assert_eq!(oracle, 1);
-        if mode == "removed" {
+        if mode == "removed" || mode == "appeared-stat" {
             assert_eq!(code(&initial), 1);
             assert_eq!(run, [""]);
         } else {
@@ -3189,10 +3184,9 @@ fn r4_e2_an_unseen_new_unit_rejected_by_runner_policy_takes_the_full_form() {
     );
 }
 
-/// The accepted covered-file gap also applies when a runner-only test appears: a unit reads the file by content, but
-/// the runner executes it separately and fails on its existing flag. The traces cannot distinguish that from unit data.
+/// A newly appeared runner-only test takes the full form even when a unit reads it.
 #[test]
-fn r4c_informational_an_appeared_runner_only_test_read_as_data() {
+fn r4c_appeared_runner_only_test_runs_the_full_command() {
     let s = zsuite();
     s.remove("tests/z.u");
     s.write("tests/z.flag", "fail\n");
@@ -3202,11 +3196,11 @@ fn r4c_informational_an_appeared_runner_only_test_read_as_data() {
     s.write("tests/a.t", "src/shared.src\n\n");
     let (_, run, launches, oracle) = judge("r4c-appeared", &s, &TU, true);
     assert_eq!(oracle, 1);
-    assert_eq!(code(&run), 0, "{}", stderr(&run));
-    assert_eq!(launches, ["tests/a.t", "tests/c.t"]);
+    assert_eq!(code(&run), 1, "{}", stderr(&run));
+    assert_eq!(launches, [""]);
     let (_, retry, launches, oracle) = judge("r4c-appeared-retry", &s, &TU, true);
-    assert_eq!((code(&retry), oracle), (0, 1), "{}", stderr(&retry));
-    assert!(launches.is_empty(), "{launches:?}");
+    assert_eq!((code(&retry), oracle), (1, 1), "{}", stderr(&retry));
+    assert_eq!(launches, [""]);
 }
 
 /// Benefit kept (owner-accepted): own-file content edits accumulate between full runs, and the next unchanged run skips.
@@ -3608,25 +3602,20 @@ fn r7_e5_classifier_credits_a_flag_read_without_a_read_of_the_test() {
     assert!(policy.is_empty());
     let (_, outcome, launches, oracle) = judge("r7-e5-stats-test-and-reads-flag", &s, &TU, true);
     assert_eq!(oracle, 1);
-    assert_eq!(launches, ["tests/c.t"]);
-    let mutant = std::env::var_os("STOOP_R7_E5_MUTANT").is_some();
-    if mutant {
-        assert_eq!(code(&outcome), 0, "expected false pass when the test path's refusal is suppressed");
-    } else {
-        assert_eq!(code(&outcome), 125, "{}", stderr(&outcome));
-        assert!(stderr(&outcome).contains("tests/z.u appeared"), "{}", stderr(&outcome));
-    }
+    assert_eq!(launches.first().map(String::as_str), Some(""));
+    assert_eq!(code(&outcome), 1, "{}", stderr(&outcome));
+    let synthetic_launches = vec!["tests/c.t".to_owned()];
     let after = e3_listings(&s, &world_units);
     assert!(no_content_reader(&s, &after, admitted));
     assert!(!no_content_reader(&s, &after, flag));
     let shape = e3_gap(E3GapEvidence {
-        runner_only: runners.contains(&admitted.to_owned()) && !world_units.contains(&admitted.to_owned()) && !launches.contains(&admitted.to_owned()),
+        runner_only: runners.contains(&admitted.to_owned()) && !world_units.contains(&admitted.to_owned()) && !synthetic_launches.contains(&admitted.to_owned()),
         appeared_now: true,
         current_content: !no_content_reader(&s, &after, flag),
-        appeared_test_content: e3_launched_content_path(&after, &launches, admitted),
+        appeared_test_content: e3_launched_content_path(&after, &synthetic_launches, admitted),
         ..E3GapEvidence::default()
     });
-    eprintln!("R7 E5 mutant={mutant} subject={} direct=1 test_content_reader=false flag_content_reader=true classifier={shape:?}", code(&outcome));
+    eprintln!("R7 E5 actual full={} direct=1 test_content_reader=false flag_content_reader=true classifier={shape:?}", code(&outcome));
     assert_eq!(shape, None, "a flag read without a content read of the appeared test must not receive E5");
 }
 
@@ -3764,26 +3753,8 @@ fn r8_reading_a_different_appeared_test_does_not_earn_e5_or_a_sticky_pass() {
         )
     );
     let (_, refused, launched, oracle) = judge("r8-different-content-path", &s, &TU, true);
-    assert_eq!((code(&refused), oracle), (125, 1), "{}", stderr(&refused));
-    assert_eq!(launched, ["tests/c.t"]);
-    assert!(stderr(&refused).contains("tests/y.u appeared"));
-    let units: Vec<String> = ROSTER.iter().map(|u| (*u).to_owned()).collect();
-    let listings = e3_listings(&s, &units);
-    assert!(e3_launched_content_path(&listings, &launched, "tests/w.u"));
-    assert!(e3_launched_content_path(
-        &listings,
-        &launched,
-        "tests/y.flag"
-    ));
-    let e5 = e3_gap(E3GapEvidence {
-        runner_only: true,
-        appeared_now: true,
-        current_content: true,
-        appeared_test_content: e3_launched_content_path(&listings, &launched, "tests/y.u"),
-        ..E3GapEvidence::default()
-    });
-    eprintln!("R8 WRONG PATH refused={} e5={e5:?}", code(&refused));
-    assert_eq!(e5, None);
+    assert_eq!((code(&refused), oracle), (1, 1), "{}", stderr(&refused));
+    assert_eq!(launched.first().map(String::as_str), Some(""));
     for attempt in 0..2 {
         let (_, retry, launches, oracle) =
             judge(&format!("r8-retry-after-refusal-{attempt}"), &s, &TU, true);
@@ -5001,46 +4972,26 @@ fn r106x_a_current_launch_proof_must_name_the_changed_input() {
     assert_eq!(missing, Some("src/a-only.src"));
 }
 
-#[rustfmt::skip]
-fn r106x_appeared_reader() -> (Suite, Value, Vec<String>) {
+#[test]
+fn r106x_appeared_runner_test_with_absent_flag_runs_full() {
     let s = Suite::new();
     s.remove("e2e/x.u");
     listed_policy_setup(&s);
     s.executable("t", &listed_policy_runner(&e3_runner()));
-    s.write("tests/c.t", "src/c.src\nunit-only:tests/appeared.u\nunit-only:tests/appeared.flag\n");
+    s.write(
+        "tests/c.t",
+        "src/c.src\nunit-only:tests/appeared.u\nunit-only:tests/appeared.flag\n",
+    );
     learned(&s, &TU);
     assert_eq!(known(&s), Some(0));
     s.write("tests/appeared.u", "src/c.src\n");
     let (_, actual, launched, oracle) = judge("r106-appeared-reader", &s, &TU, true);
-    assert_eq!((code(&actual), oracle), (0, 1), "{}", stderr(&actual));
-    assert_eq!(launched, ["tests/c.t"]);
-    assert_eq!(r7_oracle(&s, &TU), (1, vec!["tests/appeared.u".to_owned()], vec![]));
-    let after = bundle(&s);
-    (s, after, launched)
-}
-
-#[test]
-#[rustfmt::skip]
-fn r106x_absent_flag_needs_an_exact_appeared_test_proof() {
-    let (s, mut after, launched) = r106x_appeared_reader();
-    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
-    let appeared = |proof: &Value, launches: &[String]| {
-        e3_appeared_test_read(&s, proof, &listings, launches, "tests/appeared.u", "tests/appeared.flag", &TU)
-    };
-    assert!(appeared(&after, &launched));
-    assert!(!appeared(&after, &["tests/b.t".to_owned()]));
-    r106x_drop_recorded_input(&mut after, "tests/c.t", "tests/appeared.u");
-    assert!(!appeared(&after, &launched));
-}
-
-#[test]
-#[rustfmt::skip]
-fn r106x_real_absence_of_the_flag_preserves_e5() {
-    let (s, after, launched) = r106x_appeared_reader();
-    let listings = e3_listings(&s, &ROSTER.map(str::to_owned));
-    assert_eq!(model_identity(&s, "tests/appeared.flag", false).as_deref(), Some("a"));
-    assert!(e3_appeared_test_read(&s, &after, &listings, &launched, "tests/appeared.u", "tests/appeared.flag", &TU));
-    eprintln!("R106 actual absent flag E5: only c.t launched, full oracle only appeared.u fails");
+    assert_eq!((code(&actual), oracle), (1, 1), "{}", stderr(&actual));
+    assert_eq!(launched.first().map(String::as_str), Some(""));
+    assert_eq!(
+        r7_oracle(&s, &TU),
+        (1, vec!["tests/appeared.u".to_owned()], vec![])
+    );
 }
 
 #[test]
@@ -5092,44 +5043,11 @@ fn r106x_an_unread_appeared_neighbour_cannot_ride_an_absent_flag_e5() {
     world.apply(&s, &mut rng, &Step::Flag(E5.to_owned(), "removed"));
     assert_eq!(fs::read_to_string(s.path("tests/m20.flag")).unwrap(), "ok\n");
     let decision = engine_would_decide(&s, &before, Some(&whole), &units, &TU, false);
-    let ModelDecision::Subset { units: planned, uncovered, excused } = &decision else { panic!("{decision:?}") };
-    assert_eq!(planned, &[B.to_owned(), C.to_owned()]);
+    assert!(matches!(decision, ModelDecision::Full(_)), "{decision:?}");
     let (_, actual, launches, oracle) = judge("r106-two-appeared", &s, &TU, true);
-    assert_eq!((code(&actual), oracle), (125, 1), "{}", stderr(&actual));
-    assert_eq!(launches, *planned);
-    let err = stderr(&actual);
-    assert!(err.contains("tests/m20.u appeared, and no unit's new proof reads it; earlier proofs of tests/b.t named it"), "{err}");
+    assert_eq!((code(&actual), oracle), (1, 1), "{}", stderr(&actual));
+    assert_eq!(launches.first().map(String::as_str), Some(""));
     assert_eq!(r7_oracle(&s, &TU), (1, vec![E5.to_owned()], vec![]));
-    let after = bundle(&s);
-    let listings = e3_listings(&s, &units);
-    assert!(!model_unit_reads_content(&s, B, &listings[B], OTHER));
-    let uncovered_after = model_uncovered_after_launch(&s, &before, &after, &launches, &listings, &TU, uncovered);
-    let other = excused.iter().find(|(key, _)| key == OTHER).expect("the stat-only neighbour has an obligation");
-    assert_eq!(other.1, [B.to_owned()]);
-    assert_eq!(
-        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(other)),
-        Some(OTHER),
-        "each appeared name needs its own eligible launched reader"
-    );
-    let e5 = excused.iter().find(|(key, _)| key == E5).expect("the genuine E5 test has an obligation");
-    assert_eq!(
-        model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, std::slice::from_ref(e5)),
-        None,
-        "the launched content reader satisfies the genuine E5 test"
-    );
-    let unread_after = model_unread_after_launch(&s, &before, &after, &launches, &listings, &TU, excused);
-    let flag = flag_of(E5);
-    let appeared = e3_appeared_test_read(&s, &after, &listings, &launches, E5, &flag, &TU);
-    let classification = e3_classify_failure(
-        None, &[E5.to_owned()], &[], &world.runners, &units, &launches,
-        E3GapEvidence {
-            runner_only: true, appeared_now: true, current_content: !no_content_reader(&s, &listings, &flag),
-            appeared_test_content: appeared, ..E3GapEvidence::default()
-        },
-    );
-    eprintln!("R106 unrelated appeared stat: actual=125 oracle=1 only={E5} launches={launches:?} planned={decision:?} coverage={uncovered_after:?} unread={unread_after:?} E5={classification:?}");
-    assert!(appeared, "the genuine E5 reader must still be accepted");
-    assert!(unread_after.is_some() || uncovered_after.is_some() || classification.is_none(), "a successful E5 reader cannot vouch for the other appeared file");
 }
 
 #[test]
