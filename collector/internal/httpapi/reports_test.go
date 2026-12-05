@@ -300,7 +300,8 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 	}{
 		{"other repository", func(s *oidc.Identity) { s.RepositoryID = "1234" }},
 		{"other owner", func(s *oidc.Identity) { s.OwnerID = "43" }},
-		{"pull request", func(s *oidc.Identity) { s.EventName = "pull_request"; s.Ref = "refs/pull/1/merge" }},
+		{"wrong event", func(s *oidc.Identity) { s.EventName = "pull_request" }},
+		{"wrong ref", func(s *oidc.Identity) { s.Ref = "refs/pull/1/merge" }},
 		{"other workflow", func(s *oidc.Identity) { s.WorkflowRef = "other" }},
 		{"collector without proof", func(s *oidc.Identity) { s.WorkflowRef = "collector" }},
 		{"other reusable workflow", func(s *oidc.Identity) { s.WorkflowRef = "collector"; s.JobWorkflowRef = "other" }},

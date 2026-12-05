@@ -58,6 +58,13 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 	if err != nil || subject != (Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push"}) {
 		t.Fatalf("subject=%+v err=%v", subject, err)
 	}
+	direct := base()
+	delete(direct, "job_workflow_ref")
+	direct["workflow_ref"] = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
+	directSubject, err := v.Verify(t.Context(), sign(t, key, header(), direct))
+	if err != nil || directSubject.WorkflowRef != direct["workflow_ref"] || directSubject.JobWorkflowRef != "" || directSubject.Ref != "refs/heads/main" || directSubject.EventName != "push" {
+		t.Fatalf("direct workflow claims=%+v err=%v", directSubject, err)
+	}
 	cases := []struct {
 		name   string
 		mutate func(map[string]any, map[string]any)

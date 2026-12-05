@@ -406,6 +406,8 @@ gh variable set METRICS_CI_REPORT --repo jwaldrip/stoop --body on
 gh variable get METRICS_CI_REPORT --repo jwaldrip/stoop
 ```
 
+After the opt-in, observe the next legitimate `lint_main` report in its GitHub Actions run and check the collector's aggregate accepted-CI log counter and the corresponding Firestore job ledger record using its check-run identity. Only then is direct reporter admission proven. The deployment proof uses the reusable Collector workflow and does not prove the direct lint token's claim shape. If the report is refused or no corresponding record is found, leave admission unverified and stop the opt-in before diagnosing.
+
 To stop CI reporting, remove the opt-in and read back the complete repository variable list:
 
 ```bash
