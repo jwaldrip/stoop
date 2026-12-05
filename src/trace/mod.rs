@@ -38,17 +38,34 @@ pub struct Touch {
 }
 use serde::{Deserialize, Serialize};
 
-pub const UNAVAILABLE: &str = "tracing needs Linux x86-64 or arm64 (ptrace and seccomp)";
+pub const UNAVAILABLE: &str = "tracing needs Linux x86-64 or arm64 (ptrace and seccomp), or macOS with DTrace and STOOP_MACOS_TRACE=dtrace";
 const TRACER: &str = "ptrace-seccomp";
 pub(crate) mod identity;
 pub(crate) mod version;
 use version::TRACER_VERSION;
 
+/// Whether this process records. On Linux that is the host. On macOS it is an opt-in
+/// (`STOOP_MACOS_TRACE=dtrace`): DTrace needs root and, on a developer Mac, a changed
+/// System Integrity Protection setting. Whether DTrace answers is decided when a run starts.
 pub fn supported() -> bool {
+    #[cfg(target_os = "macos")]
+    if macos::requested() {
+        // A recorded proof is trusted only where the tracer that made it can still run.
+        return macos::capability().is_ok();
+    }
     cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))
+}
+
+/// The tracer a proof recorded here would name, and its version.
+fn current_tracer() -> (String, u32) {
+    #[cfg(target_os = "macos")]
+    if macos::requested() {
+        return (macos::tracer_name(), macos::TRACER_VERSION);
+    }
+    (TRACER.to_owned(), TRACER_VERSION)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,20 +78,22 @@ pub struct Provenance {
 
 impl Provenance {
     pub fn current() -> Self {
+        let (tracer, version) = current_tracer();
         Self {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
-            tracer: TRACER.into(),
-            version: TRACER_VERSION,
+            tracer,
+            version,
         }
     }
 
     pub fn is_current(&self) -> bool {
+        let (tracer, version) = current_tracer();
         supported()
             && self.os == std::env::consts::OS
             && self.arch == std::env::consts::ARCH
-            && self.tracer == TRACER
-            && self.version == TRACER_VERSION
+            && self.tracer == tracer
+            && self.version == version
     }
 }
 /// One successful exec, linked to the process image that launched it.
@@ -232,9 +251,30 @@ pub use linux::run;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+/// macOS records through DTrace when asked to, and otherwise has no tracer.
+#[cfg(target_os = "macos")]
+pub fn run(
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    _observe_execs: bool,
+) -> std::io::Result<Trace> {
+    if macos::requested() {
+        return macos::record(argv, cwd, allow_network, scope);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        UNAVAILABLE,
+    ))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 )))]
 pub fn run(
     _argv: &[std::ffi::OsString],

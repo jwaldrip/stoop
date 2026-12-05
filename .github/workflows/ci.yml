@@ -158,7 +158,7 @@ jobs:
       - run: cargo test
 
   macos-dtrace:
-    name: DTrace diagnostic (${{ matrix.runner }})
+    name: DTrace tracing (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -181,6 +181,10 @@ jobs:
         env:
           STOOP_REQUIRE_DTRACE: "1"
         run: cargo test --test macos_diagnostic -- --nocapture --test-threads=1
+      - name: Recording through DTrace, with negative controls
+        env:
+          STOOP_REQUIRE_DTRACE: "1"
+        run: cargo test --test macos_record -- --nocapture --test-threads=1
 
   windows:
     name: build and unit tests (Windows, untraced)

@@ -2441,6 +2441,16 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if diagnostic_requested(
+        explain,
+        o.no_record,
+        env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
+    ) {
+        if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
+            return outcome;
+        }
+    }
     if !trace::supported() {
         units::profile::record("run.prepare", profile_started);
         units::profile::record("run.total", profile_started);
@@ -2465,16 +2475,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 report: Report::default(),
                 how: How::Untraced,
             };
-        }
-        #[cfg(target_os = "macos")]
-        if diagnostic_requested(
-            explain,
-            o.no_record,
-            env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
-        ) {
-            if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
-                return outcome;
-            }
         }
         if !o.quiet {
             match &hook {

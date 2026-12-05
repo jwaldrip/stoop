@@ -1,0 +1,446 @@
+//! Recording on macOS through DTrace, end to end: the real binary, real processes, real DTrace.
+//! It needs passwordless `sudo` and DTrace, which hosted macOS runners have. Where they are
+//! missing each test says why it skipped, unless `STOOP_REQUIRE_DTRACE` is set, which makes a
+//! missing tracer a failure.
+#![cfg(target_os = "macos")]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn tracer_usable() -> bool {
+    Command::new("sudo")
+        .args(["-n", "/usr/sbin/dtrace", "-V"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// True when the test should be skipped. It never skips on a runner that has the tracer.
+fn skip(test: &str) -> bool {
+    if tracer_usable() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("STOOP_REQUIRE_DTRACE").is_none(),
+        "{test}: STOOP_REQUIRE_DTRACE is set but `sudo -n dtrace` does not work here"
+    );
+    eprintln!("{test}: skipped, `sudo -n dtrace` is not usable on this machine");
+    true
+}
+
+/// One end-to-end test at a time: each starts DTrace, and two at once would only slow each other.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Work {
+    dir: PathBuf,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Work {
+    fn new(name: &str) -> Self {
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("stoop-record-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        fs::write(dir.join("in.txt"), "in").unwrap();
+        Self {
+            dir,
+            _serial: serial,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("STOOP_STORE", self.dir.join("store"))
+            .env("STOOP_MACOS_TRACE", "dtrace")
+            .env_remove("STOOP_OFF")
+            .env_remove("STOOP_FULL")
+            .env_remove("STOOP_DTRACE_DIAGNOSTIC")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("RUNNER_TEMP")
+            .env_remove("STOOP_SYNC")
+            .env_remove("STOOP_ENV_SALT");
+        command
+    }
+
+    /// `stoop run -- sh -c script`: the exit code and stderr.
+    fn sh(&self, script: &str) -> (i32, String) {
+        let out = self
+            .command(&[
+                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn write(&self, name: &str, body: &str) {
+        let path = self.dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn recorded(stderr: &str) -> bool {
+    stderr.contains("stoop: recorded")
+}
+
+fn skipped(stderr: &str) -> bool {
+    stderr.contains("stoop: skip")
+}
+
+#[test]
+fn a_command_is_recorded_and_the_second_run_is_skipped() {
+    if skip("a_command_is_recorded_and_the_second_run_is_skipped") {
+        return;
+    }
+    let w = Work::new("skip");
+    let (code, first) = w.sh("cat in.txt > out.txt; /usr/bin/true; mkdir -p built/sub");
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first), "{first}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "in");
+    let (code, second) = w.sh("cat in.txt > out.txt; /usr/bin/true; mkdir -p built/sub");
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
+fn changing_an_input_runs_the_command_again() {
+    if skip("changing_an_input_runs_the_command_again") {
+        return;
+    }
+    let w = Work::new("input");
+    let script = "cat in.txt > out.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("in.txt", "changed");
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "changed"
+    );
+}
+
+#[test]
+fn a_missing_output_runs_the_command_again() {
+    if skip("a_missing_output_runs_the_command_again") {
+        return;
+    }
+    let w = Work::new("output");
+    let script = "cat in.txt > out.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    fs::remove_file(w.dir.join("out.txt")).unwrap();
+    let (_, second) = w.sh(script);
+    assert!(!skipped(&second), "{second}");
+    assert!(w.dir.join("out.txt").exists());
+}
+
+#[test]
+fn a_file_that_was_absent_and_appears_runs_the_command_again() {
+    if skip("a_file_that_was_absent_and_appears_runs_the_command_again") {
+        return;
+    }
+    let w = Work::new("absent");
+    let script = "if [ -e extra.txt ]; then cat extra.txt > out.txt; else echo none > out.txt; fi";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("extra.txt", "now");
+    let (_, second) = w.sh(script);
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "now");
+}
+
+#[test]
+fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() {
+    if skip("a_directory_that_was_listed_runs_the_command_again_when_its_entries_change") {
+        return;
+    }
+    let w = Work::new("listing");
+    w.write("dir/a.txt", "a");
+    let script = "for f in dir/*; do echo $f; done > listing.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("dir/b.txt", "b");
+    let (_, second) = w.sh(script);
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("listing.txt")).unwrap(),
+        "dir/a.txt\ndir/b.txt\n"
+    );
+}
+
+#[test]
+fn a_child_in_another_directory_is_followed() {
+    if skip("a_child_in_another_directory_is_followed") {
+        return;
+    }
+    let w = Work::new("cd");
+    w.write("sub/data.txt", "one");
+    let script = "(cd sub && cat data.txt) > out.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("sub/data.txt", "two");
+    let (_, second) = w.sh(script);
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "two");
+}
+
+#[test]
+fn the_network_stops_the_recording_and_names_the_destination() {
+    if skip("the_network_stops_the_recording_and_names_the_destination") {
+        return;
+    }
+    let w = Work::new("network");
+    let (_, first) = w.sh("/usr/bin/curl -s -m 2 http://127.0.0.1:9/ > out.txt; true");
+    assert!(!recorded(&first), "{first}");
+    assert!(first.contains("network"), "{first}");
+    assert!(first.contains("127.0.0.1:9"), "{first}");
+}
+
+#[test]
+fn a_lookup_that_depends_on_permissions_stops_the_recording() {
+    if skip("a_lookup_that_depends_on_permissions_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("permission");
+    // /etc/sudoers is readable only by root, so access(2) fails with EACCES, not ENOENT.
+    let (_, first) = w.sh("if [ -r /etc/sudoers ]; then echo yes; else echo no; fi > out.txt");
+    assert!(!recorded(&first), "{first}");
+    assert!(first.contains("error 13"), "{first}");
+}
+
+#[test]
+fn an_input_that_changes_during_the_run_stops_the_recording() {
+    if skip("an_input_that_changes_during_the_run_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("racy");
+    let run = w
+        .command(&[
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "t",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat in.txt > out.txt; : > ready; sleep 3",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The command reads in.txt, signals through `ready`, then sleeps. Change it while it sleeps.
+    // Tracing takes a while to start, so wait for the signal rather than a fixed time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !w.dir.join("ready").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command never signalled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    w.write("in.txt", "moved");
+    let out = run.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!recorded(&stderr), "{stderr}");
+    assert!(stderr.contains("changed while the command ran"), "{stderr}");
+}
+
+#[test]
+fn a_script_run_through_its_interpreter_line_is_recorded() {
+    if skip("a_script_run_through_its_interpreter_line_is_recorded") {
+        return;
+    }
+    let w = Work::new("shebang");
+    w.write("run.sh", "#!/bin/sh\ncat in.txt > out.txt\n");
+    let mut mode = fs::metadata(w.dir.join("run.sh")).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(w.dir.join("run.sh"), mode).unwrap();
+    let out = w
+        .command(&["run", "--root", ".", "--key", "t", "--", "./run.sh"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(recorded(&stderr), "{stderr}");
+    // Changing the script runs it again.
+    w.write(
+        "run.sh",
+        "#!/bin/sh\ncat in.txt > out.txt; echo more >> out.txt\n",
+    );
+    let out = w
+        .command(&["run", "--root", ".", "--key", "t", "--", "./run.sh"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!skipped(&stderr), "{stderr}");
+}
+
+/// A program that starts `/bin/cat in.txt` with `posix_spawn` and a file action that changes the
+/// child's directory first. No system call shows that directory change, so the tracer must read the
+/// action itself.
+#[test]
+fn a_spawn_file_action_that_changes_directory_is_followed() {
+    if skip("a_spawn_file_action_that_changes_directory_is_followed") {
+        return;
+    }
+    let w = Work::new("spawn");
+    w.write("sub/in.txt", "first");
+    w.write(
+        "spawn.c",
+        r#"#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addchdir_np(&fa, argv[1]);
+  char *args[] = {"/bin/cat", "in.txt", 0};
+  pid_t pid;
+  if (posix_spawn(&pid, "/bin/cat", &fa, 0, args, environ) != 0) return 2;
+  int status;
+  waitpid(pid, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 3;
+}
+"#,
+    );
+    let cc = Command::new("cc")
+        .args(["-Wno-deprecated-declarations", "-o", "spawn", "spawn.c"])
+        .current_dir(&w.dir)
+        .output();
+    if !cc.as_ref().is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: no C compiler");
+        return;
+    }
+    let script = "./spawn sub > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first), "{first}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "first");
+    w.write("sub/in.txt", "second");
+    let (_, second) = w.sh(script);
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "second");
+}
+
+#[test]
+fn without_the_opt_in_the_command_runs_untraced() {
+    if skip("without_the_opt_in_the_command_runs_untraced") {
+        return;
+    }
+    let w = Work::new("optout");
+    let out = w
+        .command(&[
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "t",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat in.txt > out.txt",
+        ])
+        .env_remove("STOOP_MACOS_TRACE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not traced"), "{stderr}");
+    assert!(!recorded(&stderr), "{stderr}");
+    assert!(w.dir.join("out.txt").exists());
+}
+
+#[test]
+fn the_doctor_reports_that_tracing_works() {
+    if skip("the_doctor_reports_that_tracing_works") {
+        return;
+    }
+    let w = Work::new("doctor");
+    let out = w.command(&["doctor"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("macOS tracing works"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    let off = w
+        .command(&["doctor"])
+        .env_remove("STOOP_MACOS_TRACE")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&off.stdout);
+    assert!(stdout.contains("tracing is off"), "{stdout}");
+    assert_eq!(off.status.code(), Some(1));
+}
+
+#[test]
+fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() {
+    if skip("a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents") {
+        return;
+    }
+    let w = Work::new("eexist");
+    w.write("d/child.txt", "one");
+    let script = "mkdir d 2>/dev/null; cat d/child.txt > out.txt";
+    let (_, first) = w.sh(script);
+    assert!(recorded(&first), "{first}");
+    w.write("d/child.txt", "two");
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "two");
+}
+
+#[test]
+fn listing_the_repository_root_stops_the_recording() {
+    if skip("listing_the_repository_root_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("rootlist");
+    let (_, first) = w.sh("for f in *; do echo $f; done > out.txt");
+    assert!(!recorded(&first), "{first}");
+    assert!(first.contains("repository root"), "{first}");
+}
+
+#[test]
+fn input_inherited_on_standard_input_stops_the_recording() {
+    if skip("input_inherited_on_standard_input_stops_the_recording") {
+        return;
+    }
+    let w = Work::new("stdin");
+    let out = w
+        .command(&[
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "t",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat in.txt > out.txt",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!recorded(&stderr), "{stderr}");
+    assert!(stderr.contains("standard input"), "{stderr}");
+}

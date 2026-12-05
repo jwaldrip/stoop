@@ -200,6 +200,64 @@ BLIND SPOTS
   Use --env NAME for those dependencies. --ignore-env NAME exempts one.
 ";
 
+/// `stoop doctor`: whether this host can trace, and what to change when it cannot. It changes
+/// nothing, and on macOS it runs one trivial command under DTrace to prove the tracer answers.
+fn doctor_command(args: &[OsString]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("stoop: doctor takes no arguments");
+        return 2;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for line in trace::macos::doctor() {
+            println!("stoop: {line}");
+        }
+        if !trace::macos::requested() {
+            println!("stoop: macOS tracing is off: commands run untraced and are never skipped");
+            return 1;
+        }
+        if let Err(reason) = trace::macos::capability() {
+            println!("stoop: macOS tracing is unavailable: {reason}");
+            return 1;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        match trace::macos::diagnose(&[OsString::from("/usr/bin/true")], &cwd, false) {
+            Ok(diagnostic) => {
+                let reasons: Vec<&String> = diagnostic
+                    .trace
+                    .unsound
+                    .iter()
+                    .filter(|reason| reason.as_str() != trace::macos::DIAGNOSTIC_ONLY)
+                    .collect();
+                if reasons.is_empty() {
+                    println!("stoop: macOS tracing works: /usr/bin/true ran under DTrace and nothing was lost");
+                    0
+                } else {
+                    for reason in reasons {
+                        println!("stoop: macOS tracing self-test: {}", run::safe(reason));
+                    }
+                    println!("stoop: macOS tracing answered but the self-test was not clean; runs here will not be recorded");
+                    1
+                }
+            }
+            Err(error) => {
+                println!("stoop: macOS tracing self-test did not run: {error}");
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if trace::supported() {
+            println!("stoop: tracing works here: ptrace with seccomp (Linux)");
+            0
+        } else {
+            println!("stoop: tracing is unavailable here: {}", trace::UNAVAILABLE);
+            1
+        }
+    }
+}
+
 fn main() {
     let started = std::time::Instant::now();
     install_panic_hook();
@@ -227,7 +285,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -235,6 +293,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         _ => "run".to_string(),
     };
+    if cmd == "doctor" {
+        return doctor_command(&args);
+    }
     if cmd == "stats" {
         return stats_command(&args);
     }
