@@ -1099,9 +1099,10 @@ fn env_case_script(
 #[test]
 fn an_unmentioned_ci_environment_change_skips() {
     let w = Ws::new("ci-env-irrelevant");
-    assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("recorded"));
+    let first = env_case(&w, "CI_VARIANT", "one", &[], "run");
+    assert!(first.contains("recorded"), "{first}");
     let output = env_case(&w, "CI_VARIANT", "two", &[], "run");
-    assert!(skipped(&output), "{output}");
+    assert!(skipped(&output), "first: {first}\nsecond: {output}");
 }
 
 #[test]
