@@ -551,14 +551,26 @@ pub(crate) fn current(
         return None;
     }
     if saved.full_environment {
-        let mut reasons =
-            record_full_inner(root, inputs, candidates, mention, forced, false).reasons;
+        let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
+        let mut reasons = BTreeMap::new();
+        let mut new_names = Vec::new();
         for name in candidates {
             if let Some(reason) = saved.reasons.get(name) {
-                reasons
-                    .entry(name.clone())
-                    .or_insert_with(|| reason.clone());
+                reasons.insert(name.clone(), reason.clone());
+            } else if !requires_mention(name) {
+                reasons.insert(
+                    name.clone(),
+                    "environment dump or changed-unit hook counts the full environment".into(),
+                );
+            } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
+                reasons.insert(name.clone(), "named in command or forced by --env".into());
+            } else if !ignored.contains(name.as_str()) {
+                new_names.push(name.clone());
             }
+        }
+        if !new_names.is_empty() {
+            let scanned = scan(root, inputs, &new_names);
+            reasons.extend(scanned.reasons);
         }
         return Some(reasons);
     }
@@ -674,6 +686,35 @@ mod tests {
         assert!(proof.reasons.contains_key("OTHER"));
         let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
         assert_eq!(current, proof.reasons);
+    }
+
+    #[test]
+    fn full_environment_reuses_recorded_names_and_scans_new_names() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $GITHUB_NEW");
+        let initial = names(&["GITHUB_UNUSED", "OTHER"]);
+        let proof = record_full(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &initial,
+            "run",
+            &[],
+        );
+        let expanded = names(&["GITHUB_UNUSED", "GITHUB_NEW", "OTHER"]);
+        let classified = current(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &proof,
+            &expanded,
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert!(classified.contains_key("GITHUB_NEW"));
+        assert!(!classified.contains_key("GITHUB_UNUSED"));
+        fs::write(fixture.0.join("script"), b"GITHUB_UNUSED").unwrap();
+        let known = current(&fixture.0, &[input], &proof, &initial, "run", &[]).unwrap();
+        assert_eq!(known, proof.reasons);
     }
 
     #[test]
