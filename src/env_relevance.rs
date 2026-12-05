@@ -272,6 +272,10 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             if first_chunk && bytes[..count].starts_with(b"#!") {
                 skip_shebang = true;
                 scan_shell = true;
+            } else if first_chunk && bytes[..count].contains(&0) {
+                // Shell commands cannot contain NUL. Binary strings such as "set"
+                // must not be interpreted as shell environment dumps.
+                scan_shell = false;
             }
             first_chunk = false;
             hasher.update(&bytes[..count]);
@@ -399,11 +403,11 @@ pub(crate) fn record(
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
-        return record_all(candidates, mention);
+        return record_full(root, inputs, candidates, mention, forced);
     }
     let mut scanned = scan(root, inputs, candidates);
     if scanned.shell_dump {
-        return record_all(candidates, mention);
+        return record_full(root, inputs, candidates, mention, forced);
     }
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced) {
@@ -454,6 +458,39 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
     }
 }
 
+/// Full-environment operations still exclude runner noise unless the traced
+/// inputs or command name it explicitly. An incomplete scan counts it.
+pub(crate) fn record_full(
+    root: &Path,
+    inputs: &[Input],
+    candidates: &[String],
+    mention: &str,
+    forced: &[String],
+) -> EnvRelevance {
+    let scanned = scan(root, inputs, candidates);
+    let mut result = record_all(candidates, mention);
+    result.reasons.retain(|name, reason| {
+        if !runner_volatile(name) {
+            return true;
+        }
+        if let Some(found) = scanned.reasons.get(name) {
+            *reason = found.clone();
+            return true;
+        }
+        if forced.contains(name) || crate::volatile::mentioned(name, mention) || !scanned.complete {
+            return true;
+        }
+        false
+    });
+    result.ignored = candidates
+        .iter()
+        .filter(|name| !result.reasons.contains_key(*name))
+        .cloned()
+        .collect();
+    result.complete = scanned.complete;
+    result
+}
+
 /// Classify the current environment against the recorded names. Newly appearing names
 /// are checked together in one scan so that an unset variable becoming set is detected.
 pub(crate) fn current(
@@ -468,16 +505,7 @@ pub(crate) fn current(
         return None;
     }
     if saved.full_environment {
-        return Some(
-            candidates
-                .iter()
-                .map(|name| {
-                    let reason = direct_reason(name, mention, forced)
-                        .unwrap_or("changed-unit hook counts the full environment");
-                    (name.clone(), reason.to_owned())
-                })
-                .collect(),
-        );
+        return Some(record_full(root, inputs, candidates, mention, forced).reasons);
     }
     let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
     let mut relevant = BTreeMap::new();
@@ -564,16 +592,33 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_counts_an_unmentioned_variable_that_a_whole_command_ignores() {
+    fn hook_ignores_unnamed_runner_but_counts_other_variables() {
         let candidates = names(&["GITHUB_UNUSED"]);
-        let ordinary = record(Path::new("."), &[], &candidates, "run", &[]);
-        let hook = record_all(&candidates, "run");
-        assert!(!ordinary.reasons.contains_key("GITHUB_UNUSED"));
-        assert!(hook.reasons.contains_key("GITHUB_UNUSED"));
+        let hook = record_full(Path::new("."), &[], &candidates, "run", &[]);
+        assert!(!hook.reasons.contains_key("GITHUB_UNUSED"));
         let added = names(&["NEW_UNMENTIONED"]);
         assert!(current(Path::new("."), &[], &hook, &added, "run", &[])
             .unwrap()
             .contains_key("NEW_UNMENTIONED"));
+    }
+
+    #[test]
+    fn full_environment_counts_named_runner_and_ignores_other_runner_names() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $GITHUB_NAMED");
+        let candidates = names(&["GITHUB_NAMED", "GITHUB_UNUSED", "OTHER"]);
+        let proof = record_full(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &candidates,
+            "run",
+            &[],
+        );
+        assert!(proof.reasons.contains_key("GITHUB_NAMED"));
+        assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
+        assert!(proof.reasons.contains_key("OTHER"));
+        let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        assert_eq!(current, proof.reasons);
     }
 
     fn assert_unmentioned_variable_is_irrelevant(name: &str) {
@@ -812,6 +857,22 @@ mod tests {
     }
 
     #[test]
+    fn binary_shell_keywords_do_not_indicate_an_environment_dump() {
+        let fixture = Fixture::new();
+        let binary = fixture.file("library", b"\x7fELF\0set\nexport -p\nGITHUB_NAMED\0");
+        let proof = record(
+            &fixture.0,
+            &[binary],
+            &names(&["GITHUB_NAMED", "GITHUB_UNUSED"]),
+            "run",
+            &[],
+        );
+        assert!(!proof.full_environment);
+        assert!(proof.reasons.contains_key("GITHUB_NAMED"));
+        assert!(proof.ignored.contains(&"GITHUB_UNUSED".to_string()));
+    }
+
+    #[test]
     fn binary_classification_requires_the_recorded_content_hash() {
         let fixture = Fixture::new();
         let candidates = names(&["NEEDED_VARIABLE"]);
@@ -881,14 +942,13 @@ mod tests {
     }
 
     #[test]
-    fn environment_dump_counts_every_name() {
+    fn environment_dump_excludes_unnamed_runner_variables() {
         let candidates = names(&["GITHUB_OUTPUT", "OTHER"]);
         for command in ["printenv", "/usr/bin/env"] {
             let proof = record(Path::new("."), &[], &candidates, command, &[]);
             assert!(proof.full_environment);
-            assert!(candidates
-                .iter()
-                .all(|name| proof.reasons.contains_key(name)));
+            assert!(!proof.reasons.contains_key("GITHUB_OUTPUT"));
+            assert!(proof.reasons.contains_key("OTHER"));
         }
     }
 

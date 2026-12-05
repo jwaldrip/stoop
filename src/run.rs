@@ -1889,7 +1889,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         && runtime.launched
         && !runtime.diagnostic
         && outcome.status != 0
-        && (drop_on_failure || matched_failure)
+        && (drop_on_failure || matched_failure || full)
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
@@ -4301,7 +4301,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 );
             }
             let mut relevance = if hook.is_some() || trace.reads_full_environment {
-                crate::env_relevance::record_all(&env_candidates, &mention)
+                crate::env_relevance::record_full(root, &inputs, &env_candidates, &mention, &o.env)
             } else {
                 crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
             };
