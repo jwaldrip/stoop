@@ -18,7 +18,7 @@ fn with_status(dir: &Path, extra: &[&str], script: &str) -> Command {
     cmd.current_dir(dir)
         .args(["run", "--status-fd", "3"])
         .args(extra)
-        .args(["--", "sh", "-c", script]);
+        .args(["--", "sh", "-c", script, "stoop-test"]);
     // Keep the source descriptor alive until the child has inherited it.
     unsafe {
         cmd.pre_exec(move || {
@@ -131,8 +131,13 @@ fn expanded_and_ambiguous_hook_shapes_report_launch() {
             vec![vec!["--files", "{changed}"]]
         } {
             let mut seed = with_status(&dir, &[], "touch ran");
-            seed.args(args);
-            assert!(seed.output().unwrap().status.success());
+            seed.args(&args);
+            let out = seed.output().unwrap();
+            assert!(
+                out.status.success(),
+                "args={args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         fs::remove_file(dir.join("ran")).unwrap();
         let mut cmd = with_status(&dir, &[], "touch ran");
