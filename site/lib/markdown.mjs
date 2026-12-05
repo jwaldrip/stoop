@@ -1,9 +1,10 @@
 // Converts the site's own HTML into Markdown for the .md twins. It handles exactly
 // the vocabulary the pages use and throws on any other element, so no text is
 // dropped silently. The only elements removed are the chrome selected by isChrome():
-// navigation, skip links, the theme toggle, the logo lockup, the maker mark and the
-// progress bar. Their text is interface, not content, and the build's text check
-// (text.mjs) compares the twin with the same scope, so a dropped sentence fails it.
+// navigation, skip links, the theme toggle, the logo lockup, the maker mark, the
+// progress bar, and live regions (data-live) that a script fills in the browser. Their
+// text is interface, or changes on every load, rather than content, and the build's text
+// check (text.mjs) compares the twin with the same scope, so a dropped sentence fails it.
 import { classesOf, findAll, hasClass, textOf } from "./html.mjs";
 
 export class TwinError extends Error {}
@@ -16,7 +17,7 @@ const INLINE = new Set(["span", "strong", "b", "em", "i", "code", "a", "img", "b
 export function isChrome(el) {
   return el.tag === "nav" || el.tag === "script" || el.tag === "style" || el.tag === "button"
     || hasClass(el, "skip") || hasClass(el, "lockup") || hasClass(el, "maker") || hasClass(el, "topline")
-    || "data-chrome-progress" in el.attrs || "data-chrome-toc" in el.attrs;
+    || "data-chrome-progress" in el.attrs || "data-chrome-toc" in el.attrs || "data-live" in el.attrs;
 }
 
 // Maps an href written in a page to the URL its twin serves. Same-site .html pages

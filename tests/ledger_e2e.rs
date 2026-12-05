@@ -528,6 +528,9 @@ fn summary_counts_every_decision_and_sums_timings() {
     assert_eq!(totals["store"], "verified");
     let body = fs::read_to_string(summary).unwrap();
     assert!(body.contains("Misses by reason:"));
+    assert!(body.contains("Lookup: 20 ms. Command: 30 ms. Estimated saved: 47 ms."));
+    assert!(body.contains("| Lookup ms | Command ms | Estimated saved ms |"));
+    assert!(body.contains("| 2 | 3 | 47 |"));
     assert!(body.contains("echo row 9"));
 }
 

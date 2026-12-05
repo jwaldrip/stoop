@@ -7,12 +7,14 @@ on:
     paths:
       - "site/**"
       - "assets/**"
+      - "Cargo.toml"
       - ".github/workflows/pages.yml"
   push:
     branches: [main]
     paths:
       - "site/**"
       - "assets/**"
+      - "Cargo.toml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
