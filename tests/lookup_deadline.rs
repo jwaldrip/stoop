@@ -18,6 +18,16 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str =
     "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; printf ran";
 const RESTORE_SCRIPT: &str = "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; mkdir -p out; printf data > out/result";
+const CONTROL_ENV_OPTIONS: &[&str] = &[
+    "--ignore-env",
+    "STOOP_STORE",
+    "--ignore-env",
+    "STOOP_LOOKUP_TIMEOUT",
+    "--ignore-env",
+    "STOOP_DROP_ON_FAILURE",
+    "--ignore-env",
+    "STOOP_FULL",
+];
 
 struct Work {
     base: PathBuf,
@@ -53,6 +63,7 @@ impl Work {
     fn invoke(&self, options: &[&str], script: &str, timeout: Option<&str>) -> Output {
         let mut cmd = self.command();
         cmd.args(["run", "--root", ".", "--key", "deadline"])
+            .args(CONTROL_ENV_OPTIONS)
             .args(options)
             .args(["--", "sh", "-c", script]);
         if let Some(timeout) = timeout {
@@ -365,6 +376,7 @@ fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
         .env("STOOP_FULL", "1")
         .env("STOOP_LOOKUP_TIMEOUT", "1s")
         .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let start = Instant::now();
@@ -461,6 +473,7 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let original = bounded_output(original);
@@ -475,6 +488,7 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
@@ -657,9 +671,10 @@ fn fifo_stats_on_a_miss_runs_plainly_without_recording() {
     fifo(&stats);
     fs::write(work.root.join("input"), "changed\n").unwrap();
     let mut command = work.command();
-    command.args([
-        "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(out.status.success(), "{}", err(&out));
     assert_eq!(out.stdout, b"ran");
@@ -827,9 +842,11 @@ fn completed_remote_lookup_imports_and_skips() {
     assert!(err(&first).contains("published"), "{}", err(&first));
     let second_store = work.base.join("store-2");
     let mut command = work.command();
-    command.env("STOOP_STORE", &second_store).args([
-        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .env("STOOP_STORE", &second_store)
+        .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(
         err(&out).contains("stoop: skip"),
@@ -845,9 +862,11 @@ fn completed_remote_lookup_imports_and_skips() {
     fs::create_dir_all(&blocked_store).unwrap();
     fs::write(blocked_store.join("locks"), "not a directory").unwrap();
     let mut command = work.command();
-    command.env("STOOP_STORE", &blocked_store).args([
-        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .env("STOOP_STORE", &blocked_store)
+        .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(out.status.success(), "{}", err(&out));
     assert!(
