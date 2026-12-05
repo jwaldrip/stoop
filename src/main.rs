@@ -1449,15 +1449,21 @@ fn check_status_fd(_fd: i32) -> Result<(), String> {
 /// Keeps the MCP server's status descriptor from every child: close-on-exec, set before any
 /// child exists in this process.
 #[cfg(unix)]
-fn take_status_fd(fd: i32) {
-    // SAFETY: fcntl on a descriptor the MCP server gave this process.
-    unsafe {
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+fn take_status_fd(fd: i32) -> Result<(), String> {
+    // SAFETY: fcntl changes only this process's descriptor flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "--status-fd {fd}: cannot set close-on-exec: {}",
+            std::io::Error::last_os_error()
+        ));
     }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn take_status_fd(_fd: i32) {}
+fn take_status_fd(_fd: i32) -> Result<(), String> {
+    Ok(())
+}
 // A launch record is committed before any command can be started, including panic fallback.
 // A failed write refuses the launch, so an empty status stream remains safe to retry.
 #[cfg(unix)]
@@ -1499,7 +1505,10 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         eprintln!("stoop: {error}");
         return 2;
     }
-    take_status_fd(fd);
+    if let Err(error) = take_status_fd(fd) {
+        eprintln!("stoop: {error}");
+        return 2;
+    }
     #[cfg(unix)]
     {
         *STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, false));
