@@ -1454,26 +1454,26 @@ fn nested_assignment_env_wrapper_is_not_an_environment_dump() {
 }
 
 #[test]
-fn shell_builtin_environment_dump_counts_runner_values() {
+fn shell_builtin_environment_dump_ignores_unnamed_runner_values() {
     let w = Ws::new("shell-env-dump");
     w.write("reader.sh", "(export -p) > result.txt\n");
     let script = "sh reader.sh";
     assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
     let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
-    assert!(!skipped(&result), "{result}");
+    assert!(skipped(&result), "{result}");
     assert!(fs::read_to_string(w.root.join("result.txt"))
         .unwrap()
-        .contains("new"));
+        .contains("old"));
 }
 
 #[test]
-fn nested_printenv_counts_runner_values() {
+fn nested_printenv_ignores_unnamed_runner_values() {
     let w = Ws::new("nested-printenv");
     w.write("reader.sh", "printenv > result.txt\n");
     let script = "sh reader.sh";
     assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
     let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
-    assert!(!skipped(&result), "{result}");
+    assert!(skipped(&result), "{result}");
 }
 
 #[test]

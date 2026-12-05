@@ -467,6 +467,17 @@ pub(crate) fn record_full(
     mention: &str,
     forced: &[String],
 ) -> EnvRelevance {
+    record_full_inner(root, inputs, candidates, mention, forced, true)
+}
+
+fn record_full_inner(
+    root: &Path,
+    inputs: &[Input],
+    candidates: &[String],
+    mention: &str,
+    forced: &[String],
+    conservative: bool,
+) -> EnvRelevance {
     let scanned = scan(root, inputs, candidates);
     let mut result = record_all(candidates, mention);
     result.reasons.retain(|name, reason| {
@@ -477,10 +488,9 @@ pub(crate) fn record_full(
             *reason = found.clone();
             return true;
         }
-        if forced.contains(name) || crate::volatile::mentioned(name, mention) || !scanned.complete {
-            return true;
-        }
-        false
+        forced.contains(name)
+            || crate::volatile::mentioned(name, mention)
+            || (conservative && !scanned.complete)
     });
     result.ignored = candidates
         .iter()
@@ -505,7 +515,16 @@ pub(crate) fn current(
         return None;
     }
     if saved.full_environment {
-        return Some(record_full(root, inputs, candidates, mention, forced).reasons);
+        let mut reasons =
+            record_full_inner(root, inputs, candidates, mention, forced, false).reasons;
+        for name in candidates {
+            if let Some(reason) = saved.reasons.get(name) {
+                reasons
+                    .entry(name.clone())
+                    .or_insert_with(|| reason.clone());
+            }
+        }
+        return Some(reasons);
     }
     let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
     let mut relevant = BTreeMap::new();
