@@ -1150,6 +1150,48 @@ fn runner_variable_not_named_in_inputs_does_not_invalidate() {
 }
 
 #[test]
+fn github_file_command_writes_refuse_recording() {
+    for name in [
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        let w = Ws::new(&format!("file-command-{name}"));
+        let path = w.root.join("file-command");
+        fs::write(&path, "").unwrap();
+        let script = format!("printf 'x=y\\n' >> \"${name}\"");
+        let output = support::stoop()
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("file-command-store"))
+            .env(name, &path)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "file-command",
+                "--",
+                "sh",
+                "-c",
+                &script,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("not recorded") && stderr.contains("GitHub Actions file command"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn runner_variable_read_by_script_invalidates_the_proof() {
     let w = Ws::new("runner-env-read");
     w.write("reader.sh", "printf '%s' \"$GITHUB_OUTPUT\" > result.txt\n");

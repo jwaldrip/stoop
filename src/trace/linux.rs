@@ -4236,6 +4236,28 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if writes
+            && [
+                "GITHUB_OUTPUT",
+                "GITHUB_ENV",
+                "GITHUB_PATH",
+                "GITHUB_STATE",
+                "GITHUB_STEP_SUMMARY",
+            ]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .any(|target| {
+                use std::os::unix::fs::MetadataExt;
+                p == target
+                    || match (fs::metadata(&p), fs::metadata(&target)) {
+                        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                        _ => false,
+                    }
+            })
+        {
+            self.flag("it wrote a GitHub Actions file command");
+        }
         if content && p.starts_with("/proc") && p.file_name() == Some(OsStr::new("environ")) {
             self.t.reads_full_environment = true;
         }

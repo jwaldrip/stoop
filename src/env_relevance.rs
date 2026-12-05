@@ -311,17 +311,33 @@ fn scan_all() -> bool {
     std::env::var_os("STOOP_ENV_SCAN_ALL").is_some_and(|v| v == "1")
 }
 
-fn runner_volatile(name: &str) -> bool {
+fn stable_github_context(name: &str) -> bool {
     [
-        "GITHUB_",
-        "ACTIONS_",
-        "RUNNER_",
-        "NSC_",
-        "NAMESPACE_",
-        "CI_",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_ACTOR",
+        "GITHUB_SHA",
+        "GITHUB_EVENT_PATH",
     ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+    .contains(&name)
+        || name.starts_with("GITHUB_REF")
+}
+
+fn runner_volatile(name: &str) -> bool {
+    if stable_github_context(name) {
+        return false;
+    }
+    ["HOSTNAME", "INVOCATION_ID", "JOURNAL_STREAM"].contains(&name)
+        || [
+            "GITHUB_",
+            "ACTIONS_",
+            "RUNNER_",
+            "NSC_",
+            "NAMESPACE_",
+            "CI_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'static str> {
@@ -329,6 +345,8 @@ fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'stati
         Some("forced by --env")
     } else if crate::volatile::mentioned(name, mention) {
         Some("named in command")
+    } else if stable_github_context(name) {
+        Some("GitHub execution context")
     } else if implicit(name) {
         Some("allowlisted")
     } else if !scan_all() && !runner_volatile(name) {
@@ -867,6 +885,48 @@ mod tests {
         input.id = input.id.replacen("f:", "x:", 1);
         let proof = record(&fixture.0, &[input], &names(&["GITHUB_UNUSED"]), "run", &[]);
         assert!(proof.full_environment);
+    }
+
+    #[test]
+    fn runner_ids_are_scanned_but_execution_context_always_counts() {
+        let volatile = names(&[
+            "GITHUB_ENV",
+            "GITHUB_OUTPUT",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+            "GITHUB_RUN_ID",
+            "GITHUB_RUN_NUMBER",
+            "ACTIONS_ORCHESTRATION_ID",
+            "RUNNER_NAME",
+            "RUNNER_TRACKING_ID",
+            "HOSTNAME",
+            "INVOCATION_ID",
+            "JOURNAL_STREAM",
+        ]);
+        let context = names(&[
+            "GITHUB_RUN_ATTEMPT",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_ACTOR",
+            "GITHUB_REF",
+            "GITHUB_REF_NAME",
+            "GITHUB_SHA",
+            "GITHUB_EVENT_PATH",
+        ]);
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"GITHUB_OUTPUT");
+        let mut candidates = volatile.clone();
+        candidates.extend(context.clone());
+        let proof = record(&fixture.0, &[input], &candidates, "run", &[]);
+        assert!(proof.reasons.contains_key("GITHUB_OUTPUT"));
+        for name in &volatile[1..] {
+            if name != "GITHUB_OUTPUT" {
+                assert!(!proof.reasons.contains_key(name), "{name}");
+            }
+        }
+        for name in context {
+            assert!(proof.reasons.contains_key(&name), "{name}");
+        }
     }
 
     #[test]
