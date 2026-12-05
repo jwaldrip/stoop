@@ -1,32 +1,65 @@
 <!--meta {"title": "stoop: run only what matters", "description": "stoop wraps a command, traces every file it reads, and skips it when none of them changed since it last passed. No input lists."}-->
-<body>
+<body class="home">
 <a class="skip" href="#main">Skip to the page</a>
 <div data-chrome-progress role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100"></div>
 
 <header class="dive" id="top">
-  <figure class="dive-photo">
-    <img src="images/01-stoop.webp" srcset="images/01-stoop-800.webp 800w, images/01-stoop.webp 1024w" sizes="(max-width: 900px) 100vw, 40vw" width="1024" height="1536" alt="A peregrine falcon in its stoop, wings folded, plunging head first through a cold morning sky above a limestone valley." fetchpriority="high">
-  </figure>
-  <div class="dive-body">
-    <div class="topline">
-      <a class="lockup" href="index.html" aria-label="stoop">{{logo}}</a>
-      <nav aria-label="Site">
-        <a href="docs/getting-started.html">Field guide</a>
-        <a href="docs/cli.html">CLI</a>
-        <a href="https://github.com/jwaldrip/stoop">GitHub</a>
-        {{toggle}}
-      </nav>
+  <div class="topline bar" id="bar">
+    <a class="lockup" href="index.html" aria-label="stoop">{{logo}}</a>
+    <nav aria-label="Site">
+      <a href="#how">How it works</a>
+      <a href="#totals">Totals</a>
+      <a href="#ci">CI</a>
+      <a href="docs/getting-started.html">Docs</a>
+      <a href="docs/roadmap.html">Roadmap</a>
+    </nav>
+    <div class="search" role="search">
+      <input id="q" type="search" placeholder="Search the field guide" aria-label="Search the field guide" autocomplete="off" aria-controls="results" aria-expanded="false">
+      <kbd aria-hidden="true">/</kbd>
+      <ul class="results" id="results" aria-label="Field guide pages">
+        {{docsearch}}
+      </ul>
     </div>
-    <h1>Run only what matters.</h1>
-    <p class="lede"><strong>stoop</strong> wraps a command and watches every file it reads. The next time, if none of those files changed, it skips the command. If one did, it runs it and learns again. There are no input lists to write and none to keep current.</p>
-    <div class="install">
-      <pre><code><span class="p">$</span> curl -fsSL https://stoop.build/install.sh | sh</code></pre>
-      <p>Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop builds and runs the command untraced, and records nothing. The installer covers Linux and macOS; on Windows, build from source.</p>
-    </div>
-    <p class="onward"><a href="docs/getting-started.html">Start with the field guide</a></p>
+    <nav class="out" aria-label="Project">
+      <a class="gh" href="https://github.com/jwaldrip/stoop/releases/tag/v{{version}}">GitHub <code>v{{version}}</code></a>
+      {{toggle}}
+    </nav>
+    <button class="menu" type="button" aria-expanded="false" aria-controls="bar">Menu</button>
+  </div>
 
-    <figure>
-      <div class="term" role="img" aria-label="Terminal session: stoop runs cargo build and records 668 inputs, skips the same build in 289 milliseconds, then reports that an edit to src/ignore.rs means the build would run.">
+  <div class="hero">
+    <div class="pitch">
+      <h1>Run only what <em>matters.</em></h1>
+      <p class="lede"><strong>stoop</strong> wraps a command and watches every file it reads. The next time, if none of those files changed, it skips the command. If one did, it runs it and learns again. There are no input lists to write and none to keep current.</p>
+      <div class="install" data-tabs>
+        <div role="tablist" aria-label="Install">
+          <button role="tab" id="i1" aria-controls="ip1" aria-selected="true">Linux and macOS</button>
+          <button role="tab" id="i2" aria-controls="ip2" aria-selected="false" tabindex="-1">GitHub Actions</button>
+          <button role="tab" id="i3" aria-controls="ip3" aria-selected="false" tabindex="-1">From source</button>
+        </div>
+        <div class="panel" role="tabpanel" id="ip1" aria-labelledby="i1">
+          <h3 class="vh">Linux and macOS</h3>
+<pre><code><span class="p">$</span> curl -fsSL https://stoop.build/install.sh | sh</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="ip2" aria-labelledby="i2">
+          <h3 class="vh">GitHub Actions</h3>
+<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+- <span class="k">run</span>: stoop run -- cargo test</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="ip3" aria-labelledby="i3">
+          <h3 class="vh">From source</h3>
+<pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
+<span class="p">$</span> cargo build --release</code></pre>
+        </div>
+        <p>Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop builds and runs the command untraced, and records nothing. The installer covers Linux and macOS; on Windows, build from source.</p>
+      </div>
+      <p class="onward"><a href="docs/getting-started.html">Start with the field guide</a></p>
+      <p class="tick" data-live="tick" hidden></p>
+    </div>
+
+    <figure class="shot">
+      <div class="photo"><img src="images/01-stoop.webp" srcset="images/01-stoop-800.webp 800w, images/01-stoop.webp 1024w" sizes="(max-width: 900px) 100vw, 40vw" width="1024" height="1536" alt="A peregrine falcon in its stoop, wings folded, plunging head first through a cold morning sky above a limestone valley." fetchpriority="high"></div>
+      <div class="term" data-title="linux arm64, stoop c9082e1" role="img" aria-label="Terminal session: stoop runs cargo build and records 668 inputs, skips the same build in 289 milliseconds, then reports that an edit to src/ignore.rs means the build would run.">
         <div class="cmd">stoop run -- cargo build</div>
         <div class="out">stoop: run cargo-46fcb2881638d3cc: no proof yet</div>
         <div class="elide">   … cargo compiles …</div>
@@ -37,7 +70,7 @@
         <div class="cmd">stoop explain -- cargo build</div>
         <div class="out">proof 1 (1s ago):
   changed: src/ignore.rs</div>
-        <div class="out">stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</div>
+        <div class="out run">stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</div>
       </div>
       <figcaption>Captured, not typed: stoop's own source as a fresh clone, Linux arm64 in a throwaway container, stoop at commit <code>c9082e1</code>. Only cargo's progress lines are cut.</figcaption>
     </figure>
@@ -45,60 +78,219 @@
 </header>
 
 <main id="main">
-<section class="flock" id="why">
-  <h2>Most of a pipeline has nothing new to say.</h2>
-  <div class="flock-text">
-    <p>CI reruns every step on every push. Most of those steps read the same files they read last time and reach the same answer. When agents push all day, that waste compounds.</p>
-    <p>stoop picks out the step whose inputs moved and lets the rest stay folded.</p>
-  </div>
-  <figure class="flock-photo">
-    <img src="images/02-murmuration.webp" srcset="images/02-murmuration-800.webp 800w, images/02-murmuration.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A murmuration of thousands of starlings over a frosted marsh, and one peregrine diving at a single bird at its edge." data-chrome-lightbox>
-  </figure>
-</section>
-
-<section class="ledger" id="numbers">
+<section class="bench" id="numbers">
   <div>
-    <h3>From the transcript above</h3>
-    <p>One cargo build of stoop itself, measured with the shell's <code>time</code>. A skip still hashes every input byte for byte, the toolchain included. That is the cost of being sure.</p>
+    <h2>The same build, twice.</h2>
+    <p>The transcript above, timed with the shell's <code>time</code>. A skip still hashes every input byte for byte, the toolchain included. That is the cost of being sure.</p>
   </div>
-  <table>
-    <thead><tr><th scope="col">Measured</th><th scope="col">What happened</th></tr></thead>
-    <tbody>
-      <tr><td class="num">3.64&thinsp;s</td><td>First run: cargo built the project while stoop traced it, then recorded 668 inputs.</td></tr>
-      <tr><td class="num">0.29&thinsp;s</td><td>Second run: all 668 inputs unchanged, so the build was skipped.</td></tr>
-      <tr><td class="num">1 line</td><td>A comment appended to <code>src/ignore.rs</code>. <code>stoop explain</code> named the file and exited 1: this would run.</td></tr>
-    </tbody>
-  </table>
+  <div class="runs">
+    <div class="measure"><p class="t">3.64&thinsp;s</p><div class="track"><span class="fill" style="width:100%"></span></div><p>First run: cargo built the project while stoop traced it, then recorded 668 inputs.</p></div>
+    <div class="measure"><p class="t">0.29&thinsp;s</p><div class="track"><span class="fill skip" style="width:7.97%"></span></div><p>Second run: all 668 inputs unchanged, so the build was skipped.</p></div>
+    <div class="measure"><p class="t">1 line</p><p>A comment appended to <code>src/ignore.rs</code>. <code>stoop explain</code> named the file and exited 1: this would run.</p></div>
+  </div>
 </section>
 
-<section class="watch" id="how">
-  <figure class="watch-photo">
-    <img src="images/03-ledge.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 50vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
-  </figure>
-  <div class="watch-body">
-    <h2>It watches the command, not a list.</h2>
-    <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
-    <ol class="beats">
-      <li><strong>Watch.</strong> The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</li>
-      <li><strong>Record.</strong> When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.</li>
-      <li><strong>Compare.</strong> Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped.</li>
-      <li><strong>When unsure, run.</strong> No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</li>
-    </ol>
-    <p><a href="docs/how-it-works.html">How it works, in full</a></p>
+<section class="flock" id="why">
+  <img src="images/02-murmuration.webp" srcset="images/02-murmuration-800.webp 800w, images/02-murmuration.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A murmuration of thousands of starlings over a frosted marsh, and one peregrine diving at a single bird at its edge." data-chrome-lightbox>
+  <div class="over">
+    <h2>Most of a pipeline has nothing new to say.</h2>
+    <div>
+      <p>CI reruns every step on every push. Most of those steps read the same files they read last time and reach the same answer. When agents push all day, that waste compounds.</p>
+      <p>stoop picks out the step whose inputs moved and lets the rest stay folded.</p>
+    </div>
+  </div>
+</section>
+
+<section class="flight" id="how">
+  <div class="top">
+    <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
+    <div>
+      <h2>It watches the command, not a list.</h2>
+      <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
+    </div>
+  </div>
+  <div class="beats" data-tabs>
+    <div role="tablist" aria-label="How stoop decides" aria-orientation="vertical">
+      <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">ptrace plus a seccomp filter, children included.</span></span></button>
+      <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of every byte the passing run read.</span></span></button>
+      <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Hash the same paths; skip only on a match.</span></span></button>
+      <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">A rerun is cheap. A missed failure is not.</span></span></button>
+    </div>
+    <div class="panels">
+      <div class="panel" role="tabpanel" id="q1" aria-labelledby="b1">
+        <h3 class="vh">Watch</h3>
+        <p>The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</p>
+        <dl class="calls">
+          <dt>opened</dt><dd>for reading</dd>
+          <dt>executed</dt><dd>the compiler, the interpreter, a helper script</dd>
+          <dt>looked up</dt><dd>including lookups that found nothing</dd>
+          <dt>listed</dt><dd>as a directory</dd>
+          <dt>followed</dt><dd>as a symlink</dd>
+          <dt>written</dt><dd>created, rewritten, renamed, removed or changed in mode inside the repository</dd>
+        </dl>
+        <p><a href="docs/how-it-works.html#trace">The trace, in full</a></p>
+      </div>
+      <div class="panel" role="tabpanel" id="q2" aria-labelledby="b2">
+        <h3 class="vh">Record</h3>
+        <p>When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository. A failing run records nothing.</p>
+        <div class="term" data-title="captured on Linux" role="img" aria-label="Terminal session: stoop records 668 inputs, then stoop ls lists the key with its proofs and inputs.">
+          <div class="out">stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</div>
+          <div class="cmd">stoop ls</div>
+          <div class="out">cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294</div>
+        </div>
+        <p><a href="docs/how-it-works.html#proof">What a proof holds</a></p>
+      </div>
+      <div class="panel" role="tabpanel" id="q3" aria-labelledby="b3">
+        <h3 class="vh">Compare</h3>
+        <p>Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped. <code>stoop explain</code> says what would happen without running anything, and exits 1 when it would run.</p>
+        <div class="term" data-title="captured on Linux, exit 1" role="img" aria-label="Terminal session: after an edit to src/ignore.rs, stoop explain names the changed file and says cargo build would run.">
+          <div class="cmd">echo '// tweak' &gt;&gt; src/ignore.rs</div>
+          <div class="cmd">stoop explain -- cargo build</div>
+          <div class="out">proof 1 (1s ago):
+  changed: src/ignore.rs</div>
+          <div class="out run">stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</div>
+        </div>
+        <p><a href="docs/getting-started.html#explain">Reading explain</a></p>
+      </div>
+      <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
+        <h3 class="vh">When unsure, run</h3>
+        <p>No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</p>
+        <div class="term" data-title="captured in a Linux container" role="img" aria-label="Terminal session: a command that fetches a web page runs, and stoop does not record it because it used the network.">
+          <div class="cmd">stoop run -- sh -c "curl -sI https://example.com | head -1"</div>
+          <div class="out">stoop: run sh-5347c74b88ffd993: no proof yet</div>
+          <div class="out">HTTP/2 200</div>
+          <div class="out run">stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway</div>
+        </div>
+        <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="tally" id="totals">
+  <div class="sky"><img src="images/07-dusk.webp" srcset="images/07-dusk-800.webp 800w, images/07-dusk.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A lone peregrine high over a limestone escarpment at dusk."></div>
+  <div class="inner">
+    <div class="head">
+      <h2>From the jobs that report.</h2>
+      <div>
+        <p>Totals from the GitHub Actions jobs that turn reporting on, as stoop's collector counts them. Reporting is optional, and every report is printed in the job's log.</p>
+        <p class="self">Authentication shows which repository and job sent a report. It does not check the numbers in it, which the job counts itself and could exaggerate.</p>
+      </div>
+    </div>
+    <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
+
+    <div class="facts">
+      <h3>How a number gets here.</h3>
+      <div class="fact"><h4>Off unless a job opts in</h4><p>stoop sends usage counters and a project identifier only when reporting is enabled and the job opts in, and prints the report body in the job log.</p></div>
+      <div class="fact"><h4>Signed by GitHub</h4><p>stoop 0.5.1 sends a GitHub Actions OIDC token with each report; reports without one are refused. The token identifies the job, not the truth of its counts.</p></div>
+      <div class="fact"><h4>No raw token kept</h4><p>The collector derives pseudonymous project and job identifiers, keeps records under expiry policies, and adds them into the totals.</p></div>
+      <div class="fact"><h4>Switched on in steps</h4><p>Reporting, totals and badges start switched off. Each needs its own change before it is used. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+    </div>
+
+    <div class="badges">
+      <div>
+        <h3>A badge for your README.</h3>
+        <p>The collector can draw a badge with a project's net time saved over the last 30 days. Badge routes are switched off, so there is no badge to embed yet.</p>
+      </div>
+      <figure>
+        <ul class="samples">
+          <li><img src="images/badges/sample-ci-saving.svg" width="173" height="20" alt="Sample badge: stoop, 219h 46m saved, 30d"></li>
+          <li><img src="images/badges/sample-ci-none.svg" width="140" height="20" alt="Sample badge: stoop, no reports yet"></li>
+          <li><img src="images/badges/sample-local-saving.svg" width="158" height="20" alt="Sample badge: stoop local, 42m saved, 30d"></li>
+        </ul>
+        <figcaption>Samples: the collector's badge code drew these from made-up values. They are not any project's numbers.</figcaption>
+      </figure>
+    </div>
   </div>
 </section>
 
 <section class="lines" id="ci">
-  <div class="lines-body">
-    <h2>One step in GitHub Actions.</h2>
-    <p>Add the action after checkout, then wrap the commands you want it to check.</p>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
-- <span class="k">run</span>: stoop run -- cargo test</code></pre>
-    <p class="aside">The action installs stoop and manages its job cache. Grant <code>id-token: write</code> to the recording job so pull requests can verify its store. Or set <code>shell: stoop sh {0}</code> to wrap whole shell steps. See the recipe for the trust limits.</p>
+  <div class="body">
+    <h2>One step in your pipeline.</h2>
+    <p>Install stoop, wrap the commands that can safely skip, and give fresh runners a way to reuse proofs. The GitHub Action installs stoop and manages its cache. Other providers can use their CI cache or git sync.</p>
+    <div class="recipes" data-tabs>
+      <div role="tablist" aria-label="CI provider">
+        <button role="tab" id="r1" aria-controls="s1" aria-selected="true">GitHub Actions</button>
+        <button role="tab" id="r2" aria-controls="s2" aria-selected="false" tabindex="-1">GitLab CI</button>
+        <button role="tab" id="r3" aria-controls="s3" aria-selected="false" tabindex="-1">CircleCI</button>
+        <button role="tab" id="r4" aria-controls="s4" aria-selected="false" tabindex="-1">Buildkite</button>
+      </div>
+      <div class="panel" role="tabpanel" id="s1" aria-labelledby="r1">
+        <h3 class="vh">GitHub Actions</h3>
+<pre><code><span class="k">permissions</span>:
+  <span class="k">contents</span>: read
+  <span class="k">id-token</span>: write
+<span class="k">jobs</span>:
+  <span class="k">test</span>:
+    <span class="k">runs-on</span>: ubuntu-latest
+    <span class="k">defaults</span>:
+      <span class="k">run</span>:
+        <span class="k">shell</span>: stoop sh {0}
+    <span class="k">steps</span>:
+      - <span class="k">uses</span>: actions/checkout@v4
+      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+        <span class="k">with</span>:
+          <span class="k">scope</span>: test
+      - <span class="k">run</span>: cargo fmt --check
+      - <span class="k">run</span>: cargo test</code></pre>
+        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits.</p>
+      </div>
+      <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
+        <h3 class="vh">GitLab CI</h3>
+<pre><code><span class="k">test</span>:
+  <span class="k">image</span>: rust:1
+  <span class="k">variables</span>:
+    <span class="k">STOOP_SYNC</span>: git
+  <span class="k">before_script</span>:
+    - curl -fsSL https://stoop.build/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then export STOOP_SYNC_WRITE=1; fi
+    - stoop pull
+  <span class="k">script</span>:
+    - stoop run -- cargo test</code></pre>
+        <p class="aside">GitLab keeps caches for protected and unprotected branches separate, so git sync shares main's proofs with merge requests.</p>
+      </div>
+      <div class="panel" role="tabpanel" id="s3" aria-labelledby="r3">
+        <h3 class="vh">CircleCI</h3>
+<pre><code><span class="k">version</span>: 2.1
+<span class="k">jobs</span>:
+  <span class="k">test</span>:
+    <span class="k">docker</span>:
+      - <span class="k">image</span>: rust:1
+    <span class="k">steps</span>:
+      - checkout
+      - <span class="k">run</span>: curl -fsSL https://stoop.build/install.sh | sh &amp;&amp; echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; "$BASH_ENV"
+      - <span class="k">restore_cache</span>:
+          <span class="k">keys</span>:
+            - stoop-main-
+      - <span class="k">run</span>: stoop run -- cargo test
+      - <span class="k">when</span>:
+          <span class="k">condition</span>:
+            <span class="k">equal</span>: [ main, &lt;&lt; pipeline.git.branch &gt;&gt; ]
+          <span class="k">steps</span>:
+            - <span class="k">save_cache</span>:
+                <span class="k">key</span>: stoop-main-&#123;&#123; .Revision &#125;&#125;
+                <span class="k">paths</span>: [ .stoop ]</code></pre>
+        <p class="aside">Restore everywhere, save from main only.</p>
+      </div>
+      <div class="panel" role="tabpanel" id="s4" aria-labelledby="r4">
+        <h3 class="vh">Buildkite</h3>
+<pre><code><span class="k">steps</span>:
+  - <span class="k">label</span>: ":rust: test"
+    <span class="k">env</span>:
+      <span class="k">STOOP_SYNC</span>: git
+    <span class="k">command</span>: |
+      if [ "$BUILDKITE_BRANCH" = "$BUILDKITE_PIPELINE_DEFAULT_BRANCH" ]; then export STOOP_SYNC_WRITE=1; fi
+      stoop pull
+      stoop run -- cargo test</code></pre>
+        <p class="aside">Buildkite has no built-in cache on self-hosted agents, which makes git sync the natural fit: nothing to host.</p>
+      </div>
+    </div>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
   </div>
-  <figure class="lines-photo">
-    <img src="images/04-city.webp" srcset="images/04-city-800.webp 800w, images/04-city.webp 1536w" sizes="(max-width: 900px) 100vw, 45vw" width="1536" height="1024" loading="lazy" alt="A peregrine on the parapet of a high-rise at dawn, the city in haze far below." data-chrome-lightbox>
+  <figure>
+    <img src="images/04-city-800.webp" srcset="images/04-city-800.webp 800w, images/04-city.webp 1536w" sizes="(max-width: 900px) 100vw, 35vw" width="1536" height="1024" loading="lazy" alt="A peregrine on the parapet of a high-rise at dawn, the city in haze far below." data-chrome-lightbox>
+    <figcaption>A proof lets a later run skip a check. Limit proof writers to trusted jobs, and read each sharing method's trust limits before using its proofs.</figcaption>
   </figure>
 </section>
 
@@ -117,7 +309,7 @@
   </div>
   <div>
     <figure class="fog">
-      <img src="images/05-fog.webp" srcset="images/05-fog-800.webp 800w, images/05-fog.webp 1536w" sizes="(max-width: 900px) 100vw, 35vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a dead branch, half lost in valley fog." data-chrome-lightbox>
+      <img src="images/05-fog-800.webp" srcset="images/05-fog-800.webp 800w, images/05-fog.webp 1536w" sizes="(max-width: 900px) 100vw, 35vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a dead branch, half lost in valley fog." data-chrome-lightbox>
     </figure>
     <dl class="blind">
       <dt>The network</dt>
@@ -149,10 +341,10 @@
 </section>
 
 <section class="guide" id="guide">
-  <figure class="guide-photo">
-    <img src="images/06-hood.webp" srcset="images/06-hood-800.webp 800w, images/06-hood.webp 1536w" sizes="(max-width: 900px) 100vw, 42vw" width="1536" height="1024" loading="lazy" alt="A leather falconry hood, glove, jesses and a brass bell on a wooden perch atop a limestone wall." data-chrome-lightbox>
+  <figure>
+    <img src="images/06-hood-800.webp" srcset="images/06-hood-800.webp 800w, images/06-hood.webp 1536w" sizes="(max-width: 900px) 100vw, 30vw" width="1536" height="1024" loading="lazy" alt="A leather falconry hood, glove, jesses and a brass bell on a wooden perch atop a limestone wall." data-chrome-lightbox>
   </figure>
-  <div class="guide-body">
+  <div>
     <h2>The field guide.</h2>
     <p>Everything you need to wrap a step, share proofs between runs, and know where the edges are.</p>
     <ol class="contents">
@@ -160,16 +352,19 @@
       <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The tracer, proofs, keys, and every reason it refuses to record.</p></li>
       <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>GitHub Actions, GitLab CI, CircleCI, Buildkite, the cache directory and git sync.</p></li>
       <li><span class="n">iv</span><a href="docs/cli.html">CLI reference</a><p>Every command, flag, variable and exit code.</p></li>
-      <li><span class="n">v</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>
-      <li><span class="n">vi</span><a href="docs/blind-spots.html">Blind spots</a><p>The network, the clock, randomness, and the knobs that cover them.</p></li>
-      <li><span class="n">vii</span><a href="docs/faq.html">FAQ</a><p>Short answers to the questions people ask first.</p></li>
-      <li><span class="n">viii</span><a href="docs/roadmap.html">Roadmap</a><p>Where it is going. Not shipped.</p></li>
+      <li><span class="n">v</span><a href="docs/mcp.html">MCP server</a><p>Connect stoop to Claude Code, Cursor or VS Code, and why running commands is opt-in.</p></li>
+      <li><span class="n">vi</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>
+      <li><span class="n">vii</span><a href="docs/blind-spots.html">Blind spots</a><p>The network, the clock, randomness, and the knobs that cover them.</p></li>
+      <li><span class="n">viii</span><a href="docs/faq.html">FAQ</a><p>Short answers to the questions people ask first.</p></li>
+      <li><span class="n">ix</span><a href="docs/privacy.html">Metrics privacy</a><p>What optional CI metrics contain, how the collector authenticates them, and what stays off.</p></li>
+      <li><span class="n">x</span><a href="docs/roadmap.html">Roadmap</a><p>Where it is going. Not shipped.</p></li>
     </ol>
+    <p class="agents">Every page is also served as Markdown at the same path with <code>.md</code>, with <a href="llms.txt">llms.txt</a> and an <a href="AGENTS.md">agent guide</a> beside them.</p>
   </div>
 </section>
 
 <section class="ahead" id="ahead">
-  <div class="ahead-body">
+  <div>
     <h2>Still learning to fly.</h2>
     <p>Today a skip needs byte-equal inputs. The roadmap loosens that one careful step at a time. None of this is built yet.</p>
     <ol>
@@ -182,25 +377,25 @@
     </ol>
     <p><a href="docs/roadmap.html">The roadmap, with the reasoning</a></p>
   </div>
-  <figure class="ahead-photo">
-    <img src="images/08-eyas.webp" srcset="images/08-eyas-800.webp 800w, images/08-eyas.webp 1536w" sizes="(max-width: 900px) 100vw, 45vw" width="1536" height="1024" loading="lazy" alt="A young peregrine with brown streaked plumage at the edge of its cliff nest, wings half open." data-chrome-lightbox>
+  <figure>
+    <img src="images/08-eyas-800.webp" srcset="images/08-eyas-800.webp 800w, images/08-eyas.webp 1536w" sizes="(max-width: 900px) 100vw, 45vw" width="1536" height="1024" loading="lazy" alt="A young peregrine with brown streaked plumage at the edge of its cliff nest, wings half open." data-chrome-lightbox>
   </figure>
 </section>
 </main>
 
 <footer class="dusk">
-  <img src="images/07-dusk.webp" srcset="images/07-dusk-800.webp 800w, images/07-dusk.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A lone peregrine high over a limestone escarpment at dusk.">
   <div class="foot">
-    <a class="lockup" href="#top" aria-label="Back to the top">{{logo}}</a>
-    <nav aria-label="Footer">
-      <a href="docs/getting-started.html">Field guide</a>
-      <a href="https://github.com/jwaldrip/stoop">GitHub</a>
-      <a href="https://github.com/jwaldrip/stoop/issues">Issues</a>
-      <a href="https://github.com/jwaldrip/stoop/blob/main/LICENSE">MIT license</a>
-    </nav>
-    <p>The name is the peregrine's hunting dive: fold in, drop on the one thing that matters.</p>
+    <div class="sign">
+      <a class="lockup" href="#top" aria-label="Back to the top">{{logo}}</a>
+      <p>The name is the peregrine's hunting dive: fold in, drop on the one thing that matters.</p>
+    </div>
+    <nav aria-label="Docs"><h4>Docs</h4><a href="docs/getting-started.html">Getting started</a><a href="docs/how-it-works.html">How it works</a><a href="docs/ci.html">CI recipes</a><a href="docs/cli.html">CLI reference</a></nav>
+    <nav aria-label="Project"><h4>Project</h4><a href="https://github.com/jwaldrip/stoop">GitHub</a><a href="https://github.com/jwaldrip/stoop/issues">Issues</a><a href="https://github.com/jwaldrip/stoop/releases">Releases</a><a href="https://github.com/jwaldrip/stoop/blob/main/LICENSE">MIT license</a></nav>
+    <nav aria-label="For agents"><h4>For agents</h4><a href="llms.txt">llms.txt</a><a href="AGENTS.md">Agent guide</a><a href="docs/mcp.html">MCP server</a><a href="docs/privacy.html">Metrics privacy</a></nav>
     <a class="maker" href="https://withbushido.ai" aria-label="The Bushido Collective" title="The Bushido Collective"><span class="seal" aria-hidden="true"></span></a>
   </div>
 </footer>
+<script src="home.js" defer></script>
+<script src="live.js" defer></script>
 </body>
 </html>

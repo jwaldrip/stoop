@@ -97,6 +97,15 @@ test("chrome is removed, and only chrome", () => {
   assert.equal(out, "Kept.\n");
 });
 
+test("a live region is left out of the twin and of the words it is checked against", () => {
+  const html = '<h3 id="totals">From jobs that report</h3><p>Read when the page loads.</p><div data-live="totals"><noscript><p>Read with JavaScript.</p></noscript></div>';
+  const twin = convert(html);
+  assert.equal(twin, '### From jobs that report <a id="totals"></a>\n\nRead when the page loads.\n');
+  const root = parseHtml(`<main>${html}</main>`, "fixture.html");
+  assert.deepEqual(htmlTokens(root.children[0].children), markdownTokens(twin));
+  assert.throws(() => convert('<form><label for="i">Badge ID</label></form>'), (error) => error instanceof TwinError && /<form> is not supported/.test(error.message));
+});
+
 test("an element the converter does not know fails the conversion instead of being dropped", () => {
   assert.throws(() => convert("<p>a</p><video src='x.mp4'></video>"), (error) => error instanceof TwinError && /<video> is not supported/.test(error.message));
   assert.throws(() => convert("<p>a <blink>b</blink></p>"), (error) => error instanceof TwinError && /<blink> is not supported inside text/.test(error.message));
