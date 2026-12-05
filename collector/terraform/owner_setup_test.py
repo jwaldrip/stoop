@@ -29,6 +29,10 @@ data = json.loads((dir / "data.json").read_text())
 with (dir / "calls.jsonl").open("a") as stream:
     stream.write(json.dumps([name] + args) + "\n")
 
+if name == "gcloud" and os.environ.get("FAKE_FAIL_PROJECT") == "1" and args[:2] == ["projects", "describe"]:
+    print("sensitive owner@example.invalid project secret", file=sys.stderr)
+    sys.exit(37)
+
 def emit(value):
     print(json.dumps(value))
 
@@ -299,6 +303,14 @@ class OwnerSetupTest(unittest.TestCase):
         text = result.stdout + result.stderr + json.dumps(self.rail.calls())
         self.assertNotIn("owner@example.invalid", text.casefold())
         self.assertNotIn(self.rail.data["owner_sha256"], text)
+
+    def test_failed_trust_read_names_safe_label_and_exit_without_cloud_stderr(self):
+        result = self.rail.trust(FAKE_FAIL_PROJECT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cloud trust read failed: project.json (exit 37).", result.stderr)
+        self.assertIn("Cloud trust evidence is incomplete or could not be read.", result.stderr)
+        self.assertNotIn("sensitive", result.stderr)
+        self.assertNotIn("owner@example.invalid", result.stderr)
 
     def test_print_is_read_only_and_orders_the_full_rail(self):
         result = self.rail.run("print")

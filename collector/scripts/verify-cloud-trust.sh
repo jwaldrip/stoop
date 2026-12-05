@@ -21,9 +21,14 @@ trap 'rm -rf -- "$dir"' EXIT
 capture() {
   local file=$1
   shift
-  if ! "$@" > "$file" 2>"$dir/error"; then
+  if "$@" > "$file" 2>"$dir/error"; then
+    return 0
+  else
+    local status=$? label=${file##*/}
+    [[ $label =~ ^[a-z0-9-]+\.json$ ]] || label=unknown
+    echo "Cloud trust read failed: $label (exit $status)." >&2
     echo 'Cloud trust evidence is incomplete or could not be read.' >&2
-    return 1
+    return "$status"
   fi
 }
 valid() {
