@@ -487,6 +487,8 @@ class GcpTrustTest(unittest.TestCase):
              {"resourcemanager.projects.setIamPolicy", "storage.buckets.setIamPolicy", "storage.buckets.update"}),
             ("gcp-sa-firestore", "roles/firestore.serviceAgent",
              {"storage.objects.create", "storage.objects.delete"}),
+            ("firebase-rules", "roles/firebaserules.system",
+             {"storage.objects.create", "storage.objects.delete", "storage.objects.update"}),
         )
         for domain, role_name, permissions in allowed:
             member = f"serviceAccount:service-{N}@{domain}.iam.gserviceaccount.com"
@@ -503,6 +505,12 @@ class GcpTrustTest(unittest.TestCase):
             add_project_binding(data, member, role_name, permissions | {"iam.serviceAccounts.setIamPolicy"})
             with self.subTest(domain=domain, drift=True), self.assertRaisesRegex(trust.Invalid, "untrusted principal"):
                 trust.check_gcp(**data)
+        data = fixture()
+        add_project_binding(data, "serviceAccount:service-123@firebase-rules.iam.gserviceaccount.com",
+                            "roles/firebaserules.system",
+                            {"storage.objects.create", "storage.objects.delete", "storage.objects.update"})
+        with self.assertRaisesRegex(trust.Invalid, "untrusted principal"):
+            trust.check_gcp(**data)
         for member in (f"serviceAccount:service-{N}@lookalike.iam.gserviceaccount.com",
                        "serviceAccount:service-123@gcp-sa-firestore.iam.gserviceaccount.com",
                        f"serviceAccount:firebase-adminsdk-abc@{P}.iam.gserviceaccount.com"):
