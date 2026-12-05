@@ -183,10 +183,10 @@ fn listing_holds(
     proof: &Value,
     bundle: &Value,
     roster: &[String],
-    affected: &[String],
-    guard: &str,
+    _affected: &[String],
+    _guard: &str,
 ) -> bool {
-    let (Some(dir), Some(id), Some(table), Some(units)) = (
+    let (Some(dir), Some(id), Some(_table), Some(units)) = (
         path(listing),
         id(listing),
         bundle["table"].as_array(),
@@ -216,51 +216,21 @@ fn listing_holds(
     else {
         return false;
     };
-    let (Some(inputs), Some(outputs)) = (proof["inputs"].as_array(), proof["outputs"].as_array())
+    let (Some(inputs), Some(_outputs)) = (proof["inputs"].as_array(), proof["outputs"].as_array())
     else {
         return false;
     };
-    let recorded: BTreeSet<&str> = inputs
-        .iter()
-        .chain(outputs)
-        .filter(|entry| id_of(entry) != Some("a"))
-        .filter_map(path)
-        .collect();
     let whole_read: BTreeSet<&str> = inputs
         .iter()
         .filter(|entry| id_of(entry).is_some_and(regular_id))
         .filter_map(path)
         .collect();
     let under = |key: &str| Path::new(key).parent() == Some(Path::new(dir));
-    let mut covered = BTreeSet::new();
-    for unit in roster {
-        let Some(versions) = units.get(unit).and_then(Value::as_array) else {
-            continue;
-        };
-        for version in versions {
-            let valid = model_version_holds(s, table, version, guard, None);
-            if !valid && !affected.contains(unit) {
-                continue;
-            }
-            let Some(reads) = entries(table, version, "inputs") else {
-                return false;
-            };
-            for entry in reads {
-                let (Some(key), Some(identity)) = (path(entry), id_of(entry)) else {
-                    return false;
-                };
-                if !recorded.contains(key) && (affected.contains(unit) || regular_id(identity)) {
-                    covered.insert(key.to_owned());
-                }
-            }
-        }
-    }
     let mut added = BTreeSet::new();
     if !matches!(dir, "" | ".") {
         for key in roster
             .iter()
             .filter(|unit| !whole_read.contains(unit.as_str()))
-            .chain(covered.iter())
         {
             if under(key) && fs::symlink_metadata(s.path(key)).is_ok_and(|meta| meta.is_file()) {
                 if let Some(name) = Path::new(key).file_name() {
