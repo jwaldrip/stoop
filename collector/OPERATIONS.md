@@ -329,7 +329,7 @@ jq -e 'type == "array"' "$tmp/hosting-webrequests.json" >/dev/null
 
 Ordinary report intake defaults on; developer reports, totals, badge reads and auth routes default off and are plan-locked off. The plan checker requires reports and totals off on service creation or replacement. Deploy the all-off baseline before enabling intake on the existing service. A replacement requires a separately reviewed change to turn reports off first. Badge privacy controls, separate refresh capacity and log-sink inventory remain gates for badge activation (STOOP-READ-01, STOOP-LOGS-01; [issue 194](https://github.com/jwaldrip/stoop/issues/194)).
 
-Report intake requires a GitHub Actions OIDC token with audience `https://metrics.stoop.build/v1/reports`. The configured repository policy is `*`: any authenticated GitHub repository may report, not only this repository. A repository can exaggerate its own contributions, so public totals represent self-reported jobs, not independently verified savings. Report identity uses immutable repository and check-run IDs, with a per-repository limit of 60 requests per minute per instance. Authentication and limits do not establish the accuracy of the submitted measurements.
+Report intake requires a GitHub Actions OIDC token with audience `https://metrics.stoop.build/v1/reports`, repository ID `1461965814`, owner ID `43164`, a main-branch push, and either the CI workflow or the Collector reusable deploy proof workflow. The CI workflow grants token permission only to `lint_main`; the Collector caller and reusable workflow are both pinned. Other repositories, refs and workflows are refused before report quotas or storage. Wildcard admission requires a separately reviewed policy and a shared durable global cap.
 
 ### 7. Activate, verify deployment and read back DNS
 
@@ -396,6 +396,10 @@ After containment and DNS readiness, restore through a reviewed main-branch chan
 ### 8. Start or stop CI reporting
 
 Do not enable CI reporting until the all-off baseline has passed its deployment and logging proof and the separately reviewed change enabling authenticated reports on the existing service has passed deployment proof. Totals remain off. Keep the CI opt-in unset until that change is proven. Reporting jobs have token permission only on default-branch pushes.
+
+This change modifies the plan checker, so preflight requests `production-bootstrap` again even when its plan is a no-op. Review and approve that run's bootstrap plan first, then inspect the runtime plan and approve `production`. Keep `METRICS_CI_REPORT` unset through the deploy and its proof; enabling it is a separate owner action after proof.
+
+Cloud Run is configured for at most two instances; each instance allows 60 report requests per repository per minute and 300 overall per minute. With two continuously running instances, that repository limit permits a nominal 172,920 requests over 24 hours including the initial bucket, or at most 518,760 document writes if each creates a job with three writes. These process-local limits are not a durable fleet-wide quota: restarts, overlapping revisions and scaling behavior can raise the actual total. Updates can write one document. The 20,000-new-job daily count check can overshoot under concurrency and does not cap updates, reads, retries, or total billing. Review the $25 budget alert and recipients; it is not a spending cap.
 
 ```bash
 gh variable set METRICS_CI_REPORT --repo jwaldrip/stoop --body on

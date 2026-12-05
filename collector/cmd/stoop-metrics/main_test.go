@@ -16,7 +16,7 @@ func environment(t *testing.T) {
 			_ = os.Setenv("FIRESTORE_EMULATOR_HOST", emulator)
 		}
 	})
-	for k, v := range map[string]string{"PKEY_SECRET": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "GOOGLE_CLOUD_PROJECT": "local-test", "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "true", "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "true", "BADGE_READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false", "PUBLIC_ORIGIN": "https://metrics.stoop.build", "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete", "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports", "REPORT_REPOSITORY_IDS": "*", "PORT": "8080"} {
+	for k, v := range map[string]string{"PKEY_SECRET": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "GOOGLE_CLOUD_PROJECT": "local-test", "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "true", "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "true", "BADGE_READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false", "PUBLIC_ORIGIN": "https://metrics.stoop.build", "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete", "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports", "REPORT_REPOSITORY_IDS": "1461965814", "REPORT_OWNER_ID": "43164", "REPORT_CI_WORKFLOW": "ci", "REPORT_COLLECTOR_WORKFLOW": "collector", "REPORT_PROOF_WORKFLOW": "proof", "PORT": "8080"} {
 		t.Setenv(k, v)
 	}
 }
@@ -104,8 +104,8 @@ func TestAuthRoutesSwitch(t *testing.T) {
 func TestReportConfiguration(t *testing.T) {
 	environment(t)
 	for _, tc := range []struct{ key, value string }{
-		{"REPORT_REPOSITORY_IDS", ""}, {"REPORT_REPOSITORY_IDS", "1296269"},
-		{"REPORT_REPOSITORY_IDS", "*,1296269"}, {"REPORT_AUDIENCE", ""},
+		{"REPORT_REPOSITORY_IDS", ""}, {"REPORT_REPOSITORY_IDS", "*"},
+		{"REPORT_REPOSITORY_IDS", "*,1296269"}, {"REPORT_OWNER_ID", "0"}, {"REPORT_CI_WORKFLOW", ""}, {"REPORT_PROOF_WORKFLOW", ""}, {"REPORT_AUDIENCE", ""},
 		{"REPORT_AUDIENCE", "http://metrics.stoop.build/v1/reports"},
 		{"REPORT_AUDIENCE", "https://metrics.stoop.build"},
 		{"REPORT_AUDIENCE", "https://metrics.stoop.build/v1/delete"},

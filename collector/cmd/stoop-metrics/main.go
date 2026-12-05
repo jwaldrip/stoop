@@ -18,6 +18,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
+	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
@@ -27,9 +28,10 @@ import (
 )
 
 type config struct {
-	key                                                             []byte
-	project, database, origin, port, deleteAudience, reportAudience string
-	reports, developer, reads, badgeReads, authRoutes               bool
+	key                                                                 []byte
+	project, database, origin, port, deleteAudience, reportAudience     string
+	reports, developer, reads, badgeReads, authRoutes                   bool
+	repositoryID, ownerID, ciWorkflow, collectorWorkflow, proofWorkflow string
 }
 
 func readConfig() (config, error) {
@@ -37,7 +39,7 @@ func readConfig() (config, error) {
 	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
 		return c, errors.New("emulator configuration is forbidden")
 	}
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_REPOSITORY_IDS", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_REPOSITORY_IDS", "REPORT_OWNER_ID", "REPORT_CI_WORKFLOW", "REPORT_COLLECTOR_WORKFLOW", "REPORT_PROOF_WORKFLOW", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -52,8 +54,16 @@ func readConfig() (config, error) {
 	c.origin = os.Getenv("PUBLIC_ORIGIN")
 	c.deleteAudience = os.Getenv("DELETE_AUDIENCE")
 	c.reportAudience = os.Getenv("REPORT_AUDIENCE")
-	if os.Getenv("REPORT_REPOSITORY_IDS") != "*" {
-		return config{}, errors.New("invalid report repositories")
+	c.repositoryID = os.Getenv("REPORT_REPOSITORY_IDS")
+	c.ownerID = os.Getenv("REPORT_OWNER_ID")
+	c.ciWorkflow = os.Getenv("REPORT_CI_WORKFLOW")
+	c.collectorWorkflow = os.Getenv("REPORT_COLLECTOR_WORKFLOW")
+	c.proofWorkflow = os.Getenv("REPORT_PROOF_WORKFLOW")
+	if _, err := identity.RepositoryIDProject(c.repositoryID); err != nil {
+		return config{}, errors.New("invalid report repository")
+	}
+	if _, err := identity.RepositoryIDProject(c.ownerID); err != nil {
+		return config{}, errors.New("invalid report owner")
 	}
 	c.port = os.Getenv("PORT")
 	c.reports, err = strconv.ParseBool(os.Getenv("REPORTS_ACCEPTED"))
@@ -114,7 +124,7 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportRepositories: map[string]struct{}{"*": {}}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportRepositories: map[string]struct{}{cfg.repositoryID: {}}, ReportPolicy: &httpapi.ReportPolicy{OwnerID: cfg.ownerID, CIWorkflow: cfg.ciWorkflow, CollectorWorkflow: cfg.collectorWorkflow, ProofWorkflow: cfg.proofWorkflow}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
 	handler.Reads = totals.New(db, nil)
 	ticker := time.NewTicker(time.Minute)

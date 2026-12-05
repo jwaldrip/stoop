@@ -154,7 +154,7 @@ def check_run(after, change, project, switches):
     scaling = one(template.get("scaling"), "Cloud Run scaling")
     known(change, "template", 0, "scaling", 0, "max_instance_count")
     maximum = scaling.get("max_instance_count")
-    require(type(maximum) is int and 1 <= maximum <= 3, "Cloud Run maximum instances must be 1 to 3")
+    require(type(maximum) is int and 1 <= maximum <= 2, "Cloud Run maximum instances must be 1 to 2")
     container = one(template.get("containers"), "Cloud Run containers")
     for key in ("image", "env", "volume_mounts"):
         known(change, "template", 0, "containers", 0, key)
@@ -177,7 +177,11 @@ def check_run(after, change, project, switches):
         "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_REPOSITORY_IDS": "*",
+        "REPORT_REPOSITORY_IDS": "1461965814",
+        "REPORT_OWNER_ID": "43164",
+        "REPORT_CI_WORKFLOW": "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
+        "REPORT_COLLECTOR_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
+        "REPORT_PROOF_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
     }
     require(len(env) == len(by_name) and set(by_name) == set(expected) | {"PKEY_SECRET"},
             "Cloud Run environment names must match the contract exactly")

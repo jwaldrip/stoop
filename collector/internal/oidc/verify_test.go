@@ -50,12 +50,12 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 	defer server.Close()
 	v := newVerifier("https://metrics.stoop.build", server.URL, server.Client(), func() time.Time { return now })
 	base := func() map[string]any {
-		return map[string]any{"iss": issuer, "aud": "https://metrics.stoop.build", "repository": "Example/Repo", "repository_id": "1296269", "repository_owner_id": "42", "check_run_id": "123", "exp": now.Unix() + 600, "nbf": now.Unix() - 1, "iat": now.Unix() - 1}
+		return map[string]any{"iss": issuer, "aud": "https://metrics.stoop.build", "repository": "Example/Repo", "repository_id": "1296269", "repository_owner_id": "42", "check_run_id": "123", "workflow_ref": "ci", "job_workflow_ref": "proof", "ref": "refs/heads/main", "event_name": "push", "exp": now.Unix() + 600, "nbf": now.Unix() - 1, "iat": now.Unix() - 1}
 	}
 	header := func() map[string]any { return map[string]any{"alg": "RS256", "kid": "good"} }
 	good := sign(t, key, header(), base())
 	subject, err := v.Verify(t.Context(), good)
-	if err != nil || subject != (Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}) {
+	if err != nil || subject != (Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push"}) {
 		t.Fatalf("subject=%+v err=%v", subject, err)
 	}
 	cases := []struct {
@@ -71,6 +71,10 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 		{"numeric-repo-id", func(h, c map[string]any) { c["repository_id"] = 123 }},
 		{"zero-owner-id", func(h, c map[string]any) { c["repository_owner_id"] = "0" }},
 		{"bad-check-id", func(h, c map[string]any) { c["check_run_id"] = "01" }},
+		{"invalid-workflow-ref", func(h, c map[string]any) { c["workflow_ref"] = 1 }},
+		{"invalid-job-workflow-ref", func(h, c map[string]any) { c["job_workflow_ref"] = nil }},
+		{"invalid-ref", func(h, c map[string]any) { c["ref"] = "" }},
+		{"invalid-event", func(h, c map[string]any) { c["event_name"] = 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
