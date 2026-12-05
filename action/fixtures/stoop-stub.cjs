@@ -28,7 +28,11 @@ if (args[0] === '--version') {
   process.exit(Number(process.env.STUB_VERIFY_CODE || 0));
 } else if (args[0] === 'store' && args[1] === 'attest') {
   fs.writeFileSync(path.join(process.env.STOOP_STORE, 'attest-v1.json'), 'new attestation');
+  if (process.env.STUB_ATTEST_SIZE) {
+    fs.truncateSync(path.join(process.env.STOOP_STORE, 'attest-v1.json'), Number(process.env.STUB_ATTEST_SIZE));
+  }
   console.log('stoop: store attested');
 } else if (args[0] === 'prune') {
+  if (args[1] === '--local' && process.env.STUB_LOCAL_PRUNE_FAIL) process.exit(1);
   console.log('stoop: pruned fixture');
 }

@@ -34,6 +34,33 @@ export function isLocalMetricsMember(relative, isDirectory) {
   return isLocalMetricsDirectory(parts[0], parts.length > 1 || isDirectory ? 'directory' : 'file');
 }
 
+/** Check the whole store, including local-only metrics, without following links. */
+export async function exceedsStoreSize(store, limit) {
+  try {
+    if (!(await lstat(store)).isDirectory()) throw new Error('store is not a directory');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  let total = 0;
+  const directories = [store];
+  while (directories.length) {
+    const directory = directories.pop();
+    for (const entry of await readdir(directory)) {
+      const name = path.join(directory, entry);
+      const info = await lstat(name);
+      if (info.isDirectory()) {
+        directories.push(name);
+      } else {
+        total += info.size;
+        if (total > limit) return true;
+        if (!info.isFile()) throw new Error('store contains an unsupported entry');
+      }
+    }
+  }
+  return false;
+}
+
 /** @param {string} store */
 export async function fingerprint(store) {
   const files = [];
