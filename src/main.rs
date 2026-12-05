@@ -125,6 +125,7 @@ OPTIONS
   --no-record       check and run, but never write a proof (untrusted jobs)
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
+  --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
   --literal         treat placeholders as ordinary text (no changed-unit hooks)
   --quiet           print nothing about the decision
 
@@ -623,6 +624,7 @@ fn install_panic_hook() {
                     eprintln!("stoop: internal error before the command started: {message}; refusing to launch without a safe intent and journal");
                     std::process::exit(125);
                 }
+                announce_status_launch();
                 eprintln!("stoop: internal error before the command started: {message}; running it plainly");
                 let mut command = std::process::Command::new(&plain_argv[0]);
                 command.args(&plain_argv[1..]);
@@ -1435,6 +1437,10 @@ fn check_status_fd(fd: i32) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err(format!("--status-fd {fd} is not writable"));
+    }
     Ok(())
 }
 
@@ -1447,15 +1453,72 @@ fn check_status_fd(_fd: i32) -> Result<(), String> {
 /// Keeps the MCP server's status descriptor from every child: close-on-exec, set before any
 /// child exists in this process.
 #[cfg(unix)]
-fn take_status_fd(fd: i32) {
-    // SAFETY: fcntl on a descriptor the MCP server gave this process.
-    unsafe {
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+fn take_status_fd(fd: i32) -> Result<(), String> {
+    // SAFETY: fcntl changes only this process's descriptor flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "--status-fd {fd}: cannot set close-on-exec: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn take_status_fd(_fd: i32) -> Result<(), String> {
+    Ok(())
+}
+// A launch record is committed before any command can be started, including panic fallback.
+// Failed delivery stops launch; a missing status stream is always an unknown outcome.
+#[cfg(unix)]
+static STATUS_LAUNCH: std::sync::Mutex<Option<(i32, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn announce_status_launch() {
+    let mut state = STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fd, announced)) = state.as_mut() else {
+        return;
+    };
+    if *announced {
+        return;
+    }
+    let line = b"{\"event\":\"launched\"}\n";
+    loop {
+        // SAFETY: the descriptor belongs to this process until the final report closes it.
+        let written = unsafe { libc::write(*fd, line.as_ptr().cast(), line.len()) };
+        if written == line.len() as isize {
+            *announced = true;
+            return;
+        }
+        if written < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        }
+        drop(state);
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "stoop: cannot write launch status; refusing to start the command"
+        );
+        std::process::exit(2);
     }
 }
 
 #[cfg(windows)]
-fn take_status_fd(_fd: i32) {}
+fn announce_status_launch() {}
+#[cfg(unix)]
+fn status_launch_announced() -> bool {
+    STATUS_LAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(_, announced)| *announced)
+}
+
+#[cfg(windows)]
+fn status_launch_announced() -> bool {
+    false
+}
 
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
@@ -1464,12 +1527,29 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         eprintln!("stoop: {error}");
         return 2;
     }
-    take_status_fd(fd);
+    if let Err(error) = take_status_fd(fd) {
+        eprintln!("stoop: {error}");
+        return 2;
+    }
+    #[cfg(unix)]
+    {
+        *STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, false));
+    }
+    if !o.literal {
+        if let Err(error) = run::units::hook::parse(&o.argv) {
+            eprintln!("stoop: {}", safe_workflow(&error));
+            emit_decision(
+                fd,
+                serde_json::json!({"event":"result", "decision":"refused", "how":"refused", "key":null, "traced":null, "exit":2, "started":false, "reason":"invalid hook syntax; see stderr", "retry_safe":true}),
+            );
+            return 2;
+        }
+    }
     if let Some(error) = run::hook_refusal(&o) {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
-            serde_json::json!({"decision": "refused", "how": "refused", "key": null, "traced": null, "exit": 2}),
+            serde_json::json!({"event":"result", "decision": "error", "how": "refused", "key": null, "traced": null, "exit": 2, "started": false, "reason": "hook refused; see stderr", "retry_safe": false}),
         );
         return 2;
     }
@@ -1484,7 +1564,17 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         run::How::Units => ("ran", "units", true),
         run::How::UnitsSkipped => ("skipped", "units", true),
     };
-    let mut status = serde_json::json!({"decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status});
+    let started_command = status_launch_announced();
+    let (decision, how) = if !started_command && decision == "ran" {
+        ("error", "refused")
+    } else {
+        (decision, how)
+    };
+    let mut status = serde_json::json!({"event": "result", "decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status, "started": started_command});
+    if decision == "error" {
+        status["reason"] = serde_json::json!("command refused before launch; see stderr");
+        status["traced"] = serde_json::Value::Null;
+    }
     if let run::How::Skipped {
         restored: Some(restored),
         ..
@@ -1505,7 +1595,12 @@ fn emit_decision(fd: i32, value: serde_json::Value) {
     // SAFETY: the MCP server handed this descriptor over for the decision alone. The file takes
     // ownership and closes it.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let _ = writeln!(file, "{value}");
+    if writeln!(file, "{value}").is_err() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "stoop: cannot write status result; outcome is unknown"
+        );
+    }
 }
 
 #[cfg(windows)]

@@ -572,7 +572,10 @@ fn run_tool(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> St
         .report
         .as_deref()
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|value| value.get("decision").is_some());
+        .filter(|value| {
+            value.get("event").and_then(Value::as_str) == Some("result")
+                && value.get("decision").is_some()
+        });
     let field = |name: &str| {
         report
             .as_ref()
@@ -580,7 +583,11 @@ fn run_tool(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> St
             .cloned()
             .unwrap_or(Value::Null)
     };
-    let decision = field("decision").as_str().unwrap_or("unknown").to_string();
+    let decision = match field("decision").as_str() {
+        Some("error") => "refused".to_string(),
+        Some(value) => value.to_string(),
+        None => "unknown".to_string(),
+    };
     let is_error = decision == "unknown"
         || decision == "refused"
         || finished.timed_out

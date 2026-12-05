@@ -152,6 +152,8 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dd>For <code>stoop explain</code> only. Count the decision as a check when the caller will skip the command if explain exits 0. Without this flag, explain adds its own overhead but does not count a check.</dd>
   <dt id="opt-allow-id-token">--allow-id-token</dt>
   <dd>Permit the OIDC request variable names listed in <code>STOOP_PASS_ENV</code> to reach this command. Such a command runs untraced, without running probes or using or writing proofs; in shell mode it blocks job attestation.</dd>
+  <dt id="opt-status-fd">--status-fd N</dt>
+  <dd>For <code>stoop run</code> on Unix, write launch and result JSON lines to an inherited descriptor. See <a href="#wrapper-status">the wrapper status protocol</a>.</dd>
   <dt id="opt-literal">--literal</dt>
   <dd>Treat a <code>{changed}</code> placeholder as ordinary text. Turns off every hook rule for this invocation, including the empty-value hint. Use it when a literal brace argument is what you mean.</dd>
   <dt id="opt-sync">--sync git[:REMOTE]</dt>
@@ -161,6 +163,23 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dt id="opt-quiet">--quiet</dt>
   <dd>Print nothing about the decision. The command's own output is untouched.</dd>
 </dl>
+<h2 id="wrapper-status">Wrapper status protocol</h2>
+<p>Pass <code>--status-fd N</code> before <code>--</code>, with an open writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, preserve the complete stream through EOF, and close child-visible aliases. Close-on-exec prevents direct inheritance but does not protect a reachable file or another process's descriptor. Windows does not support this option.</p>
+<p><code>{"event":"launched"}</code> precedes an attempt to start the command and may precede a failed spawn. A final <code>event: "result"</code> has <code>decision</code> (ran, skipped, refused, or error), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>. A restore can add <code>restored</code> with <code>entries</code> and <code>bytes</code>. <code>started</code> means the launch event was written. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>.</p>
+<p><code>how</code> is recorded, unrecorded, failed, untraced, units, skipped, or refused. The key can be empty or null when no proof was selected. <code>traced</code> reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.</p>
+<p>After stoop exits and the complete, intact stream is read, retry only on a trusted result with <code>decision: "refused"</code> and <code>retry_safe: true</code>, without a launch event. An empty, malformed, truncated, or inaccessible stream is unknown and never authorizes a retry. A launch without a result is unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.</p>
+<table><thead><tr><th>Path</th><th>Status and command</th></tr></thead><tbody>
+<tr><td>Unknown option, invalid STOOP_PASS_ENV, refused descriptor</td><td>No line; command not started</td></tr>
+<tr><td>Invalid hook syntax detected during preflight</td><td>Refused result with retry_safe true; command not started</td></tr>
+<tr><td>Other hook refusal, invalid restore or store route</td><td>Error result; no automatic retry</td></tr>
+<tr><td>Unusable proof store</td><td>May run without recording; launch event before command</td></tr>
+<tr><td>Expanded or ambiguous hook shapes</td><td>Runs the recovered full form or typed argv; launch event before command</td></tr>
+<tr><td>STOOP_OFF or untraced platform</td><td>Launch event before command, then result</td></tr>
+<tr><td>Stoop killed or crashes after launch</td><td>Launch event remains; a missing result means unknown outcome</td></tr>
+<tr><td>Valid proof skip</td><td>Skipped result, no launch event; do not rerun</td></tr>
+</tbody></table>
+<p>Probes and other helpers can run before the command and may have side effects. Hook transformations can change the correct plain argv and environment. There is no separate <code>--status-file</code>: a caller-visible file is not a trustworthy retry channel.</p>
+
 
 <h2 id="environment">Environment</h2>
 <table>
