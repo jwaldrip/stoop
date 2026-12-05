@@ -229,6 +229,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         .max(64);
     let mut bytes = vec![0; SCAN_CHUNK_BYTES];
     let mut tail = Vec::new();
+    let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES.saturating_add(overlap));
     for input in inputs {
         let Some(expected_hash) = input
             .id
@@ -269,7 +270,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             }
             first_chunk = false;
             hasher.update(&bytes[..count]);
-            let mut window = Vec::with_capacity(tail.len() + count);
+            window.clear();
             window.extend_from_slice(&tail);
             window.extend_from_slice(&bytes[..count]);
             if scan_shell && shell_dump.is_match(&window) {
