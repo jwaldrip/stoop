@@ -1959,7 +1959,10 @@ fn plan_recorded_step_with_runner(
         "RUNNER_WORKSPACE",
         w.root.parent().unwrap().join("runner-work/repo"),
     )
-    .env("STOOP_SYNC", "git");
+    .env("STOOP_SYNC", "git")
+    .env("GITHUB_RUN_ID", "123")
+    .env("GITHUB_RUN_ATTEMPT", "1")
+    .env("RUNNER_TEMP", &w.temp);
     configure(&mut plan);
     let output = plan.output().unwrap();
     assert!(
