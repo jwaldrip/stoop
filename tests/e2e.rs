@@ -767,11 +767,11 @@ fn run_with_foo(w: &Ws, v: &str, extra: &[&str]) -> String {
 }
 
 #[test]
-fn an_unmentioned_environment_change_skips() {
+fn an_unmentioned_non_runner_environment_change_runs() {
     let w = Ws::new("env");
     assert!(run_with_foo(&w, "a", &[]).contains("recorded"));
     let output = run_with_foo(&w, "b", &[]);
-    assert!(skipped(&output), "{output}");
+    assert!(!skipped(&output), "{output}");
 }
 
 fn env_case(w: &Ws, name: &str, value: &str, extra: &[&str], subcommand: &str) -> String {
@@ -812,6 +812,38 @@ fn an_unmentioned_ci_environment_change_skips() {
 }
 
 #[test]
+fn scanning_all_names_requires_an_explicit_opt_in() {
+    let w = Ws::new("scan-all-opt-in");
+    let invoke = |mode: &str, value: &str| {
+        let output = support::stoop()
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("opt-in-store"))
+            .env("STOOP_ENV_SCAN_ALL", mode)
+            .env("NONRUNNER_CUSTOM", value)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "opt-in",
+                "--",
+                "sh",
+                "-c",
+                "cat in.txt >/dev/null",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert!(invoke("1", "a").contains("recorded"));
+    assert!(skipped(&invoke("1", "b")));
+    assert!(!skipped(&invoke("0", "b")));
+}
+
+#[test]
 fn runner_variable_not_named_in_inputs_does_not_invalidate() {
     for name in [
         "GITHUB_OUTPUT",
@@ -843,6 +875,119 @@ fn runner_variable_read_by_script_invalidates_the_proof() {
     );
 }
 
+#[test]
+fn dynamically_named_native_runner_dependency_must_be_declared() {
+    let w = Ws::new("native-dynamic-env");
+    w.write(
+        "reader.c",
+        r#"#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+  char n[32]; strcpy(n, "GITHUB_"); strcat(n, "DYNAMIC");
+  const char *v = getenv(n);
+  FILE *f = fopen("result.txt", "w"); if (!f) return 1;
+  fputs(v ? v : "", f); return fclose(f);
+}
+"#,
+    );
+    assert!(Command::new("cc")
+        .current_dir(&w.root)
+        .args(["-O0", "reader.c", "-o", "reader"])
+        .status()
+        .unwrap()
+        .success());
+    let options = ["--env", "GITHUB_DYNAMIC"];
+    let script = "./reader";
+    assert!(
+        env_case_script(&w, "GITHUB_DYNAMIC", "old", &options, "run", script).contains("recorded")
+    );
+    let result = env_case_script(&w, "GITHUB_DYNAMIC", "new", &options, "run", script);
+    assert!(!skipped(&result), "{result}");
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn a_clean_env_wrapper_does_not_count_unread_runner_values() {
+    let w = Ws::new("clean-env-wrapper");
+    let script = "env -i /bin/true";
+    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
+    assert!(skipped(&env_case_script(
+        &w,
+        "GITHUB_UNUSED",
+        "new",
+        &[],
+        "run",
+        script
+    )));
+}
+
+#[test]
+fn shell_builtin_environment_dump_counts_runner_values() {
+    let w = Ws::new("shell-env-dump");
+    w.write("reader.sh", "export -p > result.txt\n");
+    let script = "sh reader.sh";
+    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
+    let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
+    assert!(!skipped(&result), "{result}");
+}
+
+#[test]
+fn nested_printenv_counts_runner_values() {
+    let w = Ws::new("nested-printenv");
+    w.write("reader.sh", "printenv > result.txt\n");
+    let script = "sh reader.sh";
+    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
+    let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
+    assert!(!skipped(&result), "{result}");
+}
+
+#[test]
+fn redacted_diagnostics_hide_environment_derived_paths() {
+    let w = Ws::new("redacted-path");
+    let invoke = |value: &str| {
+        support::stoop()
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("redacted-store"))
+            .env("STOOP_REDACT_PATHS", "1")
+            .env("GITHUB_SECRET_PATH", value)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "redacted",
+                "--env",
+                "GITHUB_SECRET_PATH",
+                "--",
+                "sh",
+                "-c",
+                "printf x > \"$GITHUB_SECRET_PATH\"",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = invoke("secret-path-value");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    fs::remove_file(w.root.join("secret-path-value")).unwrap();
+    let second = invoke("another-path-value");
+    let output = String::from_utf8_lossy(&second.stderr);
+    assert!(output.contains("output [path redacted]"), "{output}");
+    assert!(
+        output.contains("env `GITHUB_SECRET_PATH` changed"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("secret-path-value") && !output.contains("another-path-value"),
+        "{output}"
+    );
+}
 #[test]
 fn environment_dump_readers_count_unnamed_variables() {
     for (name, script) in [

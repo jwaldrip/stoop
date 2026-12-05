@@ -3509,12 +3509,6 @@ impl Tracer<'_> {
     /// The kernel loads shebang and ELF interpreters without a traceable open syscall.
     fn exec_path(&mut self, pid: i32, mut path: PathBuf) {
         use std::io::Read;
-        if matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("env" | "printenv")
-        ) {
-            self.t.reads_full_environment = true;
-        }
         if self.rec.is_none() {
             return;
         }
@@ -4458,6 +4452,37 @@ impl Tracer<'_> {
                     }
                 }
                 Op::Exec { dirfd, path } => {
+                    let argv_index = if nr == libc::SYS_execve { 1 } else { 2 };
+                    let argv = read_exec_argv(pid, args[argv_index]);
+                    let requested = read_cstr(pid, args[path]).and_then(|raw| {
+                        if raw.is_empty()
+                            && nr == libc::SYS_execveat
+                            && args[4] as i32 & AT_EMPTY_PATH != 0
+                        {
+                            fs::read_link(format!("/proc/{pid}/fd/{}", args[dirfd?] as i32)).ok()
+                        } else {
+                            Some(PathBuf::from(OsString::from_vec(raw)))
+                        }
+                    });
+                    let program = requested
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str());
+                    if program == Some("printenv")
+                        || (program == Some("env")
+                            && !argv.as_ref().is_some_and(|args| {
+                                args.len() >= 3
+                                    && matches!(
+                                        args[1].to_str(),
+                                        Some("-i" | "--ignore-environment")
+                                    )
+                                    && args[2].to_str().is_some_and(|arg| {
+                                        !arg.contains('=') && !arg.starts_with('-')
+                                    })
+                            }))
+                    {
+                        self.t.reads_full_environment = true;
+                    }
                     let empty_fd_exec = nr == libc::SYS_execveat
                         && args[4] as i32 & AT_EMPTY_PATH != 0
                         && (args[path] == 0

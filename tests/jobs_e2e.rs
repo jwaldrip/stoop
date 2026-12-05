@@ -1600,9 +1600,10 @@ fn jwt_b64(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn clean_children_publish_an_attestation_but_environment_dump_prevents_planning() {
+fn clean_children_still_publish_an_attestation_the_planner_verifies() {
     use std::os::unix::fs::PermissionsExt;
-    let script = "env > \"$RUNNER_TEMP/child.env\"\n";
+    let script =
+        "printf '%s' \"${ACTIONS_ID_TOKEN_REQUEST_TOKEN-}\" > \"$RUNNER_TEMP/child.env\"\n";
     let mut w = Ws::new("oidc-filter", &[script]);
     let workflow = format!("name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh {{0}}\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n", script.trim_end());
     let runner = if cfg!(target_arch = "aarch64") {
@@ -1808,12 +1809,12 @@ fn clean_children_publish_an_attestation_but_environment_dump_prevents_planning(
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["jobs"][0]["code"], "env-changed", "{result}");
+    assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
     fs::write(&jwks, r#"{"keys":[]}"#).unwrap();
     let output = plan.output().unwrap();
     assert!(output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["jobs"][0]["code"], "env-changed", "{result}");
+    assert_eq!(result["jobs"][0]["code"], "unattested", "{result}");
     assert_eq!(result["skip"], serde_json::json!([]));
 }
 

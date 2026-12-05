@@ -390,36 +390,6 @@ pub fn ambient_env(_mention: &str, ignore: &[String]) -> Vec<String> {
     names
 }
 
-// Hooks retain the pre-relevance ambient environment guard.
-fn hook_ambient_env(mention: &str, ignore: &[String]) -> Vec<String> {
-    const NOISY_PREFIX: &[&str] = &["GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STOOP_"];
-    const ALWAYS_SKIP: &[&str] = &[
-        "_",
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "TERM",
-        "HOSTNAME",
-        "INVOCATION_ID",
-        "JOURNAL_STREAM",
-        "SSH_AUTH_SOCK",
-        "XDG_RUNTIME_DIR",
-    ];
-    let mut names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| {
-            let key = env_key(&name);
-            let bytes = name.as_encoded_bytes();
-            if ALWAYS_SKIP.iter().any(|skip| bytes == skip.as_bytes()) || ignore.contains(&key) {
-                return None;
-            }
-            let noisy = NOISY_PREFIX.iter().any(|p| bytes.starts_with(p.as_bytes()));
-            (!noisy || mention.contains(name.to_string_lossy().as_ref())).then_some(key)
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 /// The fingerprint key of an environment name. A UTF-8 name is its own key. A name that is not
 /// UTF-8 is a NUL followed by its bytes in hex. An environment name cannot hold NUL, so no UTF-8
 /// name collides with such a key, and `env_name` reverses it exactly.
@@ -2543,11 +2513,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let mention = command_mentions(&o);
     let maintenance = maintenance_count();
     let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
-    let mut candidates = if hook.is_some() {
-        hook_ambient_env(&mention, &o.ignore_env)
-    } else {
-        ambient_env(&mention, &o.ignore_env)
-    };
+    let mut candidates = ambient_env(&mention, &o.ignore_env);
     candidates.retain(|name| !injected(name));
     let forced = if o.env.iter().any(|name| injected(name)) {
         std::borrow::Cow::Owned(
@@ -2584,36 +2550,26 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             );
         }
     }
-    let (env_now, env_excluded, env_learned) = if hook.is_some() {
-        let mut counted = volatile.plan.counted;
-        counted.retain(|name| !injected(name));
-        let excluded = volatile
-            .plan
-            .excluded
-            .into_iter()
-            .filter_map(|(name, _)| (!injected(&name)).then_some(name))
-            .collect();
-        let learned = volatile
-            .plan
-            .learned
-            .into_iter()
-            .filter(|name| !injected(name))
-            .collect();
-        (env_hashes(&counted, salt.as_deref()), excluded, learned)
+    // Hook workloads inherit these variables too, including runner variables.
+    candidates.extend(forced.iter().cloned());
+    candidates.sort();
+    candidates.dedup();
+    let env_now = env_hashes(&candidates, salt.as_deref());
+    let env_learned: Vec<String> = volatile
+        .plan
+        .learned
+        .into_iter()
+        .filter(|name| !injected(name) && volatile::marker_gated(name))
+        .collect();
+    let env_excluded = if hook.is_some() {
+        Vec::new()
     } else {
-        // Relevance supersedes volatility exclusions: a name in a read file must count
-        // even if it was previously learned as volatile.
-        candidates.extend(forced.iter().cloned());
-        candidates.sort();
-        candidates.dedup();
-        let env_now = env_hashes(&candidates, salt.as_deref());
-        let learned: Vec<String> = volatile
-            .plan
-            .learned
-            .into_iter()
-            .filter(|name| !injected(name) && volatile::marker_gated(name))
-            .collect();
-        (env_now, learned.clone(), learned)
+        env_learned.clone()
+    };
+    let env_learned = if hook.is_some() {
+        Vec::new()
+    } else {
+        env_learned
     };
 
     let remote = o
@@ -2745,7 +2701,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // A malformed or differently keyed proof cannot authorize a unit decision,
     // even when another stored proof supplied the lookup's first miss reason.
     if cx.hook.is_some() {
-        let mention_hash = blake3::hash(command_mentions(&o).as_bytes()).to_hex();
+        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
         if lookup.proofs.iter().any(|proof| {
             proof
                 .env_relevance
@@ -3059,6 +3015,23 @@ fn command_mentions(o: &Opts) -> String {
             .join(" "),
         o.mention
     )
+}
+
+fn diagnostic_path(path: &str, explain: bool) -> String {
+    if std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|v| v == "1") {
+        if path.starts_with("input ") {
+            return "input [path redacted]".into();
+        }
+        if path.starts_with("output ") {
+            return "output [path redacted]".into();
+        }
+    }
+    let path = if explain {
+        path.strip_prefix("input ").unwrap_or(path)
+    } else {
+        path
+    };
+    shown_text(path)
 }
 
 pub(crate) struct EnvComparison {
@@ -3662,6 +3635,28 @@ fn lookup_worker(
                     )
                 }));
             }
+            if !diffs.is_empty()
+                && !matches!(candidate_reason, "input" | "output")
+                && !(candidate_reason == "environment"
+                    && environment
+                        .as_ref()
+                        .is_some_and(|env| env.saved != env.current))
+            {
+                if let Some(env) = &environment {
+                    diffs.extend(environment_differences(&env.saved, &env.current, usize::MAX).0);
+                }
+                diffs.extend(
+                    verify(root, &p.inputs, true)
+                        .into_iter()
+                        .map(|m| (format!("input {}", m.path), m.why)),
+                );
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
+            }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
@@ -3713,14 +3708,23 @@ fn lookup_worker(
                                         })
                                         .map(|_| volatile::UNVOUCHED)
                                 })
-                                .map(|why| format!(" ({})", shown_text(why)))
+                                .map(|why| {
+                                    if why.starts_with("named in file ")
+                                        && std::env::var_os("STOOP_REDACT_PATHS")
+                                            .is_some_and(|v| v == "1")
+                                    {
+                                        " (named in redacted input)".to_string()
+                                    } else {
+                                        format!(" ({})", shown_text(why))
+                                    }
+                                })
                         });
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
                         } else {
                             eprintln!(
                                 "  {w}: {}{}",
-                                shown_text(path.strip_prefix("input ").unwrap_or(path)),
+                                diagnostic_path(path, true),
                                 reason.unwrap_or_default()
                             );
                         }
@@ -3739,9 +3743,9 @@ fn lookup_worker(
                     .iter()
                     .map(|(path, reason)| {
                         if reason.is_empty() {
-                            shown_text(path)
+                            diagnostic_path(path, false)
                         } else {
-                            format!("{} {}", shown_text(path), reason)
+                            format!("{} {}", diagnostic_path(path, false), reason)
                         }
                     })
                     .collect::<Vec<_>>()
