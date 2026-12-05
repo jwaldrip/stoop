@@ -300,6 +300,8 @@ Before approving bootstrap, inventory and read back the project, folder and orga
 
 Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the site does not exist yet, verify its configuration and destinations after bootstrap and before production approval. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, do not approve production.
 
+An integration that shows the first-run **Get started** onboarding wizard, rather than an existing product-export configuration, satisfies the Hosting configuration check as un-onboarded. Do not finish the wizard during verification.
+
 The commands below collect evidence for that review. Successful commands alone do not establish that every page was inventoried, that all destination retention is acceptable, or that Hosting logging is disabled.
 
 ```bash
@@ -336,7 +338,7 @@ Report intake requires a GitHub Actions OIDC token with audience `https://metric
 The push to `main` runs plans and protected applies. Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates. After bootstrap, verify Hosting logging and domain readiness before approving production. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
 Plan previews list changed resource addresses and attribute names without values; failures report redacted diagnostics, and post-apply drift is listed in the step summary.
 
-Set `rollout_pr` to the reviewed rollout PR number (for the all-off baseline, `200`). The merge OID, not the current main tip, selects the run. If the merge was superseded, stop and review the later change before using its run.
+Set `rollout_pr` to the reviewed rollout PR number. For the first deployment, use the all-off baseline PR, not an earlier rollout whose merge was superseded. The merge OID, not the current main tip, selects the run. If the merge was superseded, stop and review the later change before using its run. A main push must change a collector input to run both collector gates and reach release; a successful workflow that skipped release is not a deployment.
 
 ```bash
 : "${rollout_pr:?set to the reviewed rollout PR number}"

@@ -79,6 +79,137 @@ fn shell() -> &'static str {
 
 #[cfg(unix)]
 #[test]
+fn record_failure_annotation_names_key_and_preserves_exit() {
+    let fixture = Fixture::new();
+    for shadow in ["", "1"] {
+        let out = run(fixture
+            .cmd()
+            .args([
+                "run",
+                "--quiet",
+                "--key",
+                "phoneware-ci",
+                "--",
+                shell(),
+                "-c",
+                "printf 'child stdout\\n'; printf 'child stderr\\n' >&2; exit 23",
+            ])
+            .env("STOOP_SHADOW", shadow));
+        assert_eq!(out.status.code(), Some(23), "{}", text(&out));
+        assert_eq!(out.stdout, b"child stdout\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("child stderr\n"), "{stderr}");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| *line
+                    == "::error title=stoop::phoneware-ci: command failed with exit status 23")
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    let rows = fixture.ledger();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row["status"] == 23 && row["key"] == "phoneware-ci"));
+}
+
+#[cfg(unix)]
+#[test]
+fn record_failure_annotation_names_shell_key() {
+    let fixture = Fixture::new();
+    let script = fixture.0.join("step.sh");
+    fs::write(&script, "exit 17\n").unwrap();
+    let out = run(fixture.cmd().args(["sh", "--quiet"]).arg(&script));
+    assert_eq!(out.status.code(), Some(17), "{}", text(&out));
+    let rows = fixture.ledger();
+    let key = rows[0]["key"].as_str().unwrap();
+    assert!(key.starts_with("sh-"), "{key}");
+    assert!(
+        text(&out).contains(&format!(
+            "::error title=stoop::{key}: command failed with exit status 17"
+        )),
+        "{}",
+        text(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn record_failure_annotation_is_scoped_and_safe() {
+    let fixture = Fixture::new();
+    for (github, setting, status) in [
+        (Some("true"), Some(("STOOP_NO_RECORD", "1")), 9),
+        (Some("true"), Some(("STOOP_OFF", "1")), 9),
+        (Some("false"), None, 9),
+        (None, None, 9),
+        (Some("true"), None, 0),
+    ] {
+        let mut cmd = fixture.cmd();
+        if let Some(value) = github {
+            cmd.env("GITHUB_ACTIONS", value);
+        } else {
+            cmd.env_remove("GITHUB_ACTIONS");
+        }
+        if let Some((name, value)) = setting {
+            cmd.env(name, value);
+        }
+        let out = run(cmd.args([
+            "run",
+            "--key",
+            "case",
+            "--",
+            shell(),
+            "-c",
+            &format!("exit {status}"),
+        ]));
+        assert_eq!(out.status.code(), Some(status), "{}", text(&out));
+        assert!(
+            !text(&out).contains("::error title=stoop::"),
+            "{}",
+            text(&out)
+        );
+    }
+
+    let out = run(fixture.cmd().args([
+        "run",
+        "--key",
+        "ci\n::error::forged",
+        "--",
+        shell(),
+        "-c",
+        "exit 11",
+    ]));
+    assert_eq!(out.status.code(), Some(11), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "::error title=stoop::ci___error__forged: command failed with exit status 11"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("::error"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+
+    let out = run(fixture.cmd().args(["run", "--key", "no-command"]));
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        !text(&out).contains("::error title=stoop::"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn ledger_one_row_for_run_sh_and_default_no_rows_for_explain_or_non_actions() {
     let fixture = Fixture::new();
     let script = fixture.0.join("script.sh");

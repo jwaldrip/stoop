@@ -7,10 +7,12 @@ import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {runBinary} from './lib/install.js';
 import {loadState} from './lib/state.js';
-import {cachePaths, canWriteCache, clearStore, fingerprint, validateCacheMetrics} from './lib/store.js';
+import {cachePaths, canWriteCache, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
 const SAVE_TIMEOUT_MS = 300000;
+const MAX_STORE_MIB = 256;
+const MAX_STORE_BYTES = MAX_STORE_MIB * 1024 * 1024;
 
 async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   let timer;
@@ -75,8 +77,22 @@ async function summarize(state, env, coreApi) {
   }
 }
 
+async function resetStore(store) {
+  await clearStore(store);
+  await mkdir(store, {recursive: true});
+  await writeFile(path.join(store, '.gitignore'), '*\n', {flag: 'wx'});
+}
+
 async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
-  if ((await fingerprint(state.store)) === state.fingerprint) {
+  await validateCacheMetrics(state.store);
+  const resetIfOversized = async () => {
+    if (!(await exceedsStoreSize(state.store, MAX_STORE_BYTES))) return false;
+    await resetStore(state.store);
+    warn(coreApi, `store exceeds ${MAX_STORE_MIB}M after pruning; replacing it with an empty store`);
+    return true;
+  };
+  const oversized = await resetIfOversized();
+  if (!oversized && (await fingerprint(state.store)) === state.fingerprint) {
     console.log('stoop: store unchanged; not saved');
     return;
   }
@@ -84,10 +100,12 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
     console.log('stoop: cache is read-only for this job; not saved');
     return;
   }
-  await validateCacheMetrics(state.store);
-  await rm(path.join(state.store, 'attest-v1.json'), {force: true});
-  if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
-    await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env));
+  if (!oversized) {
+    await rm(path.join(state.store, 'attest-v1.json'), {force: true});
+    if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
+      await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env));
+    }
+    await resetIfOversized();
   }
   await mkdir(state.store, {recursive: true});
   if (await saveBounded(cacheApi, cachePaths(state.store), state.key, coreApi, timeoutMs)) {
@@ -101,9 +119,7 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
   if (state.role !== 'record' || !canWriteCache(env.ACTIONS_CACHE_MODE)) return;
   if (!(await exists(path.join(state.base, 'shim-failed')))) return;
   await attempt(coreApi, 'save', async () => {
-    await clearStore(state.store);
-    await mkdir(state.store, {recursive: true});
-    await writeFile(path.join(state.store, '.gitignore'), '*\n', {flag: 'wx'});
+    await resetStore(state.store);
     if (await saveBounded(cacheApi, cachePaths(state.store), state.key, coreApi, timeoutMs)) {
       console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
     }
@@ -137,7 +153,7 @@ export async function finish(options) {
     }
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (state.role !== 'record') return;
-    await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', '256M'], env));
+    await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));
     await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error) {
