@@ -1511,10 +1511,7 @@ fn a_whole_proof_that_is_gone_is_not_replaced_by_another() {
     success(&passed(&s, &[], &[SPLIT]));
     // A forced full run stores a second whole proof, which becomes the bundle's and the newest in the store.
     std::thread::sleep(Duration::from_millis(1100));
-    success(&split(
-        &s,
-        &[("STOOP_FULL", "1"), ("PROOF_VARIANT", "latest")],
-    ));
+    success(&split(&s, &[("STOOP_FULL", "1")]));
     let file = fs::read_dir(s.root.join(".stoop/proofs"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1525,8 +1522,9 @@ fn a_whole_proof_that_is_gone_is_not_replaced_by_another() {
     assert!(proofs.len() >= 2, "two proofs: {}", proofs.len());
     proofs.remove(0);
     fs::write(&file, serde_json::to_vec(&stored).unwrap()).unwrap();
+    edit(&s, 3);
     s.clear_log();
-    let out = split(&s, &[("PROOF_VARIANT", "latest")]);
+    let out = split(&s, &[]);
     assert_eq!(decision(&out), "full", "{}", stderr(&out));
     assert!(
         stderr(&out).contains("the last full run's proof is gone"),
