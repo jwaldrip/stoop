@@ -7,7 +7,7 @@ site/
   build.mjs      builds into site/_site, writes the discovery files, and fails on any check
   lib/           HTML reader, Markdown converter, text checks, origin-trial check, discovery builders
   pages/         index.html (whole page) and docs/*.html (fragments wrapped in the docs layout)
-  static/        styles.css, chrome.js, copy.js, webmcp.js, AGENTS.md (agent guide), fonts/, images/
+  static/        styles.css, chrome.js, copy.js, home.js, live.js, webmcp.js, AGENTS.md (agent guide), fonts/, images/
   test/          unit, build and browser tests (node --test)
 ```
 
@@ -18,6 +18,12 @@ node --test --test-concurrency=1 site/test/*.test.mjs # tests; the browser tests
 ```
 
 The browser tests use Node's built-in WebSocket client, which needs Node 22. They look for a headless Chrome in `STOOP_SITE_CHROME`, then a `chrome-headless-shell` on `PATH`, then the Playwright cache. They launch their own copy with a throwaway profile and never use a browser that is already running. `STOOP_SITE_TOKEN_FILE` points the build at another origin-trial token file; the build tests use it to exercise a configured token without touching the real one.
+
+## The home page
+
+`{{version}}` in `pages/index.html` becomes the version in the root `Cargo.toml`, which the release workflow publishes as the tag `v<version>`; the page names that release and pins the action to its tag, never to a commit. `{{docsearch}}` becomes the list the top bar's search filters, one entry per page in `DOCS`. `static/home.js` runs the tabs, the search and the narrow-screen menu.
+
+`static/live.js` fills the totals section from the metrics collector. Public reads are switched off on the collector, so the published build names no collector: the page sends no request and says the totals are off. `STOOP_SITE_COLLECTOR=https://metrics.stoop.build node site/build.mjs` builds a page that reads `/v1/totals` once per load; turn that on in the Pages workflow only when the collector serves public reads. `test/live.browser.test.mjs` builds both ways and answers the collector from `test/fixtures/collector`, so the fixture numbers never reach the published page. The badges under the totals are labelled samples, drawn by `collector/badge` from made-up values.
 
 ## Pages
 

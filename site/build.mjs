@@ -38,6 +38,24 @@ if (trial.state === "fail") {
   console.error(`site build failed:\n  ${trial.message}\n  registration: ${REGISTRATION_URL}`);
   process.exit(1);
 }
+
+// The released version. The release workflow publishes the version in Cargo.toml as the
+// tag v<version> when that file changes on main, so this is the latest release tag. The
+// home page names it and pins the action to it, never to a raw commit.
+const VERSION = /^version = "([^"]+)"/m.exec(readFileSync(join(repo, "Cargo.toml"), "utf8"))?.[1];
+if (!VERSION || !/^\d+\.\d+\.\d+$/.test(VERSION)) {
+  console.error("site build failed:\n  Cargo.toml has no release version");
+  process.exit(1);
+}
+
+// Where the home page reads its totals. Public reads are switched off on the collector
+// (see docs/privacy.html), so by default the page sends no request and says the totals
+// are off. STOOP_SITE_COLLECTOR names an origin to read from; the browser tests use it.
+const COLLECTOR = process.env.STOOP_SITE_COLLECTOR || "";
+if (COLLECTOR && !/^https:\/\/[a-z0-9.-]+$/.test(COLLECTOR)) {
+  console.error(`site build failed:\n  STOOP_SITE_COLLECTOR must be an https origin, got ${COLLECTOR}`);
+  process.exit(1);
+}
 const ORIGIN_TRIAL = token ? `<meta http-equiv="origin-trial" content="${token}">\n` : "";
 
 // The lockup and mark, inlined so their ink follows the page theme.
@@ -249,10 +267,17 @@ const walk = (d) => readdirSync(d).flatMap((f) => {
 const collapse = (s) => s.replace(/\s+/g, " ").trim();
 
 // ---- Pages: the built HTML, parsed once so every later step reads what a browser shows.
+// The home page's search lists every docs page with its one-line summary, so it never drifts
+// from DOCS. It sits in the top bar, which is chrome and stays out of the twin.
+const DOC_SEARCH = DOCS.map(([slug, title]) => `<li><a href="docs/${slug}.html">${title}<span>${SUMMARY[slug]}</span></a></li>`).join("\n        ");
 const home = (() => {
   const { meta, body } = readPage(join(here, "pages", "index.html"));
   const html = finish(head({ title: meta.title, description: meta.description, root: "", canonical: "", markdown: `${SITE}/index.md` }) +
-    "\n" + body.replaceAll("{{logo}}", LOGO).replaceAll("{{toggle}}", TOGGLE).replaceAll("{{root}}", ""));
+    "\n" + body.replaceAll("{{logo}}", LOGO).replaceAll("{{toggle}}", TOGGLE).replaceAll("{{root}}", "")
+      .replaceAll("{{version}}", VERSION).replaceAll("{{docsearch}}", DOC_SEARCH)
+      .replaceAll("{{collector}}", COLLECTOR ? ` data-collector="${COLLECTOR}"` : ""));
+  const left = /\{\{(?:logo|toggle|root|version|docsearch|collector)\}\}/.exec(html);
+  if (left) throw new Error(`index.html: ${left[0]} was not filled in`);
   return { kind: "home", key: "index.html", path: "index.md", canonicalUrl: `${SITE}/`, meta, html };
 })();
 const docsPages = DOCS.map(([slug]) => {
@@ -375,10 +400,10 @@ const generatedText = ["llms.txt", "llms-full.txt", "docs-index.json", "robots.t
 const problems = [
   ...unlisted.map((s) => `pages/docs/${s}.html is not in DOCS, so it would never be built`),
   ...stray.map((f) => `${f} is a built page that the build does not know about`),
-  ...checkRequiredFiles(out, ["CNAME", ".nojekyll", "install.sh", "webmcp.js", "AGENTS.md", "docs/index.html", "llms.txt", "llms-full.txt", "robots.txt", "sitemap.xml", "docs-index.json", ...pages.flatMap((p) => [p.key, p.path])]),
+  ...checkRequiredFiles(out, ["CNAME", ".nojekyll", "install.sh", "webmcp.js", "live.js", "home.js", "AGENTS.md", "docs/index.html", "llms.txt", "llms-full.txt", "robots.txt", "sitemap.xml", "docs-index.json", ...pages.flatMap((p) => [p.key, p.path])]),
   ...checkPages(out, pages),
   ...checkGeneratedLinks(out, generatedText),
-  ...checkDashes(out, [...indexPages.map((p) => p.path), "llms.txt", "llms-full.txt", "docs-index.json", "webmcp.js", "AGENTS.md"]),
+  ...checkDashes(out, [...indexPages.map((p) => p.path), "llms.txt", "llms-full.txt", "docs-index.json", "webmcp.js", "live.js", "home.js", "AGENTS.md"]),
   ...checkLlms(out, { docs: docsPages, guide, home }),
   ...checkIndex(out, JSON.parse(readFileSync(join(out, "docs-index.json"), "utf8")), indexPages),
   ...checkRobots(out),
