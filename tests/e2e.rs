@@ -408,9 +408,8 @@ fn tar_extract_records_and_invalidates_an_archive_change() {
         .status()
         .unwrap()
         .success());
-    if let Ok(version) = Command::new("dpkg-query").args(["-W", "tar"]).output() {
-        eprintln!("tar package: {}", String::from_utf8_lossy(&version.stdout));
-    }
+    // Child output bypasses libtest's per-test capture so CI records the installed tar.
+    let _ = Command::new("dpkg-query").args(["-W", "tar"]).status();
     let (code, first) = w.sh("tar -xf a.tar -C out");
     assert_eq!(code, 0, "{first}");
     assert!(first.contains("stoop: recorded"), "{first}");
