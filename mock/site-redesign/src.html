@@ -279,7 +279,9 @@ thead th { font-weight: 500; color: var(--soft); font-size: 0.88rem; }
 .against .wrap > .intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4rem; align-items: end; margin-bottom: 2.5rem; }
 .against tbody th { width: 16%; }
 .against tr.us th, .against tr.us td { background: var(--sky); border-bottom: 2px solid var(--cere); }
-.against tr.us th { padding-left: 1rem; }
+/* Every row gets the same inline inset, so the highlighted stoop row's band has room and its cells keep each column's edge. */
+.against th:first-child { padding-left: 1rem; }
+.against td:last-child, .against th:last-child { padding-right: 1rem; }
 .against .src { font-size: 0.82rem; color: var(--soft); white-space: nowrap; }
 
 /* ---------- guide: docs ---------- */
@@ -345,10 +347,10 @@ footer .base { grid-column: 1 / -1; display: flex; justify-content: space-betwee
   .against { overflow-x: hidden; }
   .against table, .against thead, .against tbody, .against tr, .against th, .against td { display: block; width: auto; }
   .against thead { display: none; }
-  .against tr { padding: 0.4rem 0 0.9rem; border-bottom: 1px solid var(--line); }
-  .against th, .against td { border: 0; padding: 0.25rem 0; }
+  .against tr { padding: 0.4rem 1rem 0.9rem; border-bottom: 1px solid var(--line); }
+  .against th, .against td, .against th:first-child, .against td:last-child, .against th:last-child { border: 0; padding: 0.25rem 0; }
   .against tr.us { padding: 0.8rem 1rem; background: var(--sky); border-bottom: 2px solid var(--cere); }
-  .against tr.us th, .against tr.us td { background: none; border: 0; padding-left: 0; }
+  .against tr.us th, .against tr.us td { background: none; border: 0; }
   .sight tbody th, .sight td { display: block; width: auto; padding-right: 0; }
   .sight tbody th { border-bottom: 0; padding-bottom: 0.2rem; }
   footer .base { flex-direction: column; gap: 0.5rem; }
