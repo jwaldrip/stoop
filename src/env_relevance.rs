@@ -341,6 +341,42 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// Stoop's own mode selectors are not command inputs unless the command names them.
+pub(crate) fn requires_mention(name: &str) -> bool {
+    runner_volatile(name)
+        || matches!(
+            name,
+            "STOOP_FULL"
+                | "STOOP_OFF"
+                | "STOOP_SHADOW"
+                | "STOOP_NO_RECORD"
+                | "STOOP_SPLIT"
+                | "STOOP_SPLIT_GROUP"
+                | "STOOP_DEBUG"
+                | "STOOP_MAX_AGE"
+                | "STOOP_DROP_ON_FAILURE"
+                | "STOOP_LOOKUP_TIMEOUT"
+                | "STOOP_ENV_SCAN_ALL"
+                | "STOOP_STORE"
+                | "STOOP_OUTPUTS_STORE"
+                | "STOOP_RESTORE"
+                | "STOOP_SYNC"
+                | "STOOP_SYNC_WRITE"
+                | "STOOP_REPORT"
+                | "STOOP_DTRACE_DIAGNOSTIC"
+                | "STOOP_LEARN_VOLATILE"
+                | "STOOP_ENV_SALT"
+                | "STOOP_REDACT_PATHS"
+                | "STOOP_STRICT_ACTIONS"
+                | "STOOP_DEFAULT_BRANCH"
+                | "STOOP_RUN_NUMBER"
+                | "STOOP_JOB_WORKFLOW_REF"
+                | "STOOP_ALLOW_USES"
+                | "STOOP_MATRIX"
+                | "STOOP_PASS_ENV"
+        )
+}
+
 fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'static str> {
     if forced.iter().any(|item| item == name) {
         Some("forced by --env")
@@ -348,7 +384,7 @@ fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'stati
         Some("named in command")
     } else if implicit(name) {
         Some("allowlisted")
-    } else if !scan_all() && !runner_volatile(name) {
+    } else if !scan_all() && !requires_mention(name) {
         Some("counted by default")
     } else {
         None
@@ -481,7 +517,7 @@ fn record_full_inner(
     let scanned = scan(root, inputs, candidates);
     let mut result = record_all(candidates, mention);
     result.reasons.retain(|name, reason| {
-        if !runner_volatile(name) {
+        if !requires_mention(name) {
             return true;
         }
         if let Some(found) = scanned.reasons.get(name) {
@@ -638,6 +674,33 @@ mod tests {
         assert!(proof.reasons.contains_key("OTHER"));
         let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
         assert_eq!(current, proof.reasons);
+    }
+
+    #[test]
+    fn mode_controls_count_only_when_named_but_passed_values_still_count() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $STOOP_FULL");
+        let candidates = names(&["STOOP_FULL", "STOOP_SPLIT", "STOOP_CHANGED"]);
+        for proof in [
+            record(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &candidates,
+                "run",
+                &[],
+            ),
+            record_full(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &candidates,
+                "run",
+                &[],
+            ),
+        ] {
+            assert!(proof.reasons.contains_key("STOOP_FULL"));
+            assert!(!proof.reasons.contains_key("STOOP_SPLIT"));
+            assert!(proof.reasons.contains_key("STOOP_CHANGED"));
+        }
     }
 
     fn assert_unmentioned_variable_is_irrelevant(name: &str) {

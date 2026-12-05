@@ -194,7 +194,7 @@ pub(super) fn guard_env(
     }
     cx.env_now
         .iter()
-        .filter(|(name, _)| !crate::env_relevance::runner_volatile(name) || names.contains(*name))
+        .filter(|(name, _)| !crate::env_relevance::requires_mention(name) || names.contains(*name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }

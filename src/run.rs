@@ -3169,7 +3169,7 @@ fn env_policy(
         full_environment,
         |name| {
             let value = std::env::var_os(env_name(name));
-            !crate::env_relevance::runner_volatile(name)
+            !crate::env_relevance::requires_mention(name)
                 && volatile::unvouched(name, value.as_deref(), &markers)
         },
     )
