@@ -1381,6 +1381,7 @@ pub fn diagnose(argv: &[OsString], cwd: &Path, raw: bool) -> io::Result<Diagnost
         ));
     }
     let program = script::build(&available_syscalls()?);
+    dump_program(&program);
     run_with(
         dtrace_command(),
         &program,
@@ -1390,6 +1391,14 @@ pub fn diagnose(argv: &[OsString], cwd: &Path, raw: bool) -> io::Result<Diagnost
         STOP_TIMEOUT,
         raw,
     )
+}
+
+/// `STOOP_DTRACE_SCRIPT_FILE` names a file that receives the program a run is about to use. It
+/// is for reading what a host's DTrace was given, and it changes nothing about the run.
+fn dump_program(program: &str) {
+    if let Some(path) = std::env::var_os("STOOP_DTRACE_SCRIPT_FILE") {
+        let _ = std::fs::write(path, program);
+    }
 }
 
 /// How a run's observation is judged.
@@ -1969,6 +1978,7 @@ pub fn record(
     }
     capability().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
     let program = script::build(&available_syscalls()?);
+    dump_program(&program);
     let mut diagnostic = run_controlled(
         dtrace_command(),
         &program,
