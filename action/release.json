@@ -1,1 +1,1 @@
-{"v":1,"version":null,"assets":{}}
+{"v":1,"version":"0.6.0","assets":{"x86_64-unknown-linux-musl":"eb3b522c3aa471e3429b082f4b42fc315a5572927933f7f08adf4ab1a4ad7583","aarch64-unknown-linux-musl":"6c5fd09fc68a4fe6c674571c7754e27f1242e02f30e7ebcc59ddc40953e036eb","x86_64-apple-darwin":"6582a90039e7416045ee7de3e8b08edcdd1371530bf3530e488b0b755e2f5035","aarch64-apple-darwin":"c11bc34a1966e2c277c9eb2069e3b734d291d6dcbbe3209f24b9ff16eb53a98c"}}
