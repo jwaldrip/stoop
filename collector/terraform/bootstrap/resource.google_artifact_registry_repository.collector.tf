@@ -6,10 +6,6 @@ resource "google_artifact_registry_repository" "collector" {
   deletion_policy        = "PREVENT"
   cleanup_policy_dry_run = false
 
-  docker_config {
-    immutable_tags = false
-  }
-
   cleanup_policies {
     id     = "keep-recent"
     action = "KEEP"

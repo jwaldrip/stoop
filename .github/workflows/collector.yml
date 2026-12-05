@@ -189,6 +189,7 @@ jobs:
           stoop run --allow-network -- terraform -chdir=collector/terraform/runtime test
           stoop run -- python3 .github/test-collector-deploy.py
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_plan_test.py'
+          stoop run -- python3 -m unittest discover -s collector/terraform -p 'plan_report_test.py'
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'check_trust_test.py'
           stoop run -- python3 -m unittest discover -s collector/terraform -p 'owner_setup_test.py'
           stoop run -- python3 collector/scripts/test-check-secret-version.py

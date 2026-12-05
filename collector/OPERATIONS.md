@@ -334,6 +334,7 @@ Report intake requires a GitHub Actions OIDC token with audience `https://metric
 ### 7. Activate, verify deployment and read back DNS
 
 The push to `main` runs plans and protected applies. Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates. After bootstrap, verify Hosting logging and domain readiness before approving production. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
+Plan previews list changed resource addresses and attribute names without values; failures report redacted diagnostics, and post-apply drift is listed in the step summary.
 
 Set `rollout_pr` to the reviewed rollout PR number (for the all-off baseline, `200`). The merge OID, not the current main tip, selects the run. If the merge was superseded, stop and review the later change before using its run.
 

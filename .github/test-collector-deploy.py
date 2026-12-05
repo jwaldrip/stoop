@@ -246,6 +246,77 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker.exists())
 
+    def test_runtime_apply_reports_failures_and_post_apply_drift(self):
+        spec = importlib.util.spec_from_file_location(
+            "plan_fixtures", ROOT / "collector/terraform/check_plan_test.py"
+        )
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        plan = self.directory / "plan.json"
+        plan.write_text(json.dumps(fixtures.plan("runtime")))
+        drift = self.directory / "drift.json"
+        drift.write_text(json.dumps({
+            "resource_changes": [{
+                "address": "google_artifact_registry_repository.collector",
+                "change": {"actions": ["update"], "before": {"docker_config": [False]},
+                           "after": {"docker_config": []}},
+            }],
+            "output_changes": {"required_dns_updates": {"actions": ["update"]}},
+        }))
+        self._fake("terraform", r'''#!/usr/bin/env bash
+set -eu
+case "$2" in
+  init) exit 0 ;;
+  plan)
+    if [[ " $* " == *" -detailed-exitcode "* ]]; then
+      if [[ "$POST_RC" == 1 ]]; then
+        printf '%s\n' '{"diagnostic":{"severity":"error","summary":"Error creating resource stoop-example 123456","detail":"secret-detail"}}'
+      fi
+      exit "$POST_RC"
+    fi
+    exit 0 ;;
+  show)
+    if [[ "$*" == *post.tfplan* ]]; then phase=post; else phase=pre; fi
+    if [[ "${SHOW_FAIL:-}" == "$phase" ]]; then
+      echo 'Failed to load plugin schemas: stoop-example 123456 private-token' >&2
+      exit 1
+    fi
+    if [[ "$phase" == post ]]; then cat "$DRIFT"; else cat "$MOCK_PLAN"; fi ;;
+  apply) exit 0 ;;
+  *) exit 9 ;;
+esac
+''')
+        summary = self.directory / "step-summary"
+        variables = {
+            "MOCK_PLAN": str(plan), "DRIFT": str(drift),
+            "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(summary),
+            "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0",
+        }
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                summary.unlink(missing_ok=True)
+                result = self.run_step("Apply runtime plan", **(variables | {"POST_RC": str(code)}))
+                self.assertEqual(result.returncode == 0, code == 0, result.stderr)
+                if code == 2:
+                    expected = "change: google_artifact_registry_repository.collector update attributes=docker_config"
+                    self.assertIn(expected, summary.read_text())
+                    self.assertIn(expected, result.stderr)
+                    self.assertIn("output: required_dns_updates update", result.stderr)
+                if code == 1:
+                    self.assertIn("<project>", result.stderr)
+                    self.assertIn("<project-number>", result.stderr)
+                    self.assertNotIn("stoop-example", result.stderr)
+                    self.assertNotIn("123456", result.stderr)
+                    self.assertNotIn("secret-detail", result.stderr)
+        for phase in ("pre", "post"):
+            with self.subTest(show_failure=phase):
+                result = self.run_step("Apply runtime plan", **(variables | {"POST_RC": "2", "SHOW_FAIL": phase}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Terraform plan inspection failed (provider schema or dependency)", result.stderr)
+                for value in ("stoop-example", "123456", "private-token"):
+                    self.assertNotIn(value, result.stderr)
+
+
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),

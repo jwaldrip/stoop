@@ -16,7 +16,7 @@ run "bootstrap_resources" {
   command = apply
 
   assert {
-    condition     = google_artifact_registry_repository.collector.format == "DOCKER" && google_artifact_registry_repository.collector.deletion_policy == "PREVENT" && !one(google_artifact_registry_repository.collector.docker_config).immutable_tags && !google_artifact_registry_repository.collector.cleanup_policy_dry_run
+    condition     = google_artifact_registry_repository.collector.format == "DOCKER" && google_artifact_registry_repository.collector.deletion_policy == "PREVENT" && length(google_artifact_registry_repository.collector.docker_config) == 0 && !google_artifact_registry_repository.collector.cleanup_policy_dry_run
     error_message = "The protected Docker registry must use movable protection tags and enforce cleanup."
   }
   assert {
