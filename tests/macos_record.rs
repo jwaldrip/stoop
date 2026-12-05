@@ -243,13 +243,21 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
             "--",
             "/bin/sh",
             "-c",
-            "cat in.txt > out.txt; sleep 3",
+            "cat in.txt > out.txt; : > ready; sleep 3",
         ])
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // The command reads in.txt within the first moments, then sleeps. Change it while it sleeps.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The command reads in.txt, signals through `ready`, then sleeps. Change it while it sleeps.
+    // Tracing takes a while to start, so wait for the signal rather than a fixed time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !w.dir.join("ready").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command never signalled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     w.write("in.txt", "moved");
     let out = run.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
