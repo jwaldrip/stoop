@@ -2662,6 +2662,36 @@ fn r4_kill_after_the_stat_proof_is_durable_and_before_finish() {
         (1, 1, [String::new()].as_slice())
     );
 }
+fn r4_meet_observed(s: &Suite, fifo: &Path, child: &mut std::process::Child, stage: &str) -> Held {
+    let (send, recv) = std::sync::mpsc::channel();
+    let path = fifo.to_owned();
+    std::thread::spawn(move || {
+        let _ = send.send(meet(&path));
+    });
+    loop {
+        let disconnected = match recv.recv_timeout(Duration::from_millis(20)) {
+            Ok(held) => return held,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
+        };
+        let status = child.try_wait().unwrap();
+        if disconnected || status.is_some() {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let mut marker = fifo.as_os_str().to_owned();
+            marker.push(".passed");
+            panic!(
+                "R4 {stage} FIFO did not rendezvous; child={status:?}; runner log={:?}; stdout={:?}; stderr={:?}; passed={:?}",
+                fs::read_to_string(&s.log),
+                fs::read_to_string(s.outside.join("held-stdout")),
+                fs::read_to_string(s.outside.join("held-stderr")),
+                fs::read_to_string(std::path::PathBuf::from(marker)),
+            );
+        }
+    }
+}
 
 #[test]
 fn r4_failed_due_write_still_carries_content_proof_to_the_next_write() {
@@ -2695,15 +2725,19 @@ fn r4_failed_due_write_still_carries_content_proof_to_the_next_write() {
         .arg(&s.root)
         .args(["--", "./t", HOOK]);
     command.env(SPLIT.0, SPLIT.1).envs(env.iter().copied());
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = spawning(|| command.spawn()).unwrap();
-    let first = meet(&fifo);
+    let stdout_path = s.outside.join("held-stdout");
+    let stderr_path = s.outside.join("held-stderr");
+    command
+        .stdout(Stdio::from(File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(File::create(&stderr_path).unwrap()));
+    let mut child = spawning(|| command.spawn()).unwrap();
+    let first = r4_meet_observed(&s, &fifo, &mut child, "first");
     assert_eq!(launched(&s), ["tests/a.t"]);
     fs::rename(&path, &backup).unwrap();
     // A cannot rename an encoded bundle over this directory. The suite's scratch folder still works for B.
     fs::create_dir(&path).unwrap();
     release(first);
-    let second = meet(&fifo);
+    let second = r4_meet_observed(&s, &fifo, &mut child, "second");
     assert_eq!(launched(&s), ["tests/a.t", "tests/b.t"]);
     assert!(
         path.is_dir(),
@@ -2712,7 +2746,9 @@ fn r4_failed_due_write_still_carries_content_proof_to_the_next_write() {
     fs::remove_dir(&path).unwrap();
     fs::rename(&backup, &path).unwrap();
     release(second);
-    let run = finish(child);
+    let mut run = finish(child);
+    run.stdout = fs::read(stdout_path).unwrap();
+    run.stderr = fs::read(stderr_path).unwrap();
     fs::remove_file(&gate).unwrap();
     let oracle = direct(&s, &env);
     let flag = r4_version_id(&bundle(&s), "tests/a.t", "tests/z.flag");
