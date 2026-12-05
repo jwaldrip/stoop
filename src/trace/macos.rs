@@ -989,6 +989,8 @@ impl Observer {
         let Some(resolved) = self.resolve(pid, dirfd, path) else {
             return;
         };
+        let op = canonical_op(op);
+        let op = op.as_str();
         match op {
             "stat" | "lstat" | "access" | "getattrlist" | "readlink" | "rd" => {
                 self.read(resolved);
@@ -1247,6 +1249,37 @@ impl Observer {
             ));
         }
     }
+}
+
+/// The operation a record names: the observer's own words, or a system call name the program
+/// printed (`rename` for the first path, `rename:2` for the second).
+fn canonical_op(op: &str) -> String {
+    const OWN: &[&str] = &[
+        "stat",
+        "lstat",
+        "access",
+        "getattrlist",
+        "readlink",
+        "rd",
+        "exec",
+        "open",
+        "openat",
+        "chdir",
+        "mkdir",
+        "rmdir",
+        "unlink",
+        "renamefrom",
+        "renameto",
+        "wr",
+    ];
+    if OWN.contains(&op) {
+        return op.to_owned();
+    }
+    let (name, slot) = match op.strip_suffix(":2") {
+        Some(name) => (name, 1),
+        None => (op, 0),
+    };
+    script::op_of(name, slot).map_or_else(|| op.to_owned(), str::to_owned)
 }
 
 fn open_follows(flags: i32) -> bool {

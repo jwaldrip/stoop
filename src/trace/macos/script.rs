@@ -14,7 +14,7 @@ use std::fmt::Write;
 /// x86-64 hosted runners (a block of four actions is 8 + 4 * 1040 bytes).
 pub(super) const ACTION_SIZE: usize = 1040;
 /// File actions of one spawn the script reports. A spawn with more is unsound.
-pub(super) const MAX_ACTIONS: usize = 16;
+pub(super) const MAX_ACTIONS: usize = 8;
 
 /// A path argument of a call.
 struct Arg {
@@ -545,10 +545,11 @@ fn probes(names: &[&str], available: &BTreeSet<String>, when: &str) -> Option<St
 
 const TIME: &str = "\tthis->s = timestamp / 1000000000;\n\tthis->n = timestamp % 1000000000;\n";
 
-fn ev_line(arg: &Arg, path_var: &str, dirfd_var: &str) -> String {
+fn ev_line(arg: &Arg, slot: usize, path_var: &str, dirfd_var: &str) -> String {
     let dirfd_field = if arg.dirfd.is_some() { "%d" } else { "-" };
     let value_field = if arg.flags.is_some() { "%d" } else { "-" };
-    let mut args = String::from("(unsigned int)this->s, (unsigned int)this->n, pid");
+    let suffix = if slot == 0 { "" } else { ":2" };
+    let mut args = String::from("(unsigned int)this->s, (unsigned int)this->n, pid, probefunc");
     if arg.dirfd.is_some() {
         let _ = write!(args, ", {dirfd_var}");
     }
@@ -557,20 +558,37 @@ fn ev_line(arg: &Arg, path_var: &str, dirfd_var: &str) -> String {
     }
     let _ = write!(args, ", strlen({path_var}), {path_var}");
     format!(
-        "\tprintf(\"EV\\t%u.%u\\t%d\\t{}\\t{dirfd_field}\\t{value_field}\\t%d\\t%s\\n\", {args});\n",
-        arg.op
+        "\tprintf(\"EV\\t%u.%u\\t%d\\t%s{suffix}\\t{dirfd_field}\\t{value_field}\\t%d\\t%s\\n\", {args});\n"
     )
 }
 
-fn entry_clause(call: &PathCall, available: &BTreeSet<String>) -> Option<String> {
-    let header = probes(call.names, available, "entry")?;
+/// The operation a call's argument slot stands for. The program prints the call's own name, so
+/// that calls of one shape share one clause and the program stays small.
+pub(super) fn op_of(name: &str, slot: usize) -> Option<&'static str> {
+    OPEN_CALLS
+        .iter()
+        .chain(PATH_CALLS)
+        .find(|call| call.names.contains(&name))
+        .and_then(|call| call.args.get(slot))
+        .map(|arg| arg.op)
+}
+
+fn shape(args: &[Arg]) -> String {
+    args.iter()
+        .map(|arg| format!("{}.{:?}.{:?}", arg.path, arg.dirfd, arg.flags))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn entry_clause(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> Option<String> {
+    let header = probes(names, available, "entry")?;
     let mut predicate = String::from("tree[pid]");
-    for arg in call.args {
+    for arg in args {
         let _ = write!(predicate, " && arg{} != 0", arg.path);
     }
     let mut out = format!("{header}\n/{predicate}/\n{{\n");
     out.push_str("\tself->lk = 1;\n\tself->ets = timestamp;\n");
-    for (index, arg) in call.args.iter().enumerate() {
+    for (index, arg) in args.iter().enumerate() {
         let (fd, path) = if index == 0 {
             ("self->fd", "self->path")
         } else {
@@ -587,13 +605,13 @@ fn entry_clause(call: &PathCall, available: &BTreeSet<String>) -> Option<String>
         let _ = writeln!(out, "\t{path} = copyinstr(arg{});", arg.path);
     }
     out.push_str(TIME);
-    for (index, arg) in call.args.iter().enumerate() {
+    for (index, arg) in args.iter().enumerate() {
         let (fd, path) = if index == 0 {
             ("self->fd", "self->path")
         } else {
             ("self->fd2", "self->path2")
         };
-        out.push_str(&ev_line(arg, path, fd));
+        out.push_str(&ev_line(arg, index, path, fd));
     }
     out.push_str("}\n\n");
     Some(out)
@@ -734,8 +752,17 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     out.push_str("tick-1s\n/done == 0 && seen_root == 0/\n{\n\tidle = idle + 1;\n}\n\n");
     out.push_str("tick-1s\n/idle > 30 && done == 0/\n{\n\tprintf(\"STOP\\n\");\n\texit(0);\n}\n\n");
 
+    // Calls of one shape share a clause: the size of the program is the number of clauses.
+    let mut shapes: std::collections::BTreeMap<String, (Vec<&str>, &[Arg])> =
+        std::collections::BTreeMap::new();
     for call in OPEN_CALLS.iter().chain(PATH_CALLS) {
-        if let Some(clause) = entry_clause(call, available) {
+        let entry = shapes
+            .entry(shape(call.args))
+            .or_insert_with(|| (Vec::new(), call.args));
+        entry.0.extend(call.names.iter().copied());
+    }
+    for (names, args) in shapes.values() {
+        if let Some(clause) = entry_clause(names, args, available) {
             out.push_str(&clause);
         }
     }
@@ -893,8 +920,12 @@ mod tests {
     #[test]
     fn the_program_reports_every_path_argument_of_a_rename() {
         let program = build(&every_name());
-        assert!(program.contains("\\trenamefrom\\t"));
-        assert!(program.contains("\\trenameto\\t"));
+        assert!(program.contains("%s:2"));
+        assert_eq!(op_of("rename", 0), Some("renamefrom"));
+        assert_eq!(op_of("rename", 1), Some("renameto"));
+        assert_eq!(op_of("renameat", 1), Some("renameto"));
+        assert_eq!(op_of("stat64", 0), Some("stat"));
+        assert_eq!(op_of("symlink", 0), Some("wr"));
         assert!(program.contains("syscall::renameat:entry"));
     }
 
