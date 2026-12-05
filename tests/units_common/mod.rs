@@ -734,12 +734,6 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
     let digest = blake3::hash(&serde_json::to_vec(&canonical).ok()?)
         .to_hex()
         .to_string();
-    if bundle["guard_digest"].as_str() != Some(digest.as_str()) {
-        eprintln!(
-            "model guard mismatch: recorded={guard} current={}",
-            serde_json::to_string(&canonical).ok()?
-        );
-    }
     Some(digest)
 }
 

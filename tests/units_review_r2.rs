@@ -4606,7 +4606,7 @@ fn r12x_held_w22_must_not_excuse_a_late_coverage_refusal() {
 }
 
 #[test]
-fn r12x_e5_accepts_an_appeared_test_with_an_absent_flag() {
+fn r12x_appeared_test_with_an_absent_flag_runs_full() {
     let mut tally = E3Tally::default();
     r10x_run_e3(
         14039,
@@ -4615,10 +4615,8 @@ fn r12x_e5_accepts_an_appeared_test_with_an_absent_flag() {
         false,
         Some(R10Case::AppearedAbsentFlag),
     )
-    .unwrap_or_else(|why| {
-        panic!("the exact appeared test was read in the successful subset:\n{why}")
-    });
-    assert_eq!(tally.gap_e5, 1);
+    .unwrap_or_else(|why| panic!("the appeared test did not run safely:\n{why}"));
+    assert_eq!(tally.gap_e5, 0);
 }
 
 #[test]
@@ -5210,11 +5208,7 @@ fn r106x_excused_names_follow_changed_listings_and_held_readers() {
     s.write(appeared, "src/c.src\n");
     assert_eq!(
         engine_would_decide(&s, &bundle, Some(&whole), &roster, &TU, false),
-        ModelDecision::Subset {
-            units: vec![b.to_owned()],
-            uncovered: vec![],
-            excused: vec![(appeared.to_owned(), vec![b.to_owned()])],
-        }
+        ModelDecision::Full("listing")
     );
     let mut held = bundle.clone();
     held["table"]
@@ -5227,12 +5221,8 @@ fn r106x_excused_names_follow_changed_listings_and_held_readers() {
     held["units"][c][0]["inputs"] = serde_json::json!([3, 1]);
     assert_eq!(
         engine_would_decide(&s, &held, Some(&whole), &roster, &TU, false),
-        ModelDecision::Subset {
-            units: vec![b.to_owned()],
-            uncovered: vec![],
-            excused: vec![],
-        },
-        "a valid held reader removes the appeared-name obligation"
+        ModelDecision::Full("listing"),
+        "a held reader cannot excuse an added non-roster file"
     );
     let mut unchanged = whole.clone();
     unchanged["inputs"][3]["id"] = Value::String(model_identity(&s, "tests", true).unwrap());
