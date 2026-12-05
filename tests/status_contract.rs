@@ -117,6 +117,42 @@ fn unusable_store_does_not_hide_launch() {
         assert!(lines.iter().all(|line| line["event"] != "launched"));
     }
 }
+#[test]
+fn expanded_and_ambiguous_hook_shapes_report_launch() {
+    for ambiguous in [false, true] {
+        let dir = temp_dir(if ambiguous {
+            "status-ambiguous"
+        } else {
+            "status-expanded"
+        });
+        for args in if ambiguous {
+            vec![vec!["{changed}", "-x"], vec!["-x", "{changed}"]]
+        } else {
+            vec![vec!["--files", "{changed}"]]
+        } {
+            let mut seed = with_status(&dir, &[], "touch ran");
+            seed.args(args);
+            assert!(seed.output().unwrap().status.success());
+        }
+        fs::remove_file(dir.join("ran")).unwrap();
+        let mut cmd = with_status(&dir, &[], "touch ran");
+        if ambiguous {
+            cmd.arg("-x");
+        } else {
+            cmd.args(["--files", ""]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dir.join("ran").exists());
+        let lines = records(&dir);
+        assert_eq!(lines[0]["event"], "launched");
+        assert_eq!(lines.last().unwrap()["started"], true);
+    }
+}
 
 #[test]
 fn stopped_after_launch_keeps_launch_record() {
