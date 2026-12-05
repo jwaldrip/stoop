@@ -13,7 +13,7 @@
 <p>On GitHub, stoop requires the payload's push ref or pull request number, head, and base to agree with the runtime context and checks the repository's default branch. A pull request needs a canonical <code>refs/pull/&lt;number&gt;/merge</code> ref; <code>pull_request_target</code> always runs the full hook. A missing, unreadable, oversized, or conflicting CI context also forces a full run. Elsewhere, set <code>STOOP_DEFAULT_BRANCH</code> or configure <code>default_branch</code> if the sync remote's local HEAD is unavailable. The check only causes extra work; it never grants sync write access.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
-<p>Pin the action to the full commit SHA of a release that includes the scoped inputs. Replace <code>&lt;release-commit-sha&gt;</code> in the examples with that SHA. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
+<p>Use a release tag for the action. For supply-chain hardening, you may pin the commit SHA behind the release tag instead. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
 <p>Add the action after checkout and use <code>stoop sh</code> as the job's shell:</p>
 <pre><code><span class="k">name</span>: CI
 <span class="k">on</span>:
@@ -33,7 +33,7 @@
         <span class="k">shell</span>: stoop sh {0}
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@&lt;release-commit-sha&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
         <span class="k">with</span>:
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check
@@ -54,7 +54,7 @@
       <span class="k">id-token</span>: write
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@&lt;release-commit-sha&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
         <span class="k">with</span>:
           <span class="k">scope</span>: checks
           <span class="k">mode</span>: shadow
