@@ -314,6 +314,95 @@ fn openat2_beneath_tracks_directory_type_and_file_contents() {
 }
 
 #[test]
+fn openat2_missing_intermediate_is_a_nofollow_input() {
+    for (name, flags, target) in [
+        ("beneath", 8, "/stoop-openat2-no-such-target"),
+        ("no-symlinks", 4, "nonexistent"),
+    ] {
+        let w = Ws::new(&format!("openat2-missing-{name}"));
+        w.write("d/keep", "one");
+        let script = format!("python3 -c 'import ctypes,errno,sys; h=(ctypes.c_ulonglong*3)(0,0,{flags}); c=ctypes.CDLL(None,use_errno=True); f=c.syscall(437,-100,b\"d/sub/in.txt\",ctypes.byref(h),24); sys.exit(0 if f<0 and ctypes.get_errno()==errno.ENOENT else 1)'");
+        let (code, first) = w.sh(&script);
+        assert_eq!(code, 0, "{first}");
+        assert!(first.contains("stoop: recorded"), "{first}");
+        assert!(skipped(&w.sh(&script).1));
+        std::os::unix::fs::symlink(target, w.root.join("d/sub")).unwrap();
+        let (code, changed) = w.sh(&script);
+        assert_eq!(code, 1, "{changed}");
+        assert!(
+            !skipped(&changed) && changed.contains("d/sub changed"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn openat2_can_create_a_missing_final_component() {
+    let w = Ws::new("openat2-create");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.write(f,b\"created\"); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+    assert_eq!(fs::read(w.root.join("new.txt")).unwrap(), b"created");
+}
+
+#[test]
+fn openat2_refuses_a_shared_path_mapping() {
+    let w = Ws::new("openat2-shared-path");
+    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.addressof(p),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared path memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_refuses_shared_filesystem_or_descriptor_tables() {
+    for (name, flags) in [("fs", 0x200), ("files", 0x400)] {
+        let w = Ws::new(&format!("openat2-shared-{name}"));
+        w.write(
+            "share.py",
+            &format!(
+                r#"import ctypes, os, platform, signal
+c = ctypes.CDLL(None, use_errno=True)
+read, write = os.pipe()
+nr = 220 if platform.machine() == "aarch64" else 56
+child = c.syscall(nr, {flags} | signal.SIGCHLD, 0, 0, 0, 0)
+assert child >= 0, ctypes.get_errno()
+if child == 0:
+    os.read(read, 1)
+    os._exit(0)
+h = (ctypes.c_ulonglong * 3)(0, 0, 8)
+fd = c.syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+os.write(write, b"x")
+os.waitpid(child, 0)
+"#
+            ),
+        );
+        let (code, output) = w.sh("python3 share.py");
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            output.contains("not recorded")
+                && output.contains("shared file descriptor table or filesystem context"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn openat2_after_vfork_child_exec_can_record() {
+    let w = Ws::new("openat2-vfork");
+    let script = "python3 -c 'import ctypes,os,subprocess; subprocess.run([\"true\"],check=True); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
 fn openat2_tar_flags_and_supported_resolution_flags_record() {
     let w = Ws::new("openat2-tar-flags");
     w.write("sub/in.txt", "one");

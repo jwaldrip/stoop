@@ -166,6 +166,7 @@ fn openat2_walk_unchanged(walk: &Openat2Walk) -> bool {
 struct PendingOpenat2 {
     walk: Openat2Walk,
     exe: String,
+    create_final: bool,
 }
 
 /// `fchmodat2` is missing from the libc crate on these targets; the number is 452 on both.
@@ -893,6 +894,9 @@ struct Tracer<'a> {
     landing_inodes: HashMap<(u64, u64), String>,
     shared_context: bool,
     shared_vm_tasks: HashSet<i32>,
+    shared_path_tasks: HashSet<i32>,
+    pending_path_shares: HashMap<i32, bool>,
+    vfork_parents: HashMap<i32, (i32, bool)>,
     pending_shared_clone: HashSet<i32>,
     live_tasks: HashSet<i32>,
     syscall: i64,
@@ -984,6 +988,9 @@ pub fn run<'a>(
         landing_inodes: HashMap::new(),
         shared_context: false,
         shared_vm_tasks: HashSet::new(),
+        shared_path_tasks: HashSet::new(),
+        pending_path_shares: HashMap::new(),
+        vfork_parents: HashMap::new(),
         pending_shared_clone: HashSet::new(),
         live_tasks: HashSet::from([pid]),
         syscall: 0,
@@ -1141,6 +1148,7 @@ pub fn run<'a>(
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             tr.shared_vm_tasks.remove(&p);
+            tr.release_shared_task(p);
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
@@ -1157,6 +1165,7 @@ pub fn run<'a>(
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
             tr.shared_vm_tasks.remove(&p);
+            tr.release_shared_task(p);
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
@@ -1243,6 +1252,7 @@ pub fn run<'a>(
                 tr.consumption_fds.retain(|(owner, _), _| *owner != p);
                 tr.pending_consumption.remove(&p);
                 tr.shared_vm_tasks.remove(&p);
+                tr.release_shared_task(p);
                 tr.pending_shared_clone.remove(&p);
                 if p == pid {
                     root_execed = true;
@@ -2717,8 +2727,32 @@ impl Tracer<'_> {
         self.t.atomic_landings.clear();
         self.landing_inodes.clear();
     }
+    fn release_shared_task(&mut self, task: i32) {
+        self.shared_path_tasks.remove(&task);
+        self.pending_path_shares.remove(&task);
+        if let Some((parent, was_shared)) = self.vfork_parents.remove(&task) {
+            // A vfork parent is suspended until its child execs or exits. Keep
+            // its marker if any other marked task could still share its VM.
+            if !was_shared && self.shared_vm_tasks.iter().all(|other| *other == parent) {
+                self.shared_vm_tasks.remove(&parent);
+            }
+        }
+    }
 
     fn note_vm_fork(&mut self, parent: i32, child: Option<i32>, vfork: bool) {
+        let path_shared = self.pending_path_shares.remove(&parent).unwrap_or(false);
+        if path_shared {
+            self.shared_path_tasks.insert(parent);
+            if let Some(child) = child {
+                self.shared_path_tasks.insert(child);
+            }
+        }
+        if vfork {
+            if let Some(child) = child {
+                self.vfork_parents
+                    .insert(child, (parent, self.shared_vm_tasks.contains(&parent)));
+            }
+        }
         let shared = self.pending_shared_clone.remove(&parent);
         if vfork || shared {
             self.shared_vm_tasks.insert(parent);
@@ -4065,6 +4099,12 @@ impl Tracer<'_> {
             ));
             return;
         }
+        if self.shared_path_tasks.contains(&pid)
+            || self.pending_path_shares.values().any(|shared| *shared)
+        {
+            self.flag("it used openat2 with a shared file descriptor table or filesystem context");
+            return;
+        }
         if resolve != 0 {
             if !self.pending_topology.is_empty() {
                 self.flag("openat2 path resolution overlapped a filesystem topology change");
@@ -4073,6 +4113,10 @@ impl Tracer<'_> {
                 self.flag("could not read a path from the traced process");
                 return;
             };
+            if !open_how_is_private(pid, args[1], raw.len() as u64 + 1) {
+                self.flag("it used openat2 with unverified or shared path memory");
+                return;
+            }
             let path = PathBuf::from(OsString::from_vec(raw));
             let Some(base) = self.path_base(pid, Some(args[0] as i32)) else {
                 return;
@@ -4095,8 +4139,22 @@ impl Tracer<'_> {
             for (component, _, _) in walk.components.iter().take(count.saturating_sub(1)) {
                 self.touch(component.clone(), true, false);
             }
-            self.pending_openat2
-                .insert(pid, PendingOpenat2 { walk, exe });
+            let create_final = flags as i32 & libc::O_CREAT != 0
+                && walk
+                    .missing
+                    .as_ref()
+                    .is_some_and(|missing| *missing == base.join(&path));
+            if let Some(missing) = walk.missing.as_ref().filter(|_| !create_final) {
+                self.touch(missing.clone(), true, false);
+            }
+            self.pending_openat2.insert(
+                pid,
+                PendingOpenat2 {
+                    walk,
+                    exe,
+                    create_final,
+                },
+            );
         }
         let mut open_args = *args;
         open_args[2] = flags;
@@ -4107,14 +4165,27 @@ impl Tracer<'_> {
         let Some(pending) = self.pending_openat2.remove(&pid) else {
             return;
         };
+        let created = result.filter(|fd| *fd >= 0).is_some_and(|fd| {
+            pending.create_final && pending.walk.missing.as_ref().is_some_and(|path| {
+                let entry = fs::symlink_metadata(path);
+                let opened = fs::metadata(format!("/proc/{pid}/fd/{fd}"));
+                matches!((entry, opened), (Ok(entry), Ok(opened))
+                    if entry.is_file() && entry.dev() == opened.dev() && entry.ino() == opened.ino())
+            })
+        });
         let raced = match result {
             None => true,
             Some(result) => {
                 result == -(libc::EXDEV as i64)
                     || result == -(libc::EAGAIN as i64)
                     || result == -(libc::ELOOP as i64) && !pending.walk.final_symlink
-                    || result >= 0 && pending.walk.missing.is_some()
-                    || !openat2_walk_unchanged(&pending.walk)
+                    || result < 0 && pending.create_final
+                    || result >= 0 && pending.walk.missing.is_some() && !created
+                    || !pending.walk.components.iter().all(|(path, dev, ino)| {
+                        fs::symlink_metadata(path)
+                            .is_ok_and(|meta| meta.dev() == *dev && meta.ino() == *ino)
+                    })
+                    || !created && !openat2_walk_unchanged(&pending.walk)
             }
         };
         if raced {
@@ -4613,6 +4684,10 @@ impl Tracer<'_> {
             }
             return;
         }
+        // A successful clone reports its ptrace event before the next syscall.
+        // Reaching another entry with a marker means the clone failed.
+        self.pending_path_shares.remove(&pid);
+        self.pending_shared_clone.remove(&pid);
         if matches!(nr, libc::SYS_execve | libc::SYS_execveat) {
             if let Some(execs) = &mut self.execs {
                 execs.enter(pid, nr, &args);
@@ -4834,12 +4909,19 @@ impl Tracer<'_> {
                 Op::Unsound(why) => self.flag(why),
                 Op::Clone { modern } => {
                     let flags = if modern {
-                        read_mem(pid, args[0], 8)
-                            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                            .map(u64::from_ne_bytes)
+                        (!self.shared_vm_tasks.contains(&pid)
+                            && self.pending_shared_clone.is_empty()
+                            && open_how_is_private(pid, args[0], 8))
+                        .then(|| read_mem(pid, args[0], 8))
+                        .flatten()
+                        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                        .map(u64::from_ne_bytes)
                     } else {
                         Some(args[0])
                     };
+                    let path_shared =
+                        flags.is_none_or(|f| f & (libc::CLONE_FILES | libc::CLONE_FS) as u64 != 0);
+                    self.pending_path_shares.insert(pid, path_shared);
                     if flags.is_some_and(|f| f & libc::CLONE_UNTRACED as u64 != 0) {
                         self.flag("it attempted to create an untraced child");
                     }
@@ -5812,6 +5894,9 @@ for path in sys.argv[1:]:
             landing_inodes: HashMap::new(),
             shared_context: false,
             shared_vm_tasks: HashSet::new(),
+            shared_path_tasks: HashSet::new(),
+            pending_path_shares: HashMap::new(),
+            vfork_parents: HashMap::new(),
             pending_shared_clone: HashSet::new(),
             live_tasks: HashSet::new(),
             syscall: 0,
@@ -5854,6 +5939,25 @@ for path in sys.argv[1:]:
         assert!(tracer.shared_vm_tasks.contains(&11));
         tracer.shared_vm_tasks.remove(&11);
         assert!(!tracer.shared_vm_tasks.contains(&11));
+        tracer.release_shared_task(11);
+        assert!(!tracer.shared_vm_tasks.contains(&10));
+        tracer.shared_vm_tasks.insert(10);
+        tracer.note_vm_fork(10, Some(12), true);
+        tracer.shared_vm_tasks.remove(&12);
+        tracer.release_shared_task(12);
+        assert!(tracer.shared_vm_tasks.contains(&10));
+    }
+
+    #[test]
+    fn shared_file_tables_are_marked_for_parent_and_child() {
+        let mut tracer = empty_tracer();
+        tracer.pending_path_shares.insert(10, true);
+        tracer.note_vm_fork(10, Some(11), false);
+        assert!(tracer.shared_path_tasks.contains(&10));
+        assert!(tracer.shared_path_tasks.contains(&11));
+        tracer.release_shared_task(11);
+        assert!(tracer.shared_path_tasks.contains(&10));
+        assert!(!tracer.shared_path_tasks.contains(&11));
     }
 
     #[test]
@@ -5922,6 +6026,7 @@ for path in sys.argv[1:]:
                         final_symlink: false,
                     },
                     exe: "fixture".to_string(),
+                    create_final: false,
                 },
             );
             tracer.finish_openat2(1, result);
@@ -5941,6 +6046,7 @@ for path in sys.argv[1:]:
                     final_symlink: true,
                 },
                 exe: "fixture".to_string(),
+                create_final: false,
             },
         );
         tracer.finish_openat2(1, Some(-(libc::ELOOP as i64)));
@@ -5954,6 +6060,7 @@ for path in sys.argv[1:]:
                     final_symlink: false,
                 },
                 exe: "fixture".to_string(),
+                create_final: false,
             },
         );
         tracer.finish_openat2(1, Some(3));
