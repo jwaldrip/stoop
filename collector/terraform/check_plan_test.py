@@ -308,8 +308,8 @@ class PlanGuardTest(unittest.TestCase):
         candidate["resource_changes"].append(copy.deepcopy(resource(candidate, secret)))
         self.assert_rejects("bootstrap", candidate)
 
-    def test_public_switches_remain_locked_and_can_be_disabled(self):
-        for name, env_index in (("reports_accepted", 2), ("reads_accepted", 4)):
+    def test_report_switch_requires_existing_service_and_can_be_disabled(self):
+        for name, env_index in (("reports_accepted", 2),):
             for actions in (["create"], ["delete", "create"], ["create", "delete"], ["update"], ["no-op"]):
                 for enabled in (False, True):
                     with self.subTest(switch=name, actions=actions, enabled=enabled):
@@ -333,6 +333,7 @@ class PlanGuardTest(unittest.TestCase):
             self.assert_rejects("runtime", candidate)
 
         for name, env_index, finding in (
+            ("reads_accepted", 4, "public totals reads stay disabled"),
             ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
             ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
         ):

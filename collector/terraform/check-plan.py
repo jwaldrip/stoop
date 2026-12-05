@@ -113,6 +113,8 @@ def check_switches(plan, values):
                 f"invalid prior {name} output")
     require(not current["developer_reports_accepted"],
             "developer report intake stays disabled (STOOP-REPORT-01, STOOP-DELETE-01)")
+    require(not current["reads_accepted"],
+            "public totals reads stay disabled until a reviewed change removes this lock")
     require(not current["badge_reads_accepted"],
             "badge reads stay disabled until a reviewed change removes this lock")
     require(not current["auth_routes_accepted"],
