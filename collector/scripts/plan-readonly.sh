@@ -61,7 +61,7 @@ terraform -chdir="$module" plan -json -input=false -no-color -lock=false "${args
   exit 1
 }
 terraform -chdir="$module" show -json "$dir/plan.tfplan" > "$dir/plan.json" 2> "$log" || {
-  echo 'Could not inspect the read-only Terraform plan.' >&2; exit 1;
+  python3 collector/terraform/plan-report.py show-error "$log" >&2; exit 1;
 }
 python3 collector/terraform/check-plan.py "$root" "$dir/plan.json" > "$dir/summary.txt"
 python3 collector/terraform/plan-report.py changes "$dir/plan.json" >> "$GITHUB_STEP_SUMMARY"

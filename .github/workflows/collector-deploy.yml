@@ -236,7 +236,7 @@ jobs:
             -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/bootstrap > "$runlog" 2>&1 || { echo 'Bootstrap initialization failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -json -input=false -no-color -lock-timeout=5m \
             -var="project_id=$METRICS_GCP_PROJECT" -out="$plan" > "$runlog" 2>&1 || { echo 'Bootstrap plan failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
-          terraform -chdir="$root" show -json "$plan" > "$planjson" 2>> "$runlog"
+          terraform -chdir="$root" show -json "$plan" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }
           echo 'Refreshed bootstrap apply plan (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
           python3 collector/terraform/check-plan.py bootstrap "$planjson" > "$summary"
           cat "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -253,7 +253,7 @@ jobs:
             -var="project_id=$METRICS_GCP_PROJECT" -out="$post" > "$runlog" 2>&1 || rc=$?
           if [[ $rc == 2 ]]; then
             echo 'Bootstrap post-apply plan is not clean.' >&2
-            terraform -chdir="$root" show -json "$post" > "$planjson" 2>> "$runlog" || { echo 'Could not inspect post-apply plan.' >&2; exit 1; }
+            terraform -chdir="$root" show -json "$post" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }
             python3 collector/terraform/plan-report.py changes "$planjson" | tee -a "$GITHUB_STEP_SUMMARY" >&2
             exit 1
           elif [[ $rc != 0 ]]; then
@@ -483,7 +483,7 @@ jobs:
             -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime > "$runlog" 2>&1 || { echo 'Runtime initialization failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -json -input=false -no-color -lock-timeout=5m \
             -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -out="$plan" > "$runlog" 2>&1 || { echo 'Runtime plan failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
-          terraform -chdir="$root" show -json "$plan" > "$planjson" 2>> "$runlog"
+          terraform -chdir="$root" show -json "$plan" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }
           echo 'Refreshed runtime apply plan using the built image (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
           python3 collector/terraform/check-plan.py runtime "$planjson" > "$summary"
           cat "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -498,7 +498,7 @@ jobs:
             -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -out="$post" > "$runlog" 2>&1 || rc=$?
           if [[ $rc == 2 ]]; then
             echo 'Runtime post-apply plan is not clean.' >&2
-            terraform -chdir="$root" show -json "$post" > "$planjson" 2>> "$runlog" || { echo 'Could not inspect post-apply plan.' >&2; exit 1; }
+            terraform -chdir="$root" show -json "$post" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }
             python3 collector/terraform/plan-report.py changes "$planjson" | tee -a "$GITHUB_STEP_SUMMARY" >&2
             exit 1
           elif [[ $rc != 0 ]]; then

@@ -26,8 +26,30 @@ class PlanReportTest(unittest.TestCase):
 
     def test_replacement_index_and_no_changes(self):
         plan = {'resource_changes': [{'address': 'module.test["my-secret-project"].item.example', 'change': {'actions': ['delete', 'create'], 'before': {'config': 1}, 'after': {'config': 2}}}]}
-        self.assertEqual(self.report('changes', json.dumps(plan)), 'change: module.test[<key>].item.example replace attributes=config\n')
+        output = self.report('changes', json.dumps(plan))
+        self.assertRegex(output, r'^change: module\.test\[<key:[0-9a-f]{16}>\]\.item\.example replace attributes=config\n$')
+        self.assertNotIn('my-secret-project', output)
         self.assertEqual(self.report('changes', '{}'), 'no changes\n')
+
+    def test_index_labels_are_distinct_and_stable(self):
+        def make_plan(keys):
+            return {'resource_changes': [{'address': f'item.example["{key}"]', 'change': {'actions': ['delete']}} for key in keys]}
+        result = self.report('changes', json.dumps(make_plan(['first-private-key', 'second-private-key', 'first-private-key'])))
+        lines = result.splitlines()
+        self.assertEqual(lines[0], lines[2])
+        self.assertNotEqual(lines[0], lines[1])
+        self.assertNotIn('private', result)
+
+    def test_show_error_classifies_without_echoing_values(self):
+        for content, category in (
+            ('Failed to load plugin schemas for private-secret 123456789', 'provider schema or dependency'),
+            ('permission denied for my-secret-project', 'permission'),
+            ('random private-secret payload', 'unclassified'),
+        ):
+            result = self.report('show-error', content)
+            self.assertEqual(result, f'error: Terraform plan inspection failed ({category})\n')
+            for private in ('private-secret', '123456789', 'my-secret-project'):
+                self.assertNotIn(private, result)
 
     def test_diagnostics_hide_values_details_and_bound_lines(self):
         entry = {'diagnostic': {'severity': 'error', 'summary': 'Error creating resource my-secret-project 123456789 tokenSuperSecret ' + 'error ' * 100, 'detail': 'private-detail', 'snippet': 'private-snippet', 'address': 'example.test["private-key"]'}}

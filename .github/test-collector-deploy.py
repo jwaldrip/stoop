@@ -276,7 +276,12 @@ case "$2" in
     fi
     exit 0 ;;
   show)
-    if [[ "$*" == *post.tfplan* ]]; then cat "$DRIFT"; else cat "$MOCK_PLAN"; fi ;;
+    if [[ "$*" == *post.tfplan* ]]; then phase=post; else phase=pre; fi
+    if [[ "${SHOW_FAIL:-}" == "$phase" ]]; then
+      echo 'Failed to load plugin schemas: stoop-example 123456 private-token' >&2
+      exit 1
+    fi
+    if [[ "$phase" == post ]]; then cat "$DRIFT"; else cat "$MOCK_PLAN"; fi ;;
   apply) exit 0 ;;
   *) exit 9 ;;
 esac
@@ -303,6 +308,14 @@ esac
                     self.assertNotIn("stoop-example", result.stderr)
                     self.assertNotIn("123456", result.stderr)
                     self.assertNotIn("secret-detail", result.stderr)
+        for phase in ("pre", "post"):
+            with self.subTest(show_failure=phase):
+                result = self.run_step("Apply runtime plan", **(variables | {"POST_RC": "2", "SHOW_FAIL": phase}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Terraform plan inspection failed (provider schema or dependency)", result.stderr)
+                for value in ("stoop-example", "123456", "private-token"):
+                    self.assertNotIn(value, result.stderr)
+
 
     def test_plan_and_proof_contract(self):
         self.assertEqual(

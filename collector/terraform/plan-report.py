@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Report Terraform plan metadata and bounded, value-free diagnostics."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ ADDRESS = re.compile(r'^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*(?:\[
 def address(value):
     if not isinstance(value, str) or not ADDRESS.fullmatch(value):
         return '<redacted>'
-    return re.sub(r'\[[^\]]*\]', '[<key>]', value)
+    def label(match):
+        digest = hashlib.sha256(match.group(0).encode('utf-8')).hexdigest()[:16]
+        return f'[<key:{digest}>]'
+    return re.sub(r'\[[^\]]*\]', label, value)
 
 
 def action(actions):
@@ -80,12 +84,27 @@ def diagnostics(path):
     return lines or ['error: Terraform failed without a readable diagnostic']
 
 
+def show_error(path):
+    # Terraform show emits human-readable stderr, not the JSON event stream.
+    # Classify it without reproducing any provider or plan-supplied text.
+    with path.open('rb') as stream:
+        text = stream.read(65536).decode('utf-8', errors='replace').lower()
+    categories = (
+        (('failed to load plugin schemas', 'failed to load provider schemas', 'inconsistent dependency lock file'), 'provider schema or dependency'),
+        (('unsupported state file format', 'unsupported plan file format', 'plan file was created by terraform', 'different version of terraform'), 'Terraform version or format'),
+        (('permission denied', 'access denied', 'unauthorized'), 'permission'),
+        (('failed to read', 'no such file or directory', 'cannot read'), 'file read'),
+    )
+    category = next((name for patterns, name in categories if any(p in text for p in patterns)), 'unclassified')
+    return [f'error: Terraform plan inspection failed ({category})']
+
+
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('changes', 'diagnostics'):
-        raise SystemExit('usage: plan-report.py {changes|diagnostics} FILE')
+    if len(sys.argv) != 3 or sys.argv[1] not in ('changes', 'diagnostics', 'show-error'):
+        raise SystemExit('usage: plan-report.py {changes|diagnostics|show-error} FILE')
     path = Path(sys.argv[2])
     try:
-        result = changes(json.loads(path.read_text())) if sys.argv[1] == 'changes' else diagnostics(path)
+        result = changes(json.loads(path.read_text())) if sys.argv[1] == 'changes' else (diagnostics(path) if sys.argv[1] == 'diagnostics' else show_error(path))
     except (OSError, ValueError, TypeError, AttributeError):
         raise SystemExit('Could not read Terraform report input')
     print('\n'.join(result))
