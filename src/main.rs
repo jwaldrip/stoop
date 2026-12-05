@@ -192,14 +192,12 @@ BLIND SPOTS
   which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
-  Environment names count when the command or a traced text input names them,
-  or when they are on the implicit runtime allowlist. Binary files are skipped;
-  unreadable or text files over 4 MiB make all candidates count. Names used
-  only implicitly by a library outside the allowlist can be missed. Pass
-  --env NAME for those dependencies. --ignore-env NAME exempts one.
-  An opaque provider-specific name without its provider marker counts until
-  four consecutive distinct observations teach it to the local learner.
-  Learned exclusions keep their provenance; the planner refuses them.
+  By default only CI_, GITHUB_, ACTIONS_, RUNNER_, NSC_, and NAMESPACE_
+  names can be excluded by scanning traced inputs. STOOP_ENV_SCAN_ALL=1
+  extends this heuristic to other names. The scan cannot observe getenv:
+  dynamically assembled or encoded names, including NSC_VM_ID, can be missed
+  and a skip can leave stale output.
+  Use --env NAME for those dependencies. --ignore-env NAME exempts one.
 ";
 
 fn main() {
@@ -1631,11 +1629,8 @@ mod help_tests {
     #[test]
     fn the_help_names_relevance_and_the_conservative_fallback() {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(text.contains("a traced text input names them"), "{text}");
-        assert!(
-            text.contains("text files over 4 MiB make all candidates count"),
-            "{text}"
-        );
+        assert!(text.contains("STOOP_ENV_SCAN_ALL=1"), "{text}");
+        assert!(text.contains("dynamically assembled"), "{text}");
         assert!(text.contains("--env NAME for those dependencies"), "{text}");
     }
 }

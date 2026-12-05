@@ -644,17 +644,33 @@ fn probes_do_not_inherit_credentials_in_run_or_explain() {
     let probe = "env > \"$STOOP_PROBE_OUT\"";
     let output = f.0.join("probe.out");
     let run = || {
-        f.command(&["run", "--probe", probe, "--", "/bin/true"])
-            .env("STOOP_PROBE_OUT", &output)
-            .output()
-            .unwrap()
+        f.command(&[
+            "run",
+            "--ignore-env",
+            "STOOP_FULL",
+            "--probe",
+            probe,
+            "--",
+            "/bin/true",
+        ])
+        .env("STOOP_PROBE_OUT", &output)
+        .output()
+        .unwrap()
     };
     let out = run();
     success(&out);
     no_token(&fs::read(&output).unwrap());
     fs::remove_file(&output).unwrap();
     let out = f
-        .command(&["explain", "--probe", probe, "--", "/bin/true"])
+        .command(&[
+            "explain",
+            "--ignore-env",
+            "STOOP_FULL",
+            "--probe",
+            probe,
+            "--",
+            "/bin/true",
+        ])
         .env("STOOP_PROBE_OUT", &output)
         .env_remove("STOOP_FULL")
         .output()

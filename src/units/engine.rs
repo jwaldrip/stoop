@@ -230,7 +230,7 @@ impl<'a> Judged<'a> {
             suite: pending.suite(),
             roster: pending.units(),
             proofs,
-            guard: guard_now(cx, pending),
+            guard: guard_now(cx, pending, proofs),
             unit_env: pending.unit_env(),
             unit_env_digest: pending.unit_env_digest(),
             max_age,
@@ -555,14 +555,14 @@ fn grouped() -> bool {
 
 /// The guard digest the run would record now (spec 3.6). It is built as `attribution::pass` builds its guard, so a
 /// version and the whole proof agree on it.
-fn guard_now(cx: &RunCx<'_>, pending: &Pending) -> String {
+fn guard_now(cx: &RunCx<'_>, pending: &Pending, proofs: &[Proof]) -> String {
     let ignore = Ignore::new(
         &cx.o.ignore,
         Some(&cx.root.join(".stoopignore")),
         &cx.o.transient,
     );
     LaunchGuard {
-        env: cx.env_now.clone(),
+        env: super::attribution::guard_env(cx, proofs),
         env_excluded: cx.env_excluded.clone(),
         ignore: ignore.patterns(),
         unit_env: pending.unit_env_digest(),
@@ -1309,8 +1309,6 @@ fn listings_change(
         .collect();
     let valid = covered_reads(view, known, &recorded);
     let rerun = rerun_reads(view, affected, &recorded);
-    let mut covered = valid.clone();
-    covered.extend(rerun.keys().cloned());
     let read_entries: BTreeSet<&str> = proof
         .inputs
         .iter()
@@ -1333,7 +1331,6 @@ fn listings_change(
         roster: cx.roster,
         current: &known.current,
         read_entries: &read_entries,
-        covered: &covered,
     };
     for (input, held) in entries.iter().zip(&same) {
         if !held
@@ -1465,9 +1462,8 @@ fn rerun_reads(
 ///   entries (`f:` and `x:`).
 /// - Added units: roster units under this directory that the whole proof never read, so they did not exist when it was
 ///   recorded. Each is valid or affected, and an affected unit launches in this run, so each is covered either way.
-/// - Added files: regular files under this directory that a valid unit proof reads, or that an affected unit's stored proof
-///   names, and that the whole proof does not hold (`covered_reads` and `rerun_reads`). A directory or a link is never
-///   excused (rv32). A name that only a stored proof names is checked after the launches (`unread_excuses`, rv34).
+/// - Other newly added files are not excused: a full runner might execute them
+///   independently even when an affected unit also reads them.
 ///
 /// The root never excuses an added name. The candidate is the current names without the added names, plus the lost
 /// names. It must give the recorded digest exactly, so any other added or removed name is a change.
@@ -1477,7 +1473,6 @@ struct ListingState<'a> {
     roster: &'a [String],
     current: &'a Current<'a>,
     read_entries: &'a BTreeSet<&'a str>,
-    covered: &'a BTreeSet<String>,
 }
 
 fn listing_holds(
@@ -1502,7 +1497,6 @@ fn listing_holds(
             excused && under(unit.as_str()) && !state.read_entries.contains(unit.as_str())
         })
         .map(String::as_str)
-        .chain(state.covered.iter().map(String::as_str))
         .filter(|path| excused && under(path))
         .filter_map(|path| {
             Path::new(path)
@@ -2917,7 +2911,7 @@ mod tests {
         roster: &[String],
         input: &Input,
         proof: &Proof,
-        covered: &BTreeSet<String>,
+        _covered: &BTreeSet<String>,
     ) -> bool {
         let read_entries = proof
             .inputs
@@ -2932,7 +2926,6 @@ mod tests {
             roster,
             current: &current,
             read_entries: &read_entries,
-            covered,
         };
         let entries = listed(&from_key(root, &input.path));
         listing_holds(&state, input, entries.as_deref())
@@ -3209,7 +3202,7 @@ mod tests {
         fs::write(dir.join("old.flag"), "old").unwrap();
         fs::write(dir.join("new.flag"), "new").unwrap();
         let covered = BTreeSet::from(["policy/new.flag".to_owned()]);
-        assert!(listing_test(
+        assert!(!listing_test(
             &root.0,
             &view,
             &[],

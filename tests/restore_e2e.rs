@@ -15,6 +15,8 @@ use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+const CONTROL_ENV_OPTIONS: &[&str] =
+    &["--ignore-env", "STOOP_FULL", "--ignore-env", "STOOP_SHADOW"];
 
 fn test_stoop() -> std::process::Command {
     let mut command = support::stoop();
@@ -37,6 +39,7 @@ impl Workspace {
         command
             .current_dir(&self.0)
             .args([verb, "--key", "capture"])
+            .args(CONTROL_ENV_OPTIONS)
             .args(opts)
             .args(["--", "sh", "-c", script])
             .env_remove("STOOP_RESTORE")
@@ -1164,6 +1167,10 @@ fn status_fd_reports_restored_counts() {
             "run",
             "--key",
             "capture",
+            "--ignore-env",
+            "STOOP_FULL",
+            "--ignore-env",
+            "STOOP_SHADOW",
             "--restore",
             "out",
             "--status-fd",
@@ -1213,6 +1220,7 @@ fn bounded_with(
     command
         .current_dir(&work.0)
         .args(["run", "--key", "capture"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(flags)
         .args(["--", "sh", "-c", script])
         .env_remove("STOOP_RESTORE")
@@ -1328,8 +1336,15 @@ fn forced_restore_with_unreadable_store_runs_without_a_match() {
         );
         assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
         assert!(!err.contains("stoop: would skip"), "{switch}: {err}");
-        assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
-        assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+        if switch == "STOOP_FULL" {
+            assert!(
+                !proof_path.exists(),
+                "forced failure left a reusable proof: {err}"
+            );
+        } else {
+            assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
+            assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+        }
     }
 }
 
@@ -1668,6 +1683,10 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
             "run",
             "--key",
             "capture",
+            "--ignore-env",
+            "STOOP_FULL",
+            "--ignore-env",
+            "STOOP_SHADOW",
             "--restore",
             "out",
             "--",

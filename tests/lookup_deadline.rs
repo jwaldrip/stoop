@@ -18,6 +18,16 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str =
     "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; printf ran";
 const RESTORE_SCRIPT: &str = "if test -f fail; then printf ran; exit 37; fi; cat input >/dev/null; mkdir -p out; printf data > out/result";
+const CONTROL_ENV_OPTIONS: &[&str] = &[
+    "--ignore-env",
+    "STOOP_STORE",
+    "--ignore-env",
+    "STOOP_LOOKUP_TIMEOUT",
+    "--ignore-env",
+    "STOOP_DROP_ON_FAILURE",
+    "--ignore-env",
+    "STOOP_FULL",
+];
 
 struct Work {
     base: PathBuf,
@@ -53,6 +63,7 @@ impl Work {
     fn invoke(&self, options: &[&str], script: &str, timeout: Option<&str>) -> Output {
         let mut cmd = self.command();
         cmd.args(["run", "--root", ".", "--key", "deadline"])
+            .args(CONTROL_ENV_OPTIONS)
             .args(options)
             .args(["--", "sh", "-c", script]);
         if let Some(timeout) = timeout {
@@ -230,9 +241,10 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
         command
             .env("GITHUB_ACTIONS", "true")
             .env("RUNNER_TEMP", &work.base)
+            .args(["run", "--root", ".", "--key", "deadline"])
+            .args(CONTROL_ENV_OPTIONS)
             .args([
-                "run", "--root", ".", "--key", "deadline", "--ignore", "fail", "--probe", probe,
-                "--", "sh", "-c", SCRIPT,
+                "--ignore", "fail", "--probe", probe, "--", "sh", "-c", SCRIPT,
             ]);
         if let Some(timeout) = timeout {
             command.env("STOOP_LOOKUP_TIMEOUT", timeout);
@@ -261,8 +273,10 @@ fn hung_probe_is_killed_at_lookup_deadline() {
     let probe =
         "if test -e probe-hang; then echo $$ > probe.pid; exec sleep 60; else printf ok; fi";
     let options = ["--ignore", "fail", "--probe", probe];
-    recorded(&work.invoke(&options, SCRIPT, None));
-    let control = work.invoke(&options, SCRIPT, None);
+    // Keep the lookup-timeout variable present from the recorded run so the later
+    // lookup tests the hung probe rather than rescanning inputs for a new name.
+    recorded(&work.invoke(&options, SCRIPT, Some("1s")));
+    let control = work.invoke(&options, SCRIPT, Some("1s"));
     assert!(
         err(&control).contains("stoop: skip"),
         "normal probe did not skip: {}",
@@ -383,12 +397,11 @@ fn recorded_proof_reports_when_foreign_refusal_remains() {
 }
 
 #[test]
-fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
+fn timed_out_forced_failure_invalidates_prior_proof() {
     let work = Work::new("forced-timeout");
     let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
     let options = ["--ignore", "fail", "--probe", probe];
     recorded(&work.invoke(&options, SCRIPT, None));
-    let proof = fs::read(work.store.join("proofs/deadline.json")).unwrap();
     fs::write(work.root.join("probe-hang"), b"yes").unwrap();
     fs::write(work.root.join("fail"), b"yes").unwrap();
     let mut command = work.command();
@@ -397,24 +410,21 @@ fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
         .env("STOOP_FULL", "1")
         .env("STOOP_LOOKUP_TIMEOUT", "1s")
         .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let start = Instant::now();
     let out = bounded_output(command);
     timed_out(&out, start.elapsed());
-    assert_eq!(
-        fs::read(work.store.join("proofs/deadline.json")).unwrap(),
-        proof,
-        "an unvalidated forced lookup dropped a proof"
+    assert!(
+        !work.store.join("proofs/deadline.json").exists()
+            || work.store.join("proofs/deadline.refused").exists(),
+        "forced failure left a reusable proof"
     );
-    assert!(!work.store.join("proofs/deadline.refused").exists());
     fs::remove_file(work.root.join("probe-hang")).unwrap();
     let next = work.invoke(&options, SCRIPT, Some("0"));
-    assert!(
-        err(&next).contains("stoop: skip"),
-        "default policy did not preserve the prior proof: {}",
-        err(&next)
-    );
+    assert_eq!(next.status.code(), Some(37), "{}", err(&next));
+    assert!(!err(&next).contains("stoop: skip"), "{}", err(&next));
 }
 
 #[test]
@@ -493,6 +503,7 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let original = bounded_output(original);
@@ -507,6 +518,7 @@ fn timed_out_lookup_probe_never_starts_sync_fetch() {
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_CALLED", work.base.join("ssh.called"))
         .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
         .args(options)
         .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
@@ -689,9 +701,10 @@ fn fifo_stats_on_a_miss_runs_plainly_without_recording() {
     fifo(&stats);
     fs::write(work.root.join("input"), "changed\n").unwrap();
     let mut command = work.command();
-    command.args([
-        "run", "--root", ".", "--key", "deadline", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .args(["run", "--root", ".", "--key", "deadline"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(out.status.success(), "{}", err(&out));
     assert_eq!(out.stdout, b"ran");
@@ -859,9 +872,11 @@ fn completed_remote_lookup_imports_and_skips() {
     assert!(err(&first).contains("published"), "{}", err(&first));
     let second_store = work.base.join("store-2");
     let mut command = work.command();
-    command.env("STOOP_STORE", &second_store).args([
-        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .env("STOOP_STORE", &second_store)
+        .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(
         err(&out).contains("stoop: skip"),
@@ -877,9 +892,11 @@ fn completed_remote_lookup_imports_and_skips() {
     fs::create_dir_all(&blocked_store).unwrap();
     fs::write(blocked_store.join("locks"), "not a directory").unwrap();
     let mut command = work.command();
-    command.env("STOOP_STORE", &blocked_store).args([
-        "run", "--root", ".", "--key", "deadline", "--sync", "git", "--", "sh", "-c", SCRIPT,
-    ]);
+    command
+        .env("STOOP_STORE", &blocked_store)
+        .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
+        .args(CONTROL_ENV_OPTIONS)
+        .args(["--", "sh", "-c", SCRIPT]);
     let out = bounded_output(command);
     assert!(out.status.success(), "{}", err(&out));
     assert!(

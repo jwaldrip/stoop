@@ -114,12 +114,7 @@ fn g_v6_listing_link_and_unreadable_identities_rerun_the_group() {
     s.write(".inputs/dir/added", "now present\n");
     let listed = run(&s, &[]);
     success(&listed);
-    assert_eq!(
-        launched(&s),
-        ["tests/a.t tests/b.t"],
-        "listing: {}",
-        text(&listed.stderr)
-    );
+    assert_full(&s, &listed, ".inputs/dir changed");
 
     let s = Suite::new();
     s.write(".inputs/one", "one\n");
@@ -197,7 +192,7 @@ fn g_g1_over_claimed_reads_can_make_a_change_global() {
 }
 
 #[test]
-fn g_x2_an_excused_name_read_by_another_member_is_covered() {
+fn g_x2_a_new_non_roster_file_read_by_a_member_runs_full() {
     let s = Suite::new();
     s.remove("e2e/x.u");
     s.write(A, "src/shared.src\ntests/z.u\n");
@@ -209,12 +204,7 @@ fn g_x2_an_excused_name_read_by_another_member_is_covered() {
     s.write("tests/z.u", "src/c.src\n");
     let out = run(&s, &extra);
     success(&out);
-    assert_eq!(
-        launched(&s),
-        ["tests/a.t tests/b.t"],
-        "{}",
-        text(&out.stderr)
-    );
+    assert_full(&s, &out, "tests changed");
     assert_eq!(code(&out), code(&s.direct(&s.root, &[], &extra)));
 }
 
@@ -399,19 +389,14 @@ fn g_v3_a_stat_only_read_reruns_the_group() {
 }
 
 #[test]
-fn g_v4_an_appeared_flag_is_excused_and_read_by_the_group() {
+fn g_v4_an_appeared_flag_forces_the_full_command() {
     let s = Suite::new();
     warm(&s, &[]);
     make_group(&s, &[]);
     s.write("tests/a.flag", "ok\n");
     let out = run(&s, &[]);
     success(&out);
-    assert_eq!(
-        launched(&s),
-        ["tests/a.t tests/b.t"],
-        "{}",
-        text(&out.stderr)
-    );
+    assert_full(&s, &out, "tests changed");
     assert_eq!(code(&out), code(&s.direct(&s.root, &[], &[])));
 }
 

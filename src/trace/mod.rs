@@ -149,6 +149,10 @@ impl SocketRootSnapshot {
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
     pub touched: HashMap<PathBuf, Touch>,
+    /// The process tree opened procfs environ or executed an environment-dump utility.
+    pub reads_full_environment: bool,
+    /// All named write targets, including ignored and outside paths.
+    pub file_command_writes: HashSet<PathBuf>,
     /// Unix socket names observed absent at connect exit, independent of ignore rules.
     pub socket_absences: BTreeSet<PathBuf>,
     pub(crate) socket_root_snapshot: Option<SocketRootSnapshot>,

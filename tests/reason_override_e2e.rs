@@ -47,7 +47,9 @@ impl Fixture {
 
     fn run(&self, options: &[&str], script: &str, full: bool) -> Output {
         let mut command = self.command();
-        command.args(["run", "--key", "override"]).args(options);
+        command
+            .args(["run", "--key", "override", "--ignore-env", "STOOP_FULL"])
+            .args(options);
         if full {
             command.env("STOOP_FULL", "1");
         }
