@@ -934,6 +934,19 @@ int main(void) {
         fs::read_to_string(w.root.join("result.txt")).unwrap(),
         "new"
     );
+    // This is the remaining default-policy limit: without --env, the split
+    // name is absent from the executable bytes and a changed value can skip.
+    let default_policy = ["--key", "native-default"];
+    assert!(
+        env_case_script(&w, "GITHUB_DYNAMIC", "old", &default_policy, "run", script)
+            .contains("recorded")
+    );
+    let missed = env_case_script(&w, "GITHUB_DYNAMIC", "new", &default_policy, "run", script);
+    assert!(skipped(&missed), "{missed}");
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "old"
+    );
 }
 
 #[test]
