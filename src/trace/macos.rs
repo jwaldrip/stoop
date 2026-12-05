@@ -1517,6 +1517,17 @@ fn abort_run(
     io::Error::other(reason.to_owned())
 }
 
+/// The tracer's own words, when it said any: a program that does not compile is reported there.
+fn with_tracer_message(error: io::Error, stderr: &mpsc::Receiver<StderrSeen>) -> io::Error {
+    match stderr.recv_timeout(Duration::from_secs(5)) {
+        Ok(seen) if seen.bytes > 0 => io::Error::other(format!(
+            "{error}: {}",
+            shown_text(seen.first.lines().next().unwrap_or(""))
+        )),
+        _ => error,
+    }
+}
+
 /// Starts `argv` as a wrapper that does not run it until one byte arrives on fd 3, and returns
 /// the command with that release. Dropping the release without writing makes the wrapper exit
 /// 125 without running the command. The wrapper closes fd 3 before `exec -- "$@"`, so the
@@ -1770,23 +1781,25 @@ fn run_controlled(
     let dtrace_pid = match pid_rx.recv_timeout(ready_timeout) {
         Ok(pid) => pid,
         Err(_) => {
-            return Err(abort_run(
+            let error = abort_run(
                 &mut command,
                 &mut tracing,
                 None,
                 stop_timeout,
                 "the tracer did not announce its pid, so the command was not run",
-            ));
+            );
+            return Err(with_tracer_message(error, &err_rx));
         }
     };
     if ready_rx.recv_timeout(ready_timeout).is_err() {
-        return Err(abort_run(
+        let error = abort_run(
             &mut command,
             &mut tracing,
             Some(dtrace_pid),
             stop_timeout,
             "the tracer did not report READY, so the command was not run",
-        ));
+        );
+        return Err(with_tracer_message(error, &err_rx));
     }
     // Armed: release the command, which now runs exactly once.
     let started = std::time::SystemTime::now();

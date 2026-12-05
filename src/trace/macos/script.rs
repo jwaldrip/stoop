@@ -905,32 +905,51 @@ mod tests {
         assert!(program.contains("BEGIN"));
     }
 
-    /// The program is compiled by the host's own D compiler when one answers without privileges
-    /// (`dtrace -e` compiles and exits). A type error or a read of a variable before its first
-    /// assignment is found here and not on a runner.
+    /// The program is compiled by the host's own D compiler: `dtrace -e` compiles and exits. An
+    /// unprivileged compile checks types and the order of variable assignments. With passwordless
+    /// `sudo` (hosted runners) the compile also resolves the provider's own probe arguments. A type
+    /// error or a read of a variable before its first assignment is found here, not on a run.
     #[test]
     fn the_program_compiles() {
-        let status = std::process::Command::new("/usr/sbin/dtrace")
-            .args(["-e", "-n", "BEGIN{exit(0)}"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if !status.is_ok_and(|status| status.success()) {
+        let answers = |command: &mut std::process::Command| {
+            command
+                .args(["-e", "-n", "BEGIN{exit(0)}"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let privileged = !answers(&mut std::process::Command::new("/usr/sbin/dtrace")) && {
+            let mut command = std::process::Command::new("sudo");
+            command.args(["-n", "/usr/sbin/dtrace"]);
+            answers(&mut command)
+        };
+        if !privileged && !answers(&mut std::process::Command::new("/usr/sbin/dtrace")) {
             eprintln!("skipped: no D compiler answers on this host");
             return;
         }
         let path = std::env::temp_dir().join(format!("stoop-script-{}.d", std::process::id()));
-        // `args[]` of the proc provider is checked against the provider's own probes, which an
-        // unprivileged compile does not have. The substitutes keep the types the program uses.
-        let program = build(&every_name())
-            .replace("args[0]->pr_pid", "(int)arg0")
-            .replace("stringof(args[0])", "stringof((char *)arg0)");
+        let mut program = build(&every_name());
+        if !privileged {
+            // `args[]` of the proc provider is checked against the provider's own probes, which
+            // an unprivileged compile does not have. The substitutes keep the types used.
+            program = program
+                .replace("args[0]->pr_pid", "(int)arg0")
+                .replace("stringof(args[0])", "stringof((char *)arg0)");
+        }
         if let Some(dump) = std::env::var_os("STOOP_DUMP_DTRACE_SCRIPT") {
             std::fs::write(dump, &program).unwrap();
         }
         std::fs::write(&path, program).unwrap();
-        let output = std::process::Command::new("/usr/sbin/dtrace")
+        let mut command = if privileged {
+            let mut command = std::process::Command::new("sudo");
+            command.args(["-n", "/usr/sbin/dtrace"]);
+            command
+        } else {
+            std::process::Command::new("/usr/sbin/dtrace")
+        };
+        let output = command
             .arg("-e")
             .arg("-s")
             .arg(&path)

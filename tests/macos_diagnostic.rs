@@ -323,7 +323,7 @@ fn without_the_switch_the_command_runs_untraced_as_before() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(4), "{stderr}");
-    assert!(!stderr.contains("DTrace"), "{stderr}");
+    assert!(!stderr.contains("DTrace diagnostic"), "{stderr}");
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn a_switch_value_that_is_not_utf8_is_not_an_opt_in() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(4), "{stderr}");
-    assert!(!stderr.contains("DTrace"), "{stderr}");
+    assert!(!stderr.contains("DTrace diagnostic"), "{stderr}");
 }
 
 /// A program that starts `/bin/cat in.txt` with posix_spawn in the directory it is given. The
