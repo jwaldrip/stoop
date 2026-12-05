@@ -821,14 +821,12 @@ fn lost_names_outside_the_root_are_checked_on_disk() {
     current.extend(&root, &[&p.inputs[0]]);
     assert_eq!(current.known(&p.inputs[0].path, false), Some(None));
     let read_entries = BTreeSet::from([p.inputs[0].path.as_str()]);
-    let covered = BTreeSet::new();
     let state = ListingState {
         root: &root,
         view: &v,
         roster: &[],
         current: &current,
         read_entries: &read_entries,
-        covered: &covered,
     };
     let entries = listed(&outside);
     assert!(listing_holds(&state, &listing, entries.as_deref()));
@@ -871,14 +869,12 @@ fn a_judgment_reads_each_key_once() {
         "a known listing must not be read again"
     );
     let read_entries = BTreeSet::from([lost.path.as_str()]);
-    let covered = BTreeSet::new();
     let state = ListingState {
         root: &root,
         view: &v,
         roster: &roster,
         current: &known.current,
         read_entries: &read_entries,
-        covered: &covered,
     };
     let entries = listed(&root.join("tests"));
     assert!(

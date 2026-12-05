@@ -679,8 +679,30 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
         ("HOME".to_owned(), s.outside.to_str()?.to_owned()),
         ("LOG".to_owned(), s.log.to_str()?.to_owned()),
     ]);
+    let contains = |name: &str| {
+        guard["env"]
+            .as_object()
+            .is_some_and(|env| env.contains_key(name))
+    };
+    if contains("STOOP_LEARN_VOLATILE") {
+        values.insert("STOOP_LEARN_VOLATILE".to_owned(), "0".to_owned());
+    }
+    if contains("STOOP_SPLIT") {
+        values.insert("STOOP_SPLIT".to_owned(), "1".to_owned());
+    }
+    for name in [
+        "STOOP_CHANGED",
+        "STOOP_CHANGED_FILE",
+        "STOOP_CHANGED_INPUTS",
+        "STOOP_CHANGED_INPUTS_FILE",
+        "STOOP_UNITS",
+    ] {
+        if contains(name) {
+            values.insert(name.to_owned(), String::new());
+        }
+    }
     for &(name, value) in extra {
-        if !name.starts_with("STOOP_") {
+        if !name.starts_with("STOOP_") || contains(name) {
             values.insert(name.to_owned(), value.to_owned());
         }
     }
@@ -709,11 +731,10 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
         env_excluded,
         ignore,
     };
-    Some(
-        blake3::hash(&serde_json::to_vec(&canonical).ok()?)
-            .to_hex()
-            .to_string(),
-    )
+    let digest = blake3::hash(&serde_json::to_vec(&canonical).ok()?)
+        .to_hex()
+        .to_string();
+    Some(digest)
 }
 
 /// Identify a fixture path with the same regular-file, link, absence and directory identities as the engine.
@@ -901,6 +922,8 @@ struct ModelEnvRelevance {
     mention_hash: String,
     #[serde(default)]
     full_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_targets: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]

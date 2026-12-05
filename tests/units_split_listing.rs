@@ -292,12 +292,9 @@ fn rv32b_a_link_named_by_an_affected_units_stale_version_keeps_the_full_form() {
     same_verdict("rv32b", &judged);
 }
 
-/// rv34: `c` named `tests/z.u` and `tests/z.flag`, both absent when the full command passed. Then `c` stops naming them and
-/// both appear, and `z.u` is a failing runner-only test. `c` is affected, so its stored proof excuses both names, but its new
-/// proof no longer reads them and no other unit reads them. Nothing covers them after the run, so the run has no verdict
-/// (exit 125) and names the file. The next run takes the full form and fails like the direct command.
+/// A newly appeared non-roster test runs in the full form.
 #[test]
-fn rv34_a_name_that_no_new_proof_reads_is_no_verdict_and_names_the_file() {
+fn rv34_a_new_runner_only_test_runs_full() {
     let s = review_suite();
     let env = [("T_U", "1")];
     s.write("tests/c.t", "src/c.src\ntests/z.u\ntests/z.flag\n");
@@ -310,23 +307,16 @@ fn rv34_a_name_that_no_new_proof_reads_is_no_verdict_and_names_the_file() {
         judged.direct, 1,
         "the full command runs tests/z.u and fails"
     );
-    assert_eq!(judged.launches, ["tests/c.t"], "{}", stderr(&judged.ran));
-    assert_eq!(code(&judged.ran), 125, "{}", stderr(&judged.ran));
-    assert!(
-        stderr(&judged.ran).contains("this run has no verdict (exit 125)")
-            && stderr(&judged.ran).contains("tests/z.u"),
-        "{}",
-        stderr(&judged.ran)
-    );
+    assert_eq!(judged.launches, [""], "{}", stderr(&judged.ran));
+    assert_eq!(code(&judged.ran), 1, "{}", stderr(&judged.ran));
     let next = judge(&s, &env);
     assert_eq!(category(&next.ran), "full", "{}", stderr(&next.ran));
     same_verdict("rv34-next", &next);
 }
 
-/// rv34b: as rv34, and `a` fails as well, through its flag. The status of a failing launch is the verdict, so the run exits
-/// 1 and not 125.
+/// A failing unit and a new runner-only test both run in the full form.
 #[test]
-fn rv34b_a_failing_launch_wins_over_the_no_verdict() {
+fn rv34b_a_failing_unit_and_appeared_test_run_full() {
     let s = review_suite();
     let env = [("T_U", "1")];
     s.write("tests/a.flag", "ok\n");
@@ -337,12 +327,7 @@ fn rv34b_a_failing_launch_wins_over_the_no_verdict() {
     s.write("tests/z.u", "src/c.src\n");
     s.write("tests/z.flag", "fail\n");
     let judged = judge(&s, &env);
-    assert_eq!(
-        judged.launches,
-        ["tests/a.t", "tests/c.t"],
-        "{}",
-        stderr(&judged.ran)
-    );
+    assert_eq!(judged.launches, [""], "{}", stderr(&judged.ran));
     assert_eq!(code(&judged.ran), 1, "{}", stderr(&judged.ran));
     assert!(
         !stderr(&judged.ran).contains("exit 125"),
@@ -350,7 +335,6 @@ fn rv34b_a_failing_launch_wins_over_the_no_verdict() {
         stderr(&judged.ran)
     );
     same_verdict("rv34b", &judged);
-    assert_eq!(s.bundle().unwrap()["residue"]["state"], "none");
     s.write("tests/a.flag", "ok\n");
     let next = judge(&s, &env);
     assert_eq!(next.direct, 1);
@@ -358,10 +342,9 @@ fn rv34b_a_failing_launch_wins_over_the_no_verdict() {
     same_verdict("rv34b-next", &next);
 }
 
-/// An appearing runner-only test was named by `c`'s old proof. If `c` fails, that proof remains and the unchanged retry
-/// must fail again. Once `c` passes after dropping or only statting the names, its replacement cannot excuse a skip.
+/// A new runner-only test keeps retries in the full form even when a unit fails.
 #[test]
-fn a_failing_excusing_unit_keeps_its_old_proof_until_a_lost_read_is_detected() {
+fn a_new_runner_only_test_keeps_retries_full() {
     for mode in ["drop", "stat"] {
         let s = review_suite();
         if mode == "stat" {
@@ -392,20 +375,18 @@ fn a_failing_excusing_unit_keeps_its_old_proof_until_a_lost_read_is_detected() {
         let first = judge(&s, &env);
         assert_eq!(first.direct, 1, "{mode}");
         assert_eq!(code(&first.ran), 1, "{mode}: {}", stderr(&first.ran));
-        assert_eq!(first.launches, ["tests/c.t"], "{mode}");
-        assert_ne!(s.bundle().unwrap()["residue"]["state"], "none", "{mode}");
+        assert_eq!(first.launches, [""], "{mode}");
 
         let retry = judge(&s, &env);
         assert_eq!(retry.direct, 1, "{mode}");
         assert_eq!(code(&retry.ran), 1, "{mode}: {}", stderr(&retry.ran));
-        assert_eq!(retry.launches, ["tests/c.t"], "{mode}");
+        assert_eq!(retry.launches, [""], "{mode}");
 
         s.write("tests/c.flag", "ok\n");
         let refusal = judge(&s, &env);
         assert_eq!(refusal.direct, 1, "{mode}");
-        assert_eq!(code(&refusal.ran), 125, "{mode}: {}", stderr(&refusal.ran));
-        assert_eq!(refusal.launches, ["tests/c.t"], "{mode}");
-        assert_eq!(s.bundle().unwrap()["residue"]["state"], "none", "{mode}");
+        assert_eq!(code(&refusal.ran), 1, "{mode}: {}", stderr(&refusal.ran));
+        assert_eq!(refusal.launches, [""], "{mode}");
 
         let after_refusal = judge(&s, &env);
         assert_eq!(after_refusal.direct, 1, "{mode}");
@@ -466,11 +447,9 @@ fn a_kill_after_a_stat_only_replacement_leaves_the_residue_unknown() {
     same_verdict("kill", &judged);
 }
 
-/// rv35: `c` names `tests/z.u`, absent when the full command passed. When `z.u` appears and `c`'s new proof reads it by content,
-/// the name is covered by that proof: the run is a subset with exit 0. The full form also runs `z.u` as a runner-only test,
-/// which the subset does not (the covered-file gap in blind-spots).
+/// A new non-roster file runs in the full form even if an affected unit reads it.
 #[test]
-fn rv35_a_name_an_affected_unit_reads_is_covered_by_its_new_proof() {
+fn rv35_an_appeared_file_read_by_a_unit_runs_full() {
     let s = review_suite();
     let env = [("T_U", "1")];
     s.write("tests/c.t", "src/c.src\ntests/z.u\n");
@@ -479,8 +458,13 @@ fn rv35_a_name_an_affected_unit_reads_is_covered_by_its_new_proof() {
     s.clear_log();
     let out = split(&s, &env);
     success(&out);
-    assert_eq!(launched(&s), ["tests/c.t"], "{}", stderr(&out));
-    assert_eq!(category(&out), "subset", "{}", stderr(&out));
+    assert_eq!(
+        launched(&s).first().map(String::as_str),
+        Some(""),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(category(&out), "full", "{}", stderr(&out));
     assert!(!stderr(&out).contains("no verdict"), "{}", stderr(&out));
 }
 
@@ -661,11 +645,9 @@ fn rv36b_changed_inputs_one_byte_over_64_kib_leave_the_variable_unset() {
     assert_eq!(file.len(), 65_537);
 }
 
-/// rv38: `c` names `tests/z.u` when the full command passed, so the name is absent. Then `c` stops naming it and only stats
-/// it, and `z.u` appears as a failing runner-only test. A stat is not a read by content, so the run has no verdict (exit
-/// 125) and names the file, where the full command fails.
+/// A newly appeared runner-only test takes the full form, even if a unit stats it.
 #[test]
-fn rv38_a_name_the_new_proof_only_stats_is_not_a_pass() {
+fn rv38_a_new_runner_only_test_statted_by_a_unit_runs_full() {
     let s = review_suite();
     let env = [
         ("T_U", "1"),
@@ -682,12 +664,8 @@ fn rv38_a_name_the_new_proof_only_stats_is_not_a_pass() {
         judged.direct, 1,
         "the full command runs tests/z.u and fails"
     );
-    assert_eq!(code(&judged.ran), 125, "{}", stderr(&judged.ran));
-    assert!(
-        stderr(&judged.ran).contains("tests/z.u"),
-        "{}",
-        stderr(&judged.ran)
-    );
+    assert_eq!(code(&judged.ran), 1, "{}", stderr(&judged.ran));
+    assert_eq!(judged.launches, [""], "{}", stderr(&judged.ran));
 }
 
 /// rv43: `c` reads `src/dead.src`, which the full run never read, then stops, while a new unit changes the listing of

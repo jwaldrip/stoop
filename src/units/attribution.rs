@@ -49,7 +49,7 @@ pub(crate) fn pass(
     // 8 and 9: the bundle is checked without the lock, then again under it. The store's unit folder is
     // excluded by its literal name, wherever the store sits, so no trace of it becomes an input (spec 4.7).
     let ignore = ignore_for(cx, store);
-    let guard = guard_of(cx, &ignore, pending);
+    let guard = guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
     let quiet = cx.o.quiet;
     let mut bundle_pass: Pass = match bundle::start(store, pending, key, guard) {
         Start::Pass(bundle_pass) => bundle_pass,
@@ -167,6 +167,36 @@ pub(super) fn guard_of(cx: &RunCx<'_>, ignore: &Ignore, pending: &Pending) -> La
         ignore: ignore.patterns(),
         unit_env: pending.unit_env_digest(),
     }
+}
+
+pub(super) fn guard_of_with_proofs(
+    cx: &RunCx<'_>,
+    ignore: &Ignore,
+    pending: &Pending,
+    proofs: &[crate::proof::Proof],
+) -> LaunchGuard {
+    let mut guard = guard_of(cx, ignore, pending);
+    guard.env = guard_env(cx, proofs);
+    guard
+}
+
+pub(super) fn guard_env(
+    cx: &RunCx<'_>,
+    proofs: &[crate::proof::Proof],
+) -> BTreeMap<String, String> {
+    let mut names = BTreeSet::new();
+    for proof in proofs {
+        if let Some(comparison) = run::relevant_environment(cx, proof) {
+            names.extend(comparison.current.into_keys());
+        } else {
+            return cx.env_now.clone();
+        }
+    }
+    cx.env_now
+        .iter()
+        .filter(|(name, _)| !crate::env_relevance::requires_mention(name) || names.contains(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// A skipped unit whose proof a run's own writes broke (spec 3.7). `dir` is set for the listing level, which names the

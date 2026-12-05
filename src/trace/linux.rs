@@ -3778,6 +3778,7 @@ impl Tracer<'_> {
 
     /// Record a write, and what the path held before the first one. Returns the key when in scope.
     fn write(&mut self, raw: &Path, follows: bool) -> Option<String> {
+        self.t.file_command_writes.insert(raw.to_path_buf());
         self.rec.as_ref()?;
         self.footprint_write(raw, follows);
         if !self.t.oid_attrs_changed
@@ -4236,6 +4237,31 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if writes
+            && [
+                "GITHUB_OUTPUT",
+                "GITHUB_ENV",
+                "GITHUB_PATH",
+                "GITHUB_STATE",
+                "GITHUB_STEP_SUMMARY",
+            ]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .any(|target| {
+                use std::os::unix::fs::MetadataExt;
+                p == target
+                    || match (fs::metadata(&p), fs::metadata(&target)) {
+                        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                        _ => false,
+                    }
+            })
+        {
+            self.flag("it wrote a GitHub Actions file command");
+        }
+        if content && p.starts_with("/proc") && p.file_name() == Some(OsStr::new("environ")) {
+            self.t.reads_full_environment = true;
+        }
         if p == Path::new("/dev/userfaultfd") {
             self.flag("it opened /dev/userfaultfd, which can alter traced memory");
         }
@@ -4747,6 +4773,42 @@ impl Tracer<'_> {
                     }
                 }
                 Op::Exec { dirfd, path } => {
+                    let argv_index = if nr == libc::SYS_execve { 1 } else { 2 };
+                    let argv = read_exec_argv(pid, args[argv_index]);
+                    let requested = read_cstr(pid, args[path]).and_then(|raw| {
+                        if raw.is_empty()
+                            && nr == libc::SYS_execveat
+                            && args[4] as i32 & AT_EMPTY_PATH != 0
+                        {
+                            fs::read_link(format!("/proc/{pid}/fd/{}", args[dirfd?] as i32)).ok()
+                        } else {
+                            Some(PathBuf::from(OsString::from_vec(raw)))
+                        }
+                    });
+                    let program = requested
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str());
+                    if program == Some("printenv")
+                        || (program == Some("env")
+                            && !argv.as_ref().is_some_and(|args| {
+                                let mut index = 1;
+                                while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+                                    if matches!(arg, "-i" | "--ignore-environment")
+                                        || (!arg.starts_with('-') && arg.contains('='))
+                                    {
+                                        index += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                args.get(index)
+                                    .and_then(|arg| arg.to_str())
+                                    .is_some_and(|arg| !arg.starts_with('-'))
+                            }))
+                    {
+                        self.t.reads_full_environment = true;
+                    }
                     let empty_fd_exec = nr == libc::SYS_execveat
                         && args[4] as i32 & AT_EMPTY_PATH != 0
                         && (args[path] == 0

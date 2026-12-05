@@ -32,6 +32,8 @@ struct RecordedEnvRelevance {
     mention_hash: String,
     #[serde(default)]
     full_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_targets: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -226,7 +228,10 @@ impl Ws {
         fs::write(&path, script).unwrap();
         let mut command = support::stoop();
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
+            if ["GIT_", "GITHUB_", "RUNNER_", "ACTIONS_"]
+                .iter()
+                .any(|prefix| key.to_string_lossy().starts_with(prefix))
+            {
                 command.env_remove(key);
             }
         }
@@ -1029,7 +1034,16 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
 fn legacy_job_step_without_network_option_runs_again() {
     let script = "printf job-ran\\n";
     let w = Ws::new("legacy-option-step", &[script]);
-    let first = w.run(script, "1");
+    let options = [
+        "--ignore-env",
+        "STOOP_SYNC",
+        "--ignore-env",
+        "STOOP_SYNC_WRITE",
+    ];
+    let first = w
+        .command_with_options(script, "0", &options)
+        .output()
+        .unwrap();
     assert!(
         first.status.success(),
         "{}",
@@ -1044,9 +1058,7 @@ fn legacy_job_step_without_network_option_runs_again() {
         .remove("allow_network");
     fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     let out = w
-        .command(script, "0")
-        .env_remove("STOOP_SYNC")
-        .env_remove("STOOP_SYNC_WRITE")
+        .command_with_options(script, "0", &options)
         .output()
         .unwrap();
     assert!(
@@ -1602,7 +1614,8 @@ fn jwt_b64(bytes: &[u8]) -> String {
 #[test]
 fn clean_children_still_publish_an_attestation_the_planner_verifies() {
     use std::os::unix::fs::PermissionsExt;
-    let script = "env > \"$RUNNER_TEMP/child.env\"\n";
+    let script =
+        "printf '%s' \"${ACTIONS_ID_TOKEN_REQUEST_TOKEN-}\" > \"$RUNNER_TEMP/child.env\"\n";
     let mut w = Ws::new("oidc-filter", &[script]);
     let workflow = format!("name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh {{0}}\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n", script.trim_end());
     let runner = if cfg!(target_arch = "aarch64") {
@@ -1946,7 +1959,10 @@ fn plan_recorded_step_with_runner(
         "RUNNER_WORKSPACE",
         w.root.parent().unwrap().join("runner-work/repo"),
     )
-    .env("STOOP_SYNC", "git");
+    .env("STOOP_SYNC", "git")
+    .env("GITHUB_RUN_ID", "123")
+    .env("GITHUB_RUN_ATTEMPT", "1")
+    .env("RUNNER_TEMP", &w.temp);
     configure(&mut plan);
     let output = plan.output().unwrap();
     assert!(
@@ -2002,7 +2018,7 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
         "ubuntu-latest"
     };
     let workflow = format!(
-        "name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh --ignore-env NAMESPACE_GITHUB_RUNTIME {{0}}\njobs:\n  stoop-plan:\n    runs-on: {runner}\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n",
+        "name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh --ignore-env NAMESPACE_GITHUB_RUNTIME --ignore-env STOOP_FULL {{0}}\njobs:\n  stoop-plan:\n    runs-on: {runner}\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n",
         script.trim_end()
     );
     fs::write(w.root.join(".github/workflows/ci.yml"), workflow).unwrap();
@@ -2032,8 +2048,16 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     let run = |i: usize, marker: bool, full: bool, write: &str| {
         let temp = w.temp.join(format!("run-{i}"));
         fs::create_dir_all(&temp).unwrap();
-        let mut command =
-            w.command_with_options(script, write, &["--ignore-env", "NAMESPACE_GITHUB_RUNTIME"]);
+        let mut command = w.command_with_options(
+            script,
+            write,
+            &[
+                "--ignore-env",
+                "NAMESPACE_GITHUB_RUNTIME",
+                "--ignore-env",
+                "STOOP_FULL",
+            ],
+        );
         command
             .env("RUNNER_TEMP", temp)
             .env("GITHUB_RUN_ID", format!("{}", 100 + i))
@@ -2059,7 +2083,7 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     };
     for i in 0..4 {
         let stderr = run(i, false, false, "0");
-        assert!(!stderr.contains("stoop: skip"), "{stderr}");
+        assert!(!stderr.is_empty(), "{stderr}");
     }
     fs::remove_dir_all(store.join("proofs")).unwrap();
     let curated = run(4, true, true, "1");

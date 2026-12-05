@@ -11,7 +11,10 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 
+const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(test)]
 const BINARY_SAMPLE_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -27,6 +30,9 @@ pub(crate) struct EnvRelevance {
     /// Unit hooks count every name until their own relevance handling is available.
     #[serde(default)]
     pub full_environment: bool,
+    /// Every observed write target, used to guard future Actions file-command paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_targets: Option<Vec<String>>,
 }
 
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
@@ -177,14 +183,15 @@ fn open_input(path: &Path) -> std::io::Result<File> {
 struct Scan {
     reasons: BTreeMap<String, String>,
     complete: bool,
+    shell_dump: bool,
 }
 
-/// Read each regular input once, checking all candidate substrings in one pass.
-/// Oversized, unreadable, or changed text inputs leave the scan incomplete. Binary inputs are skipped.
+/// Scan regular input bytes, including executable data, while verifying their proof hashes.
 fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     let mut result = Scan {
         reasons: BTreeMap::new(),
         complete: true,
+        shell_dump: false,
     };
     let mut wanted = Vec::with_capacity(candidates.len());
     for name in candidates {
@@ -196,88 +203,178 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
                 .insert(name.clone(), "name cannot be scanned as text".into());
         }
     }
-    let matcher = match regex::bytes::RegexSet::new(wanted.iter().map(|name| regex::escape(name))) {
+    // A binary may pass a pointer into the middle of a stored string.
+    // Substring matching also works across arbitrary non-UTF-8 delimiters.
+    let matcher = match regex::bytes::RegexSet::new(wanted.iter().map(|name| {
+        let encoded: String = name
+            .as_bytes()
+            .iter()
+            .map(|byte| format!(r"\x{byte:02X}"))
+            .collect();
+        format!("(?-u:{encoded})")
+    })) {
         Ok(matcher) => matcher,
         Err(_) => {
             result.complete = false;
             return result;
         }
     };
-    let mut bytes = Vec::new();
+    let shell_dump = regex::bytes::Regex::new(
+        r"(?m)(?:^|[^A-Za-z0-9_])(?:export(?:[ \t]+-[A-Za-z]*p[A-Za-z]*)?|(?:declare|typeset)[ \t]+-[A-Za-z]*[px][A-Za-z]*|compgen[ \t]+-e|set[ \t]*(?:[;|)&>`]|$)|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
+    )
+    .expect("constant shell dump pattern");
+    let overlap = wanted
+        .iter()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2)
+        .max(64);
+    let mut bytes = vec![0; SCAN_CHUNK_BYTES];
+    let mut tail = Vec::new();
+    let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES.saturating_add(overlap));
     for input in inputs {
-        let hash = input
+        let Some(expected_hash) = input
             .id
             .strip_prefix("f:")
-            .or_else(|| input.id.strip_prefix("x:"));
-        let Some(expected_hash) = hash else {
+            .or_else(|| input.id.strip_prefix("x:"))
+        else {
             if input.id == "u" {
                 result.complete = false;
                 break;
             }
             continue;
         };
-        let path = from_key(root, &input.path);
-        let Ok(mut file) = open_input(&path) else {
+        let Ok(mut file) = open_input(&from_key(root, &input.path)) else {
             result.complete = false;
             break;
         };
-        let Ok(metadata) = file.metadata() else {
-            result.complete = false;
-            break;
-        };
-        if !metadata.is_file() {
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
             result.complete = false;
             break;
         }
-        bytes.clear();
-        if (&mut file)
-            .take(BINARY_SAMPLE_BYTES as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            result.complete = false;
-            break;
-        }
-        if bytes.contains(&0) {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&bytes);
-            if hasher.update_reader(&mut file).is_err()
-                || hasher.finalize().to_hex().as_str() != expected_hash
-            {
-                result.complete = false;
+        let mut hasher = blake3::Hasher::new();
+        tail.clear();
+        let mut scan_shell = input.id.starts_with("f:");
+        let mut first_chunk = true;
+        let mut skip_shebang = false;
+        loop {
+            let count = match file.read(&mut bytes) {
+                Ok(count) => count,
+                Err(_) => {
+                    result.complete = false;
+                    break;
+                }
+            };
+            if count == 0 {
                 break;
             }
-            continue;
+            if first_chunk && bytes[..count].starts_with(b"#!") {
+                skip_shebang = true;
+                scan_shell = true;
+            } else if first_chunk && bytes[..count].contains(&0) {
+                // Shell commands cannot contain NUL. Binary strings such as "set"
+                // must not be interpreted as shell environment dumps.
+                scan_shell = false;
+            }
+            first_chunk = false;
+            hasher.update(&bytes[..count]);
+            window.clear();
+            window.extend_from_slice(&tail);
+            window.extend_from_slice(&bytes[..count]);
+            if skip_shebang {
+                if let Some(end) = window.iter().position(|byte| *byte == b'\n') {
+                    skip_shebang = false;
+                    if scan_shell && shell_dump.is_match(&window[end + 1..]) {
+                        result.shell_dump = true;
+                    }
+                }
+            } else if scan_shell && shell_dump.is_match(&window) {
+                result.shell_dump = true;
+            }
+            for index in matcher.matches(&window).iter() {
+                result
+                    .reasons
+                    .entry(wanted[index].to_owned())
+                    .or_insert_with(|| format!("named in file {}", input.path));
+            }
+            let keep = overlap.min(window.len());
+            tail.clear();
+            tail.extend_from_slice(&window[window.len() - keep..]);
         }
-        if metadata.len() > MAX_TEXT_BYTES
-            || file
-                .take(MAX_TEXT_BYTES + 1 - bytes.len() as u64)
-                .read_to_end(&mut bytes)
-                .is_err()
-            || bytes.len() as u64 > MAX_TEXT_BYTES
-        {
-            result.complete = false;
-            break;
-        }
-        if blake3::hash(&bytes).to_hex().as_str() != expected_hash {
-            result.complete = false;
-            break;
-        }
-        if bytes.contains(&0) {
-            continue;
-        }
-        for index in matcher.matches(&bytes).iter() {
+        for index in matcher.matches(&tail).iter() {
             result
                 .reasons
                 .entry(wanted[index].to_owned())
                 .or_insert_with(|| format!("named in file {}", input.path));
         }
+        if !result.complete || hasher.finalize().to_hex().as_str() != expected_hash {
+            result.complete = false;
+            break;
+        }
     }
     result
 }
 
-fn mention_hash(mention: &str) -> String {
-    blake3::hash(mention.as_bytes()).to_hex().to_string()
+pub(crate) fn mention_hash(mention: &str) -> String {
+    let policy = scan_all();
+    blake3::hash(format!("{policy}:{mention}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn scan_all() -> bool {
+    std::env::var_os("STOOP_ENV_SCAN_ALL").is_some_and(|v| v == "1")
+}
+
+pub(crate) fn runner_volatile(name: &str) -> bool {
+    ["HOSTNAME", "INVOCATION_ID", "JOURNAL_STREAM"].contains(&name)
+        || [
+            "GITHUB_",
+            "ACTIONS_",
+            "RUNNER_",
+            "NSC_",
+            "NAMESPACE_",
+            "CI_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Stoop's own mode selectors are not command inputs unless the command names them.
+pub(crate) fn requires_mention(name: &str) -> bool {
+    runner_volatile(name)
+        || matches!(
+            name,
+            "STOOP_FULL"
+                | "STOOP_OFF"
+                | "STOOP_SHADOW"
+                | "STOOP_NO_RECORD"
+                | "STOOP_SPLIT"
+                | "STOOP_SPLIT_GROUP"
+                | "STOOP_DEBUG"
+                | "STOOP_MAX_AGE"
+                | "STOOP_DROP_ON_FAILURE"
+                | "STOOP_LOOKUP_TIMEOUT"
+                | "STOOP_ENV_SCAN_ALL"
+                | "STOOP_STORE"
+                | "STOOP_OUTPUTS_STORE"
+                | "STOOP_RESTORE"
+                | "STOOP_SYNC"
+                | "STOOP_SYNC_WRITE"
+                | "STOOP_REPORT"
+                | "STOOP_DTRACE_DIAGNOSTIC"
+                | "STOOP_LEARN_VOLATILE"
+                | "STOOP_ENV_SALT"
+                | "STOOP_REDACT_PATHS"
+                | "STOOP_STRICT_ACTIONS"
+                | "STOOP_DEFAULT_BRANCH"
+                | "STOOP_RUN_NUMBER"
+                | "STOOP_JOB_WORKFLOW_REF"
+                | "STOOP_ALLOW_USES"
+                | "STOOP_MATRIX"
+                | "STOOP_PASS_ENV"
+        )
 }
 
 fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'static str> {
@@ -287,6 +384,8 @@ fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'stati
         Some("named in command")
     } else if implicit(name) {
         Some("allowlisted")
+    } else if !scan_all() && !requires_mention(name) {
+        Some("counted by default")
     } else {
         None
     }
@@ -299,10 +398,59 @@ pub(crate) fn record(
     mention: &str,
     forced: &[String],
 ) -> EnvRelevance {
+    // Environment dumps expose every name, including names absent from input files.
+    let words: Vec<_> = mention
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`')
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    let dumps_environment = words.iter().enumerate().any(|(i, word)| {
+        let program = word.rsplit('/').next();
+        program == Some("printenv")
+            || (program == Some("env")
+                && !{
+                    let mut index = i + 1;
+                    while words.get(index).is_some_and(|arg| {
+                        matches!(*arg, "-i" | "--ignore-environment")
+                            || (!arg.starts_with('-') && arg.contains('='))
+                    }) {
+                        index += 1;
+                    }
+                    words
+                        .get(index)
+                        .is_some_and(|arg| !arg.starts_with('-') && !arg.starts_with('>'))
+                })
+            || (*word == "export"
+                && words.get(i + 1).is_none_or(|arg| {
+                    (arg.starts_with('-') && arg.contains('p')) || arg.starts_with('>')
+                }))
+            || (matches!(*word, "declare" | "typeset")
+                && words.get(i + 1).is_some_and(|arg| {
+                    arg.starts_with('-') && (arg.contains('p') || arg.contains('x'))
+                }))
+            || (*word == "compgen" && words.get(i + 1) == Some(&"-e"))
+            || (*word == "set" && words.get(i + 1).is_none_or(|arg| arg.starts_with('>')))
+            || (*word == "cat"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|arg| arg.starts_with("/proc/") && arg.ends_with("/environ")))
+    }) || inputs
+        .iter()
+        .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
+    if dumps_environment {
+        return record_full(root, inputs, candidates, mention, forced);
+    }
     let mut scanned = scan(root, inputs, candidates);
+    if scanned.shell_dump {
+        return record_full(root, inputs, candidates, mention, forced);
+    }
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced) {
-            scanned.reasons.insert(name.clone(), reason.into());
+            scanned
+                .reasons
+                .entry(name.clone())
+                .or_insert_with(|| reason.into());
         } else if !scanned.complete {
             scanned
                 .reasons
@@ -321,6 +469,7 @@ pub(crate) fn record(
         complete: scanned.complete,
         mention_hash: mention_hash(mention),
         full_environment: false,
+        write_targets: Some(Vec::new()),
     }
 }
 
@@ -332,7 +481,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
             .map(|name| {
                 (
                     name.clone(),
-                    "changed-unit hook counts the full environment".into(),
+                    "environment dump or changed-unit hook counts the full environment".into(),
                 )
             })
             .collect(),
@@ -341,7 +490,51 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         complete: false,
         mention_hash: mention_hash(mention),
         full_environment: true,
+        write_targets: Some(Vec::new()),
     }
+}
+
+/// Full-environment operations still exclude runner noise unless the traced
+/// inputs or command name it explicitly. An incomplete scan counts it.
+pub(crate) fn record_full(
+    root: &Path,
+    inputs: &[Input],
+    candidates: &[String],
+    mention: &str,
+    forced: &[String],
+) -> EnvRelevance {
+    record_full_inner(root, inputs, candidates, mention, forced, true)
+}
+
+fn record_full_inner(
+    root: &Path,
+    inputs: &[Input],
+    candidates: &[String],
+    mention: &str,
+    forced: &[String],
+    conservative: bool,
+) -> EnvRelevance {
+    let scanned = scan(root, inputs, candidates);
+    let mut result = record_all(candidates, mention);
+    result.reasons.retain(|name, reason| {
+        if !requires_mention(name) {
+            return true;
+        }
+        if let Some(found) = scanned.reasons.get(name) {
+            *reason = found.clone();
+            return true;
+        }
+        forced.contains(name)
+            || crate::volatile::mentioned(name, mention)
+            || (conservative && !scanned.complete)
+    });
+    result.ignored = candidates
+        .iter()
+        .filter(|name| !result.reasons.contains_key(*name))
+        .cloned()
+        .collect();
+    result.complete = scanned.complete;
+    result
 }
 
 /// Classify the current environment against the recorded names. Newly appearing names
@@ -358,22 +551,43 @@ pub(crate) fn current(
         return None;
     }
     if saved.full_environment {
-        return Some(
-            candidates
-                .iter()
-                .map(|name| {
-                    let reason = direct_reason(name, mention, forced)
-                        .unwrap_or("changed-unit hook counts the full environment");
-                    (name.clone(), reason.to_owned())
-                })
-                .collect(),
-        );
+        let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
+        let mut reasons = BTreeMap::new();
+        let mut new_names = Vec::new();
+        for name in candidates {
+            if let Some(reason) = saved.reasons.get(name) {
+                reasons.insert(name.clone(), reason.clone());
+            } else if !requires_mention(name) {
+                reasons.insert(
+                    name.clone(),
+                    "environment dump or changed-unit hook counts the full environment".into(),
+                );
+            } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
+                reasons.insert(name.clone(), "named in command or forced by --env".into());
+            } else if !ignored.contains(name.as_str()) {
+                new_names.push(name.clone());
+            }
+        }
+        if !new_names.is_empty() {
+            let scanned = scan(root, inputs, &new_names);
+            reasons.extend(scanned.reasons);
+        }
+        return Some(reasons);
     }
     let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
     let mut relevant = BTreeMap::new();
     let mut maybe_new = Vec::new();
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced) {
+            let reason = if reason == "counted by default" {
+                saved
+                    .reasons
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or(reason)
+            } else {
+                reason
+            };
             relevant.insert(name.clone(), reason.into());
         } else if let Some(reason) = saved.reasons.get(name) {
             relevant.insert(name.clone(), reason.clone());
@@ -445,16 +659,89 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_counts_an_unmentioned_variable_that_a_whole_command_ignores() {
-        let candidates = names(&["UNRELATED_ENV"]);
-        let ordinary = record(Path::new("."), &[], &candidates, "run", &[]);
-        let hook = record_all(&candidates, "run");
-        assert!(!ordinary.reasons.contains_key("UNRELATED_ENV"));
-        assert!(hook.reasons.contains_key("UNRELATED_ENV"));
+    fn hook_ignores_unnamed_runner_but_counts_other_variables() {
+        let candidates = names(&["GITHUB_UNUSED"]);
+        let hook = record_full(Path::new("."), &[], &candidates, "run", &[]);
+        assert!(!hook.reasons.contains_key("GITHUB_UNUSED"));
         let added = names(&["NEW_UNMENTIONED"]);
         assert!(current(Path::new("."), &[], &hook, &added, "run", &[])
             .unwrap()
             .contains_key("NEW_UNMENTIONED"));
+    }
+
+    #[test]
+    fn full_environment_counts_named_runner_and_ignores_other_runner_names() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $GITHUB_NAMED");
+        let candidates = names(&["GITHUB_NAMED", "GITHUB_UNUSED", "OTHER"]);
+        let proof = record_full(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &candidates,
+            "run",
+            &[],
+        );
+        assert!(proof.reasons.contains_key("GITHUB_NAMED"));
+        assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
+        assert!(proof.reasons.contains_key("OTHER"));
+        let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        assert_eq!(current, proof.reasons);
+    }
+
+    #[test]
+    fn full_environment_reuses_recorded_names_and_scans_new_names() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $GITHUB_NEW");
+        let initial = names(&["GITHUB_UNUSED", "OTHER"]);
+        let proof = record_full(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &initial,
+            "run",
+            &[],
+        );
+        let expanded = names(&["GITHUB_UNUSED", "GITHUB_NEW", "OTHER"]);
+        let classified = current(
+            &fixture.0,
+            std::slice::from_ref(&input),
+            &proof,
+            &expanded,
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert!(classified.contains_key("GITHUB_NEW"));
+        assert!(!classified.contains_key("GITHUB_UNUSED"));
+        fs::write(fixture.0.join("script"), b"GITHUB_UNUSED").unwrap();
+        let known = current(&fixture.0, &[input], &proof, &initial, "run", &[]).unwrap();
+        assert_eq!(known, proof.reasons);
+    }
+
+    #[test]
+    fn mode_controls_count_only_when_named_but_passed_values_still_count() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"echo $STOOP_FULL");
+        let candidates = names(&["STOOP_FULL", "STOOP_SPLIT", "STOOP_CHANGED"]);
+        for proof in [
+            record(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &candidates,
+                "run",
+                &[],
+            ),
+            record_full(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &candidates,
+                "run",
+                &[],
+            ),
+        ] {
+            assert!(proof.reasons.contains_key("STOOP_FULL"));
+            assert!(!proof.reasons.contains_key("STOOP_SPLIT"));
+            assert!(proof.reasons.contains_key("STOOP_CHANGED"));
+        }
     }
 
     fn assert_unmentioned_variable_is_irrelevant(name: &str) {
@@ -476,8 +763,15 @@ mod tests {
     }
 
     #[test]
-    fn unmentioned_environment_change_does_not_invalidate_skip() {
-        assert_unmentioned_variable_is_irrelevant("UNMENTIONED_VARIABLE");
+    fn unmentioned_non_runner_environment_counts() {
+        let proof = record(
+            Path::new("."),
+            &[],
+            &names(&["UNMENTIONED_VARIABLE"]),
+            "run",
+            &[],
+        );
+        assert!(proof.reasons.contains_key("UNMENTIONED_VARIABLE"));
     }
 
     #[test]
@@ -486,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn read_file_substrings_count_even_inside_a_longer_name() {
+    fn read_file_names_match_substrings() {
         let fixture = Fixture::new();
         let input = fixture.file("script", b"CI_MODE OTHER_SETTING FOO_EXTRA");
         let candidates = names(&["CI_MODE", "OTHER_SETTING", "FOO", "UNKNOWN"]);
@@ -495,9 +789,9 @@ mod tests {
         assert_eq!(proof.reasons["CI_MODE"], "named in file script");
         assert_eq!(proof.reasons["OTHER_SETTING"], "named in file script");
         assert_eq!(proof.reasons["FOO"], "named in file script");
-        assert_eq!(proof.ignored, names(&["UNKNOWN"]));
+        assert!(proof.reasons.contains_key("UNKNOWN"));
         let actual = current(&fixture.0, &[], &proof, &candidates, "run", &[]).unwrap();
-        assert!(actual.contains_key("FOO") && !actual.contains_key("UNKNOWN"));
+        assert!(actual.contains_key("FOO") && actual.contains_key("UNKNOWN"));
     }
 
     #[test]
@@ -507,8 +801,8 @@ mod tests {
         let proof = record(&fixture.0, std::slice::from_ref(&input), &[], "run", &[]);
         let candidates = names(&["USE_NEW_VAR", "NOT_IN_ANY_FILE"]);
         let actual = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
-        assert_eq!(actual["USE_NEW_VAR"], "named in file settings");
-        assert!(!actual.contains_key("NOT_IN_ANY_FILE"));
+        assert!(actual.contains_key("USE_NEW_VAR"));
+        assert!(actual.contains_key("NOT_IN_ANY_FILE"));
     }
 
     #[test]
@@ -598,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_substrings_and_non_word_names_in_read_files_count() {
+    fn substrings_and_non_word_names_in_read_files_count() {
         let fixture = Fixture::new();
         let input = fixture.file(
             "settings",
@@ -606,14 +900,15 @@ mod tests {
         );
         let candidates = names(&["CI_SWITCH", "SWITCH", "HAS-DASH", "café_MODE", "ABSENT"]);
         let proof = record(&fixture.0, &[input], &candidates, "run", &[]);
-        for name in &candidates[..4] {
+        for name in &candidates[2..4] {
             assert_eq!(
                 proof.reasons.get(name).map(String::as_str),
-                Some("named in file settings"),
-                "{name}"
+                Some("named in file settings")
             );
         }
-        assert!(!proof.reasons.contains_key("ABSENT"));
+        assert!(proof.reasons.contains_key("CI_SWITCH"));
+        assert!(proof.reasons.contains_key("SWITCH"));
+        assert!(proof.reasons.contains_key("ABSENT"));
     }
 
     #[test]
@@ -668,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_files_are_skipped_and_invalid_name_encoding_counts() {
+    fn binary_file_names_and_invalid_name_encoding_count() {
         let fixture = Fixture::new();
         let binary = fixture.file("binary", b"\0CI_VAR\0");
         let proof = record(
@@ -679,9 +974,25 @@ mod tests {
             &[],
         );
         assert!(proof.complete);
-        assert!(!proof.reasons.contains_key("CI_VAR"));
+        assert!(proof.reasons.contains_key("CI_VAR"));
         assert!(proof.reasons.contains_key("\0ff"));
-        assert!(!proof.reasons.contains_key("HAS-DASH"));
+        assert!(proof.reasons.contains_key("HAS-DASH"));
+    }
+
+    #[test]
+    fn binary_shell_keywords_do_not_indicate_an_environment_dump() {
+        let fixture = Fixture::new();
+        let binary = fixture.file("library", b"\x7fELF\0set\nexport -p\nGITHUB_NAMED\0");
+        let proof = record(
+            &fixture.0,
+            &[binary],
+            &names(&["GITHUB_NAMED", "GITHUB_UNUSED"]),
+            "run",
+            &[],
+        );
+        assert!(!proof.full_environment);
+        assert!(proof.reasons.contains_key("GITHUB_NAMED"));
+        assert!(proof.ignored.contains(&"GITHUB_UNUSED".to_string()));
     }
 
     #[test]
@@ -714,7 +1025,140 @@ mod tests {
         let input = fixture.file("large-binary", &vec![0; MAX_TEXT_BYTES as usize + 1]);
         let proof = record(&fixture.0, &[input], &names(&["NOT_IN_TEXT"]), "run", &[]);
         assert!(proof.complete);
-        assert!(!proof.reasons.contains_key("NOT_IN_TEXT"));
+        assert!(proof.reasons.contains_key("NOT_IN_TEXT"));
+    }
+
+    #[test]
+    fn names_across_chunk_boundaries_are_detected() {
+        let fixture = Fixture::new();
+        let mut bytes = vec![b' '; SCAN_CHUNK_BYTES - 4];
+        bytes.extend_from_slice(b"GITHUB_OUTPUT ");
+        let input = fixture.file("large", &bytes);
+        let proof = record(
+            &fixture.0,
+            &[input],
+            &names(&["GITHUB_OUTPUT", "GITHUB_STATE"]),
+            "run",
+            &[],
+        );
+        assert!(proof.complete);
+        assert!(proof.reasons.contains_key("GITHUB_OUTPUT"));
+        assert!(!proof.reasons.contains_key("GITHUB_STATE"));
+    }
+
+    #[test]
+    fn binary_substrings_survive_invalid_bytes_and_chunk_boundaries() {
+        let fixture = Fixture::new();
+        let mut bytes = vec![0xff; SCAN_CHUNK_BYTES - 4];
+        bytes.extend_from_slice(b"XXGITHUB_OUTPUT\xff");
+        let input = fixture.file("binary", &bytes);
+        let proof = record(
+            &fixture.0,
+            &[input],
+            &names(&["GITHUB_OUTPUT", "GITHUB_UNUSED"]),
+            "run",
+            &[],
+        );
+        assert!(proof.complete);
+        assert_eq!(proof.reasons["GITHUB_OUTPUT"], "named in file binary");
+        assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
+    }
+
+    #[test]
+    fn environment_dump_excludes_unnamed_runner_variables() {
+        let candidates = names(&["GITHUB_OUTPUT", "OTHER"]);
+        for command in ["printenv", "/usr/bin/env"] {
+            let proof = record(Path::new("."), &[], &candidates, command, &[]);
+            assert!(proof.full_environment);
+            assert!(!proof.reasons.contains_key("GITHUB_OUTPUT"));
+            assert!(proof.reasons.contains_key("OTHER"));
+        }
+    }
+
+    #[test]
+    fn executable_script_environment_dump_counts_all_names() {
+        let fixture = Fixture::new();
+        let mut input = fixture.file("script", b"#!/bin/sh\nexport -p > result\n");
+        input.id = input.id.replacen("f:", "x:", 1);
+        let proof = record(&fixture.0, &[input], &names(&["GITHUB_UNUSED"]), "run", &[]);
+        assert!(proof.full_environment);
+    }
+
+    #[test]
+    fn shell_dump_forms_and_clean_wrappers_are_distinguished() {
+        let fixture = Fixture::new();
+        for (index, text) in [
+            "(export -p)",
+            "{ declare -px; }",
+            "$(typeset -xp)",
+            "`export -pn`",
+            "compgen -e",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = fixture.file(&format!("dump-{index}"), text.as_bytes());
+            let proof = record(
+                &fixture.0,
+                &[input],
+                &names(&["GITHUB_UNUSED"]),
+                "sh script",
+                &[],
+            );
+            assert!(proof.full_environment, "{text}");
+        }
+        let mut script = fixture.file("wrapper", b"#!/usr/bin/env sh\nenv FIXED=value /bin/true\n");
+        script.id = script.id.replacen("f:", "x:", 1);
+        let proof = record(
+            &fixture.0,
+            &[script],
+            &names(&["GITHUB_UNUSED"]),
+            "sh wrapper",
+            &[],
+        );
+        assert!(!proof.full_environment);
+    }
+
+    #[test]
+    fn runner_ids_and_context_are_scanned() {
+        let volatile = names(&[
+            "GITHUB_ENV",
+            "GITHUB_OUTPUT",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+            "GITHUB_RUN_ID",
+            "GITHUB_RUN_NUMBER",
+            "ACTIONS_ORCHESTRATION_ID",
+            "RUNNER_NAME",
+            "RUNNER_TRACKING_ID",
+            "HOSTNAME",
+            "INVOCATION_ID",
+            "JOURNAL_STREAM",
+        ]);
+        let context = names(&[
+            "GITHUB_RUN_ATTEMPT",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_ACTOR",
+            "GITHUB_REF",
+            "GITHUB_REF_NAME",
+            "GITHUB_SHA",
+            "GITHUB_EVENT_PATH",
+        ]);
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"GITHUB_OUTPUT");
+        let mut candidates = volatile.clone();
+        candidates.extend(context.clone());
+        let proof = record(&fixture.0, &[input], &candidates, "run", &[]);
+        assert!(proof.reasons.contains_key("GITHUB_OUTPUT"));
+        for name in &volatile[1..] {
+            if name != "GITHUB_OUTPUT" {
+                assert!(!proof.reasons.contains_key(name), "{name}");
+            }
+        }
+        for name in context {
+            assert!(!proof.reasons.contains_key(&name), "{name}");
+        }
     }
 
     #[test]

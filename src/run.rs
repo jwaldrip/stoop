@@ -390,36 +390,6 @@ pub fn ambient_env(_mention: &str, ignore: &[String]) -> Vec<String> {
     names
 }
 
-// Hooks retain the pre-relevance ambient environment guard.
-fn hook_ambient_env(mention: &str, ignore: &[String]) -> Vec<String> {
-    const NOISY_PREFIX: &[&str] = &["GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STOOP_"];
-    const ALWAYS_SKIP: &[&str] = &[
-        "_",
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "TERM",
-        "HOSTNAME",
-        "INVOCATION_ID",
-        "JOURNAL_STREAM",
-        "SSH_AUTH_SOCK",
-        "XDG_RUNTIME_DIR",
-    ];
-    let mut names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| {
-            let key = env_key(&name);
-            let bytes = name.as_encoded_bytes();
-            if ALWAYS_SKIP.iter().any(|skip| bytes == skip.as_bytes()) || ignore.contains(&key) {
-                return None;
-            }
-            let noisy = NOISY_PREFIX.iter().any(|p| bytes.starts_with(p.as_bytes()));
-            (!noisy || mention.contains(name.to_string_lossy().as_ref())).then_some(key)
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 /// The fingerprint key of an environment name. A UTF-8 name is its own key. A name that is not
 /// UTF-8 is a NUL followed by its bytes in hex. An environment name cannot hold NUL, so no UTF-8
 /// name collides with such a key, and `env_name` reverses it exactly.
@@ -1918,8 +1888,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if may_record
         && runtime.launched
         && !runtime.diagnostic
-        && outcome.status != 0
-        && (drop_on_failure || matched_failure)
+        && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
+            || (full && runtime.lookup_timed_out))
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
@@ -1951,7 +1921,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             match dropped {
                 Ok(count) if count > 0 => {
                     runtime.report.dropped = count;
-                    let reason = if matched_failure {
+                    let reason = if full && runtime.lookup_timed_out && outcome.status == 0 {
+                        "the forced lookup timed out"
+                    } else if matched_failure {
                         "the command failed although its inputs matched a proof"
                     } else {
                         "the command failed"
@@ -2431,8 +2403,12 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let volatile_store = store_path.clone();
     let store = Store::new(store_path);
     if explain && !o.quiet {
-        let dir = if rel_cwd.is_empty() { "." } else { &rel_cwd };
-        eprintln!("stoop: dir {dir:?}");
+        if redact_paths() {
+            eprintln!("stoop: dir [path redacted]");
+        } else {
+            let dir = if rel_cwd.is_empty() { "." } else { &rel_cwd };
+            eprintln!("stoop: dir {dir:?}");
+        }
         if let Some(hook) = &hook {
             if hook.shell_env_code {
                 eprintln!("stoop: shell-operand filters are unavailable; use a quoted argv placeholder such as '{{changed:/foo}}'");
@@ -2551,11 +2527,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let mention = command_mentions(&o);
     let maintenance = maintenance_count();
     let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
-    let mut candidates = if hook.is_some() {
-        hook_ambient_env(&mention, &o.ignore_env)
-    } else {
-        ambient_env(&mention, &o.ignore_env)
-    };
+    let mut candidates = ambient_env(&mention, &o.ignore_env);
     candidates.retain(|name| !injected(name));
     let forced = if o.env.iter().any(|name| injected(name)) {
         std::borrow::Cow::Owned(
@@ -2592,36 +2564,26 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             );
         }
     }
-    let (env_now, env_excluded, env_learned) = if hook.is_some() {
-        let mut counted = volatile.plan.counted;
-        counted.retain(|name| !injected(name));
-        let excluded = volatile
-            .plan
-            .excluded
-            .into_iter()
-            .filter_map(|(name, _)| (!injected(&name)).then_some(name))
-            .collect();
-        let learned = volatile
-            .plan
-            .learned
-            .into_iter()
-            .filter(|name| !injected(name))
-            .collect();
-        (env_hashes(&counted, salt.as_deref()), excluded, learned)
+    // Hook workloads inherit these variables too, including runner variables.
+    candidates.extend(forced.iter().cloned());
+    candidates.sort();
+    candidates.dedup();
+    let env_now = env_hashes(&candidates, salt.as_deref());
+    let env_learned: Vec<String> = volatile
+        .plan
+        .learned
+        .into_iter()
+        .filter(|name| !injected(name) && volatile::marker_gated(name))
+        .collect();
+    let env_excluded = if hook.is_some() {
+        Vec::new()
     } else {
-        // Relevance supersedes volatility exclusions: a name in a read file must count
-        // even if it was previously learned as volatile.
-        candidates.extend(forced.iter().cloned());
-        candidates.sort();
-        candidates.dedup();
-        let env_now = env_hashes(&candidates, salt.as_deref());
-        let learned: Vec<String> = volatile
-            .plan
-            .learned
-            .into_iter()
-            .filter(|name| !injected(name) && volatile::marker_gated(name))
-            .collect();
-        (env_now, learned.clone(), learned)
+        env_learned.clone()
+    };
+    let env_learned = if hook.is_some() {
+        Vec::new()
+    } else {
+        env_learned
     };
 
     let remote = o
@@ -2753,7 +2715,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // A malformed or differently keyed proof cannot authorize a unit decision,
     // even when another stored proof supplied the lookup's first miss reason.
     if cx.hook.is_some() {
-        let mention_hash = blake3::hash(command_mentions(&o).as_bytes()).to_hex();
+        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
         if lookup.proofs.iter().any(|proof| {
             proof
                 .env_relevance
@@ -3069,6 +3031,79 @@ fn command_mentions(o: &Opts) -> String {
     )
 }
 
+fn redact_paths() -> bool {
+    std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|v| v == "1")
+}
+
+fn diagnostic_path(path: &str, explain: bool) -> String {
+    if redact_paths() {
+        if path.starts_with("input ") {
+            return "input [path redacted]".into();
+        }
+        if path.starts_with("output ") {
+            return "output [path redacted]".into();
+        }
+    }
+    let path = if explain {
+        path.strip_prefix("input ").unwrap_or(path)
+    } else {
+        path
+    };
+    shown_text(path)
+}
+
+fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::EnvRelevance) -> bool {
+    let destinations: Vec<_> = [
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .collect();
+    if destinations.is_empty() {
+        return true;
+    }
+    let Some(targets) = &relevance.write_targets else {
+        return false;
+    };
+    if targets.is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for dest in destinations {
+            let Ok(dest_meta) = std::fs::metadata(&dest) else {
+                return false;
+            };
+            for target in targets {
+                let path = crate::pathutil::from_key(root, target);
+                if path == dest {
+                    return false;
+                }
+                let meta = match std::fs::metadata(path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return false,
+                };
+                if meta.dev() == dest_meta.dev() && meta.ino() == dest_meta.ino() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, targets);
+        false
+    }
+}
+
 pub(crate) struct EnvComparison {
     pub(crate) saved: BTreeMap<String, String>,
     pub(crate) current: BTreeMap<String, String>,
@@ -3134,7 +3169,8 @@ fn env_policy(
         full_environment,
         |name| {
             let value = std::env::var_os(env_name(name));
-            volatile::unvouched(name, value.as_deref(), &markers)
+            !crate::env_relevance::requires_mention(name)
+                && volatile::unvouched(name, value.as_deref(), &markers)
         },
     )
 }
@@ -3143,6 +3179,9 @@ fn env_policy(
 /// unless the same name was forced with --env, matching the existing CLI policy.
 pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvComparison> {
     let relevance = proof.env_relevance.as_ref()?;
+    if !file_command_targets_match(cx.root, relevance) {
+        return None;
+    }
     let o = cx.o;
     let included = |name: &String| !o.ignore_env.contains(name) || o.env.contains(name);
     let candidates: Vec<String> = cx
@@ -3531,10 +3570,9 @@ fn lookup_worker(
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
             let mut candidate = None;
-            let mut omitted_environment_differences = 0;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
-            let diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
+            let mut diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
                 vec![("provenance".to_string(), "changed")]
@@ -3557,12 +3595,23 @@ fn lookup_worker(
             {
                 candidate_reason = "environment";
                 let env = environment.as_ref().unwrap();
-                let (diffs, count) = environment_differences(
-                    &env.saved,
-                    &env.current,
-                    if explain && !o.quiet { usize::MAX } else { 1 },
+                let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
+                let input_diffs = if record {
+                    verify_seen(root, &p.inputs, true, &mut seen)
+                } else {
+                    verify(root, &p.inputs, true)
+                };
+                diffs.extend(
+                    input_diffs
+                        .into_iter()
+                        .map(|m| (format!("input {}", m.path), m.why)),
                 );
-                omitted_environment_differences = count - diffs.len();
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -3579,9 +3628,9 @@ fn lookup_worker(
                 vec![("options".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
-                    verify_seen(root, &p.inputs, explain, &mut seen)
+                    verify_seen(root, &p.inputs, true, &mut seen)
                 } else {
-                    verify(root, &p.inputs, explain)
+                    verify(root, &p.inputs, true)
                 };
                 if !input_diffs.is_empty() {
                     candidate_reason = "input";
@@ -3591,8 +3640,10 @@ fn lookup_worker(
                         .first()
                         .is_some_and(|mismatch| mismatch.why == "changed");
                 }
-                let mut d: Vec<(String, &'static str)> =
-                    input_diffs.into_iter().map(|m| (m.path, m.why)).collect();
+                let mut d: Vec<(String, &'static str)> = input_diffs
+                    .into_iter()
+                    .map(|m| (format!("input {}", m.path), m.why))
+                    .collect();
                 if d.is_empty()
                     && cx.hook.is_none()
                     && p.restore
@@ -3635,7 +3686,7 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty() && candidate.is_none() {
-                    d = verify(root, &p.outputs, explain)
+                    d = verify(root, &p.outputs, true)
                         .into_iter()
                         .map(|m| {
                             (
@@ -3650,7 +3701,36 @@ fn lookup_worker(
                 }
                 d
             };
-            let mut diffs = diffs;
+            if candidate_reason == "input" {
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
+            }
+            if !diffs.is_empty()
+                && !matches!(candidate_reason, "input" | "output")
+                && !(candidate_reason == "environment"
+                    && environment
+                        .as_ref()
+                        .is_some_and(|env| env.saved != env.current))
+            {
+                if let Some(env) = &environment {
+                    diffs.extend(environment_differences(&env.saved, &env.current, usize::MAX).0);
+                }
+                diffs.extend(
+                    verify(root, &p.inputs, true)
+                        .into_iter()
+                        .map(|m| (format!("input {}", m.path), m.why)),
+                );
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
+            }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
@@ -3678,17 +3758,21 @@ fn lookup_worker(
                 if !diffs.is_empty() || different.is_some() {
                     eprintln!("proof {} ({}):", i + 1, ago(p.created));
                     if let Some(r) = different {
-                        eprintln!(
-                            "  roots: the proof restores {}; this run declares {}",
-                            shown_text(&r.roots.join(", ")),
-                            shown_text(&o.restore.join(", "))
-                        );
+                        if redact_paths() {
+                            eprintln!(
+                                "  roots: {} recorded, {} declared (paths redacted)",
+                                r.roots.len(),
+                                o.restore.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "  roots: the proof restores {}; this run declares {}",
+                                shown_text(&r.roots.join(", ")),
+                                shown_text(&o.restore.join(", "))
+                            );
+                        }
                     }
-                    for (path, w) in diffs.iter().take(if candidate_reason == "environment" {
-                        usize::MAX
-                    } else {
-                        20
-                    }) {
+                    for (path, w) in &diffs {
                         let reason = environment.as_ref().and_then(|env| {
                             env.reasons
                                 .iter()
@@ -3706,12 +3790,22 @@ fn lookup_worker(
                                         })
                                         .map(|_| volatile::UNVOUCHED)
                                 })
-                                .map(|why| format!(" ({})", shown_text(why)))
+                                .map(|why| {
+                                    if why.starts_with("named in file ") && redact_paths() {
+                                        " (named in redacted input)".to_string()
+                                    } else {
+                                        format!(" ({})", shown_text(why))
+                                    }
+                                })
                         });
                         if w.is_empty() {
                             eprintln!("  {}", shown_text(path));
                         } else {
-                            eprintln!("  {w}: {}{}", shown_text(path), reason.unwrap_or_default());
+                            eprintln!(
+                                "  {w}: {}{}",
+                                diagnostic_path(path, true),
+                                reason.unwrap_or_default()
+                            );
                         }
                     }
                     // Restore details are printed by the caller after it builds the plan.
@@ -3724,21 +3818,26 @@ fn lookup_worker(
             }
             if i == 0 {
                 reason_code = candidate_reason;
-                let first = &diffs[0];
-                let count = diffs.len() + omitted_environment_differences;
-                let more = if count > 1 {
-                    format!(" (+{} more)", count - 1)
-                } else {
-                    String::new()
-                };
-                why = if first.1.is_empty() {
-                    format!("{}{more}", shown_text(&first.0))
-                } else {
-                    format!("{} {}{}", shown_text(&first.0), first.1, more)
-                };
+                why = diffs
+                    .iter()
+                    .map(|(path, reason)| {
+                        if reason.is_empty() {
+                            diagnostic_path(path, false)
+                        } else {
+                            format!("{} {}", diagnostic_path(path, false), reason)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
             }
             if i == 0 && first_is_changed_input {
-                first_changed_input = Some(std::mem::take(&mut diffs[0].0));
+                first_changed_input = Some(
+                    diffs[0]
+                        .0
+                        .strip_prefix("input ")
+                        .unwrap_or(&diffs[0].0)
+                        .to_owned(),
+                );
             }
         }
         if hit_idx.is_some()
@@ -4196,11 +4295,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
-            let relevance = if hook.is_some() {
-                crate::env_relevance::record_all(&env_candidates, &mention)
+            let mut relevance = if hook.is_some() || trace.reads_full_environment {
+                crate::env_relevance::record_full(root, &inputs, &env_candidates, &mention, &o.env)
             } else {
                 crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
             };
+            let mut write_targets: Vec<_> = trace
+                .file_command_writes
+                .iter()
+                .map(|path| to_key(root, path))
+                .collect();
+            write_targets.sort();
+            relevance.write_targets = Some(write_targets);
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let env = cx
                 .env_now
@@ -6334,7 +6440,12 @@ mod lookup_seen_tests {
         assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
         let miss = legacy_lookup(&cx, "without-marker", false);
         assert_eq!(miss.hit_idx, None);
-        assert_eq!(miss.why, "env `NSC_INSTANCE_ID` changed (+2 more)");
+        assert!(
+            miss.why.contains("env `NSC_INSTANCE_ID` changed"),
+            "{}",
+            miss.why
+        );
+        assert!(!miss.why.contains("more)"), "{}", miss.why);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6436,12 +6547,13 @@ mod lookup_seen_tests {
         assert_eq!(with_seen.seen.len(), 3);
         assert_eq!(with_seen.seen.get("a", false), Some(Some(a.id.as_str())));
         assert_eq!(with_seen.seen.get("b", false), None);
-        assert_eq!(reads.count(), 10);
+        // Both missed proofs also check their output to report every cause.
+        assert_eq!(reads.count(), 12);
         let without_seen = legacy_lookup(&cx, "mixed", false);
         assert_eq!(without_seen.hit_idx, with_seen.hit_idx);
         assert_eq!(without_seen.why, with_seen.why);
         assert_eq!(without_seen.seen.len(), 0);
-        assert_eq!(reads.count(), 17);
+        assert_eq!(reads.count(), 21);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
