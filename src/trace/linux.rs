@@ -44,6 +44,129 @@ const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 const AT_REMOVEDIR: i32 = 0x200;
 const AT_EMPTY_PATH: i32 = 0x1000;
 const RENAME_EXCHANGE: u32 = 2;
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+const RESOLVE_CACHED: u64 = 0x20;
+const SUPPORTED_RESOLVE: u64 = RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH;
+
+fn resolve_flag_names(flags: u64) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (RESOLVE_NO_XDEV, "RESOLVE_NO_XDEV"),
+        (RESOLVE_NO_MAGICLINKS, "RESOLVE_NO_MAGICLINKS"),
+        (RESOLVE_NO_SYMLINKS, "RESOLVE_NO_SYMLINKS"),
+        (RESOLVE_BENEATH, "RESOLVE_BENEATH"),
+        (RESOLVE_IN_ROOT, "RESOLVE_IN_ROOT"),
+        (RESOLVE_CACHED, "RESOLVE_CACHED"),
+    ] {
+        if flags & bit != 0 {
+            names.push(name.to_string());
+        }
+    }
+    let unknown = flags & !(SUPPORTED_RESOLVE | RESOLVE_NO_XDEV | RESOLVE_IN_ROOT | RESOLVE_CACHED);
+    if unknown != 0 {
+        names.push(format!("{unknown:#x}"));
+    }
+    names.join("|")
+}
+
+fn executable_name(pid: i32) -> String {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "an unknown program".to_string())
+}
+
+struct Openat2Walk {
+    components: Vec<(PathBuf, u64, u64)>,
+    missing: Option<PathBuf>,
+    final_symlink: bool,
+}
+
+fn walk_openat2(base: &Path, path: &Path, nofollow: bool) -> Result<Openat2Walk, String> {
+    if path.is_absolute() {
+        return Err("and an absolute path".to_string());
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("and a .. component".to_string());
+    }
+    let canonical =
+        fs::canonicalize(base).map_err(|error| format!("with an uninspectable base ({error})"))?;
+    if canonical.starts_with("/proc") {
+        return Err("beneath /proc".to_string());
+    }
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let mut current = base.to_path_buf();
+    let mut components = Vec::new();
+    let mut missing = None;
+    let mut final_symlink = false;
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let last = index + 1 == parts.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !last
+                        || !nofollow
+                        || path.as_os_str().as_bytes().ends_with(b"/")
+                        || path.as_os_str().as_bytes().ends_with(b"/.")
+                    {
+                        return Err(format!("through the symbolic link {}", current.display()));
+                    }
+                    final_symlink = true;
+                }
+                components.push((current.clone(), meta.dev(), meta.ino()));
+                if !last && !meta.is_dir() {
+                    break;
+                }
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                missing = Some(current.clone());
+                break;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "with an uninspectable component {} ({error})",
+                    current.display()
+                ))
+            }
+        }
+    }
+    Ok(Openat2Walk {
+        components,
+        missing,
+        final_symlink,
+    })
+}
+
+fn openat2_walk_unchanged(walk: &Openat2Walk) -> bool {
+    walk.components.iter().all(|(path, dev, ino)| {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.dev() == *dev && meta.ino() == *ino)
+    }) && walk.missing.as_ref().is_none_or(|path| {
+        fs::symlink_metadata(path)
+            .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)))
+    })
+}
+
+struct PendingOpenat2 {
+    walk: Openat2Walk,
+    exe: String,
+}
 
 /// `fchmodat2` is missing from the libc crate on these targets; the number is 452 on both.
 const SYS_FCHMODAT2: i64 = 452;
@@ -760,6 +883,7 @@ struct Tracer<'a> {
     pending_witness: HashMap<i32, PendingWitness>,
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
+    pending_openat2: HashMap<i32, PendingOpenat2>,
     pending_accept: HashSet<i32>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
@@ -850,6 +974,7 @@ pub fn run<'a>(
         pending_witness: HashMap::new(),
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
+        pending_openat2: HashMap::new(),
         pending_accept: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
@@ -989,6 +1114,13 @@ pub fn run<'a>(
             let result = syscall_exit_result_if_stopped(p, st);
             tr.finish_connect(p, result);
         }
+        if tr.pending_openat2.contains_key(&p) {
+            if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+                tr.pending_openat2.remove(&p);
+            } else {
+                tr.finish_openat2(p, syscall_exit_result_if_stopped(p, st));
+            }
+        }
         if tr.pending_accept.remove(&p) {
             tr.finish_accept(syscall_exit_result_if_stopped(p, st));
         }
@@ -1066,6 +1198,7 @@ pub fn run<'a>(
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
                         || tr.pending_connect.contains_key(&p)
+                        || tr.pending_openat2.contains_key(&p)
                         || tr.pending_accept.contains(&p),
                 );
             }
@@ -1078,6 +1211,7 @@ pub fn run<'a>(
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
                         || tr.pending_connect.contains_key(&p)
+                        || tr.pending_openat2.contains_key(&p)
                         || tr.pending_accept.contains(&p),
                 );
             }
@@ -3422,6 +3556,24 @@ impl Tracer<'_> {
         self.resolve_raw(pid, raw, dirfd.map(|i| args[i] as i32), access, nofollow)
     }
 
+    fn path_base(&mut self, pid: i32, dirfd: Option<i32>) -> Option<PathBuf> {
+        let base = match dirfd {
+            None | Some(AT_FDCWD) => self.cwd(pid),
+            Some(fd) => fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok(),
+        };
+        match base {
+            Some(b) if b.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") => {
+                self.flag("it accessed a deleted directory through a file descriptor");
+                None
+            }
+            Some(b) => Some(b),
+            None => {
+                self.flag("could not resolve a relative path");
+                None
+            }
+        }
+    }
+
     fn resolve_raw(
         &mut self,
         pid: i32,
@@ -3440,25 +3592,10 @@ impl Tracer<'_> {
             self.record_dotdot_miss(&p, access);
             return self.map_magic_path(pid, without_dots(&p), access, nofollow);
         }
-        let base = match dirfd {
-            None | Some(AT_FDCWD) => self.cwd(pid),
-            Some(fd) => std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok(),
-        };
-        match base {
-            Some(b) if b.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") => {
-                self.flag("it accessed a deleted directory through a file descriptor");
-                None
-            }
-            Some(b) => {
-                let joined = b.join(&p);
-                self.record_dotdot_miss(&joined, access);
-                self.map_magic_path(pid, without_dots(&joined), access, nofollow)
-            }
-            None => {
-                self.flag("could not resolve a relative path");
-                None
-            }
-        }
+        let base = self.path_base(pid, dirfd)?;
+        let joined = base.join(&p);
+        self.record_dotdot_miss(&joined, access);
+        self.map_magic_path(pid, without_dots(&joined), access, nofollow)
     }
 
     fn touch(&mut self, lex: PathBuf, read: bool, content: bool) {
@@ -3660,6 +3797,9 @@ impl Tracer<'_> {
 
     fn finish(mut self) -> Trace {
         self.drain_pending_connect();
+        if !self.pending_openat2.is_empty() {
+            self.flag("openat2 path resolution could not be checked after the call");
+        }
         if !self.pending_accept.is_empty() {
             self.flag("it accepted a connection whose peer could not be inspected");
         }
@@ -3908,13 +4048,78 @@ impl Tracer<'_> {
         }
         let flags = u64::from_ne_bytes(how[0..8].try_into().unwrap());
         let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
-        if flags > u32::MAX as u64 || resolve != 0 {
-            self.flag("it used openat2 with unsupported flags or path resolution");
+        let exe = executable_name(pid);
+        if flags > u32::MAX as u64 {
+            self.flag(&format!(
+                "it used openat2 with open flags above 32 bits ({flags:#x}) in {exe}"
+            ));
             return;
+        }
+        if resolve & !SUPPORTED_RESOLVE != 0 {
+            self.flag(&format!(
+                "it used openat2 with {} in {exe}, which the tracer cannot follow",
+                resolve_flag_names(resolve)
+            ));
+            return;
+        }
+        if resolve != 0 {
+            let Some(raw) = read_cstr(pid, args[1]) else {
+                self.flag("could not read a path from the traced process");
+                return;
+            };
+            let path = PathBuf::from(OsString::from_vec(raw));
+            let Some(base) = self.path_base(pid, Some(args[0] as i32)) else {
+                return;
+            };
+            let nofollow = flags as i32 & libc::O_NOFOLLOW != 0;
+            let walk = match walk_openat2(&base, &path, nofollow) {
+                Ok(walk) => walk,
+                Err(reason) => {
+                    self.flag(&format!(
+                        "it used openat2 with {} {reason} in {exe}",
+                        resolve_flag_names(resolve)
+                    ));
+                    return;
+                }
+            };
+            let count = path
+                .components()
+                .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                .count();
+            for (component, _, _) in walk.components.iter().take(count.saturating_sub(1)) {
+                self.touch(component.clone(), true, false);
+            }
+            self.pending_openat2
+                .insert(pid, PendingOpenat2 { walk, exe });
         }
         let mut open_args = *args;
         open_args[2] = flags;
         self.open(pid, &open_args, Some(0), 1, Some(2));
+    }
+
+    fn finish_openat2(&mut self, pid: i32, result: Option<i64>) {
+        let Some(pending) = self.pending_openat2.remove(&pid) else {
+            return;
+        };
+        let raced = match result {
+            None => true,
+            Some(result) => {
+                result == -(libc::EXDEV as i64)
+                    || result == -(libc::EAGAIN as i64)
+                    || result == -(libc::ELOOP as i64) && !pending.walk.final_symlink
+                    || !openat2_walk_unchanged(&pending.walk)
+            }
+        };
+        if raced {
+            let detail = result.map_or_else(
+                || "no syscall-exit stop".to_string(),
+                |n| format!("result {n}"),
+            );
+            self.flag(&format!(
+                "openat2 path resolution changed while it ran ({detail} in {})",
+                pending.exe
+            ));
+        }
     }
 
     fn open(
@@ -5590,6 +5795,7 @@ for path in sys.argv[1:]:
             pending_witness: HashMap::new(),
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
+            pending_openat2: HashMap::new(),
             pending_accept: HashSet::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,
@@ -5685,6 +5891,77 @@ for path in sys.argv[1:]:
             tracer.t.unsound,
             ["it used openat2 with an unsupported open_how size"]
         );
+    }
+
+    #[test]
+    fn openat2_resolution_names_and_exit_fail_closed() {
+        assert_eq!(
+            resolve_flag_names(0x59),
+            "RESOLVE_NO_XDEV|RESOLVE_BENEATH|RESOLVE_IN_ROOT|0x40"
+        );
+        for result in [
+            None,
+            Some(-(libc::EXDEV as i64)),
+            Some(-(libc::EAGAIN as i64)),
+            Some(-(libc::ELOOP as i64)),
+        ] {
+            let mut tracer = empty_tracer();
+            tracer.pending_openat2.insert(
+                1,
+                PendingOpenat2 {
+                    walk: Openat2Walk {
+                        components: Vec::new(),
+                        missing: None,
+                        final_symlink: false,
+                    },
+                    exe: "fixture".to_string(),
+                },
+            );
+            tracer.finish_openat2(1, result);
+            assert!(tracer
+                .t
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("openat2 path resolution changed")));
+        }
+        let mut tracer = empty_tracer();
+        tracer.pending_openat2.insert(
+            1,
+            PendingOpenat2 {
+                walk: Openat2Walk {
+                    components: Vec::new(),
+                    missing: None,
+                    final_symlink: true,
+                },
+                exe: "fixture".to_string(),
+            },
+        );
+        tracer.finish_openat2(1, Some(-(libc::ELOOP as i64)));
+        assert!(tracer.t.unsound.is_empty());
+    }
+
+    #[test]
+    fn openat2_walk_refuses_links_and_detects_replacement() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("stoop-openat2-walk-{}", std::process::id()));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), "same").unwrap();
+        let walk = walk_openat2(&root, Path::new("sub/file"), false).unwrap();
+        assert!(openat2_walk_unchanged(&walk));
+        fs::rename(root.join("sub"), root.join("other")).unwrap();
+        symlink(root.join("other"), root.join("sub")).unwrap();
+        assert!(!openat2_walk_unchanged(&walk));
+        assert!(walk_openat2(&root, Path::new("sub/file"), false)
+            .err()
+            .unwrap()
+            .contains("symbolic link"));
+        assert!(walk_openat2(&root, Path::new("sub"), true).is_ok());
+        assert!(walk_openat2(&root, Path::new("sub/"), true).is_err());
+        assert!(walk_openat2(&root, Path::new("../file"), false).is_err());
+        let missing = walk_openat2(&root, Path::new("missing"), false).unwrap();
+        fs::write(root.join("missing"), "new").unwrap();
+        assert!(!openat2_walk_unchanged(&missing));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

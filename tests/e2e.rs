@@ -287,14 +287,102 @@ fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
 }
 
 #[test]
-fn openat2_path_resolution_flags_remain_unrecorded() {
-    let w = Ws::new("openat2-resolve");
-    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,4); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
+fn openat2_beneath_tracks_directory_type_and_file_contents() {
+    let w = Ws::new("openat2-beneath");
+    w.write("sub/in.txt", "identical");
+    w.write("other/in.txt", "identical");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"sub/in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.read(f,100); os.close(f)'";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    assert!(skipped(&w.sh(script).1));
+    w.write("sub/in.txt", "changed");
+    let (_, changed) = w.sh(script);
     assert!(
-        output.contains("not recorded") && output.contains("unsupported flags or path resolution"),
-        "{output}"
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+    w.write("sub/in.txt", "identical");
+    assert!(w.sh(script).1.contains("recorded"));
+    fs::remove_dir_all(w.root.join("sub")).unwrap();
+    std::os::unix::fs::symlink(w.root.join("other"), w.root.join("sub")).unwrap();
+    let (_, replaced) = w.sh(script);
+    assert!(
+        !skipped(&replaced) && replaced.contains("sub changed"),
+        "{replaced}"
+    );
+}
+
+#[test]
+fn openat2_tar_flags_and_supported_resolution_flags_record() {
+    let w = Ws::new("openat2-tar-flags");
+    w.write("sub/in.txt", "one");
+    let tar = "python3 -c 'import ctypes,os; d=os.open(\".\",os.O_PATH|os.O_DIRECTORY); h=(ctypes.c_ulonglong*3)(os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_DIRECTORY,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,d,b\"sub\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f); os.close(d)'";
+    let (code, output) = w.sh(tar);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+    let supported = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,6); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"sub/in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(supported);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
+    let w = Ws::new("openat2-refused-routes");
+    w.write("sub/in.txt", "one");
+    std::os::unix::fs::symlink("sub", w.root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("sub/in.txt", w.root.join("link")).unwrap();
+    for (path, resolve, base, cause) in [
+        ("in.txt", 1, ".", "RESOLVE_NO_XDEV"),
+        ("in.txt", 16, ".", "RESOLVE_IN_ROOT"),
+        ("in.txt", 32, ".", "RESOLVE_CACHED"),
+        ("in.txt", 64, ".", "0x40"),
+        ("/etc/passwd", 8, ".", "absolute path"),
+        ("sub/../in.txt", 8, ".", ".. component"),
+        ("alias/in.txt", 8, ".", "symbolic link"),
+        ("link", 8, ".", "symbolic link"),
+        ("status", 8, "/proc/self", "beneath /proc"),
+    ] {
+        let script = format!("python3 -c 'import ctypes,os; d=os.open({base:?},os.O_PATH|os.O_DIRECTORY); h=(ctypes.c_ulonglong*3)(0,0,{resolve}); f=ctypes.CDLL(None,use_errno=True).syscall(437,d,{path:?}.encode(),ctypes.byref(h),24); os.close(f) if f>=0 else None; os.close(d)'");
+        let (code, output) = w.sh(&script);
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            output.contains("not recorded") && output.contains(cause),
+            "{cause}: {output}"
+        );
+    }
+}
+
+#[test]
+fn tar_extract_records_and_invalidates_an_archive_change() {
+    let w = Ws::new("openat2-real-tar");
+    w.write("source/sub/in.txt", "one");
+    fs::create_dir(w.root.join("out")).unwrap();
+    assert!(Command::new("tar")
+        .args(["-cf", "a.tar", "-C", "source", "."])
+        .current_dir(&w.root)
+        .status()
+        .unwrap()
+        .success());
+    if let Ok(version) = Command::new("dpkg-query").args(["-W", "tar"]).output() {
+        eprintln!("tar package: {}", String::from_utf8_lossy(&version.stdout));
+    }
+    let (code, first) = w.sh("tar -xf a.tar -C out");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    assert!(skipped(&w.sh("tar -xf a.tar -C out").1));
+    w.write("source/sub/in.txt", "two");
+    assert!(Command::new("tar")
+        .args(["-cf", "a.tar", "-C", "source", "."])
+        .current_dir(&w.root)
+        .status()
+        .unwrap()
+        .success());
+    let (_, changed) = w.sh("tar -xf a.tar -C out");
+    assert!(
+        !skipped(&changed) && changed.contains("a.tar changed"),
+        "{changed}"
     );
 }
 
