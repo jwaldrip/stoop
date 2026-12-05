@@ -208,6 +208,32 @@ export class Cdp {
     return problems;
   }
 
+  // Answers the page's requests to URLs matching urlPattern inside the browser, so none reaches
+  // the network. answer(request) returns { status, headers, body } to fulfil a request, null to
+  // fail it as a refused connection, or undefined to leave it pending. Resolves with the requests
+  // seen; the list grows as the page makes more.
+  async intercept(urlPattern, answer) {
+    const seen = [];
+    this.listeners.push((message) => {
+      if (message.method !== "Fetch.requestPaused") return;
+      const { requestId, request } = message.params;
+      seen.push(request);
+      const reply = answer(request);
+      if (reply === undefined) return;
+      const sent = reply
+        ? this.send("Fetch.fulfillRequest", {
+          requestId,
+          responseCode: reply.status,
+          responseHeaders: Object.entries(reply.headers ?? {}).map(([name, value]) => ({ name, value: String(value) })),
+          body: Buffer.from(reply.body ?? "").toString("base64"),
+        })
+        : this.send("Fetch.failRequest", { requestId, errorReason: "ConnectionRefused" });
+      sent.catch(() => {});
+    });
+    await this.send("Fetch.enable", { patterns: [{ urlPattern }] });
+    return seen;
+  }
+
   async evaluate(expression, { awaitPromise = true } = {}) {
     const result = await this.send("Runtime.evaluate", { expression, awaitPromise, returnByValue: true });
     if (result.exceptionDetails) {
