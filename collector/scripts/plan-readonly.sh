@@ -55,13 +55,16 @@ if [[ $root == runtime ]]; then
   # No image has been pushed yet. This sentinel is never deployed.
   args+=(-var="image=us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000" -var="commit_sha=$GITHUB_SHA")
 fi
-terraform -chdir="$module" plan -input=false -no-color -lock=false "${args[@]}" -out="$dir/plan.tfplan" > "$log" 2>&1 || {
-  echo 'Read-only Terraform plan failed; no state or plan was published.' >&2; exit 1;
+terraform -chdir="$module" plan -json -input=false -no-color -lock=false "${args[@]}" -out="$dir/plan.tfplan" > "$log" 2>&1 || {
+  echo 'Read-only Terraform plan failed; no state or plan was published.' >&2
+  python3 collector/terraform/plan-report.py diagnostics "$log" >&2
+  exit 1
 }
 terraform -chdir="$module" show -json "$dir/plan.tfplan" > "$dir/plan.json" 2> "$log" || {
   echo 'Could not inspect the read-only Terraform plan.' >&2; exit 1;
 }
 python3 collector/terraform/check-plan.py "$root" "$dir/plan.json" > "$dir/summary.txt"
+python3 collector/terraform/plan-report.py changes "$dir/plan.json" >> "$GITHUB_STEP_SUMMARY"
 cat "$dir/summary.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 actions=$(grep -E '^actions: create=[0-9]+, update=[0-9]+, replace=[0-9]+, delete=[0-9]+, no-op=[0-9]+$' "$dir/summary.txt")
 printf 'actions=%s\n' "$actions" >> "$GITHUB_OUTPUT"
