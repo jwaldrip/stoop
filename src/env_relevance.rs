@@ -251,6 +251,8 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         }
         let mut hasher = blake3::Hasher::new();
         tail.clear();
+        let mut scan_shell = input.id.starts_with("f:");
+        let mut first_chunk = true;
         loop {
             let count = match file.read(&mut bytes) {
                 Ok(count) => count,
@@ -262,11 +264,15 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             if count == 0 {
                 break;
             }
+            if first_chunk && bytes[..count].starts_with(b"#!") {
+                scan_shell = true;
+            }
+            first_chunk = false;
             hasher.update(&bytes[..count]);
             let mut window = Vec::with_capacity(tail.len() + count);
             window.extend_from_slice(&tail);
             window.extend_from_slice(&bytes[..count]);
-            if input.id.starts_with("f:") && shell_dump.is_match(&window) {
+            if scan_shell && shell_dump.is_match(&window) {
                 result.shell_dump = true;
             }
             for index in matcher.matches(&window).iter() {
@@ -851,6 +857,15 @@ mod tests {
                 .iter()
                 .all(|name| proof.reasons.contains_key(name)));
         }
+    }
+
+    #[test]
+    fn executable_script_environment_dump_counts_all_names() {
+        let fixture = Fixture::new();
+        let mut input = fixture.file("script", b"#!/bin/sh\nexport -p > result\n");
+        input.id = input.id.replacen("f:", "x:", 1);
+        let proof = record(&fixture.0, &[input], &names(&["GITHUB_UNUSED"]), "run", &[]);
+        assert!(proof.full_environment);
     }
 
     #[test]
