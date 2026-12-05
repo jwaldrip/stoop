@@ -636,7 +636,7 @@ fn simple_clause(names: &[&str], available: &BTreeSet<String>, body: &str) -> St
 fn spawn_clauses() -> String {
     let mut out = String::new();
     out.push_str(
-        "syscall::posix_spawn:entry\n/tree[pid]/\n{\n\tself->spawning = 1;\n\tself->fas = 0;\n\tself->fa = 0;\n\tself->fcount = 0;\n\tself->fother = 0;\n\tself->aflags = 0;\n\tself->aptr = 0;\n}\n\n",
+        "syscall::posix_spawn:entry\n/tree[pid]/\n{\n\tself->spawning = 1;\n\tself->fas = 0;\n\tself->fa = (uint64_t)0;\n\tself->fcount = 0;\n\tself->fother = (uint64_t)0;\n\tself->aflags = 0;\n\tself->aptr = (uint64_t)0;\n}\n\n",
     );
     out.push_str(
         "syscall::posix_spawn:entry\n/tree[pid] && arg2 != 0/\n{\n\tthis->d = (uint64_t *)copyin(arg2, 128);\n\tself->fas = this->d[2];\n\tself->fa = this->d[3];\n\tself->fother = this->d[4] | this->d[6] | this->d[8] | this->d[10] | this->d[12] | this->d[14];\n\tself->aptr = this->d[1];\n}\n\n",
