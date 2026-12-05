@@ -206,7 +206,7 @@ fn run_def() -> Value {
             "type": "object",
             "required": ["decision", "how", "key", "exit_code", "signal", "timed_out", "traced", "stdout", "stderr"],
             "properties": {
-                "decision": {"type": "string", "enum": ["skipped", "ran", "refused", "error", "unknown"], "description": "unknown: stoop did not report one (it was stopped, or crashed)."},
+                "decision": {"type": "string", "enum": ["skipped", "ran", "refused", "unknown"], "description": "unknown: stoop did not report one (it was stopped, or crashed)."},
                 "how": {"type": "string"},
                 "key": {"type": ["string", "null"]},
                 "exit_code": {"type": ["integer", "null"]},
@@ -583,10 +583,13 @@ fn run_tool(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> St
             .cloned()
             .unwrap_or(Value::Null)
     };
-    let decision = field("decision").as_str().unwrap_or("unknown").to_string();
+    let decision = match field("decision").as_str() {
+        Some("error") => "refused".to_string(),
+        Some(value) => value.to_string(),
+        None => "unknown".to_string(),
+    };
     let is_error = decision == "unknown"
         || decision == "refused"
-        || decision == "error"
         || finished.timed_out
         || finished.code != Some(0);
     Ok((
