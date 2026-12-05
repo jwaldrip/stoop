@@ -72,11 +72,11 @@ static OPEN_CALLS: &[PathCall] = &[
 /// Calls that name one path, and calls that name two.
 static PATH_CALLS: &[PathCall] = &[
     PathCall {
-        names: &["stat", "stat64", "stat_extended", "stat64_extended"],
+        names: &["stat", "stat64"],
         args: &[rd(0, "stat")],
     },
     PathCall {
-        names: &["lstat", "lstat64", "lstat_extended", "lstat64_extended"],
+        names: &["lstat", "lstat64"],
         args: &[rd(0, "lstat")],
     },
     PathCall {
@@ -108,11 +108,7 @@ static PATH_CALLS: &[PathCall] = &[
         args: &[rd_at(0, 1, "readlink")],
     },
     PathCall {
-        names: &["getattrlistat"],
-        args: &[rd_at(0, 1, "getattrlist")],
-    },
-    PathCall {
-        names: &["mkdir", "mkdir_extended"],
+        names: &["mkdir"],
         args: &[rd(0, "mkdir")],
     },
     PathCall {
@@ -120,25 +116,18 @@ static PATH_CALLS: &[PathCall] = &[
         args: &[rd(0, "rmdir")],
     },
     PathCall {
-        names: &["unlink", "delete"],
+        names: &["unlink"],
         args: &[rd(0, "unlink")],
     },
     PathCall {
         names: &[
             "chmod",
-            "chmod_extended",
             "chown",
-            "lchown",
             "chflags",
             "truncate",
             "utimes",
             "setxattr",
-            "removexattr",
             "setattrlist",
-            "mkfifo",
-            "mkfifo_extended",
-            "mknod",
-            "undelete",
         ],
         args: &[rd(0, "wr")],
     },
@@ -151,14 +140,7 @@ static PATH_CALLS: &[PathCall] = &[
         args: &[rd_at(0, 1, "unlink")],
     },
     PathCall {
-        names: &[
-            "fchmodat",
-            "fchownat",
-            "utimensat",
-            "setattrlistat",
-            "mkfifoat",
-            "mknodat",
-        ],
+        names: &["fchmodat"],
         args: &[rd_at(0, 1, "wr")],
     },
     PathCall {
@@ -184,18 +166,6 @@ static PATH_CALLS: &[PathCall] = &[
     PathCall {
         names: &["linkat"],
         args: &[rd_at(0, 1, "rd"), rd_at(2, 3, "wr")],
-    },
-    PathCall {
-        names: &["clonefileat"],
-        args: &[rd_at(0, 1, "rd"), rd_at(2, 3, "wr")],
-    },
-    PathCall {
-        names: &["copyfile"],
-        args: &[rd(0, "rd"), rd(1, "wr")],
-    },
-    PathCall {
-        names: &["exchangedata"],
-        args: &[rd(0, "wr"), rd(1, "wr")],
     },
 ];
 
@@ -545,20 +515,20 @@ fn probes(names: &[&str], available: &BTreeSet<String>, when: &str) -> Option<St
 
 const TIME: &str = "\tthis->s = timestamp / 1000000000;\n\tthis->n = timestamp % 1000000000;\n";
 
-fn ev_line(arg: &Arg, slot: usize, path_var: &str, dirfd_var: &str) -> String {
+fn ev_line(arg: &Arg, slot: usize, path_var: &str) -> String {
     let dirfd_field = if arg.dirfd.is_some() { "%d" } else { "-" };
     let value_field = if arg.flags.is_some() { "%d" } else { "-" };
     let suffix = if slot == 0 { "" } else { ":2" };
-    let mut args = String::from("(unsigned int)this->s, (unsigned int)this->n, pid, probefunc");
-    if arg.dirfd.is_some() {
-        let _ = write!(args, ", {dirfd_var}");
+    let mut args = String::from("self->ets, pid, probefunc");
+    if let Some(n) = arg.dirfd {
+        let _ = write!(args, ", (int)arg{n}");
     }
     if let Some(flags) = arg.flags {
         let _ = write!(args, ", (int)arg{flags}");
     }
     let _ = write!(args, ", strlen({path_var}), {path_var}");
     format!(
-        "\tprintf(\"EV\\t%u.%u\\t%d\\t%s{suffix}\\t{dirfd_field}\\t{value_field}\\t%d\\t%s\\n\", {args});\n"
+        "\tprintf(\"EV\\t%d\\t%d\\t%s{suffix}\\t{dirfd_field}\\t{value_field}\\t%d\\t%s\\n\", {args});\n"
     )
 }
 
@@ -586,83 +556,53 @@ fn entry_clause(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> O
     for arg in args {
         let _ = write!(predicate, " && arg{} != 0", arg.path);
     }
-    let mut out = format!("{header}\n/{predicate}/\n{{\n");
-    out.push_str("\tself->lk = 1;\n\tself->ets = timestamp;\n");
+    let mut out = format!("{header}\n/{predicate}/\n{{\n\tself->ets = timestamp;\n");
     for (index, arg) in args.iter().enumerate() {
-        let (fd, path) = if index == 0 {
-            ("self->fd", "self->path")
-        } else {
-            ("self->fd2", "self->path2")
-        };
-        match arg.dirfd {
-            Some(n) => {
-                let _ = writeln!(out, "\t{fd} = (int)arg{n};");
-            }
-            None => {
-                let _ = writeln!(out, "\t{fd} = -2;");
-            }
-        }
-        let _ = writeln!(out, "\t{path} = copyinstr(arg{});", arg.path);
+        let _ = writeln!(out, "\tthis->p{index} = copyinstr(arg{});", arg.path);
     }
-    out.push_str(TIME);
     for (index, arg) in args.iter().enumerate() {
-        let (fd, path) = if index == 0 {
-            ("self->fd", "self->path")
-        } else {
-            ("self->fd2", "self->path2")
-        };
-        out.push_str(&ev_line(arg, index, path, fd));
+        out.push_str(&ev_line(arg, index, &format!("this->p{index}")));
     }
     out.push_str("}\n\n");
     Some(out)
 }
 
-fn fail_line(fd: &str, path: &str) -> String {
-    format!(
-        "\t\tprintf(\"FAIL\\t%u.%u\\t%d\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)errno, {fd}, strlen({path}), {path});\n"
-    )
-}
-
-const ENTRY_TIME: &str =
-    "\tthis->s = self->ets / 1000000000;\n\tthis->n = self->ets % 1000000000;\n";
-
+/// A failed call prints only its error and when it began; the observer holds the paths the
+/// call named, so the return clauses stay small. A program is the sum of its clauses over every
+/// probe they name, and the host refuses one that is too large.
 fn return_clauses(available: &BTreeSet<String>) -> String {
-    let mut single = Vec::new();
-    let mut double = Vec::new();
+    let mut plain = Vec::new();
     for call in PATH_CALLS {
-        let list = if call.args.len() == 1 {
-            &mut single
-        } else {
-            &mut double
-        };
-        list.extend(call.names.iter().copied());
-    }
-    let mut out = String::new();
-    if let Some(header) = probes(&single, available, "return") {
-        let _ = write!(
-            out,
-            "{header}\n/self->lk/\n{{\n{ENTRY_TIME}\tif ((int)arg0 == -1) {{\n{}\t}}\n\tself->lk = 0;\n}}\n\n",
-            fail_line("self->fd", "self->path")
-        );
-    }
-    if let Some(header) = probes(&double, available, "return") {
-        let _ = write!(
-            out,
-            "{header}\n/self->lk/\n{{\n{ENTRY_TIME}\tif ((int)arg0 == -1) {{\n{}{}\t}}\n\tself->lk = 0;\n}}\n\n",
-            fail_line("self->fd", "self->path"),
-            fail_line("self->fd2", "self->path2")
-        );
+        plain.extend(call.names.iter().copied());
     }
     let opens: Vec<&str> = OPEN_CALLS
         .iter()
         .flat_map(|call| call.names.iter().copied())
         .collect();
+    let fail =
+        "\tprintf(\"FAIL\\t%d\\t%d\\t%d\\t%d\\n\", timestamp, pid, (int)errno, self->ets);\n";
+    let mut out = String::new();
+    for names in [&plain, &opens] {
+        if let Some(header) = probes(names, available, "return") {
+            let _ = write!(
+                out,
+                "{header}\n/self->ets != 0 && (int)arg0 == -1/\n{{\n{fail}}}\n\n"
+            );
+        }
+    }
     if let Some(header) = probes(&opens, available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->lk/\n{{\n{ENTRY_TIME}\tif ((int)arg0 == -1) {{\n{}\t}} else {{\n\t\tprintf(\"RET\\t%u.%u\\t%d\\t%u.%u\\t%d\\n\", (unsigned int)(timestamp / 1000000000), (unsigned int)(timestamp % 1000000000), pid, (unsigned int)this->s, (unsigned int)this->n, (int)arg0);\n\t}}\n\tself->lk = 0;\n}}\n\n",
-            fail_line("self->fd", "self->path")
+            "{header}\n/self->ets != 0 && (int)arg0 != -1/\n{{\n\tprintf(\"RET\\t%d\\t%d\\t%d\\t%d\\n\", timestamp, pid, self->ets, (int)arg0);\n}}\n\n"
         );
+    }
+    for names in [&plain, &opens] {
+        if let Some(header) = probes(names, available, "return") {
+            let _ = write!(
+                out,
+                "{header}\n/self->ets != 0/\n{{\n\tself->ets = 0;\n}}\n\n"
+            );
+        }
     }
     out
 }

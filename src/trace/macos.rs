@@ -83,6 +83,8 @@ const ENDED_IN_LINE: &str = "the tracer's output ended inside a line";
 const CUT_OFF: &str = "a path was long enough to be cut off by the tracer";
 const OUTPUT_LOST: &str = "the tracer's output could not be read, so the rest of it is unknown";
 const CENSUS_MISSING: &str = "the tracer did not finish its census of system calls";
+const TOO_MANY_CALLS: &str =
+    "more calls were in flight than the tracer keeps, so a failed lookup may not be placed";
 const SAME_INSTANT: &str = "two calls began at the same instant in one process";
 const LIST_UNKNOWN: &str =
     "a directory was listed through a descriptor the tracer did not see opened";
@@ -110,6 +112,9 @@ const STRSIZE: usize = 1024;
 const MAX_REASONS: usize = 16;
 /// How many unmodelled system call names a verdict spells out.
 const MAX_NAMED_CALLS: usize = 6;
+/// Calls whose result the observer waits for. A call that succeeds is never reported, so these
+/// are only dropped when the table is full.
+const MAX_PENDING_CALLS: usize = 6_000_000;
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Failure codes of a lookup that say "not there" or "not that kind of thing". Any other code is
@@ -192,11 +197,10 @@ enum Record {
         value: Option<i32>,
         path: String,
     },
-    /// A lookup that returned -1: the path as passed, relative to `dirfd` when given.
+    /// A call that returned -1, and when it began: the paths it named were reported then.
     Fail {
         errno: i32,
-        dirfd: Option<i32>,
-        path: String,
+        entry: u64,
     },
     /// An open that returned a descriptor. `entry` is the timestamp its call began.
     Ret {
@@ -283,6 +287,8 @@ pub struct Observer {
     execs: Vec<(u32, PathBuf)>,
     unplaced: BTreeSet<(i32, String)>,
     pending_opens: HashMap<(u32, u64), PendingOpen>,
+    /// The paths each call named, until the call's return says whether it failed.
+    pending_paths: HashMap<(u32, u64), Vec<PathBuf>>,
     spawn_info: HashMap<(u32, u32), SpawnInfo>,
     follow_writes: HashSet<PathBuf>,
     census: BTreeMap<String, u64>,
@@ -340,6 +346,7 @@ impl Observer {
             execs: Vec::new(),
             unplaced: BTreeSet::new(),
             pending_opens: HashMap::new(),
+            pending_paths: HashMap::new(),
             spawn_info: HashMap::new(),
             follow_writes: HashSet::new(),
             census: BTreeMap::new(),
@@ -515,20 +522,14 @@ impl Observer {
                     },
                 ))
             }
-            ("FAIL", [_, _, errno, dirfd, len, path]) => {
+            ("FAIL", [_, _, errno, entry]) => {
                 let (ts, pid) = head(rest)?;
-                let len = len.parse::<usize>().ok()?;
-                if path.len() != len {
-                    self.flag(LENGTH_MISMATCH);
-                    return Some(None);
-                }
                 Some((
                     ts,
                     pid,
                     Record::Fail {
                         errno: errno.parse().ok()?,
-                        dirfd: Some(dirfd.parse().ok()?),
-                        path: (*path).to_owned(),
+                        entry: stamp(entry)?,
                     },
                 ))
             }
@@ -725,11 +726,15 @@ impl Observer {
                 value,
                 path,
             } => self.path_event(pid, ts, &op, dirfd, value, &path),
-            Record::Fail { errno, dirfd, path } => {
-                self.pending_opens.remove(&(pid, ts));
-                self.failed_lookup(pid, errno, dirfd, &path);
+            Record::Fail { errno, entry } => {
+                self.pending_opens.remove(&(pid, entry));
+                for path in self.pending_paths.remove(&(pid, entry)).unwrap_or_default() {
+                    self.errnos.insert(path.clone(), errno);
+                    self.failed.insert(path);
+                }
             }
             Record::Ret { entry, fd } => {
+                self.pending_paths.remove(&(pid, entry));
                 let open = self.pending_opens.remove(&(pid, entry));
                 if let Some(member) = self.members.get_mut(&pid) {
                     match open {
@@ -989,6 +994,14 @@ impl Observer {
         let Some(resolved) = self.resolve(pid, dirfd, path) else {
             return;
         };
+        if self.pending_paths.len() >= MAX_PENDING_CALLS {
+            self.pending_paths.clear();
+            self.flag(TOO_MANY_CALLS);
+        }
+        self.pending_paths
+            .entry((pid, ts))
+            .or_default()
+            .push(resolved.clone());
         let op = canonical_op(op);
         let op = op.as_str();
         match op {
@@ -1040,17 +1053,6 @@ impl Observer {
                 "the tracer printed an operation this parser does not know: {}",
                 shown_text(op)
             )),
-        }
-    }
-
-    /// A lookup that returned -1, placed the way its lookup was placed.
-    fn failed_lookup(&mut self, pid: u32, errno: i32, dirfd: Option<i32>, path: &str) {
-        if path.is_empty() || path.len() >= STRSIZE - 1 {
-            return;
-        }
-        if let Some(resolved) = self.resolve(pid, dirfd, path) {
-            self.errnos.insert(resolved.clone(), errno);
-            self.failed.insert(resolved);
         }
     }
 
@@ -1288,7 +1290,9 @@ fn open_follows(flags: i32) -> bool {
 
 /// A timestamp `seconds.nanoseconds` as nanoseconds, or `None` when it is not one.
 fn stamp(text: &str) -> Option<u64> {
-    let (seconds, nanos) = text.split_once('.')?;
+    let Some((seconds, nanos)) = text.split_once('.') else {
+        return text.parse().ok();
+    };
     let seconds: u64 = seconds.parse().ok()?;
     let nanos: u64 = nanos.parse().ok()?;
     seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
@@ -2344,12 +2348,8 @@ mod tests {
         )
     }
 
-    fn fail(pid: u32, dirfd: i32, path: &str) -> String {
-        fail_with(pid, 2, dirfd, path)
-    }
-
-    fn fail_with(pid: u32, errno: i32, dirfd: i32, path: &str) -> String {
-        format!("FAIL\t0.1\t{pid}\t{errno}\t{dirfd}\t{}\t{path}", path.len())
+    fn fail_with(pid: u32, errno: i32, entry: u64, _path: &str) -> String {
+        format!("FAIL\t0.{}\t{pid}\t{errno}\t0.{entry}", entry + 1)
     }
 
     fn feed(observer: &mut Observer, lines: &[&str]) {
@@ -2359,7 +2359,7 @@ mod tests {
     }
 
     fn clean_end(observer: &mut Observer) {
-        feed(observer, &["EXIT\t0.2\t100", "STOP", "AGGEND"]);
+        feed(observer, &["EXIT\t0.100\t100", "STOP", "AGGEND"]);
     }
 
     fn reasons(diagnostic: &Diagnostic) -> Vec<&str> {
@@ -2528,9 +2528,9 @@ mod tests {
         feed(
             &mut o,
             &[
-                &ev(100, "stat", "-", "-", "missing/x"),
-                &fail(100, -2, "missing/x"),
-                &ev(100, "stat", "-", "-", "in.txt"),
+                &ev_at(1, 100, "stat", "-", "-", "missing/x"),
+                &fail_with(100, 2, 1, "missing/x"),
+                &ev_at(3, 100, "stat", "-", "-", "in.txt"),
             ],
         );
         clean_end(&mut o);
@@ -2544,7 +2544,13 @@ mod tests {
     #[test]
     fn a_failed_lookup_relative_to_a_descriptor_is_unsound_and_not_placed() {
         let mut o = observer();
-        feed(&mut o, &[&fail(100, 7, "rel.txt")]);
+        feed(
+            &mut o,
+            &[
+                &ev_at(1, 100, "stat", "7", "-", "rel.txt"),
+                &fail_with(100, 2, 1, "rel.txt"),
+            ],
+        );
         clean_end(&mut o);
         let d = o.finish(0);
         assert!(d.failed.is_empty());
@@ -2888,10 +2894,10 @@ mod tests {
         feed(
             &mut o,
             &[
-                &ev(100, "stat", "-", "-", "in.txt"),
-                &ev(100, "stat", "-", "-", "missing"),
-                &fail(100, -2, "missing"),
-                &ev(100, "open", "-", "1537", "/work/out.txt"),
+                &ev_at(1, 100, "stat", "-", "-", "in.txt"),
+                &ev_at(3, 100, "stat", "-", "-", "missing"),
+                &fail_with(100, 2, 3, "missing"),
+                &ev_at(5, 100, "open", "-", "1537", "/work/out.txt"),
                 "SPAWN\t0.1\t100\t200",
                 &ev(200, "exec", "-", "-", "/usr/bin/true"),
                 "EXIT\t0.2\t200",
@@ -3588,10 +3594,7 @@ mod tests {
             &mut o,
             &[
                 &ev_at(10, 100, "open", "-", "0", "/work/missing"),
-                &format!(
-                    "FAIL\t0.10\t100\t2\t-2\t{}\t/work/missing",
-                    "/work/missing".len()
-                ),
+                &fail_with(100, 2, 10, "/work/missing"),
             ],
         );
         let d = finished(o);
@@ -3898,11 +3901,11 @@ mod tests {
             &mut o,
             &[
                 &ev_at(10, 100, "stat", "-", "-", "/work/secret"),
-                &fail_with(100, 13, -2, "/work/secret"),
+                &fail_with(100, 13, 10, "/work/secret"),
                 &ev_at(11, 100, "stat", "-", "-", "/work/gone"),
-                &fail_with(100, 2, -2, "/work/gone"),
+                &fail_with(100, 2, 11, "/work/gone"),
                 &ev_at(12, 100, "readlink", "-", "-", "/work/plain"),
-                &fail_with(100, 22, -2, "/work/plain"),
+                &fail_with(100, 22, 12, "/work/plain"),
             ],
         );
         let d = finished(o);
@@ -3925,7 +3928,7 @@ mod tests {
             &mut o,
             &[
                 &ev(100, "stat", "-", "-", "/work/secret"),
-                &fail_with(100, 13, -2, "/work/secret"),
+                &fail_with(100, 13, 1, "/work/secret"),
             ],
         );
         clean_end(&mut o);
