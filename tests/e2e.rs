@@ -2025,7 +2025,20 @@ fn published(remote: &Path) -> Vec<String> {
 const SCRIPT: &str = "cat in.txt > /dev/null";
 
 fn run_sync(w: &Ws, extra: &[&str]) -> (i32, String) {
-    let mut args = vec!["run", "--root", ".", "--key", "s"];
+    // These transport controls differ between checkouts and are not read by SCRIPT.
+    let mut args = vec![
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "s",
+        "--ignore-env",
+        "STOOP_STORE",
+        "--ignore-env",
+        "STOOP_SYNC",
+        "--ignore-env",
+        "STOOP_SYNC_WRITE",
+    ];
     args.extend(extra);
     args.extend(["--", "sh", "-c", SCRIPT]);
     w.stoop(&args)
@@ -2146,7 +2159,23 @@ fn republishing_keeps_proofs_other_runs_published() {
 fn run_with_env(w: &Ws, vars: &[(&str, &str)]) -> String {
     let mut c = support::stoop();
     c.args([
-        "run", "--root", ".", "--key", "s", "--sync", "git", "--", "sh", "-c", SCRIPT,
+        "run",
+        "--root",
+        ".",
+        "--key",
+        "s",
+        "--sync",
+        "git",
+        "--ignore-env",
+        "STOOP_FULL",
+        "--ignore-env",
+        "STOOP_OFF",
+        "--ignore-env",
+        "STOOP_SYNC_WRITE",
+        "--",
+        "sh",
+        "-c",
+        SCRIPT,
     ])
     .current_dir(&w.root)
     .env(
