@@ -1813,7 +1813,7 @@ fn clean_children_publish_an_attestation_but_environment_dump_prevents_planning(
     let output = plan.output().unwrap();
     assert!(output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["jobs"][0]["code"], "unattested", "{result}");
+    assert_eq!(result["jobs"][0]["code"], "env-changed", "{result}");
     assert_eq!(result["skip"], serde_json::json!([]));
 }
 
