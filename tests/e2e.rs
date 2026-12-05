@@ -1192,6 +1192,82 @@ fn github_file_command_writes_refuse_recording() {
 }
 
 #[test]
+fn newly_assigned_file_command_destination_blocks_an_old_proof() {
+    let w = Ws::new("new-file-command-destination");
+    let path = w.root.join("fixed-output");
+    let invoke = |destination: Option<&Path>| {
+        let mut command = support::stoop();
+        command
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("fixed-store"))
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "fixed",
+                "--",
+                "sh",
+                "-c",
+                "printf x > fixed-output",
+            ]);
+        if let Some(destination) = destination {
+            command.env("GITHUB_OUTPUT", destination);
+        }
+        command.output().unwrap()
+    };
+    let first = invoke(None);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    let second = invoke(Some(&path));
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !skipped(&stderr) && stderr.contains("GitHub Actions file command"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn unmentioned_github_execution_context_changes_skip() {
+    let w = Ws::new("cross-event-context");
+    let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {
+        let out = support::stoop()
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("cross-event-store"))
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_SHA", sha)
+            .env("GITHUB_REF", git_ref)
+            .env("GITHUB_ACTOR", actor)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "cross-event",
+                "--",
+                "sh",
+                "-c",
+                "cat in.txt > /dev/null",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(invoke("push", "a", "refs/heads/main", "x").contains("recorded"));
+    let next = invoke("pull_request", "b", "refs/pull/1/merge", "y");
+    assert!(skipped(&next), "{next}");
+    let w = Ws::new("mentioned-actor");
+    w.write("in.txt", "GITHUB_ACTOR");
+    assert!(env_case(&w, "GITHUB_ACTOR", "x", &[], "run").contains("recorded"));
+    assert!(!skipped(&env_case(&w, "GITHUB_ACTOR", "y", &[], "run")));
+}
+
+#[test]
 fn runner_variable_read_by_script_invalidates_the_proof() {
     let w = Ws::new("runner-env-read");
     w.write("reader.sh", "printf '%s' \"$GITHUB_OUTPUT\" > result.txt\n");
@@ -1206,6 +1282,51 @@ fn runner_variable_read_by_script_invalidates_the_proof() {
     assert_eq!(
         fs::read_to_string(w.root.join("result.txt")).unwrap(),
         "new"
+    );
+}
+
+#[test]
+fn dynamically_assembled_nsc_name_requires_explicit_env() {
+    let w = Ws::new("nsc-dynamic-env");
+    w.write(
+        "reader.c",
+        r#"#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+ char n[32]; strcpy(n, "NSC_"); strcat(n, "VM_ID");
+ FILE *f = fopen("result.txt", "w"); if (!f) return 1;
+ const char *v = getenv(n); fputs(v ? v : "", f); return fclose(f);
+}
+"#,
+    );
+    assert!(Command::new("cc")
+        .current_dir(&w.root)
+        .args(["-O0", "reader.c", "-o", "reader"])
+        .status()
+        .unwrap()
+        .success());
+    let script = "./reader";
+    assert!(env_case_script(&w, "NSC_VM_ID", "first", &[], "run", script).contains("recorded"));
+    assert!(skipped(&env_case_script(
+        &w,
+        "NSC_VM_ID",
+        "second",
+        &[],
+        "run",
+        script
+    )));
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "first"
+    );
+    let forced = ["--env", "NSC_VM_ID", "--key", "nsc-forced"];
+    assert!(env_case_script(&w, "NSC_VM_ID", "first", &forced, "run", script).contains("recorded"));
+    let output = env_case_script(&w, "NSC_VM_ID", "second", &forced, "run", script);
+    assert!(!skipped(&output), "{output}");
+    assert_eq!(
+        fs::read_to_string(w.root.join("result.txt")).unwrap(),
+        "second"
     );
 }
 
@@ -1275,11 +1396,14 @@ fn a_clean_env_wrapper_does_not_count_unread_runner_values() {
 #[test]
 fn shell_builtin_environment_dump_counts_runner_values() {
     let w = Ws::new("shell-env-dump");
-    w.write("reader.sh", "export -p > result.txt\n");
+    w.write("reader.sh", "(export -p) > result.txt\n");
     let script = "sh reader.sh";
     assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("recorded"));
     let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
     assert!(!skipped(&result), "{result}");
+    assert!(fs::read_to_string(w.root.join("result.txt"))
+        .unwrap()
+        .contains("new"));
 }
 
 #[test]

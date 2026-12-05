@@ -7,7 +7,7 @@ pub(crate) use units::hook::safe;
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
 use crate::metrics::measure::Measure;
-use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
+use crate::pathutil::{absolutize, cwd_key, from_key, is_git_name, to_key, Physical};
 #[cfg(test)]
 use crate::proof::MAX_PROOFS;
 use crate::proof::{now, sanitize, Proof, SeenStat, Store};
@@ -3042,6 +3042,53 @@ fn diagnostic_path(path: &str, explain: bool) -> String {
     shown_text(path)
 }
 
+fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::EnvRelevance) -> bool {
+    let destinations: Vec<_> = [
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .collect();
+    if destinations.is_empty() {
+        return true;
+    }
+    let Some(targets) = &relevance.write_targets else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for dest in destinations {
+            let Ok(dest_meta) = std::fs::metadata(&dest) else {
+                return false;
+            };
+            for target in targets {
+                let path = from_key(root, target);
+                if path == dest {
+                    return false;
+                }
+                let Ok(meta) = std::fs::metadata(path) else {
+                    return false;
+                };
+                if meta.dev() == dest_meta.dev() && meta.ino() == dest_meta.ino() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, targets);
+        false
+    }
+}
+
 pub(crate) struct EnvComparison {
     pub(crate) saved: BTreeMap<String, String>,
     pub(crate) current: BTreeMap<String, String>,
@@ -3117,6 +3164,9 @@ fn env_policy(
 /// unless the same name was forced with --env, matching the existing CLI policy.
 pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvComparison> {
     let relevance = proof.env_relevance.as_ref()?;
+    if !file_command_targets_match(cx.root, relevance) {
+        return None;
+    }
     let o = cx.o;
     let included = |name: &String| !o.ignore_env.contains(name) || o.env.contains(name);
     let candidates: Vec<String> = cx
@@ -4230,11 +4280,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
-            let relevance = if hook.is_some() || trace.reads_full_environment {
+            let mut relevance = if hook.is_some() || trace.reads_full_environment {
                 crate::env_relevance::record_all(&env_candidates, &mention)
             } else {
                 crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
             };
+            let mut write_targets: Vec<_> = trace
+                .file_command_writes
+                .iter()
+                .map(|path| to_key(root, path))
+                .collect();
+            write_targets.sort();
+            relevance.write_targets = Some(write_targets);
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let env = cx
                 .env_now

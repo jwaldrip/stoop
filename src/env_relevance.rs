@@ -30,6 +30,9 @@ pub(crate) struct EnvRelevance {
     /// Unit hooks count every name until their own relevance handling is available.
     #[serde(default)]
     pub full_environment: bool,
+    /// Every observed write target, used to guard future Actions file-command paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_targets: Option<Vec<String>>,
 }
 
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
@@ -217,7 +220,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         }
     };
     let shell_dump = regex::bytes::Regex::new(
-        r"(?m)(?:^|[;&|])[\t ]*(?:export(?:[\t ]+-p)?|declare[\t ]+-[px]|set)(?:[\t ]*(?:$|[;&|>]))",
+        r"(?m)(?:^|[^A-Za-z0-9_])(?:export(?:[ \t]+-p)?|(?:declare|typeset)[ \t]+-[px]|compgen[ \t]+-e|printenv|env|set[ \t]*(?:[;|)&>`]|$)|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
     )
     .expect("constant shell dump pattern");
     let overlap = wanted
@@ -311,22 +314,7 @@ fn scan_all() -> bool {
     std::env::var_os("STOOP_ENV_SCAN_ALL").is_some_and(|v| v == "1")
 }
 
-fn stable_github_context(name: &str) -> bool {
-    [
-        "GITHUB_RUN_ATTEMPT",
-        "GITHUB_EVENT_NAME",
-        "GITHUB_ACTOR",
-        "GITHUB_SHA",
-        "GITHUB_EVENT_PATH",
-    ]
-    .contains(&name)
-        || name.starts_with("GITHUB_REF")
-}
-
 pub(crate) fn runner_volatile(name: &str) -> bool {
-    if stable_github_context(name) {
-        return false;
-    }
     ["HOSTNAME", "INVOCATION_ID", "JOURNAL_STREAM"].contains(&name)
         || [
             "GITHUB_",
@@ -345,8 +333,6 @@ fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'stati
         Some("forced by --env")
     } else if crate::volatile::mentioned(name, mention) {
         Some("named in command")
-    } else if stable_github_context(name) {
-        Some("GitHub execution context")
     } else if implicit(name) {
         Some("allowlisted")
     } else if !scan_all() && !runner_volatile(name) {
@@ -365,7 +351,9 @@ pub(crate) fn record(
 ) -> EnvRelevance {
     // Environment dumps expose every name, including names absent from input files.
     let words: Vec<_> = mention
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`')
+        })
         .filter(|word| !word.is_empty())
         .collect();
     let dumps_environment = words.iter().enumerate().any(|(i, word)| {
@@ -382,7 +370,16 @@ pub(crate) fn record(
                 && words
                     .get(i + 1)
                     .is_none_or(|arg| *arg == "-p" || arg.starts_with('>')))
+            || (matches!(*word, "declare" | "typeset")
+                && words
+                    .get(i + 1)
+                    .is_some_and(|arg| matches!(*arg, "-p" | "-x")))
+            || (*word == "compgen" && words.get(i + 1) == Some(&"-e"))
             || (*word == "set" && words.get(i + 1).is_none_or(|arg| arg.starts_with('>')))
+            || (*word == "cat"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|arg| arg.starts_with("/proc/") && arg.ends_with("/environ")))
     }) || inputs
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
@@ -417,6 +414,7 @@ pub(crate) fn record(
         complete: scanned.complete,
         mention_hash: mention_hash(mention),
         full_environment: false,
+        write_targets: None,
     }
 }
 
@@ -437,6 +435,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         complete: false,
         mention_hash: mention_hash(mention),
         full_environment: true,
+        write_targets: None,
     }
 }
 
@@ -888,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_ids_are_scanned_but_execution_context_always_counts() {
+    fn runner_ids_and_context_are_scanned() {
         let volatile = names(&[
             "GITHUB_ENV",
             "GITHUB_OUTPUT",
@@ -925,7 +924,7 @@ mod tests {
             }
         }
         for name in context {
-            assert!(proof.reasons.contains_key(&name), "{name}");
+            assert!(!proof.reasons.contains_key(&name), "{name}");
         }
     }
 

@@ -194,7 +194,8 @@ BLIND SPOTS
   By default only CI_, GITHUB_, ACTIONS_, RUNNER_, NSC_, and NAMESPACE_
   names can be excluded by scanning traced inputs. STOOP_ENV_SCAN_ALL=1
   extends this heuristic to other names. The scan cannot observe getenv:
-  dynamically assembled or encoded names can be missed even by default.
+  dynamically assembled or encoded names, including NSC_VM_ID, can be missed
+  and a skip can leave stale output.
   Use --env NAME for those dependencies. --ignore-env NAME exempts one.
 ";
 

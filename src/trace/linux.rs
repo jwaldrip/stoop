@@ -3778,6 +3778,7 @@ impl Tracer<'_> {
 
     /// Record a write, and what the path held before the first one. Returns the key when in scope.
     fn write(&mut self, raw: &Path, follows: bool) -> Option<String> {
+        self.t.file_command_writes.insert(raw.to_path_buf());
         self.rec.as_ref()?;
         self.footprint_write(raw, follows);
         if !self.t.oid_attrs_changed

@@ -32,6 +32,8 @@ struct RecordedEnvRelevance {
     mention_hash: String,
     #[serde(default)]
     full_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_targets: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
