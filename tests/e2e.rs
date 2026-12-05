@@ -1661,6 +1661,31 @@ fn shell_mode_keys_on_script_content_not_its_file_name() {
 }
 
 #[test]
+fn shell_step_tracks_multiple_commands_as_one_proof() {
+    let w = Ws::new("shell-multiple-commands");
+    w.write("first.txt", "one");
+    w.write("second.txt", "two");
+    let script = w.root.join("step.sh");
+    fs::write(
+        &script,
+        "cat first.txt >/dev/null\ncat second.txt >/dev/null\n",
+    )
+    .unwrap();
+    let run = || w.stoop(&["sh", script.to_str().unwrap()]);
+
+    let (status, first) = run();
+    assert_eq!(status, 0, "{first}");
+    assert!(first.contains("recorded"), "{first}");
+    let (_, second) = run();
+    assert!(skipped(&second), "{second}");
+    w.write("second.txt", "changed");
+    let (status, changed) = run();
+    assert_eq!(status, 0, "{changed}");
+    assert!(!skipped(&changed), "{changed}");
+    assert!(changed.contains("second.txt"), "{changed}");
+}
+
+#[test]
 fn mkdir_over_existing_ancestors_does_not_hide_the_inputs() {
     // `mkdir -p` (and Rust's create_dir_all, and so cargo) calls mkdir on every ancestor
     // of the target, top down. Those calls fail with EEXIST. They once turned the whole

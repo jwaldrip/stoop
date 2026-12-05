@@ -69,7 +69,9 @@ steps:
   - run: stoop run -- cargo test
 ```
 
-The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. To wrap every shell step instead, set `defaults.run.shell: stoop sh {0}` at the job level.
+The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold.
+
+To check shell steps as whole units, set `defaults.run.shell: stoop sh {0}` at the job level. The key covers the script and its job, workflow, working directory, and matrix context; the trace follows the commands it starts. A matching proof skips the entire step, including setup commands within it. Wrap only steps whose work is safe to skip: steps that must publish, notify, write outside the repository, or otherwise produce external side effects need an ordinary shell instead. Repository outputs must already match, or be explicitly restored, before a step can skip. The tracer has limits; read [blind spots](https://stoop.build/docs/blind-spots.html) and explicitly declare environment dependencies that cannot be discovered.
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 
