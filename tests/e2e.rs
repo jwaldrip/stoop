@@ -65,6 +65,32 @@ fn skipped(s: &str) -> bool {
 }
 
 #[test]
+fn option_miss_also_reports_all_changed_files() {
+    let w = Ws::new("mixed-options-and-files");
+    let script = "cat in.txt > out.txt";
+    assert!(w.sh(script).1.contains("recorded"));
+    fs::remove_file(w.root.join("in.txt")).unwrap();
+    fs::remove_file(w.root.join("out.txt")).unwrap();
+    let (_, output) = w.stoop(&[
+        "explain",
+        "--root",
+        ".",
+        "--key",
+        "t",
+        "--allow-network",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ]);
+    assert!(output.contains("options changed"), "{output}");
+    assert!(
+        output.contains("input in.txt") && output.contains("output out.txt"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_missing_command_still_exits_127_with_the_same_output() {
     let w = Ws::new("missing-command");
     let out = support::stoop()
@@ -1347,7 +1373,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
         lines,
         [
             "  changed: env `DIAG_ALPHA` (named in file in.txt)",
-            "  changed (added): env `DIAG_BETA` (named in file in.txt)",
+            "  changed (added): env `DIAG_BETA` (counted by default)",
             "  changed (removed): env `DIAG_CHARLIE` (named in file in.txt)",
         ],
         "{output}"
@@ -1380,7 +1406,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
         .collect();
     assert_eq!(lines.len(), 25, "{output}");
     assert!(
-        lines.contains(&"  changed (added): env `DIAG_24` (named in file in.txt)"),
+        lines.contains(&"  changed (added): env `DIAG_24` (counted by default)"),
         "{output}"
     );
     assert!(!output.contains("secret"), "{output}");

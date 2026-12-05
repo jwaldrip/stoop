@@ -217,7 +217,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         }
     };
     let shell_dump = regex::bytes::Regex::new(
-        r"(?m)(?:^|[;&|])[\t ]*(?:export[\t ]+-p|declare[\t ]+-[px]|set)(?:[\t ]*(?:$|[;&|>]))",
+        r"(?m)(?:^|[;&|])[\t ]*(?:export(?:[\t ]+-p)?|declare[\t ]+-[px]|set)(?:[\t ]*(?:$|[;&|>]))",
     )
     .expect("constant shell dump pattern");
     let overlap = wanted
@@ -353,7 +353,11 @@ pub(crate) fn record(
                             .get(i + 2)
                             .is_some_and(|next| !next.contains('=') && !next.starts_with('-'))
                 }))
-            || (*word == "export" && words.get(i + 1) == Some(&"-p"))
+            || (*word == "export"
+                && words
+                    .get(i + 1)
+                    .is_none_or(|arg| *arg == "-p" || arg.starts_with('>')))
+            || (*word == "set" && words.get(i + 1).is_none_or(|arg| arg.starts_with('>')))
     }) || inputs
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
@@ -441,6 +445,15 @@ pub(crate) fn current(
     let mut maybe_new = Vec::new();
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced) {
+            let reason = if reason == "counted by default" {
+                saved
+                    .reasons
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or(reason)
+            } else {
+                reason
+            };
             relevant.insert(name.clone(), reason.into());
         } else if let Some(reason) = saved.reasons.get(name) {
             relevant.insert(name.clone(), reason.clone());
