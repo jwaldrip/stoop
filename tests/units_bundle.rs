@@ -293,7 +293,12 @@ fn a_passing_hook_records_the_roster_and_saved_whole_proof_digest() {
 #[test]
 fn legacy_bundle_proof_without_network_option_runs_whole() {
     let f = Fixture::new();
-    success(&f.run(&[], Some("{changed:*.t}"), &[]));
+    success(
+        &f.run_command(&[], Some("{changed:*.t}"), &[])
+            .env_remove("STOOP_FULL")
+            .output()
+            .unwrap(),
+    );
     let path = only_file(&f.root.join(".stoop/proofs"));
     let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     file["proofs"][0]
@@ -970,7 +975,12 @@ fn a_warm_whole_command_hit_never_runs_the_suite_inventory() {
     let log_text = log.to_str().unwrap();
     let env = [("PATH", path.as_str()), ("STOOP_TEST_GIT_LOG", log_text)];
     // The first run records a suite, so the inventory runs and the shim logs it.
-    success(&f.run(&[], Some("{changed:*.t}"), &env));
+    success(
+        &f.run_command(&[], Some("{changed:*.t}"), &env)
+            .env_remove("STOOP_FULL")
+            .output()
+            .unwrap(),
+    );
     f.one_bundle();
     let recorded = fs::read_to_string(&log).unwrap();
     assert!(
