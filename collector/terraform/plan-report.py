@@ -11,7 +11,9 @@ import sys
 # common diagnostic words, but never echo unknown tokens supplied by a provider.
 WORDS = set('error warning failed failure invalid missing unsupported unexpected could cannot unable to create creating update updating delete deleting read reading get getting list listing set setting the a an of for from in on with at is was not no resource resources provider configuration argument attribute value type required already exists permission denied access authentication authorization timeout exceeded request response quota limit service api project repository registry state plan apply change changes conflict unavailable internal operation while and or must be have has as by into during'.split())
 IDENTIFIER = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-ADDRESS = re.compile(r'^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?)*$')
+INDEX = r'\[(?:"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"|[0-9]+)\]'
+ADDRESS = re.compile(rf'^[A-Za-z_][A-Za-z0-9_]*(?:{INDEX})?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:{INDEX})?)*$')
+INDEX_PATTERN = re.compile(INDEX)
 
 
 def address(value):
@@ -20,7 +22,7 @@ def address(value):
     def label(match):
         digest = hashlib.sha256(match.group(0).encode('utf-8')).hexdigest()[:16]
         return f'[<key:{digest}>]'
-    return re.sub(r'\[[^\]]*\]', label, value)
+    return INDEX_PATTERN.sub(label, value)
 
 
 def action(actions):

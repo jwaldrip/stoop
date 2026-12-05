@@ -40,6 +40,19 @@ class PlanReportTest(unittest.TestCase):
         self.assertNotEqual(lines[0], lines[1])
         self.assertNotIn('private', result)
 
+    def test_quoted_indices_cannot_escape_redaction(self):
+        keys = ['private].dotted["fragment', 'another].dotted["fragment', 'backslash\\and"quote']
+        resources = [{'address': 'item.example[' + json.dumps(key) + ']', 'change': {'actions': ['delete']}} for key in keys]
+        resources.append(resources[0])
+        resources.append({'address': 'item.example[not-supported].private', 'change': {'actions': ['delete']}})
+        result = self.report('changes', json.dumps({'resource_changes': resources}))
+        lines = result.splitlines()
+        self.assertEqual(lines[0], lines[3])
+        self.assertNotEqual(lines[0], lines[1])
+        self.assertEqual(lines[4], 'change: <redacted> delete')
+        for secret in ('private', 'dotted', 'fragment', 'backslash', 'quote', 'not-supported'):
+            self.assertNotIn(secret, result)
+
     def test_show_error_classifies_without_echoing_values(self):
         for content, category in (
             ('Failed to load plugin schemas for private-secret 123456789', 'provider schema or dependency'),
