@@ -227,8 +227,10 @@ fn hung_probe_is_killed_at_lookup_deadline() {
     let probe =
         "if test -e probe-hang; then echo $$ > probe.pid; exec sleep 60; else printf ok; fi";
     let options = ["--ignore", "fail", "--probe", probe];
-    recorded(&work.invoke(&options, SCRIPT, None));
-    let control = work.invoke(&options, SCRIPT, None);
+    // Keep the lookup-timeout variable present from the recorded run so the later
+    // lookup tests the hung probe rather than rescanning inputs for a new name.
+    recorded(&work.invoke(&options, SCRIPT, Some("1s")));
+    let control = work.invoke(&options, SCRIPT, Some("1s"));
     assert!(
         err(&control).contains("stoop: skip"),
         "normal probe did not skip: {}",
