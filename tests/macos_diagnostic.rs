@@ -151,7 +151,9 @@ fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_record
     }
     w.no_proof_written();
     assert!(!dtrace_left(), "a DTrace process is left after the run");
-    if !stderr.contains(" 0 tracer loss or error line(s)") {
+    if !stderr.contains(" 0 tracer loss or error line(s)")
+        && !stderr.contains("DTrace diagnostic verdict: no loss announced")
+    {
         // DTrace reported a loss or an error, so the exact lists may be short. The lower bounds
         // still hold: the command read its input, and most of its lookups were seen. A run that
         // always reports a loss fails here.

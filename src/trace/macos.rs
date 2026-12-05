@@ -656,7 +656,12 @@ impl Observer {
         self.losses += lines.max(1);
         self.flag(format!(
             "the tracer wrote to its error stream: {}",
-            shown_text(first)
+            first
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(600)
+                .collect::<String>()
+                .replace('\n', " / ")
         ));
     }
 
