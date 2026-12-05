@@ -1552,6 +1552,10 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         (decision, how)
     };
     let mut status = serde_json::json!({"event": "result", "decision": decision, "how": how, "key": outcome.key, "traced": traced, "exit": outcome.status, "started": started_command});
+    if decision == "refused" {
+        status["reason"] = serde_json::json!("command refused before launch; see stderr");
+        status["traced"] = serde_json::Value::Null;
+    }
     if let run::How::Skipped {
         restored: Some(restored),
         ..
