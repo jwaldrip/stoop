@@ -683,6 +683,9 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
     if recorded_env.contains_key("STOOP_LEARN_VOLATILE") {
         values.insert("STOOP_LEARN_VOLATILE".to_owned(), "0".to_owned());
     }
+    if recorded_env.contains_key("STOOP_SPLIT") {
+        values.insert("STOOP_SPLIT".to_owned(), "1".to_owned());
+    }
     for &(name, value) in extra {
         if !name.starts_with("STOOP_") || recorded_env.contains_key(name) {
             values.insert(name.to_owned(), value.to_owned());
@@ -713,11 +716,16 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
         env_excluded,
         ignore,
     };
-    Some(
-        blake3::hash(&serde_json::to_vec(&canonical).ok()?)
-            .to_hex()
-            .to_string(),
-    )
+    let digest = blake3::hash(&serde_json::to_vec(&canonical).ok()?)
+        .to_hex()
+        .to_string();
+    if bundle["guard_digest"].as_str() != Some(digest.as_str()) {
+        eprintln!(
+            "model guard mismatch: recorded={guard} current={}",
+            serde_json::to_string(&canonical).ok()?
+        );
+    }
+    Some(digest)
 }
 
 /// Identify a fixture path with the same regular-file, link, absence and directory identities as the engine.

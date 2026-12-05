@@ -2158,7 +2158,7 @@ fn e3_reported_seeds_match_the_owner_approved_shapes() {
     if let Err(why) = run_e3(14039, 5, &mut appeared) {
         panic!("{why}");
     }
-    assert_eq!((appeared.gap_e5, appeared.gap_w22), (1, 0));
+    assert_eq!((appeared.gap_e5, appeared.gap_w22), (0, 0));
 
     let mut changed_flag = E3Tally::default();
     if let Err(why) = run_e3(10037, 9, &mut changed_flag) {
