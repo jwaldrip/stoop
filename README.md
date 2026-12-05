@@ -65,9 +65,11 @@ After checkout, add the action once, then wrap the commands you want it to check
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963
+  - uses: jwaldrip/stoop@v0.5.1
   - run: stoop run -- cargo test
 ```
+
+For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
 
 The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. To wrap every shell step instead, set `defaults.run.shell: stoop sh {0}` at the job level.
 
