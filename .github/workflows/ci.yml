@@ -16,6 +16,21 @@ env:
   STOOP_REPORT: "off"
 
 jobs:
+  docs_refs:
+    name: Documentation release refs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check documentation release tags
+        # stoop: unwrapped -- checks current tags and published GitHub releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m unittest discover -s .github -p 'test_check_doc_refs.py'
+          python3 .github/check_doc_refs.py
+
   lint:
     if: github.event_name == 'pull_request'
     name: fmt and clippy (Linux)
