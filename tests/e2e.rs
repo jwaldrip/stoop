@@ -1144,8 +1144,21 @@ fn runner_variable_not_named_in_inputs_does_not_invalidate() {
         "RUNNER_TRACKING_ID",
     ] {
         let w = Ws::new(&format!("runner-env-unused-{name}"));
-        assert!(env_case(&w, name, "old", &[], "run").contains("recorded"));
-        assert!(skipped(&env_case(&w, name, "new", &[], "run")), "{name}");
+        let (old, new) = if name == "GITHUB_OUTPUT" {
+            let old = w.root.with_extension("old-output");
+            let new = w.root.with_extension("new-output");
+            fs::write(&old, "").unwrap();
+            fs::write(&new, "").unwrap();
+            (
+                old.to_string_lossy().into_owned(),
+                new.to_string_lossy().into_owned(),
+            )
+        } else {
+            ("old".to_string(), "new".to_string())
+        };
+        assert!(env_case(&w, name, &old, &[], "run").contains("recorded"));
+        let output = env_case(&w, name, &new, &[], "run");
+        assert!(skipped(&output), "{name}: {output}");
     }
 }
 
