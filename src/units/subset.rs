@@ -52,7 +52,7 @@ pub(crate) fn execute(
         return Attempt::Decided(engine::unrun());
     };
     let ignore = attribution::ignore_for(cx, store);
-    let guard = attribution::guard_of(cx, &ignore, pending);
+    let guard = attribution::guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
     let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
     match bundle::keep(store, pending, key, guard, |view| {
         engine::judge_units(&judged, view)
@@ -103,7 +103,8 @@ pub(crate) fn learn(
         return;
     }
     let ignore = attribution::ignore_for(cx, store);
-    let guard = attribution::guard_of(cx, &ignore, pending);
+    let guard =
+        attribution::guard_of_with_proofs(cx, &ignore, pending, std::slice::from_ref(proof));
     let judged = Judged::new(cx, pending, std::slice::from_ref(proof), max_age);
     let (mut pass, units) = match bundle::keep(store, pending, key, guard, |view| {
         engine::learn(&judged, view)

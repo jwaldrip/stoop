@@ -230,7 +230,7 @@ impl<'a> Judged<'a> {
             suite: pending.suite(),
             roster: pending.units(),
             proofs,
-            guard: guard_now(cx, pending),
+            guard: guard_now(cx, pending, proofs),
             unit_env: pending.unit_env(),
             unit_env_digest: pending.unit_env_digest(),
             max_age,
@@ -555,14 +555,14 @@ fn grouped() -> bool {
 
 /// The guard digest the run would record now (spec 3.6). It is built as `attribution::pass` builds its guard, so a
 /// version and the whole proof agree on it.
-fn guard_now(cx: &RunCx<'_>, pending: &Pending) -> String {
+fn guard_now(cx: &RunCx<'_>, pending: &Pending, proofs: &[Proof]) -> String {
     let ignore = Ignore::new(
         &cx.o.ignore,
         Some(&cx.root.join(".stoopignore")),
         &cx.o.transient,
     );
     LaunchGuard {
-        env: cx.env_now.clone(),
+        env: super::attribution::guard_env(cx, proofs),
         env_excluded: cx.env_excluded.clone(),
         ignore: ignore.patterns(),
         unit_env: pending.unit_env_digest(),
