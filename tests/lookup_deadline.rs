@@ -397,12 +397,11 @@ fn recorded_proof_reports_when_foreign_refusal_remains() {
 }
 
 #[test]
-fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
+fn timed_out_forced_failure_invalidates_prior_proof() {
     let work = Work::new("forced-timeout");
     let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
     let options = ["--ignore", "fail", "--probe", probe];
     recorded(&work.invoke(&options, SCRIPT, None));
-    let proof = fs::read(work.store.join("proofs/deadline.json")).unwrap();
     fs::write(work.root.join("probe-hang"), b"yes").unwrap();
     fs::write(work.root.join("fail"), b"yes").unwrap();
     let mut command = work.command();
@@ -417,19 +416,15 @@ fn timed_out_forced_failure_without_opt_in_does_not_claim_a_match() {
     let start = Instant::now();
     let out = bounded_output(command);
     timed_out(&out, start.elapsed());
-    assert_eq!(
-        fs::read(work.store.join("proofs/deadline.json")).unwrap(),
-        proof,
-        "an unvalidated forced lookup dropped a proof"
+    assert!(
+        !work.store.join("proofs/deadline.json").exists()
+            || work.store.join("proofs/deadline.refused").exists(),
+        "forced failure left a reusable proof"
     );
-    assert!(!work.store.join("proofs/deadline.refused").exists());
     fs::remove_file(work.root.join("probe-hang")).unwrap();
     let next = work.invoke(&options, SCRIPT, Some("0"));
-    assert!(
-        err(&next).contains("stoop: skip"),
-        "default policy did not preserve the prior proof: {}",
-        err(&next)
-    );
+    assert_eq!(next.status.code(), Some(37), "{}", err(&next));
+    assert!(!err(&next).contains("stoop: skip"), "{}", err(&next));
 }
 
 #[test]

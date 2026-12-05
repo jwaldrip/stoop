@@ -1888,8 +1888,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if may_record
         && runtime.launched
         && !runtime.diagnostic
-        && outcome.status != 0
-        && (drop_on_failure || matched_failure || full)
+        && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
+            || (full && runtime.lookup_timed_out))
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
@@ -1921,7 +1921,9 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             match dropped {
                 Ok(count) if count > 0 => {
                     runtime.report.dropped = count;
-                    let reason = if matched_failure {
+                    let reason = if full && runtime.lookup_timed_out && outcome.status == 0 {
+                        "the forced lookup timed out"
+                    } else if matched_failure {
                         "the command failed although its inputs matched a proof"
                     } else {
                         "the command failed"
