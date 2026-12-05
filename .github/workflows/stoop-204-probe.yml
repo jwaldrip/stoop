@@ -1,0 +1,22 @@
+name: StoOp 204 x86 probe
+on:
+  push:
+    branches: [probe/stoop-204-x86]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Probe seeded model test
+        run: |
+          set +e
+          (sleep 300; echo 'Process snapshot'; ps -eo pid,ppid,stat,wchan:30,cmd) &
+          watcher=$!
+          timeout 600 cargo test --test units_split model_split_runs_give_the_full_runs_verdict -- --nocapture
+          status=$?
+          kill "$watcher" 2>/dev/null || true
+          wait "$watcher" 2>/dev/null || true
+          exit "$status"
