@@ -685,6 +685,7 @@ fn time_lines_print_only_with_debug_on_hooked_runs() {
     }
 
     let s = Suite::new();
+    s.write("tests/a.flag", "old\n");
     success(&passed(&s, &[], &[SPLIT]));
     let unprofiled = split(&s, &[]);
     success(&unprofiled);
