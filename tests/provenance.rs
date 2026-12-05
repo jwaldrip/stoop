@@ -48,7 +48,7 @@ impl Workspace {
             1
         };
         if let Some(provenance) = provenance {
-            let mention = format!("sh -c {SCRIPT} ");
+            let mention = format!("false:sh -c {SCRIPT} ");
             proof["env_relevance"] = serde_json::json!({
                 "reasons": {"PATH": "allowlisted"},
                 "ignored": [],
