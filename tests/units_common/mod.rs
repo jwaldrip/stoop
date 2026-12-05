@@ -679,11 +679,15 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
         ("HOME".to_owned(), s.outside.to_str()?.to_owned()),
         ("LOG".to_owned(), s.log.to_str()?.to_owned()),
     ]);
-    let recorded_env = guard["env"].as_object()?;
-    if recorded_env.contains_key("STOOP_LEARN_VOLATILE") {
+    let contains = |name: &str| {
+        guard["env"]
+            .as_object()
+            .is_some_and(|env| env.contains_key(name))
+    };
+    if contains("STOOP_LEARN_VOLATILE") {
         values.insert("STOOP_LEARN_VOLATILE".to_owned(), "0".to_owned());
     }
-    if recorded_env.contains_key("STOOP_SPLIT") {
+    if contains("STOOP_SPLIT") {
         values.insert("STOOP_SPLIT".to_owned(), "1".to_owned());
     }
     for name in [
@@ -693,12 +697,12 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
         "STOOP_CHANGED_INPUTS_FILE",
         "STOOP_UNITS",
     ] {
-        if recorded_env.contains_key(name) {
+        if contains(name) {
             values.insert(name.to_owned(), String::new());
         }
     }
     for &(name, value) in extra {
-        if !name.starts_with("STOOP_") || recorded_env.contains_key(name) {
+        if !name.starts_with("STOOP_") || contains(name) {
             values.insert(name.to_owned(), value.to_owned());
         }
     }
