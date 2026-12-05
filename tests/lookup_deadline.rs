@@ -241,9 +241,10 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
         command
             .env("GITHUB_ACTIONS", "true")
             .env("RUNNER_TEMP", &work.base)
+            .args(["run", "--root", ".", "--key", "deadline"])
+            .args(CONTROL_ENV_OPTIONS)
             .args([
-                "run", "--root", ".", "--key", "deadline", "--ignore", "fail", "--probe", probe,
-                "--", "sh", "-c", SCRIPT,
+                "--ignore", "fail", "--probe", probe, "--", "sh", "-c", SCRIPT,
             ]);
         if let Some(timeout) = timeout {
             command.env("STOOP_LOOKUP_TIMEOUT", timeout);
