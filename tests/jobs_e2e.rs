@@ -1041,7 +1041,7 @@ fn legacy_job_step_without_network_option_runs_again() {
         "STOOP_SYNC_WRITE",
     ];
     let first = w
-        .command_with_options(script, "1", &options)
+        .command_with_options(script, "0", &options)
         .output()
         .unwrap();
     assert!(
@@ -2018,7 +2018,7 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
         "ubuntu-latest"
     };
     let workflow = format!(
-        "name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh --ignore-env NAMESPACE_GITHUB_RUNTIME {{0}}\njobs:\n  stoop-plan:\n    runs-on: {runner}\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n",
+        "name: fixture\non: push\ndefaults:\n  run:\n    shell: stoop sh --ignore-env NAMESPACE_GITHUB_RUNTIME --ignore-env STOOP_FULL {{0}}\njobs:\n  stoop-plan:\n    runs-on: {runner}\n    steps: []\n  test:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          {}\n",
         script.trim_end()
     );
     fs::write(w.root.join(".github/workflows/ci.yml"), workflow).unwrap();
@@ -2048,8 +2048,16 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     let run = |i: usize, marker: bool, full: bool, write: &str| {
         let temp = w.temp.join(format!("run-{i}"));
         fs::create_dir_all(&temp).unwrap();
-        let mut command =
-            w.command_with_options(script, write, &["--ignore-env", "NAMESPACE_GITHUB_RUNTIME"]);
+        let mut command = w.command_with_options(
+            script,
+            write,
+            &[
+                "--ignore-env",
+                "NAMESPACE_GITHUB_RUNTIME",
+                "--ignore-env",
+                "STOOP_FULL",
+            ],
+        );
         command
             .env("RUNNER_TEMP", temp)
             .env("GITHUB_RUN_ID", format!("{}", 100 + i))
