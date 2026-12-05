@@ -222,6 +222,40 @@ fn zero_deadline_allows_a_delayed_lookup_to_skip() {
 }
 
 #[test]
+fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
+    let work = Work::new("timeout-ledger");
+    let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
+    let invoke = |timeout: Option<&str>| {
+        let mut command = work.command();
+        command
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &work.base)
+            .args([
+                "run", "--root", ".", "--key", "deadline", "--ignore", "fail", "--probe", probe,
+                "--", "sh", "-c", SCRIPT,
+            ]);
+        if let Some(timeout) = timeout {
+            command.env("STOOP_LOOKUP_TIMEOUT", timeout);
+        }
+        bounded_output(command)
+    };
+    recorded(&invoke(None));
+    fs::write(work.root.join("probe-hang"), b"yes").unwrap();
+    fs::write(work.root.join("fail"), b"yes").unwrap();
+    let started = Instant::now();
+    let output = invoke(Some("1s"));
+    timed_out(&output, started.elapsed());
+
+    let ledger = fs::read_to_string(work.base.join("stoop/ledger-v1.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+    assert_eq!(row["key"], "deadline");
+    assert_eq!(row["decision"], "failed");
+    assert_eq!(row["status"], 37);
+    assert_eq!(row["reason"], "lookup timed out");
+    assert_eq!(row["record"], true);
+}
+
+#[test]
 fn hung_probe_is_killed_at_lookup_deadline() {
     let work = Work::new("probe");
     let probe =
