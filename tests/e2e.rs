@@ -287,14 +287,280 @@ fn openat2_reads_are_recorded_and_changed_inputs_run_again() {
 }
 
 #[test]
-fn openat2_path_resolution_flags_remain_unrecorded() {
-    let w = Ws::new("openat2-resolve");
-    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,4); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+fn openat2_beneath_tracks_directory_type_and_file_contents() {
+    let w = Ws::new("openat2-beneath");
+    w.write("sub/in.txt", "identical");
+    w.write("other/in.txt", "identical");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"sub/in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.read(f,100); os.close(f)'";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    assert!(skipped(&w.sh(script).1));
+    w.write("sub/in.txt", "changed");
+    let (_, changed) = w.sh(script);
+    assert!(
+        !skipped(&changed) && changed.contains("in.txt changed"),
+        "{changed}"
+    );
+    w.write("sub/in.txt", "identical");
+    assert!(w.sh(script).1.contains("recorded"));
+    fs::remove_dir_all(w.root.join("sub")).unwrap();
+    std::os::unix::fs::symlink(w.root.join("other"), w.root.join("sub")).unwrap();
+    let (_, replaced) = w.sh(script);
+    assert!(
+        !skipped(&replaced) && replaced.contains("sub changed"),
+        "{replaced}"
+    );
+}
+
+#[test]
+fn openat2_missing_intermediate_is_a_nofollow_input() {
+    for (name, flags, target) in [
+        ("beneath", 8, "/stoop-openat2-no-such-target"),
+        ("no-symlinks", 4, "nonexistent"),
+    ] {
+        let w = Ws::new(&format!("openat2-missing-{name}"));
+        w.write("d/keep", "one");
+        let script = format!("python3 -c 'import ctypes,errno,sys; h=(ctypes.c_ulonglong*3)(0,0,{flags}); c=ctypes.CDLL(None,use_errno=True); f=c.syscall(437,-100,b\"d/sub/in.txt\",ctypes.byref(h),24); sys.exit(0 if f<0 and ctypes.get_errno()==errno.ENOENT else 1)'");
+        let (code, first) = w.sh(&script);
+        assert_eq!(code, 0, "{first}");
+        assert!(first.contains("stoop: recorded"), "{first}");
+        assert!(skipped(&w.sh(&script).1));
+        std::os::unix::fs::symlink(target, w.root.join("d/sub")).unwrap();
+        let (code, changed) = w.sh(&script);
+        assert_eq!(code, 1, "{changed}");
+        assert!(
+            !skipped(&changed) && changed.contains("d/sub appeared"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn openat2_can_create_a_missing_final_component() {
+    let w = Ws::new("openat2-create");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.write(f,b\"created\"); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+    assert_eq!(fs::read(w.root.join("new.txt")).unwrap(), b"created");
+}
+
+#[test]
+fn openat2_nonexclusive_creation_is_refused() {
+    let w = Ws::new("openat2-nonexclusive-create");
+    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
     let (code, output) = w.sh(script);
     assert_eq!(code, 0, "{output}");
     assert!(
-        output.contains("not recorded") && output.contains("unsupported flags or path resolution"),
+        output.contains("not recorded") && output.contains("without O_EXCL"),
         "{output}"
+    );
+}
+
+#[test]
+fn openat2_refuses_a_shared_path_mapping() {
+    let w = Ws::new("openat2-shared-path");
+    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.c_void_p(ctypes.addressof(p)),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded") && output.contains("shared path memory"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_refuses_shared_filesystem_or_descriptor_tables() {
+    for (name, flags) in [("fs", 0x200), ("files", 0x400)] {
+        let w = Ws::new(&format!("openat2-shared-{name}"));
+        w.write(
+            "share.py",
+            &format!(
+                r#"import ctypes, os, platform, signal
+c = ctypes.CDLL(None, use_errno=True)
+read, write = os.pipe()
+nr = 220 if platform.machine() == "aarch64" else 56
+child = c.syscall(nr, {flags} | signal.SIGCHLD, 0, 0, 0, 0)
+assert child >= 0, ctypes.get_errno()
+if child == 0:
+    os.read(read, 1)
+    os._exit(0)
+h = (ctypes.c_ulonglong * 3)(0, 0, 8)
+fd = c.syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+os.write(write, b"x")
+os.waitpid(child, 0)
+"#
+            ),
+        );
+        let (code, output) = w.sh("python3 share.py");
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            output.contains("not recorded")
+                && output.contains("shared file descriptor table or filesystem context"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn openat2_refuses_shared_filesystem_after_child_exec() {
+    let w = Ws::new("openat2-shared-fs-exec");
+    w.write(
+        "probe.py",
+        r#"import ctypes, os
+h = (ctypes.c_ulonglong * 3)(0, 0, 8)
+fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
+assert fd >= 0, ctypes.get_errno()
+os.read(fd, 100)
+os.close(fd)
+"#,
+    );
+    w.write(
+        "parent.py",
+        r#"import ctypes, os, platform, signal
+c = ctypes.CDLL(None, use_errno=True)
+nr = 220 if platform.machine() == "aarch64" else 56
+child = c.syscall(nr, 0x200 | signal.SIGCHLD, 0, 0, 0, 0)
+assert child >= 0, ctypes.get_errno()
+if child == 0:
+    os.execvp("python3", ["python3", "probe.py"])
+_, status = os.waitpid(child, 0)
+assert os.waitstatus_to_exitcode(status) == 0
+"#,
+    );
+    let (code, output) = w.sh("python3 parent.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("not recorded")
+            && output.contains("shared file descriptor table or filesystem context"),
+        "{output}"
+    );
+}
+
+#[test]
+fn openat2_after_vfork_child_exec_can_record() {
+    let w = Ws::new("openat2-vfork");
+    let script = "python3 -c 'import ctypes,os,subprocess; subprocess.run([\"true\"],check=True); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(script);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn openat2_tar_flags_and_supported_resolution_flags_record() {
+    let w = Ws::new("openat2-tar-flags");
+    w.write("sub/in.txt", "one");
+    let tar = "python3 -c 'import ctypes,os; d=os.open(\".\",os.O_PATH|os.O_DIRECTORY); h=(ctypes.c_ulonglong*3)(os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_DIRECTORY,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,d,b\"sub\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f); os.close(d)'";
+    let (code, output) = w.sh(tar);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+    let supported = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(0,0,6); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"sub/in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(supported);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+    std::os::unix::fs::symlink("sub/in.txt", w.root.join("link")).unwrap();
+    let nofollow = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_PATH|os.O_NOFOLLOW,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"link\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
+    let (code, output) = w.sh(nofollow);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("stoop: recorded"), "{output}");
+}
+
+#[test]
+fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
+    let w = Ws::new("openat2-refused-routes");
+    w.write("sub/in.txt", "one");
+    std::os::unix::fs::symlink("sub", w.root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("sub/in.txt", w.root.join("link")).unwrap();
+    for (path, resolve, base, cause) in [
+        ("in.txt", 1, ".", "RESOLVE_NO_XDEV"),
+        ("in.txt", 16, ".", "RESOLVE_IN_ROOT"),
+        ("in.txt", 32, ".", "RESOLVE_CACHED"),
+        ("in.txt", 64, ".", "0x40"),
+        ("/etc/passwd", 8, ".", "absolute path"),
+        ("sub/../in.txt", 8, ".", ".. component"),
+        ("alias/in.txt", 8, ".", "symbolic link"),
+        ("link", 8, ".", "symbolic link"),
+        ("status", 8, "/proc/self", "beneath /proc"),
+    ] {
+        let script = format!("python3 -c 'import ctypes,os; d=os.open({base:?},os.O_PATH|os.O_DIRECTORY); h=(ctypes.c_ulonglong*3)(0,0,{resolve}); f=ctypes.CDLL(None,use_errno=True).syscall(437,d,{path:?}.encode(),ctypes.byref(h),24); os.close(f) if f>=0 else None; os.close(d)'");
+        let (code, output) = w.sh(&script);
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            output.contains("not recorded") && output.contains(cause),
+            "{cause}: {output}"
+        );
+    }
+}
+
+#[test]
+fn openat2_concurrent_link_swaps_never_record_an_exdev() {
+    let w = Ws::new("openat2-race");
+    w.write("sub/in.txt", "one");
+    w.write("other/in.txt", "one");
+    w.write(
+        "race.py",
+        r#"import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+how = (ctypes.c_ulonglong * 3)(0, 0, 8)
+child = os.fork()
+if child == 0:
+    for _ in range(200):
+        os.rename("sub", "saved")
+        os.symlink(os.path.abspath("other"), "sub")
+        os.unlink("sub")
+        os.rename("saved", "sub")
+    os._exit(0)
+exdev = False
+for _ in range(500):
+    fd = libc.syscall(437, -100, b"sub/in.txt", ctypes.byref(how), 24)
+    if fd >= 0:
+        os.close(fd)
+    elif ctypes.get_errno() == errno.EXDEV:
+        exdev = True
+os.waitpid(child, 0)
+if exdev:
+    os.write(2, b"saw-exdev\n")
+"#,
+    );
+    let (code, output) = w.sh("python3 race.py");
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !output.contains("saw-exdev") || output.contains("not recorded"),
+        "{output}"
+    );
+}
+
+#[test]
+fn tar_extract_records_and_invalidates_an_archive_change() {
+    let w = Ws::new("openat2-real-tar");
+    w.write("source/sub/in.txt", "one");
+    fs::create_dir(w.root.join("out")).unwrap();
+    assert!(Command::new("tar")
+        .args(["-cf", "a.tar", "-C", "source", "."])
+        .current_dir(&w.root)
+        .status()
+        .unwrap()
+        .success());
+    // Child output bypasses libtest's per-test capture so CI records the installed tar.
+    let _ = Command::new("dpkg-query").args(["-W", "tar"]).status();
+    let (code, first) = w.sh("tar -xf a.tar -C out");
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    assert!(skipped(&w.sh("tar -xf a.tar -C out").1));
+    w.write("source/sub/in.txt", "two");
+    assert!(Command::new("tar")
+        .args(["-cf", "a.tar", "-C", "source", "."])
+        .current_dir(&w.root)
+        .status()
+        .unwrap()
+        .success());
+    let (_, changed) = w.sh("tar -xf a.tar -C out");
+    assert!(
+        !skipped(&changed) && changed.contains("a.tar changed"),
+        "{changed}"
     );
 }
 
