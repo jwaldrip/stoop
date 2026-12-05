@@ -1894,6 +1894,13 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     initialize_runtime(&o, record, shadow, full);
     let mut outcome = run_core(o, explain, observe_runners);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
+    if may_record && runtime.launched && outcome.status != 0 && env_switch("GITHUB_ACTIONS", true) {
+        eprintln!(
+            "::error title=stoop::{}: command failed with exit status {}",
+            safe(&outcome.key),
+            outcome.status
+        );
+    }
     if let Some(created) = runtime.matched.filter(|_| outcome.status != 0) {
         let message = format!(
             "{}: the command exited {} although its inputs matched a proof from {}",
