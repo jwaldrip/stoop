@@ -844,6 +844,24 @@ fn runner_variable_read_by_script_invalidates_the_proof() {
 }
 
 #[test]
+fn environment_dump_readers_count_unnamed_variables() {
+    for (name, script) in [
+        ("env", "env > /dev/null"),
+        ("printenv", "printenv > /dev/null"),
+        ("proc-environ", "cat /proc/self/environ > /dev/null"),
+    ] {
+        let w = Ws::new(&format!("environment-dump-{name}"));
+        let first = env_case_script(&w, "DUMP_CONTROL", "old", &[], "run", script);
+        assert!(first.contains("recorded"), "{name}: {first}");
+        let second = env_case_script(&w, "DUMP_CONTROL", "new", &[], "run", script);
+        assert!(
+            !skipped(&second) && second.contains("env `DUMP_CONTROL` changed"),
+            "{name}: {second}"
+        );
+    }
+}
+
+#[test]
 fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
     let w = Ws::new("env-in-file");
     w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");

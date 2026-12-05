@@ -4208,7 +4208,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
-            let relevance = if hook.is_some() {
+            let relevance = if hook.is_some() || trace.reads_full_environment {
                 crate::env_relevance::record_all(&env_candidates, &mention)
             } else {
                 crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)

@@ -3509,6 +3509,12 @@ impl Tracer<'_> {
     /// The kernel loads shebang and ELF interpreters without a traceable open syscall.
     fn exec_path(&mut self, pid: i32, mut path: PathBuf) {
         use std::io::Read;
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("env" | "printenv")
+        ) {
+            self.t.reads_full_environment = true;
+        }
         if self.rec.is_none() {
             return;
         }
@@ -3942,6 +3948,9 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if content && p.starts_with("/proc") && p.file_name() == Some(OsStr::new("environ")) {
+            self.t.reads_full_environment = true;
+        }
         if p == Path::new("/dev/userfaultfd") {
             self.flag("it opened /dev/userfaultfd, which can alter traced memory");
         }
