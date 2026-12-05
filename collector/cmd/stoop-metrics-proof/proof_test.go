@@ -214,6 +214,45 @@ func TestProofRejectsReportVerificationBypasses(t *testing.T) {
 		})
 	}
 }
+func TestDisabledTotalsUsesFreshHostingCacheKey(t *testing.T) {
+	server, out := proofServer(t, false, false, false, "")
+	defer server.Close()
+	seen := map[string]bool{}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/totals" {
+			cookie, err := r.Cookie("__session")
+			if err != nil || !validBadgeID(cookie.Value) || seen[cookie.Value] {
+				// Simulate a cached canonical response or a reused cache key.
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			seen[cookie.Value] = true
+		}
+		r.URL.Scheme = "http"
+		r.URL.Host = strings.TrimPrefix(server.URL, "http://")
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		for key, values := range resp.Header {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+	for range 2 {
+		if err := runProof(t, proxy, out, false, false, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("got %d fresh cache keys, want 2", len(seen))
+	}
+}
+
 func TestProofRejectsBrokenDisabledReads(t *testing.T) {
 	for _, kind := range []string{"disabled-status", "disabled-cache", "disabled-body"} {
 		t.Run(kind, func(t *testing.T) {

@@ -111,10 +111,8 @@ def check_switches(plan, values):
         prior = outputs.get(name, {"value": False})
         require(isinstance(prior, dict) and type(prior.get("value")) is bool,
                 f"invalid prior {name} output")
-    require(not current["reports_accepted"] and not current["developer_reports_accepted"],
-            "report intake stays disabled until verified project attribution and repository-ID scoping land (STOOP-REPORT-01, STOOP-DELETE-01)")
-    require(not current["reads_accepted"],
-            "uncached reads stay disabled until privacy-preserving badge cost controls, separate refresh capacity and log-sink inventory are complete (STOOP-READ-01, STOOP-LOGS-01)")
+    require(not current["developer_reports_accepted"],
+            "developer report intake stays disabled (STOOP-REPORT-01, STOOP-DELETE-01)")
     require(not current["badge_reads_accepted"],
             "badge reads stay disabled until a reviewed change removes this lock")
     require(not current["auth_routes_accepted"],
@@ -393,8 +391,14 @@ def check_plan(root, plan):
             require(kind in DELETABLE, "deletion of this resource type is not allowed")
         else:
             raise ValueError("unknown resource action")
+        if kind == "google_cloud_run_v2_service" and "create" in actions:
+            require(not switches["reports_accepted"] and not switches["reads_accepted"],
+                    "Cloud Run creation and replacement require reports and totals off")
         if actions != ["delete"]:
             check_after(kind, change.get("after"), change, project, switches)
+    if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
+        require("google_cloud_run_v2_service" in singletons,
+                "enabling reports or totals requires an existing Cloud Run service in the plan")
     if root == "bootstrap":
         require(set(rules) == {"google_firebaserules_ruleset", "google_firebaserules_release"},
                 "Firestore ruleset and release are both required")
@@ -428,6 +432,9 @@ def main():
         print(f"plan rejected: {error}", file=sys.stderr)
         return 1
     print(f"plan accepted: {args.root}, {count} managed changes, {'initial' if first_plan else 'existing'} state")
+    if args.root == "runtime":
+        names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted")
+        print("switches: " + ", ".join(f"{name}={str(variable(plan, name)).lower()}" for name in names))
     actions = {"create": 0, "update": 0, "replace": 0, "delete": 0, "no-op": 0}
     for resource in plan.get("resource_changes", []):
         if resource.get("mode") != "managed":

@@ -60,6 +60,7 @@ const DOCS = [
   ["stoopignore", ".stoopignore"],
   ["blind-spots", "Blind spots"],
   ["faq", "FAQ"],
+  ["privacy", "Metrics privacy"],
   ["roadmap", "Roadmap"],
 ];
 
@@ -75,6 +76,7 @@ const SUMMARY = {
   stoopignore: "Paths whose reads do not count, and outputs that need not stay in place.",
   "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
+  privacy: "What optional CI metrics contain, how the collector authenticates them, and what remains disabled.",
   roadmap: "Where stoop is going. Nothing on it is built yet.",
 };
 

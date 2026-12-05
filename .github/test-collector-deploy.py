@@ -132,7 +132,7 @@ fi
         labels = {} if label is None else {"stoop-commit": label}
         return json.dumps([{"metadata": {"name": "stoop-metrics", "labels": labels}}])
 
-    def test_dormant_and_guarded(self):
+    def test_active_and_guarded(self):
         self.assertRegex(TEXT, r"(?m)^on:\n  workflow_call:\n")
         for event in ("push", "pull_request", "workflow_dispatch", "schedule"):
             self.assertNotRegex(TEXT, rf"(?m)^  {event}:")
@@ -142,8 +142,16 @@ fi
                 self.assertNotIn("./.github/workflows/collector-deploy.yml", path.read_text())
         caller_text = caller.read_text()
         self.assertEqual(caller_text.count("./.github/workflows/collector-deploy.yml"), 1)
-        self.assertIn("false && !cancelled()", caller_text)
-        self.assertIn("needs.test.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'", caller_text)
+        self.assertNotIn("false && !cancelled()", caller_text)
+        self.assertIn("!cancelled() && github.event_name == 'push'", caller_text)
+        self.assertIn("test:\n    if: github.event_name == 'pull_request'", caller_text)
+        self.assertIn("test_main:\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n    permissions:\n      contents: read\n      id-token: write", caller_text)
+        self.assertIn("steps: *collector_test_steps", caller_text)
+        ci_text = (WORKFLOW.parent / "ci.yml").read_text()
+        self.assertIn("lint:\n    if: github.event_name == 'pull_request'\n    name: fmt and clippy (Linux)", ci_text)
+        self.assertIn("lint_main:\n    name: fmt and clippy (Linux main)\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n    permissions:\n      contents: read\n      id-token: write", ci_text)
+        self.assertIn("steps: *lint_steps", ci_text)
+        self.assertIn("needs.test_main.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'", caller_text)
         self.assertIn("STOOP_FULL: ${{ github.event_name == 'push' && '1' || '0' }}", caller_text)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", caller_text)
         self.assertIn("permissions: {}", TEXT)
@@ -603,8 +611,9 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         heading = "#### STOOP-LOGS-01: prerequisite before first deploy"
         activation = "### 7. Activate, verify deployment and read back DNS"
         required = (
-            "Before removing the dormant `false` guard",
-            "The direct Cloud Run and Firebase Hosting routes are public on first deploy even with all five switches false.",
+            "Before approving bootstrap, inventory and read back",
+            "The direct Cloud Run and Firebase Hosting routes are public on first deploy.",
+            "Before approving production, verify Firebase Hosting `webrequests` logging after bootstrap creates the site.",
             'gcloud logging sinks list --project="$project"',
             'gcloud logging sinks list --folder="$folder"',
             'gcloud logging sinks list --organization="$org"',
@@ -613,7 +622,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
             'logName:"firebasehosting.googleapis.com%2Fwebrequests"',
             "Cloud Logging integration",
             "An empty request-log sample does not prove requests are unlogged.",
-            "If any scope, inventory, destination or retention cannot be verified, stop activation.",
+            "If any scope, inventory, destination or retention cannot be verified, do not approve production.",
         )
 
         def require_gate(text):
@@ -625,7 +634,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
             for marker in required:
                 self.assertIn(marker, section)
             self.assertIn(
-                "Only after the public-route, budget, log inventory, trust and independent review gates pass",
+                "Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates.",
                 text[end:],
             )
             return start, end, section
@@ -636,6 +645,16 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         for marker in required:
             with self.subTest(missing=marker), self.assertRaises(AssertionError):
                 require_gate(document[:start] + section.replace(marker, "", 1) + document[end:])
+
+    def test_runbook_binds_approval_to_reviewed_merge_and_proof(self):
+        document = (ROOT / "collector/OPERATIONS.md").read_text()
+        self.assertIn('gh pr view "$rollout_pr" --repo "$repo" --json state,mergeCommit', document)
+        self.assertIn("main_sha=$(jq -r '.mergeCommit.oid'", document)
+        self.assertNotIn('main_sha=$(gh api "$api/commits/main"', document)
+        for job in ("release / deploy", "release / proof"):
+            self.assertIn(f'.name == "{job}" and .conclusion == "success"', document)
+        self.assertIn("100% of traffic serves the revision", document)
+        self.assertIn("Track that expiry separately", document)
 
     def test_registry_protection_tag_is_read_back(self):
         marker = self.directory / "tag-added"

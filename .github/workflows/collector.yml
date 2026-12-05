@@ -19,13 +19,14 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name == 'pull_request'
     env:
-      STOOP_REPORT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
+      STOOP_REPORT: "off"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
       ran: ${{ steps.scope.outputs.run }}
-    steps:
+    steps: &collector_test_steps
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -71,7 +72,7 @@ jobs:
       - name: Set up stoop
         id: stoop_setup
         if: steps.scope.outputs.run == 'true'
-        uses: jwaldrip/stoop@dfbc8ddd13e31954b16f0477a1146a33fee18963 # v0.5.0
+        uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
         with:
           scope: collector-test
       - name: Download Go modules
@@ -123,6 +124,19 @@ jobs:
         if: always() && steps.scope.outputs.run == 'true'
         run: |
           if test -f "$RUNNER_TEMP/firestore.pid"; then kill "$(cat "$RUNNER_TEMP/firestore.pid")" || true; fi
+
+  test_main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STOOP_REPORT: ${{ vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.scope.outputs.run }}
+    steps: *collector_test_steps
 
   terraform:
     runs-on: ubuntu-latest
@@ -180,14 +194,14 @@ jobs:
           stoop run -- python3 collector/scripts/test-check-secret-version.py
           stoop run -- bash -n collector/scripts/validate-ci-context.sh collector/scripts/preflight-release.sh collector/scripts/serving-image.sh collector/scripts/protect-image.sh collector/scripts/verify-cloud-trust.sh collector/scripts/plan-readonly.sh collector/terraform/owner-setup.sh
 
-  # Dormant until a separately approved activation change.
+  # Only reviewed main pushes can reach the protected deployment.
   release:
-    needs: [test, terraform]
+    needs: [test_main, terraform]
     if: >-
-      false && !cancelled() && github.event_name == 'push' &&
+      !cancelled() && github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && github.repository_id == '1461965814' &&
-      needs.test.result == 'success' && needs.terraform.result == 'success' &&
-      needs.test.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'
+      needs.test_main.result == 'success' && needs.terraform.result == 'success' &&
+      needs.test_main.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'
     permissions:
       actions: read
       contents: read

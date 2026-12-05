@@ -61,6 +61,14 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 	if err != nil {
 		return 0, nil, nil, errors.New("request setup failed")
 	}
+	if method == http.MethodGet && path == "/v1/totals" && !p.readsAccepted {
+		// Firebase Hosting includes __session in the CDN cache key.
+		nonce, err := randomBadge()
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		req.AddCookie(&http.Cookie{Name: "__session", Value: nonce})
+	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
