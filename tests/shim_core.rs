@@ -270,6 +270,161 @@ echo truncated
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_scratch_destructive_operations_refuse_recording() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let cases = [
+        "unlink-file",
+        "unlink-events",
+        "unlink-run",
+        "rename-file",
+        "rename-events",
+        "rename-run",
+        "replace-file",
+        "truncate-file",
+        "truncate-events",
+        "truncate-run",
+        "ftruncate-file",
+        "ftruncate-events",
+        "ftruncate-run",
+        "open-truncate-file",
+        "open-truncate-events",
+        "open-truncate-run",
+        "link",
+        "linkat-empty",
+        "linkat-proc-fd",
+    ];
+    for case in cases {
+        let fixture = ShimFixture::new(case);
+        fixture.write("outside-source", "outside");
+        fixture.write(
+            "driver.py",
+            r#"import ctypes, json, os, sys
+events = os.environ["STOOP_SHIM_EVENTS"]
+run = os.path.dirname(events)
+event = os.path.join(events, "1-0123456789abcdef.ndjson")
+hello = dict(t="hello", v=1, run=os.environ["STOOP_SHIM_RUN"], rt="fake",
+             rtv="1", pid=1, ppid=0, inst="0123456789abcdef", sync=True, seq=0)
+with open(event, "a") as stream:
+    stream.write(json.dumps(hello) + "\n")
+    stream.write(json.dumps(dict(t="env", op="get", name="GITHUB_STOOP_PROBE", seq=1)) + "\n")
+case = sys.argv[1]
+if case.startswith(("unlink-", "rename-", "truncate-", "ftruncate-", "open-truncate-")):
+    target = {"file": event, "events": events, "run": run}[case.rsplit("-", 1)[1]]
+    try:
+        if case.startswith("unlink-"):
+            os.unlink(target)
+        elif case.startswith("rename-"):
+            os.rename(target, target + ".moved")
+        elif case.startswith("ftruncate-"):
+            fd = os.open(target, os.O_RDONLY if os.path.isdir(target) else os.O_WRONLY)
+            try:
+                os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
+        elif case.startswith("open-truncate-"):
+            fd = os.open(target, os.O_WRONLY | os.O_TRUNC)
+            os.close(fd)
+        else:
+            os.truncate(target, 0)
+    except OSError:
+        pass
+elif case == "replace-file":
+    replacement = os.path.join(run, "replacement")
+    with open(replacement, "w") as stream:
+        stream.write(json.dumps(hello) + "\n")
+    os.replace(replacement, event)
+else:
+    source = os.path.abspath("outside-source")
+    destination = os.path.join(run, "linked-source")
+    fd = os.open(source, os.O_RDONLY)
+    if case == "link":
+        os.link(source, destination)
+    elif case == "linkat-proc-fd":
+        os.link("/proc/self/fd/" + str(fd), destination, follow_symlinks=True)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        result = libc.linkat(fd, b"", -100, os.fsencode(destination), 0x1000)
+        if result != 0:
+            raise OSError(ctypes.get_errno(), "linkat AT_EMPTY_PATH")
+    os.unlink(source)
+    os.close(fd)
+    assert os.stat(destination).st_nlink == 1
+print("EXERCISED=" + case)
+"#,
+        );
+        let argv = [python.to_str().unwrap(), "driver.py", case];
+        let text = success(&fixture.run(&argv, &[]));
+        assert!(
+            text.contains(&format!("EXERCISED={case}"))
+                && text.contains("not recorded")
+                && text.contains("runtime hook evidence:"),
+            "{case}: {text}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_ftruncate_through_external_hard_link_refuses_recording() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("outside-hard-link-truncate");
+    let alias = fixture.root.join("outside-alias");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+file=$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson
+hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}'
+printf '%s\n' "$hello" > "$file"
+printf '%s\n' '{"t":"env","op":"get","name":"GITHUB_STOOP_PROBE","seq":1}' >> "$file"
+while [ ! -f "$1" ]; do sleep 0.01; done
+size=$(printf '%s\n' "$hello" | wc -c)
+python3 -c 'import os, sys; fd = os.open(sys.argv[1], os.O_WRONLY); os.ftruncate(fd, int(sys.argv[2])); os.close(fd)' "$1" "$size"
+rm "$1"
+echo truncated-alias
+"#,
+    );
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        alias.to_str().unwrap(),
+    ];
+    let output = std::thread::scope(|scope| {
+        let command = scope.spawn(|| fixture.run(&argv, &[]));
+        let start = std::time::Instant::now();
+        let stream = loop {
+            let stream = std::fs::read_dir(fixture.home.join("runs"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path().join("l0/1-0123456789abcdef.ndjson"))
+                .find(|path| path.is_file());
+            if let Some(stream) = stream {
+                break stream;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "event stream did not appear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        // This thread is outside the traced process tree.
+        std::fs::hard_link(stream, &alias).unwrap();
+        command.join().unwrap()
+    });
+    let text = success(&output);
+    assert!(
+        text.contains("truncated-alias")
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence:"),
+        "{text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fake_reads_inside_the_launch_run_folder_are_ignored() {
@@ -321,6 +476,7 @@ printf '\n'
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        // The harness plants this after launch, outside the traced process tree.
         std::fs::write(run.join("fixture-marker"), b"run-folder-data").unwrap();
         command.join().unwrap()
     });
@@ -390,6 +546,7 @@ cat "$file"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        // The harness plants this after launch, outside the traced process tree.
         symlink(&outside, run.join("input-link")).unwrap();
         command.join().unwrap()
     });

@@ -442,6 +442,10 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
     assert!(result.problems.is_empty(), "{:?}", result.problems);
     assert_eq!(result.evidence.hellos["fake"], 1);
     let mut trace = crate::trace::Trace::default();
+    #[cfg(target_os = "linux")]
+    {
+        trace.shim_activity = Some(crate::trace::ShimActivity::default());
+    }
     trace
         .file_command_writes
         .insert(launch.events().join("1-0123456789abcdef.ndjson"));
@@ -455,4 +459,116 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
         &fixture.0,
     );
     assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
+#[cfg(unix)]
+#[test]
+fn multiply_linked_event_stream_refuses_recording() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    let stream = launch.events().join("1-0123456789abcdef.ndjson");
+    fs::write(&stream, b"").unwrap();
+    fs::hard_link(&stream, fixture.0.join("outside-alias")).unwrap();
+    let mut trace = crate::trace::Trace::default();
+    trace.file_command_writes.insert(stream);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(
+        trace.unsound.iter().any(|reason| reason.contains("link")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn destructive_and_unreconciled_shim_activity_refuses_recording() {
+    use std::os::unix::fs::MetadataExt;
+    for case in ["path", "inode", "write-identity", "uncertain"] {
+        let fixture = Fixture::new();
+        let fake = super::super::runtimes::by_id("fake").unwrap();
+        let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+        let launch = session.launch().unwrap().unwrap();
+        let name = "1-0123456789abcdef.ndjson";
+        let stream = launch.events().join(name);
+        fs::write(&stream, b"").unwrap();
+        let metadata = fs::metadata(&stream).unwrap();
+        let mut activity = crate::trace::ShimActivity::default();
+        match case {
+            "path" => {
+                activity.destructive_paths.insert(stream.clone());
+            }
+            "inode" => {
+                activity
+                    .destructive_inodes
+                    .insert((metadata.dev(), metadata.ino()));
+            }
+            "write-identity" => {
+                activity
+                    .event_writes
+                    .entry(name.into())
+                    .or_default()
+                    .insert((0, 0));
+            }
+            "uncertain" => activity.uncertain = true,
+            _ => unreachable!(),
+        }
+        let mut trace = crate::trace::Trace {
+            shim_activity: Some(activity),
+            ..Default::default()
+        };
+        trace.file_command_writes.insert(stream);
+        launch.collect(
+            &mut trace,
+            &Ignore::new(&[], None, &[]),
+            &fixture.0,
+            &fixture.0,
+        );
+        assert!(!trace.unsound.is_empty(), "{case}: {:?}", trace.unsound);
+        assert!(trace.shim_verified_root.is_none(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reconciled_scratch_root_requires_linux_evidence() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let root = session.run().to_path_buf();
+    let launch = session.launch().unwrap().unwrap();
+    let name = "1-0123456789abcdef.ndjson";
+    let stream = launch.events().join(name);
+    fs::write(&stream, b"").unwrap();
+    let metadata = fs::metadata(&stream).unwrap();
+    let mut activity = crate::trace::ShimActivity::default();
+    activity
+        .event_writes
+        .entry(name.into())
+        .or_default()
+        .insert((metadata.dev(), metadata.ino()));
+    let mut trace = crate::trace::Trace {
+        shim_activity: Some(activity),
+        ..Default::default()
+    };
+    trace.file_command_writes.insert(stream);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    if cfg!(target_os = "linux") {
+        assert_eq!(trace.shim_verified_root, Some(root));
+    } else {
+        assert_eq!(trace.shim_verified_root, None);
+    }
 }

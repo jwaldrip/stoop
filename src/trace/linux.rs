@@ -9,7 +9,7 @@
 //! same stop, because the write is about to change it.
 
 use super::identity::{self, Observation, ReadBudget, Seen};
-use super::{AtomicLanding, ExecEvent, Scope, Trace};
+use super::{AtomicLanding, ExecEvent, Scope, ShimActivity, Trace};
 use crate::ignore::Ignore;
 use crate::input::{file_id, hash_file, hash_file_with_identity, hash_file_with_oid};
 use crate::oid_attrs::is_absent;
@@ -253,6 +253,10 @@ enum Op {
     /// truncate.
     Truncate {
         path: usize,
+    },
+    /// ftruncate on a descriptor, observed only for an active shim session.
+    Ftruncate {
+        fd: usize,
     },
     /// chmod family. Calls follow links unless `flags` carries AT_SYMLINK_NOFOLLOW.
     Chmod {
@@ -849,6 +853,55 @@ struct PendingConnect {
     cwd: Option<PathBuf>,
 }
 
+struct ShimScope {
+    run: PathBuf,
+    real_run: PathBuf,
+    events: PathBuf,
+    real_events: PathBuf,
+}
+
+impl ShimScope {
+    fn capture(events: &Path) -> io::Result<Self> {
+        let run = events
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "events has no run"))?
+            .to_path_buf();
+        Ok(Self {
+            real_run: fs::canonicalize(&run)?,
+            real_events: fs::canonicalize(events)?,
+            run,
+            events: events.to_path_buf(),
+        })
+    }
+
+    fn matches(path: &Path, named: &Path, real: &Path) -> bool {
+        path.starts_with(named)
+            || path.starts_with(real)
+            || path
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+                .is_some_and(|resolved| resolved.starts_with(real))
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        Self::matches(path, &self.run, &self.real_run)
+    }
+
+    fn event_name(&self, path: &Path) -> Option<OsString> {
+        let name = path.file_name()?;
+        let parent = path.parent()?;
+        if parent == self.events
+            || parent == self.real_events
+            || fs::canonicalize(parent).is_ok_and(|parent| parent == self.real_events)
+        {
+            Some(name.to_os_string())
+        } else {
+            None
+        }
+    }
+}
+
 fn connect_address_unchanged(
     pending: &PendingConnect,
     address: Option<&[u8]>,
@@ -885,6 +938,8 @@ struct Tracer<'a> {
     pending_consumption: HashSet<i32>,
     pending_connect: HashMap<i32, PendingConnect>,
     pending_openat2: HashMap<i32, PendingOpenat2>,
+    pending_shim_open: HashMap<i32, OsString>,
+    shim_scope: Option<ShimScope>,
     pending_accept: HashSet<i32>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
@@ -916,11 +971,41 @@ pub fn run<'a>(
     scope: Option<&Scope<'a>>,
     observe_execs: bool,
 ) -> io::Result<Trace> {
+    run_inner(argv, cwd, allow_network, scope, observe_execs, None)
+}
+
+pub(crate) fn run_with_shim<'a>(
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'a>>,
+    observe_execs: bool,
+    events: &Path,
+) -> io::Result<Trace> {
+    run_inner(argv, cwd, allow_network, scope, observe_execs, Some(events))
+}
+
+fn run_inner<'a>(
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'a>>,
+    observe_execs: bool,
+    events: Option<&Path>,
+) -> io::Result<Trace> {
     if argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
     }
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
-    let tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
+    let mut tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
+    if events.is_some() {
+        tbl.push((libc::SYS_ftruncate, vec![Op::Ftruncate { fd: 0 }]));
+    }
+    let shim_scope = events.and_then(|events| ShimScope::capture(events).ok());
+    let shim_activity = events.map(|_| ShimActivity {
+        uncertain: shim_scope.is_none(),
+        ..ShimActivity::default()
+    });
     let nrs: Vec<i64> = tbl
         .iter()
         .filter(|(_, ops)| ops.as_slice() != [Op::UserfaultfdIoctl])
@@ -979,6 +1064,8 @@ pub fn run<'a>(
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
         pending_openat2: HashMap::new(),
+        pending_shim_open: HashMap::new(),
+        shim_scope,
         pending_accept: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
@@ -1010,6 +1097,7 @@ pub fn run<'a>(
         }),
         t: Trace {
             status: 1,
+            shim_activity,
             seen: scope.map(|_| HashMap::new()),
             oid_epoch: scope.and_then(|s| s.oid_epoch.clone()),
             #[cfg(test)]
@@ -1131,6 +1219,9 @@ pub fn run<'a>(
         if tr.pending_accept.remove(&p) {
             tr.finish_accept(syscall_exit_result_if_stopped(p, st));
         }
+        if tr.pending_shim_open.contains_key(&p) {
+            tr.finish_shim_open(p, syscall_exit_result_if_stopped(p, st));
+        }
         // Topology syscalls resume with PTRACE_SYSCALL, so their next syscall
         // stop occurs after the kernel has applied or rejected the mutation.
         let syscall_exit = libc::WIFSTOPPED(st) && libc::WSTOPSIG(st) == (libc::SIGTRAP | 0x80);
@@ -1208,6 +1299,7 @@ pub fn run<'a>(
                         || tr.pending_consumption.contains(&p)
                         || tr.pending_connect.contains_key(&p)
                         || tr.pending_openat2.contains_key(&p)
+                        || tr.pending_shim_open.contains_key(&p)
                         || tr.pending_accept.contains(&p),
                 );
             }
@@ -1221,6 +1313,7 @@ pub fn run<'a>(
                         || tr.pending_consumption.contains(&p)
                         || tr.pending_connect.contains_key(&p)
                         || tr.pending_openat2.contains_key(&p)
+                        || tr.pending_shim_open.contains_key(&p)
                         || tr.pending_accept.contains(&p),
                 );
             }
@@ -3225,6 +3318,98 @@ impl Tracer<'_> {
         }
     }
 
+    fn shim_destructive(&mut self, path: &Path, follows: bool) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let inside = scope.contains(path)
+            || follows && fs::canonicalize(path).is_ok_and(|resolved| scope.contains(&resolved));
+        let metadata = if follows {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        let Some(activity) = &mut self.t.shim_activity else {
+            return;
+        };
+        if inside {
+            activity.destructive_paths.insert(path.to_path_buf());
+        }
+        if let Ok(metadata) = metadata {
+            activity
+                .destructive_inodes
+                .insert((metadata.dev(), metadata.ino()));
+        }
+    }
+
+    fn shim_open(&mut self, pid: i32, path: &Path, flags: Option<i32>) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let inside = scope.contains(path);
+        let event_name = scope.event_name(path);
+        let metadata = fs::metadata(path);
+        let truncates = flags.is_none_or(|flags| flags & libc::O_TRUNC != 0);
+        if truncates
+            && metadata
+                .as_ref()
+                .is_ok_and(|m| !m.is_file() || m.len() != 0)
+        {
+            self.shim_destructive(path, true);
+        } else if !inside && metadata.as_ref().is_ok_and(|m| m.nlink() > 1) {
+            // A writable alias may change a stream even when its name is later removed.
+            self.shim_destructive(path, true);
+        }
+        if let Some(name) = event_name {
+            self.pending_shim_open.insert(pid, name);
+        }
+    }
+
+    fn finish_shim_open(&mut self, pid: i32, result: Option<i64>) {
+        let Some(name) = self.pending_shim_open.remove(&pid) else {
+            return;
+        };
+        let Some(activity) = &mut self.t.shim_activity else {
+            return;
+        };
+        match result {
+            Some(fd) if fd >= 0 => match fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+                Ok(metadata) => {
+                    activity
+                        .event_writes
+                        .entry(name)
+                        .or_default()
+                        .insert((metadata.dev(), metadata.ino()));
+                }
+                Err(_) => activity.uncertain = true,
+            },
+            Some(_) => {}
+            None => activity.uncertain = true,
+        }
+    }
+
+    fn shim_ftruncate(&mut self, pid: i32, fd: i32) {
+        if self.shim_scope.is_none() {
+            return;
+        }
+        let proc_path = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+        let metadata = fs::metadata(&proc_path);
+        if let Ok(path) = fs::read_link(&proc_path) {
+            self.shim_destructive(&path, true);
+        }
+        let Some(activity) = &mut self.t.shim_activity else {
+            return;
+        };
+        match metadata {
+            Ok(metadata) => {
+                activity
+                    .destructive_inodes
+                    .insert((metadata.dev(), metadata.ino()));
+            }
+            Err(_) => activity.uncertain = true,
+        }
+    }
+
     fn cwd(&mut self, pid: i32) -> Option<PathBuf> {
         if let Some(c) = self.cwds.get(&pid) {
             return Some(c.clone());
@@ -4237,6 +4422,9 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        if writes && self.shim_scope.is_some() {
+            self.shim_open(pid, &p, flags.map(|index| args[index] as i32));
+        }
         if writes
             && [
                 "GITHUB_OUTPUT",
@@ -4346,6 +4534,12 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify, false) else {
             return;
         };
+        let hard_link = self.syscall == libc::SYS_linkat;
+        #[cfg(target_arch = "x86_64")]
+        let hard_link = hard_link || self.syscall == libc::SYS_link;
+        if self.shim_scope.is_some() && hard_link {
+            self.shim_destructive(&p, false);
+        }
         self.create_at(pid, p, dir);
     }
 
@@ -4387,6 +4581,7 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, Access::Modify, false) else {
             return;
         };
+        self.shim_destructive(&p, false);
         let removes_dir = dir || flags.is_some_and(|i| args[i] as i32 & AT_REMOVEDIR != 0);
         // Inside the repository, a removed directory may hide attribute sources and a removed
         // symbolic link changes how they are reached. Outside it, the watched names decide.
@@ -4433,6 +4628,8 @@ impl Tracer<'_> {
             }
             return;
         };
+        self.shim_destructive(&a, false);
+        self.shim_destructive(&b, false);
         let exchange = flags.is_some_and(|i| args[i] as u32 & RENAME_EXCHANGE != 0);
         let a_meta = fs::symlink_metadata(&a).ok();
         let b_meta = fs::symlink_metadata(&b).ok();
@@ -4884,9 +5081,11 @@ impl Tracer<'_> {
                 } => self.rename(pid, &args, (from_dirfd, from), (to_dirfd, to), flags),
                 Op::Truncate { path } => {
                     if let Some(p) = self.resolve(pid, &args, None, path, Access::Modify, false) {
+                        self.shim_destructive(&p, true);
                         self.write(&p, true);
                     }
                 }
+                Op::Ftruncate { fd } => self.shim_ftruncate(pid, args[fd] as i32),
                 Op::Chmod { dirfd, path, flags } => {
                     if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify, false) {
                         let nofollow =
@@ -4933,6 +5132,7 @@ impl Tracer<'_> {
                         }
                     }
                     if let Some(p) = self.resolve(pid, &args, dirfd, path, Access::Modify, false) {
+                        self.shim_destructive(&p, true);
                         if self.rec.is_some() {
                             let follows = flags
                                 .is_some_and(|i| args[i] as i32 & libc::AT_SYMLINK_FOLLOW != 0);
@@ -4962,6 +5162,7 @@ impl Tracer<'_> {
                             self.t.oid_attrs_changed = true;
                         }
                     } else if let (Some(fd), true) = (dirfd, by_fd) {
+                        self.shim_ftruncate(pid, args[fd] as i32);
                         // AT_EMPTY_PATH names the source by descriptor, as fchownat does.
                         self.owner_fd(pid, args[fd] as i32);
                     }
@@ -5965,6 +6166,8 @@ for path in sys.argv[1:]:
             pending_consumption: HashSet::new(),
             pending_connect: HashMap::new(),
             pending_openat2: HashMap::new(),
+            pending_shim_open: HashMap::new(),
+            shim_scope: None,
             pending_accept: HashSet::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,

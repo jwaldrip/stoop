@@ -61,6 +61,7 @@ pub(crate) fn apply(
             intact: install_intact,
             inodes: inodes.as_ref(),
         },
+        None,
     );
 }
 
@@ -72,6 +73,7 @@ pub(crate) fn apply_pinned(
     root: &Path,
     real_root: &Path,
     install: InstallCheck<'_>,
+    verified_scratch: Option<&Path>,
 ) {
     let InstallCheck {
         path: install,
@@ -84,6 +86,7 @@ pub(crate) fn apply_pinned(
         problems,
     } = collection;
     trace.unsound.extend(problems.into_iter().map(reason));
+    trace.shim_verified_root = verified_scratch.map(Path::to_path_buf);
     trace.reads_full_environment |= evidence.enumerated.is_some();
 
     let mut physical = Physical::new(root, real_root);

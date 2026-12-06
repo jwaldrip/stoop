@@ -190,6 +190,10 @@ pub(crate) fn read_pinned(
                 break;
             }
         };
+        if before.nlink() != 1 {
+            result.problems.push("event file has multiple links".into());
+            break;
+        }
         if before.len() > LIMITS.file || total.saturating_add(before.len()) > LIMITS.total {
             result.problems.push("event bytes exceed size limit".into());
             break;
@@ -211,6 +215,7 @@ pub(crate) fn read_pinned(
         }
         let unchanged = open().and_then(|file| file.metadata()).is_ok_and(|after| {
             after.is_file()
+                && after.nlink() == 1
                 && (
                     before.dev(),
                     before.ino(),

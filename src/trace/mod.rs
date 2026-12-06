@@ -164,6 +164,15 @@ impl SocketRootSnapshot {
     }
 }
 
+/// Evidence captured only while a Linux runtime-hook session is active.
+#[derive(Default)]
+pub(crate) struct ShimActivity {
+    pub destructive_paths: HashSet<PathBuf>,
+    pub destructive_inodes: HashSet<(u64, u64)>,
+    pub event_writes: HashMap<OsString, HashSet<(u64, u64)>>,
+    pub uncertain: bool,
+}
+
 #[derive(Default)]
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
@@ -172,6 +181,11 @@ pub struct Trace {
     pub reads_full_environment: bool,
     /// Runtime hook evidence for this launch, absent when no hook ran.
     pub(crate) shim: Option<crate::shim::Evidence>,
+    /// Kernel evidence about changes to the active runtime-hook scratch tree.
+    pub(crate) shim_activity: Option<ShimActivity>,
+    /// Scratch tree proven safe to omit from persistent write targets.
+    #[allow(dead_code)]
+    pub(crate) shim_verified_root: Option<PathBuf>,
     /// All named write targets, including ignored and outside paths.
     pub file_command_writes: HashSet<PathBuf>,
     /// Unix socket names observed absent at connect exit, independent of ignore rules.
@@ -249,6 +263,11 @@ mod linux;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use linux::run;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use linux::run_with_shim;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
@@ -269,6 +288,21 @@ pub fn run(
         std::io::ErrorKind::Unsupported,
         UNAVAILABLE,
     ))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub(crate) fn run_with_shim(
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    observe_execs: bool,
+    _events: &Path,
+) -> std::io::Result<Trace> {
+    run(argv, cwd, allow_network, scope, observe_execs)
 }
 
 #[cfg(not(any(

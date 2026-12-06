@@ -437,6 +437,8 @@ impl LaunchShims {
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
         let (mut events, streams) = self.read_with_streams();
+        #[allow(unused_mut)]
+        let mut scratch_verified = false;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -476,6 +478,39 @@ impl LaunchShims {
                         .push("a traced event file is missing or changed".into());
                 }
             }
+            if let Some(activity) = &trace.shim_activity {
+                let known_inodes = streams
+                    .values()
+                    .copied()
+                    .chain([self.run_id, self.events_id])
+                    .collect::<std::collections::HashSet<_>>();
+                if !activity.destructive_paths.is_empty()
+                    || !activity.destructive_inodes.is_disjoint(&known_inodes)
+                {
+                    events
+                        .problems
+                        .push("a command destructively changed runtime hook scratch".into());
+                }
+                if activity.uncertain {
+                    events
+                        .problems
+                        .push("runtime hook scratch activity could not be inspected".into());
+                }
+                for (name, identities) in &activity.event_writes {
+                    if !streams.get(name).is_some_and(|identity| {
+                        identities.len() == 1 && identities.contains(identity)
+                    }) {
+                        events
+                            .problems
+                            .push("a traced event file identity did not reconcile".into());
+                    }
+                }
+                scratch_verified = cfg!(target_os = "linux") && events.problems.is_empty();
+            } else if cfg!(target_os = "linux") {
+                events
+                    .problems
+                    .push("runtime hook scratch activity is unavailable".into());
+            }
         }
         #[cfg(not(unix))]
         let _ = streams;
@@ -490,6 +525,7 @@ impl LaunchShims {
                 intact,
                 inodes: Some(&self.install_inodes),
             },
+            scratch_verified.then_some(self.run.as_path()),
         );
     }
 }
