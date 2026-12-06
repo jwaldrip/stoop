@@ -2272,6 +2272,12 @@ pub(crate) struct RunCx<'a> {
     remote: Option<Remote>,
 }
 
+impl RunCx<'_> {
+    pub(crate) fn runtime_hooks(&self, overlay: &BTreeMap<String, String>) -> Vec<&'static str> {
+        runtime_hooks_now(self.o, self.explain, overlay)
+    }
+}
+
 /// Why the options keep a hooked command from an attribution pass (spec 3.1), if they do. They also
 /// govern the later unit-execution path. Explain asks the same question, so this does not look at
 /// explain itself. `STOOP_OFF` is not here: `screen` names it before any other refusal.
@@ -4041,6 +4047,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option<Lookup> {
+    let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
     let mut remaining = (seconds != 0).then(|| Duration::from_secs(seconds));
     let mut rejected = HashMap::new();
     loop {
@@ -4069,6 +4076,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         let remote_write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
         let key_owned = key.to_string();
         let ignored = rejected.clone();
+        let runtime_hooks = runtime_hooks.clone();
         if std::thread::Builder::new()
             .spawn(move || {
                 let remote =
@@ -4099,6 +4107,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                     deadline,
                     &worker_control,
                     &ignored,
+                    &runtime_hooks,
                 );
                 let _ = send.send(result);
             })
@@ -4186,6 +4195,7 @@ fn lookup_worker(
     deadline: Option<Instant>,
     control: &LookupControl,
     rejected: &HashMap<String, String>,
+    runtime_hooks: &[&'static str],
 ) -> LookupResult {
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
@@ -4284,6 +4294,7 @@ fn lookup_worker(
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
+            let missing_runtime_hook = crate::proof::missing_runtime_hook(p, runtime_hooks);
             let mut diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
@@ -4366,6 +4377,7 @@ fn lookup_worker(
                     .map(|m| (format!("input {}", m.path), m.why))
                     .collect();
                 if d.is_empty()
+                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -4394,6 +4406,7 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty()
+                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -4451,6 +4464,9 @@ fn lookup_worker(
                         if m.why == "removed" { "missing" } else { m.why },
                     )
                 }));
+            }
+            if let Some(id) = missing_runtime_hook {
+                diffs.push((format!("runtime hook {id}"), "off when recorded"));
             }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {
@@ -5090,6 +5106,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         .collect()
                 })
             });
+            relevance.active_runtime_hooks = (!trace.shim_runtimes.is_empty()).then(|| {
+                trace
+                    .shim_runtimes
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect()
+            });
             relevance.write_targets = Some(persistent_write_targets(
                 root,
                 &trace.file_command_writes,
@@ -5708,7 +5731,7 @@ fn landing_verified(
     id: Option<&str>,
     post: &trace::identity::Post,
 ) -> bool {
-    !trace.footprint.unknown
+    !trace.footprint.writes_unknown()
         && !trace::identity::link_route_unknown(&trace.footprint)
         && trace.atomic_landings.get(key).is_some_and(|landing| {
             matches!(post, trace::identity::Post::File { stat, hash }
@@ -7083,6 +7106,9 @@ mod landing_witness_tests {
             &trace::identity::Post::FileStat(stat)
         ));
         landed.footprint.unknown = true;
+        assert!(!landing_verified(&landed, "f", Some(&matching), &post));
+        landed.footprint.unknown = false;
+        landed.footprint.received_descriptors = true;
         assert!(!landing_verified(&landed, "f", Some(&matching), &post));
     }
 
@@ -8807,6 +8833,26 @@ fn create_shim_session(diagnostic: bool) -> Option<crate::shim::session::Session
             None
         }
     }
+}
+
+pub(crate) fn runtime_hooks_now(
+    o: &Opts,
+    explain: bool,
+    overlay: &BTreeMap<String, String>,
+) -> Vec<&'static str> {
+    if o.no_record {
+        return Vec::new();
+    }
+    if explain {
+        return crate::shim::session::predicted(overlay);
+    }
+    RUNTIME.with(|runtime| {
+        runtime
+            .borrow()
+            .shims
+            .as_ref()
+            .map_or_else(Vec::new, |session| session.planned(overlay))
+    })
 }
 
 pub(crate) fn shim_exclude(ignore: &mut Ignore, root: &Path) {

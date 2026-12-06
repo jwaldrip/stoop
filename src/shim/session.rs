@@ -27,6 +27,8 @@ pub(crate) struct Session {
 pub(crate) struct LaunchShims {
     install: PathBuf,
     install_inodes: std::collections::HashSet<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    leases: Option<super::lease::InstallLeases>,
     exclusions: Vec<Exclusion>,
     run: PathBuf,
     events: PathBuf,
@@ -147,6 +149,83 @@ fn absolute_home(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+/// Predict the hooks a side-effect-free explain would inject.
+pub(crate) fn predicted(overlay: &std::collections::BTreeMap<String, String>) -> Vec<&'static str> {
+    let value = std::env::var_os("STOOP_SHIMS");
+    let Ok(runtimes) = super::runtimes::select(value.as_deref(), false) else {
+        return Vec::new();
+    };
+    if runtimes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(home) = home_path() else {
+        return Vec::new();
+    };
+    if !predictable_home(&home) {
+        return Vec::new();
+    }
+    let Ok(install) = super::assets::default_install(&home) else {
+        return Vec::new();
+    };
+    let token = "00000000000000000000000000000000";
+    let events = home.join("runs").join(token).join("l0");
+    planned(&runtimes, &install, &events, token, overlay)
+}
+
+/// An existing invalid home cannot become a session without a user repair.
+fn predictable_home(home: &Path) -> bool {
+    fn valid_or_absent(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(_) => private_metadata(path).is_ok(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    if !valid_or_absent(home) || !valid_or_absent(&home.join("runs")) {
+        return false;
+    }
+    match fs::symlink_metadata(home.join(".session.lock")) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                metadata.file_type().is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o7777 == 0o600
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.file_type().is_file()
+            }
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn planned(
+    runtimes: &[&'static Runtime],
+    install: &Path,
+    events: &Path,
+    token: &str,
+    overlay: &std::collections::BTreeMap<String, String>,
+) -> Vec<&'static str> {
+    let get = |name: &OsStr| {
+        name.to_str()
+            .and_then(|name| overlay.get(name))
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(name))
+    };
+    let context = PlanCtx {
+        install,
+        events,
+        token,
+        get: &get,
+    };
+    runtimes
+        .iter()
+        .filter_map(|runtime| (runtime.plan)(&context).is_ok().then_some(runtime.id))
+        .collect()
+}
+
 impl Session {
     pub(crate) fn new(runtimes: Vec<&'static Runtime>) -> Result<Self, String> {
         Self::new_at(home_path()?, runtimes)
@@ -218,6 +297,15 @@ impl Session {
             #[cfg(unix)]
             run_id,
         })
+    }
+
+    /// Determine which selected plans accept the environment without creating a launch.
+    pub(crate) fn planned(
+        &self,
+        overlay: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<&'static str> {
+        let events = self.run.join(format!("l{}", self.next));
+        planned(&self.runtimes, &self.install, &events, &self.token, overlay)
     }
 
     /// Only paths pinned for the most recent active launch can be excluded.
@@ -334,6 +422,8 @@ impl Session {
             self.token.clone().into(),
         ));
         let install_inodes = super::compose::install_inodes(&self.install)?;
+        #[cfg(target_os = "linux")]
+        let leases = super::lease::InstallLeases::acquire(&self.install, &install_inodes);
         let exclusions = vec![
             Exclusion::capture(&self.install, 0o500)?,
             Exclusion::capture(&self.run, 0o700)?,
@@ -342,6 +432,8 @@ impl Session {
         Ok(Some(LaunchShims {
             install: self.install.clone(),
             install_inodes,
+            #[cfg(target_os = "linux")]
+            leases,
             exclusions,
             run: self.run.clone(),
             events,
@@ -436,7 +528,15 @@ impl LaunchShims {
         root: &Path,
         real_root: &Path,
     ) {
+        trace.shim_runtimes = self.runtimes.iter().map(|runtime| runtime.id).collect();
         let intact = super::assets::verify(&self.install).is_ok();
+        #[cfg(target_os = "linux")]
+        let leases = self
+            .leases
+            .as_ref()
+            .map(super::lease::InstallLeases::intact);
+        #[cfg(not(target_os = "linux"))]
+        let leases = None;
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]
         let mut scratch_verified = false;
@@ -543,6 +643,7 @@ impl LaunchShims {
                 path: Some(&self.install),
                 intact,
                 inodes: Some(&self.install_inodes),
+                leases,
             },
             scratch_verified.then_some(self.run.as_path()),
         );

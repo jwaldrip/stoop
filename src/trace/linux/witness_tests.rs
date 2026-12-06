@@ -63,6 +63,7 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_shim_open: HashMap::new(),
         shim_scope: None,
         pending_accept: HashSet::new(),
+        pending_listener: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: false,
         consumption_candidates: None,

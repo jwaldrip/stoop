@@ -57,6 +57,100 @@ if [ -n "$value" ]; then printf 'VALUE=%s\n' "$value"; else printf 'VALUE=<unset
 
 #[cfg(unix)]
 #[test]
+fn enabling_runtime_hooks_requires_a_hooked_proof() {
+    let Some(shell) = shell() else { return };
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    for (name, options) in [
+        ("runtime-enable", &[][..]),
+        (
+            "runtime-enable-ignored",
+            &["--ignore-env", "STOOP_SHIMS"][..],
+        ),
+    ] {
+        let fixture = ShimFixture::new(name);
+        fixture.write("driver.sh", "printf 'EXECUTED\\n'\n");
+        let disabled = [("STOOP_SHIMS", "0")];
+        let first = success(&fixture.run_with_options(options, &argv, &disabled));
+        assert!(
+            first.contains("stoop: recorded") && first.contains("EXECUTED"),
+            "{first}"
+        );
+
+        let explanation = fixture.explain_with_options(options, &argv, &[]);
+        assert!(
+            explanation.contains("stoop: would run shim:")
+                && explanation.contains("runtime hook fake"),
+            "{explanation}"
+        );
+        let enabled = success(&fixture.run_with_options(options, &argv, &[]));
+        assert!(
+            enabled.contains("stoop: recorded") && enabled.contains("EXECUTED"),
+            "{enabled}"
+        );
+        let repeated = success(&fixture.run_with_options(options, &argv, &[]));
+        assert!(
+            repeated.contains("stoop: skip") && !repeated.contains("EXECUTED"),
+            "{repeated}"
+        );
+        let disabled_again = success(&fixture.run_with_options(options, &argv, &disabled));
+        assert!(
+            disabled_again.contains("stoop: skip") && !disabled_again.contains("EXECUTED"),
+            "{disabled_again}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn enabling_a_hook_preserves_changed_input_witnesses() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("runtime-enable-stale-input");
+    fixture.write(
+        "driver.sh",
+        "cat watched >/dev/null\nprintf 'EXECUTED\\n'\n",
+    );
+    fixture.write("watched", "before");
+    let watched = fixture.root.join("watched");
+    let modified = std::fs::metadata(&watched).unwrap().modified().unwrap();
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let initial = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    assert!(initial.contains("stoop: recorded"), "{initial}");
+
+    fixture.write("watched", "after!");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&watched)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let result = success(&fixture.run(&argv, &[]));
+    assert!(
+        result.contains("EXECUTED")
+            && result.contains("stoop: recorded")
+            && !result.contains("not recorded"),
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_matches_a_run_when_the_shim_home_is_unusable() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("unusable-shim-home");
+    std::fs::remove_dir(&fixture.home).unwrap();
+    std::fs::write(&fixture.home, b"not a directory").unwrap();
+    fixture.write("driver.sh", "printf 'EXECUTED\\n'\n");
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let first = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let explanation = fixture.explain(&argv, &[]);
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+    let result = success(&fixture.run(&argv, &[]));
+    assert!(result.contains("stoop: skip shim:"), "{result}");
+}
+
+#[cfg(unix)]
+#[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
     let Some(shell) = shell() else { return };
     let emitter = emitter();
@@ -239,6 +333,161 @@ printf 'VECTOR=%s\n' "$2"
             !fixture.store.join("proofs/shim.json").exists(),
             "{name}: {text}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn received_descriptor_keeps_leased_runtime_hooks() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("received-descriptor");
+    fixture.write(
+        "driver.py",
+        r#"import array, os, socket
+sender, receiver = socket.socketpair()
+source = os.open("/dev/null", os.O_RDONLY)
+sender.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [source]))])
+payload, ancillary, flags, address = receiver.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+assert payload == b"x"
+fds = array.array("i")
+fds.frombytes(ancillary[0][2][:fds.itemsize])
+os.close(fds[0])
+os.close(source)
+sender.close()
+receiver.close()
+print("RECEIVED_DESCRIPTOR")
+"#,
+    );
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("RECEIVED_DESCRIPTOR") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_flight_writable_hook_descriptor_refuses_recording() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("in-flight-hook-fd");
+    fixture.write("warm.py", "print('warm')\n");
+    assert!(
+        success(&fixture.run(&[python.to_str().unwrap(), "warm.py"], &[]))
+            .contains("stoop: recorded")
+    );
+    let install = std::fs::read_dir(&fixture.home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("v1-")
+        })
+        .unwrap();
+    let hook = install.join("fake/emit.sh");
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    let sender_fd = sender.as_raw_fd();
+    let receiver_fd = receiver.as_raw_fd();
+    let helper = r#"import array, os, socket, sys
+path, sock = sys.argv[1], socket.socket(fileno=int(sys.argv[2]))
+mode = os.stat(path).st_mode & 0o777
+os.chmod(path, mode | 0o200)
+fd = os.open(path, os.O_RDWR)
+os.chmod(path, mode)
+sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+os.close(fd)
+sock.close()
+"#;
+    let mut command = Command::new(&python);
+    command
+        .args(["-c", helper])
+        .arg(&hook)
+        .arg(sender_fd.to_string());
+    // SAFETY: the sender stays open until the helper has been spawned.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(sender_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(sender_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let helper = command.output().unwrap();
+    assert!(helper.status.success(), "{}", output_text(&helper));
+    drop(sender);
+    fixture.write(
+        "driver.py",
+        r#"import array, os, socket, sys
+sock = socket.socket(fileno=int(sys.argv[1]))
+payload, ancillary, flags, address = sock.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+assert payload == b"x"
+fds = array.array("i")
+fds.frombytes(ancillary[0][2][:fds.itemsize])
+fd = fds[0]
+original = os.pread(fd, 8, 0)
+assert len(original) == 8
+os.pwrite(fd, b"tampered", 0)
+os.pwrite(fd, original, 0)
+os.close(fd)
+sock.close()
+print("RESTORED_HOOK_BYTES")
+"#,
+    );
+    let fd = receiver_fd.to_string();
+    let argv = [python.to_str().unwrap(), "driver.py", fd.as_str()];
+    let text = success(&fixture.run_with_fd(&argv, &[], receiver_fd));
+    assert!(
+        text.contains("RESTORED_HOOK_BYTES")
+            && text.contains("not recorded")
+            && text.contains("could not lease"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_seccomp_filters_refuse_hook_recording() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    for (mode, hooks, expected, listener) in [
+        ("listener", "fake", "MKDIRAT=0 ERRNO=0 EXISTS=1", true),
+        (
+            "listener-highbits",
+            "fake",
+            "MKDIRAT=0 ERRNO=0 EXISTS=1",
+            true,
+        ),
+        ("probe", "fake", "PROBE=-1 ERRNO=14", false),
+        ("prctl", "fake", "MKDIRAT=-1 ERRNO=38 EXISTS=0", false),
+        ("errno", "fake", "MKDIRAT=-1 ERRNO=1 EXISTS=0", false),
+        ("listener", "off", "MKDIRAT=0 ERRNO=0 EXISTS=1", false),
+    ] {
+        let fixture = ShimFixture::new(mode);
+        fixture.write(
+            "driver.py",
+            include_str!("fixtures/shim/seccomp_listener.py"),
+        );
+        let argv = [python.to_str().unwrap(), "driver.py", mode];
+        let text = success(&fixture.run(&argv, &[("STOOP_SHIMS", hooks)]));
+        assert!(text.contains(expected), "{mode}: {text}");
+        let refusal = text.contains("installed a seccomp notification listener");
+        assert_eq!(refusal, listener, "{mode}: {text}");
+        if listener {
+            assert!(text.contains("not recorded"), "{mode}: {text}");
+        }
     }
 }
 

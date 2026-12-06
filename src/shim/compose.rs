@@ -40,6 +40,7 @@ pub(crate) struct InstallCheck<'a> {
     pub path: Option<&'a Path>,
     pub intact: bool,
     pub inodes: Option<&'a HashSet<(u64, u64)>>,
+    pub leases: Option<bool>,
 }
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub(crate) fn apply(
             path: install,
             intact: install_intact,
             inodes: inodes.as_ref(),
+            leases: None,
         },
         None,
     );
@@ -82,6 +84,7 @@ pub(crate) fn apply_pinned(
         path: install,
         intact: install_intact,
         inodes: install_inodes,
+        leases,
     } = install;
     let Collected {
         evidence,
@@ -212,6 +215,16 @@ pub(crate) fn apply_pinned(
         && (install_inodes.is_none_or(|inodes| !inodes.is_disjoint(&trace.footprint.inodes))
             || trace.footprint.unknown
             || uncertain_written);
+    if install.is_some() && trace.footprint.received_descriptors && leases.is_none() {
+        trace.unsound.push(reason(
+            "a command received file descriptors while stoop could not lease its runtime hook files",
+        ));
+    }
+    if install.is_some() && leases == Some(false) {
+        trace.unsound.push(reason(
+            "a runtime hook file was opened for writing during the run",
+        ));
+    }
     if !install_intact || install_written || inode_written {
         trace
             .unsound
