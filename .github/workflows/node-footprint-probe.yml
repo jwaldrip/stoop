@@ -1,0 +1,27 @@
+name: Node footprint probe
+
+on:
+  push:
+    branches: [shim/node-footprint-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REPORT: 'off'
+      STOOP_REQUIRE_SHIM_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+      - run: cargo test --locked --features fault-injection --test shim_node node_npm_run_inherits_the_preload -- --exact --nocapture

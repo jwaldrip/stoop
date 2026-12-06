@@ -213,6 +213,12 @@ pub(crate) fn apply_pinned(
             || trace.footprint.unknown
             || uncertain_written);
     if !install_intact || install_written || inode_written {
+        eprintln!(
+            "PROBE_INSTALL intact={install_intact} written={install_written} inode_missing={} intersects={} unknown={} uncertain={uncertain_written}",
+            install_inodes.is_none(),
+            install_inodes.is_some_and(|inodes| !inodes.is_disjoint(&trace.footprint.inodes)),
+            trace.footprint.unknown
+        );
         trace
             .unsound
             .push(reason("a command changed stoop's runtime hooks"));

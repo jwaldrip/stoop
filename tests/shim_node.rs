@@ -868,6 +868,7 @@ fn node_npm_run_inherits_the_preload() {
         ("npm_config_update_notifier", "false"),
     ]);
     let output = success(&fixture.run(&argv, &env));
+    eprintln!("PROBE_NPM_OUTPUT:\n{output}");
     assert!(
         output.contains("NPM_PROBE=npm input") && output.contains("runtime hooks: node"),
         "{output}"

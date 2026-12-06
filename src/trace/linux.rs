@@ -4483,6 +4483,11 @@ impl Tracer<'_> {
             // An O_TMPFILE open writes nothing; the later linkat names the file.
             Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
                 if self.rec.is_some() {
+                    eprintln!(
+                        "PROBE_TMPFILE before_unknown={} path={}",
+                        self.t.footprint.unknown,
+                        p.display()
+                    );
                     self.t.footprint.unknown = true;
                 }
                 self.touch(p, false, false);
