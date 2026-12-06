@@ -996,6 +996,17 @@ fn evaluate(
                 stop!(decision(Code::Unplannable, detail));
             }
         }
+        if let Some(name) = proof.env_relevance.as_ref().and_then(|relevance| {
+            relevance
+                .reasons
+                .keys()
+                .find(|name| !proof.env.contains_key(*name))
+        }) {
+            stop!(decision(
+                Code::Unplannable,
+                format!("step {index}: {name} is relevant but its recorded value is unavailable"),
+            ));
+        }
         for (name, hash) in &proof.env {
             if known_github(name) {
                 let value = if name == "GITHUB_JOB" {
@@ -2776,6 +2787,27 @@ mod tests {
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::Proved);
         ctx.salt = None;
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::EnvChanged);
+    }
+
+    #[test]
+    fn planner_refuses_hook_observations_without_recorded_values() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            reasons: BTreeMap::from([("GITHUB_HEAD_REF".into(), "read through a hook".into())]),
+            complete: true,
+            write_targets: Some(vec![]),
+            ..Default::default()
+        });
+        f.install(vec![p]);
+        for vars in [
+            BTreeMap::new(),
+            BTreeMap::from([("GITHUB_HEAD_REF".into(), "feature".into())]),
+        ] {
+            let decision = f.decide(vars);
+            assert_eq!(decision.code, Code::Unplannable);
+            assert!(!decision.skip);
+        }
     }
 
     #[test]
