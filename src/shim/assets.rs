@@ -115,6 +115,101 @@ fn same_inode(first: &fs::Metadata, second: &fs::Metadata) -> bool {
     }
 }
 
+fn inode_key(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some((
+            u64::from(metadata.volume_serial_number()?),
+            metadata.file_index()?,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+fn register_install(home: &Path, install: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    let identity = inode_key(metadata).ok_or("runtime hook install identity is unavailable")?;
+    let records = home.join(".published");
+    match private_dir(&records) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    validate_metadata(
+        &fs::symlink_metadata(&records).map_err(|error| error.to_string())?,
+        true,
+        0o700,
+    )?;
+    let name = install
+        .file_name()
+        .ok_or("invalid runtime hook install name")?;
+    let temporary = records.join(format!(".record-{}", super::session::random_token()?));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let result = options.open(&temporary).and_then(|mut file| {
+        write!(file, "{} {}", identity.0, identity.1)?;
+        fs::rename(&temporary, records.join(name))
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(format!("cannot record runtime hook install: {error}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_published(home: &Path, install: &Path, metadata: &fs::Metadata) -> bool {
+    let Some((device, inode)) = inode_key(metadata) else {
+        return false;
+    };
+    let Some(name) = install.file_name() else {
+        return false;
+    };
+    let records = home.join(".published");
+    if !fs::symlink_metadata(&records)
+        .is_ok_and(|metadata| validate_metadata(&metadata, true, 0o700).is_ok())
+    {
+        return false;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let Ok(file) = options.open(records.join(name)) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| {
+        validate_metadata(&metadata, false, 0o600).is_ok() && metadata.len() <= 64
+    }) {
+        return false;
+    }
+    let mut text = String::new();
+    file.take(65).read_to_string(&mut text).is_ok() && text == format!("{device} {inode}")
+}
+
 #[cfg(unix)]
 fn rename_in_home(home: &File, source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -214,6 +309,7 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
                 if !same_inode(&staging_metadata, &named) {
                     return Err("runtime hook install changed after publication".into());
                 }
+                register_install(home, &destination, &named)?;
                 return Ok(destination);
             }
             Err(error) => {

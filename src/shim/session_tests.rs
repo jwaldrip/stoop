@@ -292,3 +292,18 @@ fn prune_refuses_when_a_run_owner_is_unreadable() {
     assert!(prune_home(&home).is_err());
     assert!(install.exists());
 }
+
+#[test]
+fn prune_leaves_unpublished_install_shaped_directory_untouched() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let installed = session.install().to_path_buf();
+    let unrelated = home.join("v1-0123456789abcdef");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("user-file"), b"keep").unwrap();
+    drop(session);
+    assert_eq!(prune_home(&home).unwrap(), 1);
+    assert!(!installed.exists());
+    assert_eq!(fs::read(unrelated.join("user-file")).unwrap(), b"keep");
+}

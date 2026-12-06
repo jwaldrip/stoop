@@ -638,7 +638,11 @@ fn prune_home(home: &Path) -> Result<usize, String> {
                 continue;
             }
         }
+        if !super::assets::is_published(home, &entry.path(), &metadata) {
+            continue;
+        }
         super::assets::remove_install(&entry.path()).map_err(|error| error.to_string())?;
+        fs::remove_file(home.join(".published").join(name)).map_err(|error| error.to_string())?;
         removed += 1;
     }
     Ok(removed)
