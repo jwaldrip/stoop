@@ -95,6 +95,55 @@ fn vectors_cover_ordering_names_enumeration_and_refusals() {
 }
 
 #[test]
+fn duplicate_json_members_refuse_even_when_the_last_value_looks_valid() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!("{HELLO}{{\"t\":\"bye\",\"extension\":{{\"one\":1}},\"seq\":1}}\n"),
+    );
+    assert!(fixture.read().problems.is_empty());
+
+    let vectors = [
+        (
+            "type",
+            include_bytes!("../../shims/protocol/bad-duplicate-type.ndjson").as_slice(),
+        ),
+        (
+            "sequence",
+            include_bytes!("../../shims/protocol/bad-duplicate-sequence.ndjson").as_slice(),
+        ),
+        (
+            "sync",
+            include_bytes!("../../shims/protocol/bad-duplicate-sync.ndjson").as_slice(),
+        ),
+        (
+            "unknown",
+            include_bytes!("../../shims/protocol/bad-duplicate-unknown.ndjson").as_slice(),
+        ),
+        (
+            "nested",
+            include_bytes!("../../shims/protocol/bad-duplicate-nested.ndjson").as_slice(),
+        ),
+    ];
+    let failures: Vec<_> = vectors
+        .into_iter()
+        .filter_map(|(name, vector)| {
+            fixture.write(INSTANCE, vector);
+            let result = fixture.read();
+            (!result
+                .problems
+                .iter()
+                .any(|problem| problem.contains("duplicate JSON member")))
+            .then_some((name, result.problems))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "missing duplicate-member refusals: {failures:?}"
+    );
+}
+
+#[test]
 fn framing_hello_sequence_and_record_validation_are_fail_closed() {
     let fixture = Fixture::new();
     let cases = [
