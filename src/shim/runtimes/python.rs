@@ -33,8 +33,8 @@ fn archive() -> Vec<u8> {
         .sum::<usize>()
         + 22;
     let mut out = Vec::with_capacity(capacity);
-    let mut central = Vec::new();
-    for (name, data) in FILES {
+    let mut entries = [(0, 0); FILES.len()];
+    for (index, (name, data)) in FILES.into_iter().enumerate() {
         let name = name.as_bytes();
         let offset = u32::try_from(out.len()).expect("small embedded ZIP");
         let size = u32::try_from(data.len()).expect("small embedded hook");
@@ -42,6 +42,7 @@ fn archive() -> Vec<u8> {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let checksum = crc.sum();
+        entries[index] = (offset, checksum);
         u32le(&mut out, 0x0403_4b50);
         u16le(&mut out, 20); // version needed
         u16le(&mut out, 0); // flags
@@ -55,29 +56,32 @@ fn archive() -> Vec<u8> {
         u16le(&mut out, 0);
         out.extend_from_slice(name);
         out.extend_from_slice(data);
-
-        u32le(&mut central, 0x0201_4b50);
-        u16le(&mut central, 20);
-        u16le(&mut central, 20);
-        u16le(&mut central, 0);
-        u16le(&mut central, 0);
-        u16le(&mut central, 0);
-        u16le(&mut central, 33);
-        u32le(&mut central, checksum);
-        u32le(&mut central, size);
-        u32le(&mut central, size);
-        u16le(&mut central, name_len);
-        u16le(&mut central, 0); // extra
-        u16le(&mut central, 0); // comment
-        u16le(&mut central, 0); // disk
-        u16le(&mut central, 0); // internal attributes
-        u32le(&mut central, 0); // external attributes
-        u32le(&mut central, offset);
-        central.extend_from_slice(name);
     }
     let central_offset = u32::try_from(out.len()).expect("small embedded ZIP");
-    let central_size = u32::try_from(central.len()).expect("small ZIP directory");
-    out.extend_from_slice(&central);
+    for ((name, data), (offset, checksum)) in FILES.into_iter().zip(entries) {
+        let name = name.as_bytes();
+        let size = u32::try_from(data.len()).expect("small embedded hook");
+        let name_len = u16::try_from(name.len()).expect("short ZIP entry name");
+        u32le(&mut out, 0x0201_4b50);
+        u16le(&mut out, 20);
+        u16le(&mut out, 20);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 33);
+        u32le(&mut out, checksum);
+        u32le(&mut out, size);
+        u32le(&mut out, size);
+        u16le(&mut out, name_len);
+        u16le(&mut out, 0); // extra
+        u16le(&mut out, 0); // comment
+        u16le(&mut out, 0); // disk
+        u16le(&mut out, 0); // internal attributes
+        u32le(&mut out, 0); // external attributes
+        u32le(&mut out, offset);
+        out.extend_from_slice(name);
+    }
+    let central_size = u32::try_from(out.len()).expect("small ZIP directory") - central_offset;
     u32le(&mut out, 0x0605_4b50);
     u16le(&mut out, 0);
     u16le(&mut out, 0);
@@ -157,5 +161,24 @@ mod tests {
                 Path::new("old").to_path_buf()
             ]
         );
+    }
+
+    #[test]
+    fn plan_rejects_a_path_list_separator() {
+        let invalid = if cfg!(windows) {
+            "hook;other"
+        } else {
+            "hook:other"
+        };
+        let ctx = PlanCtx {
+            install: Path::new(invalid),
+            events: Path::new("/events"),
+            token: "run",
+            get: &|_| None,
+        };
+        assert!(matches!(
+            plan(&ctx),
+            Err(Skip("hook path contains the path separator"))
+        ));
     }
 }

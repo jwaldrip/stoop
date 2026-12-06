@@ -82,8 +82,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       STOOP_REQUIRE_SHIM_PYTHON: '1'
-      STOOP_MACOS_TRACE: ${{ matrix.runner == 'macos-latest' && 'dtrace' || '' }}
-      STOOP_REQUIRE_DTRACE: ${{ matrix.runner == 'macos-latest' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,4 +91,25 @@ jobs:
           python-version: '3.14'
       - name: Runtime budget
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
-        run: cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export STOOP_MACOS_TRACE=dtrace STOOP_REQUIRE_DTRACE=1
+          fi
+          cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
+  legacy:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['python:2.7.18-buster', 'python:3.7.17-bullseye', 'pypy:3.10']
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unsupported runtimes stay inert
+        # stoop: unwrapped -- this checks the interpreter's direct startup with injected PYTHONPATH
+        run: |
+          if command -v pypy3 >/dev/null; then
+            pypy3 tests/fixtures/shim/python/legacy_check.py
+          else
+            python tests/fixtures/shim/python/legacy_check.py
+          fi

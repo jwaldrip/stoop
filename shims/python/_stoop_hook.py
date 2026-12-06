@@ -56,15 +56,18 @@ def _encoded(value, field):
             return None
 
 
-def _spawn_environment():
+def _spawn_environment(op):
     # subprocess builds an exec environment from a supplied os.environ mapping.
     # That copying is not user enumeration. Do not suppress arbitrary user code.
     try:
         frame = sys._getframe(2)
+        iterating = False
         while frame is not None:
             module = frame.f_globals.get('__name__', '')
+            if module in ('_collections_abc', 'collections.abc') and frame.f_code.co_name == '__iter__':
+                iterating = True
             if module == 'subprocess' and frame.f_code.co_name == '_execute_child':
-                return True
+                return op == 'enum' or iterating
             if module not in (__name__, 'os', '_collections_abc', 'collections.abc'):
                 return False
             frame = frame.f_back
@@ -152,7 +155,7 @@ class _Writer:
                 return
             with self.lock:
                 if kind == 'env':
-                    if _spawn_environment():
+                    if _spawn_environment(op):
                         return
                     event = {'t': 'env', 'op': op}
                     if op != 'enum':
@@ -214,11 +217,10 @@ def _fd_path(fd):
             return _readlink('/proc/self/fd/%d' % fd)
         if sys.platform == 'darwin':
             import fcntl
-            return os.fsdecode(fcntl.fcntl(fd, 50, bytes(4096)).split(b'\0', 1)[0])
+            return os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).split(b'\0', 1)[0])
     except (OSError, ValueError, TypeError):
         pass
     return None
-
 
 def _absolute(path, dir_fd=None):
     if path is None:
@@ -242,28 +244,109 @@ def _absolute(path, dir_fd=None):
     return os.path.join(base, path)
 
 
+def _capture(writer, function):
+    if getattr(writer.local, 'busy', False):
+        return None
+    writer.local.busy = True
+    try:
+        return function()
+    except BaseException:
+        return None
+    finally:
+        writer.local.busy = False
+
+
+def _from_base(path, base):
+    if not isinstance(path, (str, bytes)):
+        return None
+    if os.path.isabs(path):
+        return path
+    if base is None or not os.path.isabs(base):
+        return None
+    return os.path.join(os.fsencode(base) if isinstance(path, bytes) else base, path)
+
+
+def _call_base(writer, dir_fd):
+    return _capture(writer, lambda: os.getcwd() if dir_fd is None else _fd_path(dir_fd))
+
+
+def _call_path(writer, path, dir_fd):
+    return _capture(writer, lambda: _absolute(path, dir_fd))
+
+
 def _read_open(mode, flags):
     if isinstance(flags, int):
         if flags & (os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             return False
-        return flags & os.O_ACCMODE != os.O_WRONLY
+        return flags & (os.O_WRONLY | os.O_RDWR) != os.O_WRONLY
     if isinstance(mode, str):
         return not any(character in mode for character in 'wax')
     return False
 
 
+def _remove_wrapper_frame(exc):
+    # A bare re-raise respects this traceback, so ordinary Python exceptions
+    # retain the same frames they would have without the wrapper.
+    try:
+        traceback = exc.__traceback__
+        if traceback is not None:
+            BaseException.__setattr__(exc, '__traceback__', traceback.tb_next)
+    except BaseException:
+        pass
+
+
+class _PathArgument(os.PathLike):
+    """Capture the path at the original call's normal conversion point."""
+
+    def __init__(self, original, writer, dir_fd):
+        self.original = original
+        self.writer = writer
+        self.dir_fd = dir_fd
+        self.path = None
+        self.base = None
+
+    def __fspath__(self):
+        try:
+            self.path = os.fspath(self.original)
+        except BaseException as exc:
+            _remove_wrapper_frame(exc)
+            raise
+        self.base = _call_base(self.writer, self.dir_fd)
+        return self.path
+
+
 def _file_wrapper(writer, original, op):
     @functools.wraps(original)
     def wrapped(*args, **kwargs):
+        if not writer.enabled:
+            try:
+                return original(*args, **kwargs)
+            except BaseException as exc:
+                _remove_wrapper_frame(exc)
+                raise
+        has_path = bool(args) or 'path' in kwargs
+        path = args[0] if args else kwargs.get('path')
+        dir_fd = kwargs.get('dir_fd')
+        proxy = None
+        if has_path and not isinstance(path, (str, bytes, int)) and isinstance(path, os.PathLike):
+            proxy = _PathArgument(path, writer, dir_fd)
+            if args:
+                args = (proxy,) + args[1:]
+            else:
+                kwargs['path'] = proxy
+        resolved = _call_path(writer, path, dir_fd) if has_path and path is not None and proxy is None else None
         try:
             result = original(*args, **kwargs)
-        except BaseException:
-            if args:
-                writer.emit('file', op, (args[0], kwargs.get('dir_fd')), False)
+        except BaseException as exc:
+            event_path = _capture(writer, lambda: _from_base(proxy.path, proxy.base)) if proxy is not None else resolved
+            if event_path is not None:
+                writer.emit('file', op, (event_path, None), False)
+            _remove_wrapper_frame(exc)
             raise
-        if args:
+        event_path = _capture(writer, lambda: _from_base(proxy.path, proxy.base)) if proxy is not None else resolved
+        if event_path is not None:
             success = bool(result) if op == 'access' else True
-            writer.emit('file', op, (args[0], kwargs.get('dir_fd')), success)
+            writer.emit('file', op, (event_path, None), success)
         return result
     return wrapped
 
@@ -273,19 +356,26 @@ def _audit_wrapper(writer, original):
     # matching events until the wrapped operation returns or raises.
     @functools.wraps(original)
     def wrapped(*args, **kwargs):
+        if not writer.enabled:
+            try:
+                return original(*args, **kwargs)
+            except BaseException as exc:
+                _remove_wrapper_frame(exc)
+                raise
         old = getattr(writer.local, 'pending', None)
         pending = []
-        writer.local.pending = pending
+        writer.local.pending = (pending, kwargs.get('dir_fd'))
         try:
             result = original(*args, **kwargs)
-        except BaseException:
+        except BaseException as exc:
             writer.local.pending = old
             for op, path in pending:
-                writer.emit('file', op, (path, kwargs.get('dir_fd')), False)
+                writer.emit('file', op, (path, None), False)
+            _remove_wrapper_frame(exc)
             raise
         writer.local.pending = old
         for op, path in pending:
-            writer.emit('file', op, (path, kwargs.get('dir_fd')), True)
+            writer.emit('file', op, (path, None), True)
         return result
     return wrapped
 
@@ -302,24 +392,29 @@ def install():
             writer._fail('injected python hook failure')
             return
 
+        @functools.wraps(_get)
         def get(self, key):
             try:
                 result = _get(self, key)
-            except BaseException:
+            except BaseException as exc:
                 writer.emit('env', 'get', key)
+                _remove_wrapper_frame(exc)
                 raise
             writer.emit('env', 'get', key)
             return result
 
+        @functools.wraps(_contains)
         def contains(self, key):
             try:
                 result = _contains(self, key)
-            except BaseException:
+            except BaseException as exc:
                 writer.emit('env', 'has', key)
+                _remove_wrapper_frame(exc)
                 raise
             writer.emit('env', 'has', key)
             return result
 
+        @functools.wraps(_iter)
         def iterate(self):
             result = _iter(self)
             writer.emit('env', 'enum')
@@ -331,6 +426,8 @@ def install():
             try:
                 if event == 'open' and len(args) >= 3 and _read_open(args[1], args[2]):
                     op, path = 'open', args[0]
+                    if isinstance(path, int):
+                        return
                 elif event in ('os.listdir', 'os.scandir'):
                     op, path = 'readdir', args[0] if args else None
                 elif event in ('subprocess.Popen', 'os.posix_spawn', 'os.exec', 'os.spawn', 'os.system'):
@@ -340,12 +437,15 @@ def install():
                 else:
                     return
                 pending = getattr(writer.local, 'pending', None)
+                event_path = _call_path(writer, path, pending[1] if pending else None)
+                if event_path is None:
+                    return
                 if pending is None:
                     # C-level open audit events have no completion callback. A
                     # conservative possible success can only add a refusal.
-                    writer.emit('file', op, (path, None), True)
+                    writer.emit('file', op, (event_path, None), True)
                 else:
-                    pending.append((op, path))
+                    pending[0].append((op, event_path))
             except BaseException:
                 writer._fail('audit callback failed')
 
