@@ -271,7 +271,9 @@ subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.arg
         "driver.py",
         emitter.to_str().unwrap(),
     ];
-    let result = fixture.run(&argv, &[]);
+    let destination = fixture.root.join("uncreated-github-output");
+    let env = [("GITHUB_OUTPUT", destination.to_str().unwrap())];
+    let result = fixture.run(&argv, &env);
     let text = success(&result);
     assert!(
         text.contains("READ=run-folder-data") && text.contains("stoop: recorded"),
@@ -286,7 +288,7 @@ subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.arg
         !inputs.to_string().contains("fixture-marker"),
         "run-folder file leaked into inputs: {inputs}"
     );
-    let explanation = fixture.explain(&argv, &[]);
+    let explanation = fixture.explain(&argv, &env);
     assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
 }
 

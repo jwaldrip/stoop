@@ -865,6 +865,20 @@ mod env_diagnostics_tests {
             &relevance,
             &[root.join("dangling")]
         ));
+        let nested = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["removed/run/marker".into()]),
+            ..Default::default()
+        };
+        assert!(file_command_targets_match_with(
+            &root,
+            &nested,
+            &[root.join("output")]
+        ));
+        assert!(!file_command_targets_match_with(
+            &root,
+            &nested,
+            &[root.join("alias/removed/run/marker")]
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3173,11 +3187,27 @@ fn file_command_targets_match_with(
                 Err(_) => return false,
             };
             let missing_location = |path: &Path| {
-                Some(
-                    std::fs::canonicalize(path.parent()?)
-                        .ok()?
-                        .join(path.file_name()?),
-                )
+                let mut current = path;
+                let mut tail = Vec::new();
+                loop {
+                    match std::fs::symlink_metadata(current) {
+                        Ok(_) => {
+                            if !std::fs::metadata(current).ok()?.is_dir() {
+                                return None;
+                            }
+                            let mut resolved = std::fs::canonicalize(current).ok()?;
+                            for component in tail.iter().rev() {
+                                resolved.push(component);
+                            }
+                            return Some(resolved);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            tail.push(current.file_name()?.to_os_string());
+                            current = current.parent()?;
+                        }
+                        Err(_) => return None,
+                    }
+                }
             };
             for target in targets {
                 let path = crate::pathutil::from_key(root, target);
