@@ -22,7 +22,11 @@ async function main() {
   await promisify(fs.access)('callback-access.txt');
   if (!await promisify(fs.exists)('callback-exists.txt')) throw new Error('missing exists fixture');
   await fs.promises.readFile(pathToFileURL(path.resolve('promise-read.txt')));
-  if (await fs.promises.stat('promise-missing.txt', { throwIfNoEntry: false }) !== undefined) throw new Error('unexpected promise stat');
+  try {
+    if (await fs.promises.stat('promise-missing.txt', { throwIfNoEntry: false }) !== undefined) throw new Error('unexpected promise stat');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   const handle = await fs.promises.open('promise-open.txt', 'r');
   await handle.close();
   await fs.promises.readdir('promise-directory');

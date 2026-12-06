@@ -29,6 +29,43 @@ fn success(output: &Output) -> String {
 }
 
 #[cfg(debug_assertions)]
+fn event_path_matches(event: &Value, expected: &Path) -> bool {
+    let Some(actual) = event["p"].as_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        fn normalize(path: &str) -> String {
+            let path = path.replace('/', "\\");
+            let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+            match path.strip_prefix(r"UNC\") {
+                Some(rest) => format!(r"\\{rest}").to_ascii_lowercase(),
+                None => path.to_ascii_lowercase(),
+            }
+        }
+        normalize(actual) == normalize(&expected.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(actual) == expected
+    }
+}
+
+#[cfg(all(debug_assertions, windows))]
+#[test]
+fn node_windows_event_paths_accept_verbatim_prefixes() {
+    let event = serde_json::json!({"p": r"D:\a\fixture\input.txt"});
+    assert!(event_path_matches(
+        &event,
+        Path::new(r"\\?\D:\a\fixture\input.txt")
+    ));
+    assert!(!event_path_matches(
+        &event,
+        Path::new(r"\\?\D:\a\fixture\other.txt")
+    ));
+}
+
+#[cfg(debug_assertions)]
 fn events(fixture: &ShimFixture, argv: &[&str], extra: &[(&str, &str)]) -> Vec<Value> {
     let mut env = NODE_ENV.to_vec();
     env.extend_from_slice(extra);
@@ -101,7 +138,7 @@ fn node_read_recorded_and_esm_exports() {
     assert!(
         records.iter().any(|event| event["t"] == "file"
             && event["op"] == "open"
-            && event["p"] == input.to_str().unwrap()
+            && event_path_matches(event, &input)
             && event["ok"] == true),
         "{records:?}"
     );
@@ -176,6 +213,61 @@ fn node_dynamic_env_diagnostic_and_recording() {
         &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "changed")],
     );
     assert!(explanation.contains("skip"), "{explanation}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_spec_end_to_end_steps_one_to_three() {
+    let Some(node) = node() else { return };
+    let argv = [node.to_str().unwrap(), "read.mjs"];
+    let fixture = ShimFixture::new("node-spec-e2e");
+    fixture.write("input.txt", "fixture input\n");
+    fixture.write("read.mjs", include_str!("fixtures/shim/node/e2e.mjs"));
+    let mut before = NODE_ENV.to_vec();
+    before.push(("GITHUB_STOOP_E2E", "1"));
+    if !tracer() {
+        let diagnostic = success(&fixture.run(&argv, &before));
+        assert!(
+            diagnostic.contains("INPUT=fixture input")
+                && diagnostic.contains("VALUE=1")
+                && diagnostic.contains("GITHUB_STOOP_E2E"),
+            "{diagnostic}"
+        );
+        assert!(
+            !fixture.store.join("proofs/shim.json").exists(),
+            "{diagnostic}"
+        );
+        println!("E2E diagnostic without a recording tracer: {diagnostic}");
+        return;
+    }
+    let first = success(&fixture.run(&argv, &before));
+    assert!(
+        first.contains("INPUT=fixture input")
+            && first.contains("VALUE=1")
+            && first.contains("stoop: recorded")
+            && first.contains("runtime hooks: node"),
+        "{first}"
+    );
+    println!("E2E step 1: {first}");
+    let mut after = NODE_ENV.to_vec();
+    after.push(("GITHUB_STOOP_E2E", "2"));
+    let explanation = fixture.explain(&argv, &after);
+    assert!(
+        explanation.contains("would run")
+            && explanation.contains("GITHUB_STOOP_E2E")
+            && explanation.contains("read through the node hook"),
+        "{explanation}"
+    );
+    println!("E2E step 2: {explanation}");
+    let disabled = ShimFixture::new("node-spec-e2e-disabled");
+    disabled.write("input.txt", "fixture input\n");
+    disabled.write("read.mjs", include_str!("fixtures/shim/node/e2e.mjs"));
+    let baseline =
+        success(&disabled.run(&argv, &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_E2E", "1")]));
+    assert!(baseline.contains("stoop: recorded"), "{baseline}");
+    let skip = disabled.explain(&argv, &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_E2E", "2")]);
+    assert!(skip.contains("skip"), "{skip}");
+    println!("E2E step 3: {skip}");
 }
 
 #[cfg(debug_assertions)]
@@ -284,7 +376,7 @@ fn node_bypass_covered_by_tracer() {
     assert!(
         !records
             .iter()
-            .any(|event| event["t"] == "file" && event["p"] == input.to_str().unwrap()),
+            .any(|event| event["t"] == "file" && event_path_matches(event, &input)),
         "the Node hook should not see the child's native read: {records:?}"
     );
     if !tracer() {
@@ -448,7 +540,8 @@ fn node_inert_on_invalid_session_and_fault() {
     assert_eq!(std::fs::read_dir(bad).unwrap().count(), 0);
     #[cfg(debug_assertions)]
     {
-        let argv = [node.to_str().unwrap(), "main.cjs"];
+        fixture.write("fault.cjs", "console.log('fault fixture');\n");
+        let argv = [node.to_str().unwrap(), "fault.cjs"];
         let actual = fixture.run(
             &argv,
             &[
@@ -509,7 +602,7 @@ fn node_file_apis_and_read_intent() {
         let path = fixture.root.join(name);
         assert!(
             records.iter().any(|event| event["t"] == "file"
-                && event["p"] == path.to_str().unwrap()
+                && event_path_matches(event, &path)
                 && event["ok"] == true),
             "missing {name}: {records:?}"
         );
@@ -519,7 +612,7 @@ fn node_file_apis_and_read_intent() {
         assert!(
             records.iter().any(|event| event["t"] == "file"
                 && event["op"] == "stat"
-                && event["p"] == path.to_str().unwrap()
+                && event_path_matches(event, &path)
                 && event["ok"] == false),
             "missing failed stat {name}: {records:?}"
         );
@@ -528,7 +621,7 @@ fn node_file_apis_and_read_intent() {
     assert!(
         !records
             .iter()
-            .any(|event| event["t"] == "file" && event["p"] == write_only.to_str().unwrap()),
+            .any(|event| event["t"] == "file" && event_path_matches(event, &write_only)),
         "write-only open was recorded as a read: {records:?}"
     );
 }
@@ -601,7 +694,7 @@ fn node_precedes_user_require_import_and_loader() {
     assert!(
         records
             .iter()
-            .any(|event| event["t"] == "file" && event["p"] == input.to_str().unwrap()),
+            .any(|event| event["t"] == "file" && event_path_matches(event, &input)),
         "{records:?}"
     );
 }
