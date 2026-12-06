@@ -487,6 +487,21 @@ fn node_option_path(path: &Path) -> String {
     text.replace('\\', "/")
 }
 
+#[cfg(debug_assertions)]
+fn node_file_url(node: &Path, path: &Path) -> String {
+    let output = Command::new(node)
+        .env_remove("NODE_OPTIONS")
+        .args([
+            "-e",
+            "process.stdout.write(require('node:url').pathToFileURL(process.argv[1]).href)",
+        ])
+        .arg(node_option_path(path))
+        .output()
+        .expect("convert Node preload path to file URL");
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn run_direct(
     node: &Path,
     root: &Path,
@@ -1146,12 +1161,11 @@ fn node_precedes_user_require_import_and_loader() {
     );
     fixture.write("loader.mjs", include_str!("fixtures/shim/node/loader.mjs"));
     fixture.write("main.mjs", "console.log('user-entry');\n");
-    let quote = |path: PathBuf| format!("\"{}\"", node_option_path(&path));
     let options = format!(
-        "--require {} --import {} --loader {}",
-        quote(fixture.root.join("preload.cjs")),
-        quote(fixture.root.join("preload.mjs")),
-        quote(fixture.root.join("loader.mjs"))
+        "--require \"{}\" --import \"{}\" --loader \"{}\"",
+        node_option_path(&fixture.root.join("preload.cjs")),
+        node_file_url(&node, &fixture.root.join("preload.mjs")),
+        node_file_url(&node, &fixture.root.join("loader.mjs"))
     );
     let argv = [node.to_str().unwrap(), "main.mjs"];
     let records = events(&fixture, &argv, &[("NODE_OPTIONS", &options)]);
