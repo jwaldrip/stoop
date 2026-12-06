@@ -438,6 +438,35 @@ fn interrupted_run_staging_is_removed_without_touching_unknown_published_owners(
 
 #[cfg(unix)]
 #[test]
+fn interrupted_install_staging_preserves_live_and_unknown_owners() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let live = home.join(".install-11111111111111111111111111111111");
+    let stale = home.join(".install-22222222222222222222222222222222");
+    super::super::assets::private_dir(&live).unwrap();
+    super::super::assets::private_dir(&stale).unwrap();
+    fs::write(stale.join("partial"), b"interrupted").unwrap();
+    write_owner(session.run(), &live, std::slice::from_ref(&live)).unwrap();
+    let next = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(!stale.exists(), "stale staging tree was retained");
+    assert!(live.exists(), "live owner's staging tree was removed");
+
+    let unknown = home.join(".install-33333333333333333333333333333333");
+    super::super::assets::private_dir(&unknown).unwrap();
+    let unknown_run = home.join("runs/44444444444444444444444444444444");
+    super::super::assets::private_dir(&unknown_run).unwrap();
+    fs::write(unknown_run.join("owner"), b"incomplete").unwrap();
+    let later = Session::new_at(home, Vec::new()).unwrap();
+    assert!(
+        unknown.exists(),
+        "staging with an unknown owner was removed"
+    );
+    drop((session, next, later));
+}
+
+#[cfg(unix)]
+#[test]
 fn active_launch_removes_hostile_inherited_chain() {
     use std::process::Command;
     if std::env::var_os("STOOP_TEST_ACTIVE_CHAIN_CHILD").is_some() {

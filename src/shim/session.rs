@@ -159,10 +159,11 @@ impl Session {
         }
         ensure_private(&home)?;
         let _lock = home_lock(&home)?;
-        let install = super::assets::ensure(&home)?;
         let runs = home.join("runs");
         ensure_private(&runs)?;
         clear_stale(&runs);
+        clear_stale_install_staging(&home, &runs);
+        let install = super::assets::ensure(&home)?;
         let token = random_token()?;
         let run = runs.join(&token);
         let staging = runs.join(format!(".run-{token}"));
@@ -650,6 +651,69 @@ fn clear_stale(runs: &Path) {
             }
         }
         let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// The home lock excludes an active installer. Unknown run owners prevent cleanup.
+fn clear_stale_install_staging(home: &Path, runs: &Path) {
+    fn live_installs(runs: &Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+        let mut active = std::collections::HashSet::new();
+        for entry in fs::read_dir(runs).ok()? {
+            let path = entry.ok()?.path();
+            private_metadata(&path).ok()?;
+            let owner: serde_json::Value =
+                serde_json::from_slice(&read_owner(&path.join("owner"))?).ok()?;
+            let pid = owner.get("pid")?.as_u64()?;
+            if pid_dead(pid) {
+                continue;
+            }
+            let install = owner.get("install")?.as_str()?;
+            active.insert(Path::new(install).file_name()?.to_owned());
+            if let Some(installs) = owner.get("installs") {
+                for install in installs.as_array()? {
+                    active.insert(Path::new(install.as_str()?).file_name()?.to_owned());
+                }
+            }
+        }
+        Some(active)
+    }
+
+    let Some(active) = live_installs(runs) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(home) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(token) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".install-"))
+        else {
+            continue;
+        };
+        if token.len() != 32
+            || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || active.contains(&name)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = private_metadata(&path) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !private_metadata(&path)
+                .is_ok_and(|now| (now.dev(), now.ino()) == (metadata.dev(), metadata.ino()))
+            {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        let _ = super::assets::remove_install(&path);
     }
 }
 
