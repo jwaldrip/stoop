@@ -132,7 +132,9 @@ fn install_root_symlink_cannot_pass_verification() {
 #[test]
 fn only_own_run_and_install_are_excluded() {
     let fixture = Fixture::new();
-    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let _launch = session.launch().unwrap().unwrap();
     let mut ignore = Ignore::new(&[], None, &[]);
     session.exclude(&mut ignore, &fixture.0);
     assert!(ignore.is_ignored(&to_key(&fixture.0, &session.run().join("l0/event"))));
@@ -144,6 +146,41 @@ fn only_own_run_and_install_are_excluded() {
         &fixture.0,
         &fixture.0.join("home/runs/other/event")
     )));
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_install_never_follows_a_replacement_to_ordinary_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let _launch = session.launch().unwrap().unwrap();
+    let original = session.install().to_path_buf();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&original, fixture.0.join("old-install")).unwrap();
+    let ordinary = fixture.0.join("ordinary");
+    fs::create_dir(&ordinary).unwrap();
+    fs::write(ordinary.join("input"), b"keep").unwrap();
+    symlink(&ordinary, &original).unwrap();
+    let mut ignore = Ignore::new(&[], None, &[]);
+    session.exclude(&mut ignore, &fixture.0);
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &ordinary.join("input"))));
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &original.join("input"))));
+}
+
+#[test]
+fn inactive_session_does_not_exclude_its_paths() {
+    let fixture = Fixture::new();
+    let mut session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    assert!(session.launch().unwrap().is_none());
+    let mut ignore = Ignore::new(&[], None, &[]);
+    session.exclude(&mut ignore, &fixture.0);
+    assert!(!ignore.is_ignored(&to_key(
+        &fixture.0,
+        &session.install().join("test/session-marker")
+    )));
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &session.run().join("input"))));
 }
 
 #[test]

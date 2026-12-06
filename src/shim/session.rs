@@ -14,6 +14,7 @@ pub(crate) struct Session {
     home: PathBuf,
     install: PathBuf,
     installs: Vec<PathBuf>,
+    exclusions: Vec<Exclusion>,
     run: PathBuf,
     token: String,
     runtimes: Vec<&'static Runtime>,
@@ -26,6 +27,7 @@ pub(crate) struct Session {
 pub(crate) struct LaunchShims {
     install: PathBuf,
     install_inodes: std::collections::HashSet<(u64, u64)>,
+    exclusions: Vec<Exclusion>,
     run: PathBuf,
     events: PathBuf,
     token: String,
@@ -35,6 +37,66 @@ pub(crate) struct LaunchShims {
     run_id: (u64, u64),
     #[cfg(unix)]
     events_id: (u64, u64),
+}
+
+#[derive(Clone)]
+struct Exclusion {
+    path: PathBuf,
+    canonical: PathBuf,
+    mode: u32,
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+impl Exclusion {
+    fn capture(path: &Path, mode: u32) -> Result<Self, String> {
+        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() {
+            return Err("runtime hook exclusion is not a directory".into());
+        }
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != mode {
+                return Err("runtime hook exclusion has unsafe permissions".into());
+            }
+            (metadata.dev(), metadata.ino())
+        };
+        let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let exclusion = Self {
+            path: path.to_path_buf(),
+            canonical,
+            mode,
+            #[cfg(unix)]
+            id,
+        };
+        if !exclusion.valid() {
+            return Err("runtime hook exclusion changed while opening".into());
+        }
+        Ok(exclusion)
+    }
+
+    fn valid(&self) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !metadata.is_dir() || fs::canonicalize(&self.path).ok().as_ref() != Some(&self.canonical)
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o7777 == self.mode
+                && (metadata.dev(), metadata.ino()) == self.id
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.mode;
+            true
+        }
+    }
 }
 
 pub(crate) fn random_token() -> Result<String, String> {
@@ -143,6 +205,7 @@ impl Session {
         Ok(Self {
             home,
             installs: vec![install.clone()],
+            exclusions: Vec::new(),
             install,
             run,
             token,
@@ -154,10 +217,10 @@ impl Session {
         })
     }
 
-    /// Exclusions cover only installs used by this session and this run's folder.
+    /// Only paths pinned for the most recent active launch can be excluded.
     pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
-        for path in self.installs.iter().chain(std::iter::once(&self.run)) {
-            exclude_path(ignore, root, path);
+        for exclusion in &self.exclusions {
+            exclude_path(ignore, root, exclusion);
         }
     }
 
@@ -171,6 +234,7 @@ impl Session {
 
     /// Plans edits against the current process environment, including a unit overlay.
     pub(crate) fn launch(&mut self) -> Result<Option<LaunchShims>, String> {
+        self.exclusions.clear();
         private_metadata(&self.home)?;
         let run_metadata = private_metadata(&self.run)?;
         #[cfg(unix)]
@@ -252,9 +316,16 @@ impl Session {
             "STOOP_SHIM_RUN".into(),
             self.token.clone().into(),
         ));
+        let install_inodes = super::compose::install_inodes(&self.install)?;
+        let exclusions = vec![
+            Exclusion::capture(&self.install, 0o500)?,
+            Exclusion::capture(&self.run, 0o700)?,
+        ];
+        self.exclusions = exclusions.clone();
         Ok(Some(LaunchShims {
             install: self.install.clone(),
-            install_inodes: super::compose::install_inodes(&self.install)?,
+            install_inodes,
+            exclusions,
             run: self.run.clone(),
             events,
             token: self.token.clone(),
@@ -274,8 +345,9 @@ impl LaunchShims {
     }
 
     pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
-        exclude_path(ignore, root, &self.install);
-        exclude_path(ignore, root, &self.run);
+        for exclusion in &self.exclusions {
+            exclude_path(ignore, root, exclusion);
+        }
     }
 
     pub(crate) fn events(&self) -> &Path {
@@ -355,16 +427,15 @@ impl Drop for Session {
     }
 }
 
-fn exclude_path(ignore: &mut Ignore, root: &Path, path: &Path) {
+fn exclude_path(ignore: &mut Ignore, root: &Path, exclusion: &Exclusion) {
+    if !exclusion.valid() {
+        return;
+    }
     let mut roots = vec![root.to_path_buf()];
     if let Ok(real_root) = fs::canonicalize(root) {
         roots.push(real_root);
     }
-    let mut paths = vec![path.to_path_buf()];
-    if let Ok(real_path) = fs::canonicalize(path) {
-        paths.push(real_path);
-    }
-    for path in &paths {
+    for path in [&exclusion.path, &exclusion.canonical] {
         if let Some(text) = path.to_str() {
             ignore.exclude_folder(text);
         }

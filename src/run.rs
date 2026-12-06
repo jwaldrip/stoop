@@ -5482,7 +5482,7 @@ fn build_inputs_with(
                     return Err("a symlink target is not valid UTF-8".into());
                 }
                 let tk = to_key(root, &target);
-                if ignore.is_ignored(&link_key) || ignore.is_ignored(&tk) {
+                if ignore.is_ignored(&tk) {
                     continue;
                 }
                 cands.push((target.clone(), tk, false, false, None, touch.content));

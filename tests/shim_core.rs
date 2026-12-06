@@ -252,7 +252,12 @@ fn fake_reads_inside_the_launch_run_folder_are_ignored() {
         r#"#!/bin/sh
 folder=${STOOP_SHIM_EVENTS%/*}
 file=$folder/fixture-marker
-printf '%s' run-folder-data > "$file"
+i=0
+while [ ! -f "$file" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 1000 ] || exit 1
+  sleep 0.01
+done
 printf 'READ='
 cat "$file"
 printf '\n'
@@ -268,7 +273,30 @@ printf '\n'
     ];
     let destination = fixture.root.join("uncreated-github-output");
     let env = [("GITHUB_OUTPUT", destination.to_str().unwrap())];
-    let text = success(&fixture.run(&argv, &env));
+    let output = std::thread::scope(|scope| {
+        let command = scope.spawn(|| fixture.run(&argv, &env));
+        let start = std::time::Instant::now();
+        let run = loop {
+            let found = std::fs::read_dir(fixture.home.join("runs"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|run| run.join("l0").is_dir());
+            if let Some(run) = found {
+                break run;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "launch never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        std::fs::write(run.join("fixture-marker"), b"run-folder-data").unwrap();
+        command.join().unwrap()
+    });
+    let text = success(&output);
     assert!(
         text.contains("READ=run-folder-data") && text.contains("stoop: recorded"),
         "{text}"
@@ -284,6 +312,73 @@ printf '\n'
     );
     let explanation = fixture.explain(&argv, &env);
     assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_file_linked_from_run_folder_remains_an_input() {
+    use std::os::unix::fs::symlink;
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("run-link-referent");
+    let outside = fixture.home.parent().unwrap().join("external-input");
+    std::fs::write(&outside, b"first").unwrap();
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+file=${STOOP_SHIM_EVENTS%/*}/input-link
+i=0
+while [ ! -L "$file" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 1000 ] || exit 1
+  sleep 0.01
+done
+cat "$file"
+/bin/sh "$1" file open "$file" true
+"#,
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let output = std::thread::scope(|scope| {
+        let command = scope.spawn(|| fixture.run(&argv, &[]));
+        let start = std::time::Instant::now();
+        let run = loop {
+            if let Some(run) = std::fs::read_dir(fixture.home.join("runs"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|run| run.join("l0").is_dir())
+            {
+                break run;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "launch never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        symlink(&outside, run.join("input-link")).unwrap();
+        command.join().unwrap()
+    });
+    let text = success(&output);
+    assert!(text.contains("stoop: recorded"), "{text}");
+    let proof: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.store.join("proofs/shim.json")).unwrap())
+            .unwrap();
+    assert!(proof["proofs"][0]["inputs"]
+        .to_string()
+        .contains(outside.to_str().unwrap()));
+    std::fs::write(&outside, b"changed").unwrap();
+    let explanation = fixture.explain(&argv, &[]);
+    assert!(
+        explanation.contains("stoop: would run shim:"),
+        "{explanation}"
+    );
 }
 
 #[cfg(unix)]
