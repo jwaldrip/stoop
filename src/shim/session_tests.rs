@@ -327,3 +327,39 @@ fn interrupted_run_staging_is_removed_without_touching_unknown_published_owners(
     assert!(prune_home(&home).is_err());
     drop(session);
 }
+
+#[cfg(unix)]
+#[test]
+fn active_launch_removes_hostile_inherited_chain() {
+    use std::process::Command;
+    if std::env::var_os("STOOP_TEST_ACTIVE_CHAIN_CHILD").is_some() {
+        let fixture = Fixture::new();
+        let fake = super::super::runtimes::by_id("fake").unwrap();
+        let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+        let launch = session.launch().unwrap().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "test \"${STOOP_SHIM_CHAIN+set}\" != set"]);
+        for edit in launch.edits() {
+            match edit {
+                EnvEdit::Set(key, value) => {
+                    command.env(key, value);
+                }
+                EnvEdit::Unset(key) => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        assert!(command.status().unwrap().success());
+        return;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shim::session::tests::active_launch_removes_hostile_inherited_chain",
+        ])
+        .env("STOOP_TEST_ACTIVE_CHAIN_CHILD", "1")
+        .env("STOOP_SHIM_CHAIN", "hostile")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

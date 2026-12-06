@@ -218,14 +218,7 @@ impl Session {
             get: &get,
         };
         let mut selected = Vec::new();
-        // Inherited private controls cannot impersonate an original variable.
-        let mut edits: Vec<EnvEdit> = std::env::vars_os()
-            .filter_map(|(name, _)| {
-                name.to_str()
-                    .is_some_and(|name| name.starts_with("STOOP_SHIM_ORIG_"))
-                    .then_some(EnvEdit::Unset(name))
-            })
-            .collect();
+        let mut edits = super::env::private_control_edits();
         for runtime in &self.runtimes {
             match (runtime.plan)(&context) {
                 Ok(plan) => {

@@ -1135,7 +1135,8 @@ impl LaunchEnvGuard {
             previous.push((key.clone(), std::env::var_os(&key)));
             std::env::set_var(key, value);
         }
-        for edit in edits {
+        let private_controls = crate::shim::env::private_control_edits();
+        for edit in private_controls.iter().chain(edits) {
             let key = match edit {
                 EnvEdit::Set(key, _) | EnvEdit::Unset(key) => key,
             };
@@ -1207,6 +1208,11 @@ fn plain_with_edits(
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     command.envs(maintenance_env());
+    for edit in crate::shim::env::private_control_edits() {
+        if let crate::shim::runtimes::EnvEdit::Unset(name) = edit {
+            command.env_remove(name);
+        }
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
