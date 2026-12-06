@@ -1082,6 +1082,58 @@ fn t20_a_change_that_not_every_unit_reads_is_not_global() {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn runtime_hooks_preserve_sound_unit_subsets() {
+    let s = Suite::new();
+    success(&passed(&s, &[], &[SPLIT]));
+    let hooks = [("STOOP_SHIMS", "fake")];
+    s.clear_log();
+    agree(&s, &hooks, "full");
+    assert_eq!(s.launches().len(), 4, "full run and three unit proofs");
+    let bundle = s.bundle().expect("a suite bundle");
+    for versions in bundle["units"].as_object().unwrap().values() {
+        assert!(
+            versions
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|version| version["runtime_hooks"] == serde_json::json!(["fake"])),
+            "{versions}"
+        );
+    }
+
+    edit(&s, 3);
+    s.clear_log();
+    agree(&s, &hooks, "subset");
+    assert_eq!(
+        s.launches().len(),
+        2,
+        "hooked versions still support subsets"
+    );
+
+    s.write("src/c.src", "edited without the hook\n");
+    s.clear_log();
+    agree(&s, &[], "subset");
+    assert_eq!(s.launches().len(), 1);
+    let bundle = s.bundle().unwrap();
+    assert!(bundle["units"]["tests/c.t"][0]
+        .get("runtime_hooks")
+        .is_none());
+
+    s.clear_log();
+    let explained = explain(&s, &hooks);
+    assert!(
+        stderr(&explained).contains("runtime hook fake was off when it was recorded"),
+        "{}",
+        stderr(&explained)
+    );
+    let ran = split(&s, &hooks);
+    success(&ran);
+    assert_eq!(decision(&ran), "subset", "{}", stderr(&ran));
+    assert_eq!(s.launches().len(), 1);
+}
+
 /// T21: explain names the units a change affects and no others: the two that read the changed source, not the third.
 #[test]
 fn t21_explain_names_only_the_affected_units() {

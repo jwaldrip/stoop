@@ -147,6 +147,51 @@ fn absolute_home(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+/// Predict the hooks a side-effect-free explain would inject.
+pub(crate) fn predicted(overlay: &std::collections::BTreeMap<String, String>) -> Vec<&'static str> {
+    let value = std::env::var_os("STOOP_SHIMS");
+    let Ok(runtimes) = super::runtimes::select(value.as_deref(), false) else {
+        return Vec::new();
+    };
+    if runtimes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(home) = home_path() else {
+        return Vec::new();
+    };
+    let Ok(install) = super::assets::default_install(&home) else {
+        return Vec::new();
+    };
+    let token = "00000000000000000000000000000000";
+    let events = home.join("runs").join(token).join("l0");
+    planned(&runtimes, &install, &events, token, overlay)
+}
+
+fn planned(
+    runtimes: &[&'static Runtime],
+    install: &Path,
+    events: &Path,
+    token: &str,
+    overlay: &std::collections::BTreeMap<String, String>,
+) -> Vec<&'static str> {
+    let get = |name: &OsStr| {
+        name.to_str()
+            .and_then(|name| overlay.get(name))
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(name))
+    };
+    let context = PlanCtx {
+        install,
+        events,
+        token,
+        get: &get,
+    };
+    runtimes
+        .iter()
+        .filter_map(|runtime| (runtime.plan)(&context).is_ok().then_some(runtime.id))
+        .collect()
+}
+
 impl Session {
     pub(crate) fn new(runtimes: Vec<&'static Runtime>) -> Result<Self, String> {
         Self::new_at(home_path()?, runtimes)
@@ -218,6 +263,15 @@ impl Session {
             #[cfg(unix)]
             run_id,
         })
+    }
+
+    /// Determine which selected plans accept the environment without creating a launch.
+    pub(crate) fn planned(
+        &self,
+        overlay: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<&'static str> {
+        let events = self.run.join(format!("l{}", self.next));
+        planned(&self.runtimes, &self.install, &events, &self.token, overlay)
     }
 
     /// Only paths pinned for the most recent active launch can be excluded.
@@ -436,6 +490,7 @@ impl LaunchShims {
         root: &Path,
         real_root: &Path,
     ) {
+        trace.shim_runtimes = self.runtimes.iter().map(|runtime| runtime.id).collect();
         let intact = super::assets::verify(&self.install).is_ok();
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]

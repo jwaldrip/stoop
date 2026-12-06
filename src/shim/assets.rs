@@ -48,6 +48,12 @@ fn manifest() -> Result<(String, Vec<Asset>), String> {
     Ok((hash.finalize().to_hex()[..16].to_owned(), assets))
 }
 
+/// The first content-addressed location, without installing any files.
+pub(crate) fn default_install(home: &Path) -> Result<PathBuf, String> {
+    let (digest, _) = manifest()?;
+    Ok(home.join(format!("v1-{digest}")))
+}
+
 fn expected(install: &Path, mut assets: Vec<Asset>) -> Result<Vec<Asset>, String> {
     for runtime in runtimes::all() {
         for shim in runtime.path_shims {

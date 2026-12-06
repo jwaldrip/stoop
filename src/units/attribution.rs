@@ -65,11 +65,12 @@ pub(crate) fn pass(
         }
         Start::No => return None,
     };
-    if !bundle_pass.admit_attribution(&admission_proofs(cx.store, key), cx.root) {
-        say(
-            quiet,
-            format!("stoop: {}; running the full command", Refusal::SocketProof),
-        );
+    if let Err(refusal) = bundle_pass.admit_attribution(
+        &admission_proofs(cx.store, key),
+        cx.root,
+        &cx.runtime_hooks(&BTreeMap::new()),
+    ) {
+        say(quiet, format!("stoop: {refusal}; running the full command"));
         return None;
     }
     let mut bundle_pass = if pending.unit_env().is_empty() {
@@ -511,8 +512,14 @@ pub(super) fn launch_each(
                         }
                         let olds: Vec<(Vec<Input>, Vec<Input>)> =
                             members.iter().map(|unit| pass.held_of(unit)).collect();
-                        let stored =
-                            pass.record(members, &kept.inputs, &kept.outputs, &misses, now());
+                        let stored = pass.record_with_hooks(
+                            members,
+                            &kept.inputs,
+                            &kept.outputs,
+                            &misses,
+                            &trace.shim_runtimes,
+                            now(),
+                        );
                         // A failed write keeps the proof in memory, and the end of the pass writes it (spec 3.11).
                         if matches!(stored, Stored::Stored | Stored::WriteFailed) {
                             ran.stat_gaps.extend(
@@ -1076,6 +1083,7 @@ pub(crate) fn explain_lines(
             key,
             &admission_proofs(cx.store, key),
             cx.root,
+            &cx.runtime_hooks(&BTreeMap::new()),
         )?;
         if lookup.reason_code == "environment" {
             return Err(Refusal::Environment);

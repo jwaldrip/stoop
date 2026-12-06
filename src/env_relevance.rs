@@ -45,6 +45,9 @@ pub(crate) struct EnvRelevance {
     /// A legacy proof cannot acquire a new floor without being re-recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_floor_legacy: bool,
+    /// Runtime hooks actually injected into the command that made this proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runtime_hooks: Option<BTreeSet<String>>,
 }
 
 #[derive(Serialize, Eq, PartialEq)]
@@ -62,6 +65,8 @@ pub(crate) struct EnvRelevanceIdentity<'a> {
     hook_enumeration_floor: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hook_floor_legacy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_runtime_hooks: Option<&'a BTreeSet<String>>,
 }
 
 impl EnvRelevance {
@@ -76,6 +81,7 @@ impl EnvRelevance {
             hook_floor: self.hook_floor.as_ref(),
             hook_enumeration_floor: self.hook_enumeration_floor,
             hook_floor_legacy: self.hook_floor_legacy,
+            active_runtime_hooks: self.active_runtime_hooks.as_ref(),
         }
     }
 }
@@ -556,6 +562,7 @@ pub(crate) fn record(
         hook_floor: Some(observed.keys().cloned().collect()),
         hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
+        active_runtime_hooks: None,
     }
 }
 
@@ -581,6 +588,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         hook_floor: Some(BTreeSet::new()),
         hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
+        active_runtime_hooks: None,
     }
 }
 
