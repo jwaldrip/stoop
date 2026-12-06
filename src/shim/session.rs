@@ -597,14 +597,22 @@ fn prune_home(home: &Path) -> Result<usize, String> {
                         let install = install
                             .as_str()
                             .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
-                        active.insert(PathBuf::from(install));
+                        let name = Path::new(install)
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
+                        active.insert(name.to_owned());
                     }
                 } else {
                     let install = owner
                         .get("install")
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| "a runtime hook run has no install".to_string())?;
-                    active.insert(PathBuf::from(install));
+                    let name = Path::new(install)
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
+                    active.insert(name.to_owned());
                 }
             }
         }
@@ -616,7 +624,7 @@ fn prune_home(home: &Path) -> Result<usize, String> {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !install_name(name) || active.contains(&entry.path()) {
+        if !install_name(name) || active.contains(name) {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;

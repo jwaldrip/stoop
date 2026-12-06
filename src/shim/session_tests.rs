@@ -226,6 +226,62 @@ fn prune_keeps_live_installs_and_removes_them_after_the_last_run() {
     assert!(!replacement.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_live_owner_child() {
+    let Some(home) = std::env::var_os("STOOP_TEST_PRUNE_CHILD_HOME") else {
+        return;
+    };
+    let ready = PathBuf::from(std::env::var_os("STOOP_TEST_PRUNE_CHILD_READY").unwrap());
+    let done = ready.with_extension("done");
+    let session = Session::new_at(PathBuf::from(home), Vec::new()).unwrap();
+    fs::write(&ready, session.install().to_str().unwrap()).unwrap();
+    let started = Instant::now();
+    while !done.exists() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done.exists());
+    assert!(session.install().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_preserves_live_install_across_home_aliases_in_separate_processes() {
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let fixture = Fixture::new();
+    let real = fixture.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let alias = fixture.0.join("alias");
+    symlink(&real, &alias).unwrap();
+    let ready = fixture.0.join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "shim::session::tests::prune_live_owner_child"])
+        .env("STOOP_TEST_PRUNE_CHILD_HOME", alias.join("home"))
+        .env("STOOP_TEST_PRUNE_CHILD_READY", &ready)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before publishing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "child did not publish its session");
+    let install = PathBuf::from(fs::read_to_string(&ready).unwrap());
+    let result = prune_home(&fs::canonicalize(real.join("home")).unwrap());
+    fs::write(ready.with_extension("done"), b"done").unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(status.success());
+    assert!(install.exists());
+}
+
 #[test]
 fn prune_refuses_when_a_run_owner_is_unreadable() {
     let fixture = Fixture::new();
