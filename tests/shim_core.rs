@@ -242,6 +242,34 @@ printf 'VECTOR=%s\n' "$2"
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_complete_prefix_truncation_refuses_recording() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("complete-prefix-truncation");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+file=$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson
+hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}'
+printf '%s\n' "$hello" > "$file"
+printf '%s\n' '{"t":"env","op":"get","name":"GITHUB_STOOP_PROBE","seq":1}' >> "$file"
+size=$(printf '%s\n' "$hello" | wc -c)
+truncate -s "$size" "$file"
+echo truncated
+"#,
+    );
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("truncated")
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence:"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
 #[cfg(unix)]
 #[test]
 fn fake_reads_inside_the_launch_run_folder_are_ignored() {
