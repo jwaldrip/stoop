@@ -186,9 +186,13 @@
 
     function optionFlag(options) {
       if (!options || typeof options !== 'object') return undefined;
-      const descriptor = Object.getOwnPropertyDescriptor(options, 'flag');
-      return descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')
-        ? descriptor.value : undefined;
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(options, 'flag');
+        return descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')
+          ? descriptor.value : undefined;
+      } catch (_) {
+        return undefined;
+      }
     }
 
     function trackedPath(args, flags) {
@@ -215,14 +219,14 @@
       return copyFunctionProperties(wrapped, original, custom);
     }
 
-    function wrapPromise(original, op, flags) {
+    function wrapPromise(original, op, flags, exists) {
       function wrapped(...args) {
         const path = trackedPath(args, flags);
         let result;
         try { result = Reflect.apply(original, this, args); }
         catch (error) { fileEvent(op, path, false); throw error; }
         return result.then(
-          value => { fileEvent(op, path, true); return value; },
+          value => { fileEvent(op, path, exists ? Boolean(value) : true); return value; },
           error => { fileEvent(op, path, false); throw error; },
         );
       }
@@ -246,7 +250,7 @@
       const custom = {};
       if (typeof original.native === 'function') custom.native = wrapCallback(original.native, op, flags, exists);
       if (typeof original[promisify.custom] === 'function') {
-        custom[promisify.custom] = wrapPromise(original[promisify.custom], op, flags);
+        custom[promisify.custom] = wrapPromise(original[promisify.custom], op, flags, exists);
       }
       return copyFunctionProperties(wrapped, original, custom);
     }
@@ -260,13 +264,11 @@
         if (!path || !stream || typeof stream.emit !== 'function') return stream;
         const originalEmit = stream.emit;
         function emitStream(type, ...values) {
-          try { return Reflect.apply(originalEmit, this, [type, ...values]); }
-          finally {
-            if (type === 'open' || type === 'error') {
-              fileEvent('open', path, type === 'open');
-              if (stream.emit === emitStream) delete stream.emit;
-            }
+          if (type === 'open' || type === 'error') {
+            fileEvent('open', path, type === 'open');
+            if (stream.emit === emitStream) delete stream.emit;
           }
+          return Reflect.apply(originalEmit, this, [type, ...values]);
         }
         stream.emit = copyFunctionProperties(emitStream, originalEmit);
         return stream;
@@ -296,7 +298,8 @@
       const original = child[name];
       if (typeof original !== 'function') continue;
       function wrapped(...args) {
-        const executable = typeof args[0] === 'string' ? args[0] : '';
+        const executable = name === 'exec' || name === 'execSync'
+          ? '<shell>' : (typeof args[0] === 'string' ? args[0] : '');
         spawnDepth++;
         try { return Reflect.apply(original, this, args); }
         finally {

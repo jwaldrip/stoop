@@ -1,0 +1,123 @@
+name: Shim node
+
+on:
+  pull_request:
+    paths: &shim_node_paths
+      - 'shims/node/**'
+      - 'shims/README.md'
+      - 'src/shim/**'
+      - 'src/trace/**'
+      - 'src/run.rs'
+      - 'src/env_relevance.rs'
+      - 'src/ignore.rs'
+      - 'src/units/attribution.rs'
+      - 'tests/shim_node.rs'
+      - 'tests/fixtures/shim/node/**'
+      - 'tests/common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/shim-node.yml'
+  push:
+    branches: [main]
+    paths: *shim_node_paths
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: 'off'
+
+jobs:
+  linux:
+    name: Node ${{ matrix.node }} on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        node: ['22', '26']
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install locked tool fixtures
+        run: |
+          npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+          cd tests/fixtures/shim/node/pnp
+          node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
+      - name: Runtime integration
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --locked --features fault-injection --test shim_node -- --nocapture
+
+  macos:
+    name: Node on macOS DTrace
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install locked tool fixtures
+        run: |
+          npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+          cd tests/fixtures/shim/node/pnp
+          node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
+      - name: DTrace integration
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --locked --features fault-injection --test shim_node -- --nocapture --test-threads=1
+
+  windows:
+    name: Node on Windows diagnostic
+    runs-on: windows-latest
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+      STOOP_SHIM_DIAGNOSTIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Untraced diagnostic
+        # stoop: unwrapped -- Windows has no recording tracer for a surrounding stoop run
+        run: cargo test --locked --features fault-injection --test shim_node -- --nocapture
+
+  budget:
+    name: Traced Node budget (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Record Linux startup and 10000-file budgets
+        if: runner.os == 'Linux'
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --locked --release --test shim_node -- --ignored --nocapture
+      - name: Record macOS startup and 10000-file budgets
+        if: runner.os == 'macOS'
+        env:
+          STOOP_MACOS_TRACE: dtrace
+          STOOP_REQUIRE_DTRACE: '1'
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --locked --release --test shim_node -- --ignored --nocapture
