@@ -50,7 +50,7 @@ jobs:
           npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
           cd tests/fixtures/shim/node/pnp
           node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
-      - name: Diagnose Vitest connection
+      - name: Diagnose Vitest socket type
         if: matrix.runner == 'ubuntu-latest' && matrix.node == '26'
         # stoop: unwrapped -- strace must own the traced process tree
         run: |
@@ -64,9 +64,9 @@ jobs:
           export STOOP_SHIM_EVENTS="$RUNNER_TEMP/stoop-node-events"
           export STOOP_SHIM_RUN=vitest-probe
           export NODE_OPTIONS="--require \"$GITHUB_WORKSPACE/shims/node/hook.cjs\""
-          strace -f -qq -s 200 -e trace=execve,connect -o "$RUNNER_TEMP/stoop-vitest-network.log" \
-            ./node_modules/.bin/vitest run --pool=threads --maxWorkers=1
-          grep -E 'execve\(.*(node|esbuild)|connect\(' "$RUNNER_TEMP/stoop-vitest-network.log" || true
+          strace -f -qq -yy -s 200 -e trace=clone,clone3,fork,vfork,execve,socket,connect \
+            -o "$RUNNER_TEMP/stoop-vitest-network.log" ./node_modules/.bin/vitest run --pool=threads --maxWorkers=1
+          grep -E 'clone|fork|execve\(.*(node|esbuild)|socket\(|connect\(' "$RUNNER_TEMP/stoop-vitest-network.log" || true
       - name: Runtime integration
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --locked --features fault-injection --test shim_node -- --nocapture

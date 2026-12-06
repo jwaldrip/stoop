@@ -13,6 +13,20 @@ async function main() {
     case 'symlink':
       console.log(fs.readFileSync('link/../payload.txt', 'utf8'));
       break;
+    case 'readfile-user-open': {
+      const original = fs.openSync;
+      let nested = false;
+      fs.openSync = function (...args) {
+        if (!nested) {
+          nested = true;
+          void process.env['GITHUB_' + 'READFILE_NESTED'];
+          fs.readFileSync('other.txt');
+        }
+        return Reflect.apply(original, this, args);
+      };
+      console.log(fs.readFileSync('input.txt').toString('utf8'));
+      break;
+    }
     case 'path-monkey': {
       const original = path.isAbsolute;
       let calls = 0;

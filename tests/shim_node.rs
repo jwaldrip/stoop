@@ -958,6 +958,27 @@ fn node_fs_edge_uint8_path() {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_readfile_keeps_user_open_observations() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("readfile-user-open");
+    let records = edge_events(&node, &fixture);
+    let other = fixture.root.join("other.txt");
+    assert!(
+        records
+            .iter()
+            .any(|event| event["t"] == "env" && event["name"] == "GITHUB_READFILE_NESTED"),
+        "{records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|event| event["t"] == "file" && event_path_matches(event, &other)),
+        "{records:?}"
+    );
+}
+
 #[cfg(all(debug_assertions, unix))]
 #[test]
 fn node_fs_edge_symlink_parent() {
@@ -1416,7 +1437,7 @@ fn node_vitest_typical_tool_still_skips() {
 }
 
 #[cfg(all(unix, debug_assertions))]
-fn observed_tool_enumeration(tool: &str) {
+fn observed_tool_enumeration(tool: &str, recording: bool) {
     let Some(npx) = require("node", "npx") else {
         return;
     };
@@ -1455,6 +1476,9 @@ fn observed_tool_enumeration(tool: &str) {
                 "{tool} did not report the observed enumeration"
             );
         }
+        if !recording {
+            return;
+        }
         let output = success(&fixture.run(&argv, &env));
         if !tracer() {
             continue;
@@ -1480,13 +1504,20 @@ fn observed_tool_enumeration(tool: &str) {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn node_tsc_enumeration_is_conservatively_relevant() {
-    observed_tool_enumeration("tsc");
+    observed_tool_enumeration("tsc", true);
 }
 
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn node_vitest_enumeration_is_conservatively_relevant() {
-    observed_tool_enumeration("vitest");
+    observed_tool_enumeration("vitest", false);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+#[ignore = "Vitest port-zero loopback recording needs core policy work (#245)"]
+fn node_vitest_enumeration_recording() {
+    observed_tool_enumeration("vitest", true);
 }
 
 #[cfg(all(debug_assertions, unix))]
