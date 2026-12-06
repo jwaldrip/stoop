@@ -172,6 +172,7 @@ pub(crate) fn environment_floor(proofs: &[Proof]) -> BTreeSet<String> {
     }
     floor
 }
+
 /// Whether any candidate for this key carries hook-enumeration evidence.
 pub(crate) fn hook_enumeration_floor(proofs: &[Proof]) -> bool {
     proofs.iter().any(|proof| {
@@ -202,6 +203,7 @@ pub(crate) fn satisfies_environment_floor<'a>(
 fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
     let mut added = 0;
     let mut enriched = false;
+    let imported_enumeration_floor = hook_enumeration_floor(&file.proofs);
     for proof in file.proofs {
         if let Some(old) = proofs.iter_mut().find(|old| same_proof(old, &proof)) {
             if old.duration_ms.is_none() && proof.duration_ms.is_some() {
@@ -214,7 +216,7 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
         }
     }
     let floor = environment_floor(proofs);
-    let enumeration_floor = hook_enumeration_floor(proofs);
+    let enumeration_floor = hook_enumeration_floor(proofs) || imported_enumeration_floor;
     if !floor.is_empty() || enumeration_floor {
         // Keep both floors even if trimming evicts the proof that first supplied them.
         for proof in proofs.iter_mut() {
@@ -1026,6 +1028,46 @@ mod tests {
             &old,
             &BTreeSet::from(["GITHUB_A".into()]),
             false,
+        ));
+    }
+
+    #[test]
+    fn enumeration_floor_rejects_weaker_concurrent_save() {
+        let store = store("enumeration-concurrent");
+        let mut enumerated = proof_with_floor("GITHUB_A");
+        let relevance = enumerated.env_relevance.as_mut().unwrap();
+        relevance.hook_enumeration_floor = Some(true);
+        relevance.full_environment = true;
+        store.save("k", enumerated).unwrap();
+        assert!(store.save("k", proof_with_floor("GITHUB_A")).is_err());
+        assert!(hook_enumeration_floor(&store.load("k")));
+    }
+
+    #[test]
+    fn imported_duplicate_legacy_hook_metadata_keeps_enumeration_floor() {
+        let mut original = proof_with_floor("GITHUB_A");
+        original
+            .env_relevance
+            .as_mut()
+            .unwrap()
+            .hook_enumeration_floor = None;
+        let mut legacy_hook = original.clone();
+        legacy_hook.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 1)]));
+        let mut proofs = vec![original];
+        merge_imported(
+            &mut proofs,
+            ProofFile {
+                v: PROOF_VERSION,
+                key: "k".into(),
+                proofs: vec![legacy_hook],
+            },
+        );
+        assert!(hook_enumeration_floor(&proofs));
+        assert!(!satisfies_environment_floor(
+            &proofs[0],
+            &BTreeSet::from(["GITHUB_A".into()]),
+            true,
         ));
     }
 

@@ -2880,6 +2880,22 @@ mod tests {
     }
 
     #[test]
+    fn planner_refuses_a_proof_older_than_hook_enumeration() {
+        let mut f = Fixture::new();
+        f.install(vec![proof(vec![])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        let mut newer = proof(vec![]);
+        newer.created = 95;
+        let relevance = newer.env_relevance.as_mut().unwrap();
+        relevance.hook_enumeration_floor = Some(true);
+        relevance.full_environment = true;
+        f.proofs.save("sh-0", newer).unwrap();
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(!decision.skip);
+    }
+
+    #[test]
     fn planner_distinguishes_forced_unset_from_empty_and_present() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);

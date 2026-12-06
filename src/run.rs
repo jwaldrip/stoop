@@ -5067,6 +5067,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &observed,
                 )
             };
+            if enumerated {
+                for name in &env_candidates {
+                    if env_is_included(o, name) {
+                        relevance
+                            .reasons
+                            .entry(name.clone())
+                            .or_insert_with(|| "enumerated through a runtime hook".into());
+                    }
+                }
+                relevance
+                    .ignored
+                    .retain(|name| !relevance.reasons.contains_key(name));
+            }
             relevance.hook_enumeration_floor = Some(enumerated);
             relevance.runtime_hooks = trace.shim.as_ref().and_then(|evidence| {
                 (!evidence.hellos.is_empty()).then(|| {

@@ -649,12 +649,26 @@ pub(crate) fn current(
     if saved.mention_hash != mention_hash(mention) {
         return None;
     }
+    if saved.hook_enumeration_floor == Some(true) {
+        return Some(
+            candidates
+                .iter()
+                .map(|name| {
+                    let reason = saved
+                        .reasons
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "enumerated through a runtime hook".into());
+                    (name.clone(), reason)
+                })
+                .collect(),
+        );
+    }
     if saved.full_environment {
-        let hook_evidence = saved.hook_enumeration_floor == Some(true)
-            || saved
-                .hook_floor
-                .as_ref()
-                .is_some_and(|names| !names.is_empty());
+        let hook_evidence = saved
+            .hook_floor
+            .as_ref()
+            .is_some_and(|names| !names.is_empty());
         let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
         let mut reasons = BTreeMap::new();
         let mut new_names = Vec::new();
