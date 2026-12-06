@@ -929,7 +929,7 @@ mod env_diagnostics_tests {
             write_targets: Some(vec!["removed/run/marker".into()]),
             ..Default::default()
         };
-        assert!(file_command_targets_match_with(
+        assert!(!file_command_targets_match_with(
             &root,
             &nested,
             &[root.join("output")]
@@ -938,6 +938,44 @@ mod env_diagnostics_tests {
             &root,
             &nested,
             &[root.join("alias/removed/run/marker")]
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_file_command_parents_are_not_resolved_lexically() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-file-command-case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Scratch/sub")).unwrap();
+        let case_insensitive = root.join("scratch/sub").is_dir();
+        std::fs::remove_dir_all(root.join("Scratch")).unwrap();
+        let relevance = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["Scratch/sub/output".into()]),
+            ..Default::default()
+        };
+        assert!(
+            !file_command_targets_match_with(&root, &relevance, &[root.join("scratch/sub/output")]),
+            "missing parents must refuse regardless of whether this filesystem folds case ({case_insensitive})"
+        );
+        assert!(
+            !file_command_targets_match_with(&root, &relevance, &[root.join("other")]),
+            "a missing ordinary target parent must refuse even for unrelated spellings"
+        );
+        std::fs::write(root.join("existing"), b"").unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("existing")]
+        ));
+        let same_parent = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["OUTPUT".into()]),
+            ..Default::default()
+        };
+        assert!(!file_command_targets_match_with(
+            &root,
+            &same_parent,
+            &[root.join("output")]
         ));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3246,28 +3284,17 @@ fn file_command_targets_match_with(
                 }
                 Err(_) => return false,
             };
-            let missing_location = |path: &Path| {
-                let mut current = path;
-                let mut tail = Vec::new();
-                loop {
-                    match std::fs::symlink_metadata(current) {
-                        Ok(_) => {
-                            if !std::fs::metadata(current).ok()?.is_dir() {
-                                return None;
-                            }
-                            let mut resolved = std::fs::canonicalize(current).ok()?;
-                            for component in tail.iter().rev() {
-                                resolved.push(component);
-                            }
-                            return Some(resolved);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            tail.push(current.file_name()?.to_os_string());
-                            current = current.parent()?;
-                        }
-                        Err(_) => return None,
-                    }
-                }
+            let missing_parent = |path: &Path| {
+                let parent = std::fs::metadata(path.parent()?).ok()?;
+                parent.is_dir().then_some(parent)
+            };
+            let dest_parent = if dest_meta.is_none() {
+                let Some(parent) = missing_parent(dest) else {
+                    return false;
+                };
+                Some(parent)
+            } else {
+                None
             };
             for target in targets {
                 let path = crate::pathutil::from_key(root, target);
@@ -3285,6 +3312,14 @@ fn file_command_targets_match_with(
                     }
                     Err(_) => return false,
                 };
+                let target_parent = if meta.is_none() {
+                    let Some(parent) = missing_parent(&path) else {
+                        return false;
+                    };
+                    Some(parent)
+                } else {
+                    None
+                };
                 match (&dest_meta, &meta) {
                     (Some(dest), Some(target))
                         if dest.dev() == target.dev() && dest.ino() == target.ino() =>
@@ -3292,14 +3327,26 @@ fn file_command_targets_match_with(
                         return false
                     }
                     (None, None) => {
-                        let Some(dest) = missing_location(dest) else {
+                        let (Some(dest_parent), Some(target_parent)) =
+                            (&dest_parent, &target_parent)
+                        else {
                             return false;
                         };
-                        let Some(target) = missing_location(&path) else {
-                            return false;
-                        };
-                        if dest == target {
-                            return false;
+                        if (dest_parent.dev(), dest_parent.ino())
+                            == (target_parent.dev(), target_parent.ino())
+                        {
+                            // Filesystems may fold case or normalize non-ASCII names.
+                            // Only distinct ASCII spellings prove they cannot alias.
+                            let distinct = dest
+                                .file_name()
+                                .and_then(OsStr::to_str)
+                                .zip(path.file_name().and_then(OsStr::to_str))
+                                .is_some_and(|(a, b)| {
+                                    a.is_ascii() && b.is_ascii() && !a.eq_ignore_ascii_case(b)
+                                });
+                            if !distinct {
+                                return false;
+                            }
                         }
                     }
                     _ => {}
