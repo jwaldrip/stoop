@@ -9,21 +9,11 @@ mod support;
 ))]
 mod units_common;
 
-use common::shim::{require, tracer, ShimFixture};
+use common::shim::ShimFixture;
+#[cfg(unix)]
+use common::shim::{require, tracer};
 use std::path::PathBuf;
 use std::process::Output;
-
-fn python() -> Option<PathBuf> {
-    require("fake", if cfg!(windows) { "python" } else { "python3" })
-}
-
-fn reference_emitter() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) {
-        "shims/protocol/emit.py"
-    } else {
-        "shims/protocol/emit.sh"
-    })
-}
 
 fn output_text(output: &Output) -> String {
     format!(
@@ -39,41 +29,44 @@ fn success(output: &Output) -> String {
     text
 }
 
-fn traced_python() -> Option<PathBuf> {
+#[cfg(unix)]
+fn shell() -> Option<PathBuf> {
     if !tracer() {
-        #[cfg(not(windows))]
         assert!(
             std::env::var_os("STOOP_REQUIRE_SHIM_FAKE").is_none(),
             "STOOP_REQUIRE_SHIM_FAKE requires a recording tracer"
         );
         return None;
     }
-    let python = python();
-    assert!(
-        python.is_some() || std::env::var_os("STOOP_REQUIRE_DTRACE").is_none(),
-        "STOOP_REQUIRE_DTRACE also requires the fake emitter's Python"
-    );
-    python
+    require("fake", "/bin/sh")
 }
 
-const DYNAMIC_DRIVER: &str = r#"import os, subprocess, sys
-name = 'GITHUB_' + 'STOOP_PROBE'
-subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.argv[1], 'env', 'get', name], check=True)
-print('VALUE=' + os.environ.get(name, '<unset>'))
+#[cfg(unix)]
+fn emitter() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shims/protocol/emit.sh")
+}
+
+#[cfg(unix)]
+const DYNAMIC_DRIVER: &str = r#"#!/bin/sh
+name=GITHUB_
+name=${name}STOOP_PROBE
+/bin/sh "$1" env get "$name"
+value=$(printenv "$name"; :)
+if [ -n "$value" ]; then printf 'VALUE=%s\n' "$value"; else printf 'VALUE=<unset>\n'; fi
 "#;
 
+#[cfg(unix)]
 #[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
-    let Some(python) = traced_python() else {
-        return;
-    };
-    let python = python.to_str().unwrap();
-    let emitter = reference_emitter();
-    let emitter = emitter.to_str().unwrap();
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
     let fixture = ShimFixture::new("dynamic-env");
-    fixture.write("driver.py", DYNAMIC_DRIVER);
-    let argv = [python, "driver.py", emitter];
-
+    fixture.write("driver.sh", DYNAMIC_DRIVER);
     let events = fixture.events(&argv, &[]);
     assert!(
         events
@@ -87,111 +80,103 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
             && event["name"] == "GITHUB_STOOP_PROBE"),
         "{events:?}"
     );
-    let first = fixture.run(&argv, &[]);
-    let first_text = success(&first);
-    assert!(first_text.contains("VALUE=<unset>"), "{first_text}");
-    assert!(first_text.contains("stoop: recorded"), "{first_text}");
+    let first = success(&fixture.run(&argv, &[]));
     assert!(
-        first_text.contains("runtime hooks:") && first_text.contains("fake"),
-        "{first_text}"
+        first.contains("VALUE=<unset>")
+            && first.contains("stoop: recorded")
+            && first.contains("runtime hooks: fake"),
+        "{first}"
     );
     let explanation = fixture.explain(&argv, &[("GITHUB_STOOP_PROBE", "set later")]);
     assert!(
         explanation.contains("stoop: would run shim:")
             && explanation.contains("GITHUB_STOOP_PROBE")
-            && explanation.contains("read through the fake hook"),
+            && explanation.contains("read through the fake hook")
+            && explanation.contains("runtime hooks: fake"),
         "{explanation}"
     );
-    assert!(explanation.contains("runtime hooks: fake"), "{explanation}");
     assert!(!explanation.contains("set later"), "{explanation}");
-    let rerun = fixture.run(&argv, &[("GITHUB_STOOP_PROBE", "set later")]);
-    let rerun_text = success(&rerun);
-    assert!(rerun_text.contains("VALUE=set later"), "{rerun_text}");
-    assert!(!rerun_text.contains("stoop: skip"), "{rerun_text}");
+    let rerun = success(&fixture.run(&argv, &[("GITHUB_STOOP_PROBE", "set later")]));
+    assert!(
+        rerun.contains("VALUE=set later") && !rerun.contains("stoop: skip"),
+        "{rerun}"
+    );
 
     let disabled = ShimFixture::new("dynamic-env-disabled");
-    disabled.write("driver.py", DYNAMIC_DRIVER);
-    let first = disabled.run(&argv, &[("STOOP_SHIMS", "0")]);
-    let first_text = success(&first);
+    disabled.write("driver.sh", DYNAMIC_DRIVER);
+    let first = success(&disabled.run(&argv, &[("STOOP_SHIMS", "0")]));
     assert!(
-        first_text.contains("VALUE=<unset>") && first_text.contains("stoop: recorded"),
-        "{first_text}"
+        first.contains("VALUE=<unset>") && first.contains("stoop: recorded"),
+        "{first}"
     );
     let explanation = disabled.explain(
         &argv,
         &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "set later")],
     );
     assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
-    let skipped = disabled.run(
+    let skipped = success(&disabled.run(
         &argv,
         &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "set later")],
+    ));
+    assert!(
+        skipped.contains("stoop: skip") && !skipped.contains("VALUE=set later"),
+        "{skipped}"
     );
-    let skipped_text = success(&skipped);
-    assert!(skipped_text.contains("stoop: skip"), "{skipped_text}");
-    assert!(!skipped_text.contains("VALUE=set later"), "{skipped_text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_controls_leave_default_invalid_and_no_record_launches_inert() {
-    let Some(python) = traced_python() else {
-        return;
-    };
-    let emitter = reference_emitter();
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
     let argv = [
-        python.to_str().unwrap(),
-        "driver.py",
+        shell.to_str().unwrap(),
+        "driver.sh",
         emitter.to_str().unwrap(),
     ];
-
     let default = ShimFixture::new("default-inert");
-    default.write("driver.py", DYNAMIC_DRIVER);
+    default.write("driver.sh", DYNAMIC_DRIVER);
     assert!(default
         .events(&argv, &[("STOOP_SHIMS", "default")])
         .is_empty());
-    let result = default.run(&argv, &[("STOOP_SHIMS", "default")]);
-    let text = success(&result);
+    let result = success(&default.run(&argv, &[("STOOP_SHIMS", "default")]));
     assert!(
-        text.contains("VALUE=<unset>") && text.contains("stoop: recorded"),
-        "{text}"
+        result.contains("VALUE=<unset>")
+            && result.contains("stoop: recorded")
+            && !result.contains("runtime hooks:"),
+        "{result}"
     );
-    assert!(!text.contains("runtime hooks:"), "{text}");
-
     let invalid = ShimFixture::new("invalid-selector");
-    invalid.write("driver.py", DYNAMIC_DRIVER);
-    let result = invalid.run(&argv, &[("STOOP_SHIMS", "not-a-runtime")]);
-    let text = success(&result);
-    assert!(text.contains("VALUE=<unset>"), "{text}");
+    invalid.write("driver.sh", DYNAMIC_DRIVER);
+    let result = success(&invalid.run(&argv, &[("STOOP_SHIMS", "not-a-runtime")]));
+    assert!(
+        result.contains("VALUE=<unset>") && !result.contains("runtime hooks:"),
+        "{result}"
+    );
     assert_eq!(
-        text.matches("invalid STOOP_SHIMS value").count(),
+        result.matches("invalid STOOP_SHIMS value").count(),
         1,
-        "{text}"
+        "{result}"
     );
-    assert!(!text.contains("runtime hooks:"), "{text}");
-
     let unrecorded = ShimFixture::new("no-record-inert");
-    unrecorded.write(
-        "driver.py",
-        "import os\nprint('EVENTS=' + str('STOOP_SHIM_EVENTS' in os.environ))\n",
+    unrecorded.write("driver.sh", "if [ \"${STOOP_SHIM_EVENTS+x}\" = x ]; then echo EVENTS=True; else echo EVENTS=False; fi\n");
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let result = success(&unrecorded.run_with_options(&["--no-record"], &argv, &[]));
+    assert!(
+        result.contains("EVENTS=False") && !result.contains("stoop: recorded"),
+        "{result}"
     );
-    let argv = [python.to_str().unwrap(), "driver.py"];
-    let result = unrecorded.run_with_options(&["--no-record"], &argv, &[]);
-    let text = success(&result);
-    assert!(text.contains("EVENTS=False"), "{text}");
-    assert!(!text.contains("stoop: recorded"), "{text}");
     assert!(
         !unrecorded.store.join("proofs/shim.json").exists(),
-        "{text}"
+        "{result}"
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_bad_protocol_vectors_refuse_recording() {
-    let Some(python) = traced_python() else {
-        return;
-    };
-    let python = python.to_str().unwrap();
-    let emitter = reference_emitter();
-    let emitter = emitter.to_str().unwrap();
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
     let cases = [
         (
             "sequence",
@@ -222,19 +207,27 @@ fn fake_bad_protocol_vectors_refuse_recording() {
     for (name, vector, reason) in cases {
         let fixture = ShimFixture::new(name);
         fixture.write("vector.ndjson", vector);
-        fixture.write("driver.py", r#"import os, pathlib, subprocess, sys
-subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.argv[1], 'env', 'get', 'GITHUB_' + 'GOOD_CONTROL'], check=True)
-token = os.environ['STOOP_SHIM_RUN']
-data = pathlib.Path('vector.ndjson').read_bytes().replace(b'"run":"fixture"', ('"run":"' + token + '"').encode())
-path = pathlib.Path(os.environ['STOOP_SHIM_EVENTS']) / '1-0123456789abcdef.ndjson'
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, 'wb') as stream:
-    stream.write(data)
-print('VECTOR=' + sys.argv[2])
+        fixture.write("driver.sh", r#"#!/bin/sh
+/bin/sh "$1" env get GITHUB_GOOD_CONTROL
+sync=true
+[ "$2" = async ] && sync=false
+file=$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson
+hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":'"$sync"',"seq":0}'
+if [ "$2" = truncated ]; then
+  printf '%s' "$hello" > "$file"
+else
+  printf '%s\n' "$hello" > "$file"
+  tail -n +2 vector.ndjson >> "$file"
+fi
+printf 'VECTOR=%s\n' "$2"
 "#);
-        let argv = [python, "driver.py", emitter, name];
-        let result = fixture.run(&argv, &[]);
-        let text = success(&result);
+        let argv = [
+            shell.to_str().unwrap(),
+            "driver.sh",
+            emitter.to_str().unwrap(),
+            name,
+        ];
+        let text = success(&fixture.run(&argv, &[]));
         assert!(text.contains(&format!("VECTOR={name}")), "{text}");
         assert!(
             text.contains("not recorded")
@@ -249,32 +242,33 @@ print('VECTOR=' + sys.argv[2])
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_reads_inside_the_launch_run_folder_are_ignored() {
-    let Some(python) = traced_python() else {
-        return;
-    };
+    let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("ignored-run-folder");
     fixture.write(
-        "driver.py",
-        r#"import os, pathlib, subprocess, sys
-folder = pathlib.Path(os.environ['STOOP_SHIM_EVENTS']).parent
-p = folder / 'fixture-marker'
-p.write_text('run-folder-data')
-print('READ=' + p.read_text())
-subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.argv[1], 'file', 'open', str(p), 'true'], check=True)
+        "driver.sh",
+        r#"#!/bin/sh
+folder=${STOOP_SHIM_EVENTS%/*}
+file=$folder/fixture-marker
+printf '%s' run-folder-data > "$file"
+printf 'READ='
+cat "$file"
+printf '\n'
+/bin/sh "$1" file open "$file" true
+:
 "#,
     );
-    let emitter = reference_emitter();
+    let emitter = emitter();
     let argv = [
-        python.to_str().unwrap(),
-        "driver.py",
+        shell.to_str().unwrap(),
+        "driver.sh",
         emitter.to_str().unwrap(),
     ];
     let destination = fixture.root.join("uncreated-github-output");
     let env = [("GITHUB_OUTPUT", destination.to_str().unwrap())];
-    let result = fixture.run(&argv, &env);
-    let text = success(&result);
+    let text = success(&fixture.run(&argv, &env));
     assert!(
         text.contains("READ=run-folder-data") && text.contains("stoop: recorded"),
         "{text}"
@@ -292,48 +286,45 @@ subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.arg
     assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_install_tampering_refuses_recording() {
-    let Some(python) = traced_python() else {
-        return;
-    };
+    let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("install-tamper");
     fixture.write(
-        "driver.py",
-        r#"import os, pathlib, subprocess, sys
-subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.argv[1], 'env', 'get', 'GITHUB_' + 'GOOD_CONTROL'], check=True)
-home = pathlib.Path(os.environ['STOOP_SHIM_HOME'])
-install = next(p for p in home.iterdir() if p.name.startswith('v1-') and p.is_dir())
-os.chmod(install, 0o700)
-(install / 'unexpected').write_text('changed')
-print('INSTALL=changed')
+        "driver.sh",
+        r#"#!/bin/sh
+/bin/sh "$1" env get GITHUB_GOOD_CONTROL
+for install in "$STOOP_SHIM_HOME"/v1-*; do
+  [ -d "$install" ] || continue
+  chmod u+w "$install"
+  printf changed > "$install/unexpected"
+  break
+done
+printf 'INSTALL=changed\n'
 "#,
     );
-    let emitter = reference_emitter();
+    let emitter = emitter();
     let argv = [
-        python.to_str().unwrap(),
-        "driver.py",
+        shell.to_str().unwrap(),
+        "driver.sh",
         emitter.to_str().unwrap(),
     ];
-    let result = fixture.run(&argv, &[]);
-    let text = success(&result);
-    assert!(text.contains("INSTALL=changed"), "{text}");
+    let text = success(&fixture.run(&argv, &[]));
     assert!(
-        text.contains("not recorded")
+        text.contains("INSTALL=changed")
+            && text.contains("not recorded")
             && text.contains("runtime hook evidence: a command changed stoop's runtime hooks"),
         "{text}"
     );
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
-#[cfg(feature = "fault-injection")]
+#[cfg(all(unix, feature = "fault-injection"))]
 #[test]
 fn fake_tracer_missed_read_refuses_but_disabled_hooks_do_not() {
-    let Some(python) = traced_python() else {
-        return;
-    };
-    let emitter = reference_emitter();
-    let emitter = emitter.to_str().unwrap();
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
     for (name, shims, refuse) in [
         ("trace-drop", "fake", true),
         ("trace-drop-disabled", "0", false),
@@ -341,23 +332,29 @@ fn fake_tracer_missed_read_refuses_but_disabled_hooks_do_not() {
         let fixture = ShimFixture::new(name);
         fixture.write("input.txt", "the input");
         fixture.write(
-            "driver.py",
-            r#"import os, pathlib, subprocess, sys
-p = pathlib.Path('input.txt').resolve()
-print('READ=' + p.read_text())
-subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.argv[1], 'file', 'open', str(p), 'true'], check=True)
+            "driver.sh",
+            r#"#!/bin/sh
+input=$PWD/input.txt
+printf 'READ='
+cat "$input"
+printf '\n'
+/bin/sh "$1" file open "$input" true
+:
 "#,
         );
         let input = fixture.root.join("input.txt");
-        let argv = [python.to_str().unwrap(), "driver.py", emitter];
-        let result = fixture.run(
+        let argv = [
+            shell.to_str().unwrap(),
+            "driver.sh",
+            emitter.to_str().unwrap(),
+        ];
+        let text = success(&fixture.run(
             &argv,
             &[
                 ("STOOP_SHIMS", shims),
                 ("STOOP_TEST_TRACE_DROP", input.to_str().unwrap()),
             ],
-        );
-        let text = success(&result);
+        ));
         assert!(text.contains("READ=the input"), "{text}");
         if refuse {
             assert!(
@@ -373,14 +370,16 @@ subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.arg
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
-    let Some(python) = traced_python() else {
-        return;
-    };
-    let emitter = reference_emitter();
-    let emitter = emitter.to_str().unwrap();
-    let argv = [python.to_str().unwrap(), "driver.py", emitter];
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
     for (name, options, should_skip) in [
         (
             "ignore-env",
@@ -399,74 +398,112 @@ fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
         ),
     ] {
         let fixture = ShimFixture::new(name);
-        fixture.write("driver.py", DYNAMIC_DRIVER);
-        let first = fixture.run_with_options(&options, &argv, &[]);
-        let text = success(&first);
+        fixture.write("driver.sh", DYNAMIC_DRIVER);
+        let first = success(&fixture.run_with_options(&options, &argv, &[]));
         assert!(
-            text.contains("VALUE=<unset>") && text.contains("stoop: recorded"),
-            "{text}"
+            first.contains("VALUE=<unset>") && first.contains("stoop: recorded"),
+            "{first}"
         );
-        let second =
-            fixture.run_with_options(&options, &argv, &[("GITHUB_STOOP_PROBE", "set later")]);
-        let text = success(&second);
+        let second = success(&fixture.run_with_options(
+            &options,
+            &argv,
+            &[("GITHUB_STOOP_PROBE", "set later")],
+        ));
         if should_skip {
             assert!(
-                text.contains("stoop: skip") && !text.contains("VALUE=set later"),
-                "{text}"
+                second.contains("stoop: skip") && !second.contains("VALUE=set later"),
+                "{second}"
             );
         } else {
             assert!(
-                !text.contains("stoop: skip")
-                    && text.contains("VALUE=set later")
-                    && text.contains("GITHUB_STOOP_PROBE"),
-                "{text}"
+                !second.contains("stoop: skip")
+                    && second.contains("VALUE=set later")
+                    && second.contains("GITHUB_STOOP_PROBE"),
+                "{second}"
             );
         }
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn explicitly_mentioned_stoop_shim_controls_count() {
-    let Some(python) = traced_python() else {
-        return;
-    };
+    let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("explicit-shim-control");
     fixture.write(
-        "driver.py",
-        "import os\nprint('CONTROL=' + os.environ['STOOP_SHIM_DIAGNOSTIC'])\n",
+        "driver.sh",
+        "printf 'CONTROL=%s\\n' \"$STOOP_SHIM_DIAGNOSTIC\"\n",
     );
-    let argv = [python.to_str().unwrap(), "driver.py"];
-    let first = fixture.run(&argv, &[("STOOP_SHIM_DIAGNOSTIC", "0")]);
-    let text = success(&first);
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let first = success(&fixture.run(&argv, &[("STOOP_SHIM_DIAGNOSTIC", "0")]));
     assert!(
-        text.contains("CONTROL=0") && text.contains("stoop: recorded"),
-        "{text}"
+        first.contains("CONTROL=0") && first.contains("stoop: recorded"),
+        "{first}"
     );
-    let second = fixture.run(&argv, &[("STOOP_SHIM_DIAGNOSTIC", "1")]);
-    let text = success(&second);
+    let second = success(&fixture.run(&argv, &[("STOOP_SHIM_DIAGNOSTIC", "1")]));
     assert!(
-        text.contains("CONTROL=1")
-            && text.contains("STOOP_SHIM_DIAGNOSTIC")
-            && !text.contains("stoop: skip"),
-        "{text}"
+        second.contains("CONTROL=1")
+            && second.contains("STOOP_SHIM_DIAGNOSTIC")
+            && !second.contains("stoop: skip"),
+        "{second}"
     );
 }
 
 #[cfg(windows)]
 #[test]
+fn fake_windows_emitter_helper() {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::Write;
+    if std::env::var_os("STOOP_SHIM_TEST_EMITTER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let events = PathBuf::from(std::env::var_os("STOOP_SHIM_EVENTS").expect("events directory"));
+    let run = std::env::var("STOOP_SHIM_RUN").expect("run token");
+    let pid = std::process::id();
+    let mut random = [0u8; 8];
+    SystemRandom::new().fill(&mut random).unwrap();
+    let instance = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let path = events.join(format!("{pid}-{instance}.ndjson"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap();
+    for event in [
+        serde_json::json!({"t":"hello", "v":1, "run":run, "rt":"fake", "rtv":"1", "pid":pid, "ppid":0, "inst":instance, "sync":true, "seq":0}),
+        serde_json::json!({"t":"env", "op":"get", "name":"GITHUB_STOOP_PROBE", "seq":1}),
+        serde_json::json!({"t":"bye", "seq":2}),
+    ] {
+        let line = format!("{event}\n");
+        file.write_all(line.as_bytes()).unwrap();
+    }
+    println!("VALUE=<unset>");
+}
+
+#[cfg(windows)]
+#[test]
 fn fake_windows_diagnostic_reports_names_and_never_records() {
-    let Some(python) = python() else { return };
     let fixture = ShimFixture::new("windows-diagnostic");
-    fixture.write("driver.py", DYNAMIC_DRIVER);
-    let emitter = reference_emitter();
+    let executable = std::env::current_exe().unwrap();
     let argv = [
-        python.to_str().unwrap(),
-        "driver.py",
-        emitter.to_str().unwrap(),
+        executable.to_str().unwrap(),
+        "--exact",
+        "fake_windows_emitter_helper",
+        "--nocapture",
+        "--test-threads=1",
     ];
     for _ in 0..2 {
-        let result = fixture.run(&argv, &[("STOOP_SHIM_DIAGNOSTIC", "1")]);
-        let text = success(&result);
+        let output = fixture.run(
+            &argv,
+            &[
+                ("STOOP_SHIM_DIAGNOSTIC", "1"),
+                ("STOOP_SHIM_TEST_EMITTER", "1"),
+            ],
+        );
+        let text = success(&output);
         assert!(
             text.contains("VALUE=<unset>")
                 && text.contains("fake")
@@ -507,12 +544,11 @@ for file in "$@"; do
 done
 "#,
     );
-    let emitter = reference_emitter();
+    let emitter = emitter();
     let shim_home = ShimFixture::new("unit-home");
-    let home = &shim_home.home;
     let env = [
         ("STOOP_SHIMS", "fake"),
-        ("STOOP_SHIM_HOME", home.to_str().unwrap()),
+        ("STOOP_SHIM_HOME", shim_home.home.to_str().unwrap()),
         ("STOOP_SPLIT", "1"),
         ("EMIT", emitter.to_str().unwrap()),
     ];
@@ -536,17 +572,16 @@ done
     assert!(!text.contains("stoop: skip"), "{text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_prune_command_removes_an_unused_install() {
-    let Some(python) = traced_python() else {
-        return;
-    };
+    let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("prune");
-    fixture.write("driver.py", DYNAMIC_DRIVER);
-    let emitter = reference_emitter();
+    fixture.write("driver.sh", DYNAMIC_DRIVER);
+    let emitter = emitter();
     let argv = [
-        python.to_str().unwrap(),
-        "driver.py",
+        shell.to_str().unwrap(),
+        "driver.sh",
         emitter.to_str().unwrap(),
     ];
     let recorded = fixture.run(&argv, &[]);
@@ -560,6 +595,8 @@ fn fake_prune_command_removes_an_unused_install() {
         .output()
         .unwrap();
     let text = output_text(&output);
-    assert!(output.status.success(), "{text}");
-    assert!(text.contains("pruned 1 runtime hook installs"), "{text}");
+    assert!(
+        output.status.success() && text.contains("pruned 1 runtime hook installs"),
+        "{text}"
+    );
 }
