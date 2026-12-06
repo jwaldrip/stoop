@@ -337,6 +337,16 @@ impl Directory {
         }
     }
 
+    /// Contributions must wait for the current writer instead of disappearing on contention.
+    pub fn update_lock(&self) -> Result<File> {
+        let file = self
+            .open_file(LOCK, libc::O_RDWR | libc::O_CREAT)?
+            .ok_or("missing metrics lock")?;
+        file.lock().map_err(|_| "metrics lock unavailable")?;
+        self.matches(LOCK, &file)?;
+        Ok(file)
+    }
+
     pub fn lock(&self) -> Result<File> {
         self.lock_named(LOCK)
     }
@@ -439,3 +449,60 @@ impl Directory {
 }
 
 use std::os::unix::ffi::OsStringExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn update_waits_for_contended_job_state_lock() {
+        const CHILD: &str = "STOOP_TEST_METRICS_LOCK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "metrics::job::tests::update_waits_for_contended_job_state_lock",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("stoop-job-lock-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::env::set_var("RUNNER_TEMP", &root);
+        let directory = Directory::open(true).unwrap().unwrap();
+        let held = directory.lock().unwrap();
+        let (ready, entered) = mpsc::channel();
+        let update = std::thread::spawn(move || {
+            let directory = Directory::open(true).unwrap().unwrap();
+            ready.send(()).unwrap();
+            let _lock = directory.update_lock()?;
+            let mut state = State::new(None)?;
+            state.counters.checks = 1;
+            state.seq = 1;
+            directory.write(&state)
+        });
+        entered.recv().unwrap();
+        // The old 100 ms limit discarded this update. Keep the lock longer than
+        // that interval after the writer announces it is ready to acquire it.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        assert!(
+            update.join().unwrap().is_ok(),
+            "the contended update was lost"
+        );
+        let state = directory.read().unwrap().unwrap();
+        assert_eq!(state.counters.checks, 1);
+        assert_eq!(state.seq, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -695,6 +695,43 @@ mod traced {
             .unwrap();
         assert_eq!(highest["checks"], 16);
     }
+
+    #[test]
+    fn successful_reports_do_not_suppress_a_new_total() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        let mut state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+        state["project"] = json!("");
+        state["attempts"] = json!(10);
+        state["failures"] = json!(0);
+        state["last_attempt"] = json!(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs());
+        fs::write(fixture.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+        let output = fixture
+            .command(&server.url)
+            .env("STOOP_REPORT", "on")
+            .args([
+                "run",
+                "--no-record",
+                "--key",
+                "after-successes",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        success(&output);
+        let requests = server.requests();
+        assert!(
+            !requests.is_empty(),
+            "a successful history suppressed the new total"
+        );
+        let report: Value = serde_json::from_str(body(requests.last().unwrap())).unwrap();
+        assert_eq!(report["checks"], 3);
+    }
 }
 
 #[test]
