@@ -128,6 +128,14 @@ fn inode_key(metadata: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
+fn reusable(install: &Path, assets: &[Asset]) -> bool {
+    fs::symlink_metadata(install)
+        .ok()
+        .and_then(|metadata| inode_key(&metadata))
+        .is_some()
+        && verify_with(install, assets).is_ok()
+}
+
 fn register_install(home: &Path, install: &Path, metadata: &fs::Metadata) -> Result<(), String> {
     let Some(identity) = inode_key(metadata) else {
         // Without a stable identity this install cannot be safely reused or pruned.
@@ -229,14 +237,6 @@ fn rename_in_home(home: &File, source: &Path, destination: &Path) -> io::Result<
 #[cfg(not(unix))]
 fn rename_in_home(_home: &File, source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
-}
-
-fn reusable(install: &Path, assets: &[Asset]) -> bool {
-    fs::symlink_metadata(install)
-        .ok()
-        .and_then(|metadata| inode_key(&metadata))
-        .is_some()
-        && verify_with(install, assets).is_ok()
 }
 
 /// Use a verified existing install or construct another immutable install beside it.
