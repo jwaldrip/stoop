@@ -384,6 +384,26 @@ fn node_transparent_output_exceptions_and_properties() {
 }
 
 #[test]
+fn node_transparent_when_program_reads_injection_environment() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-visible-env");
+    fixture.write("main.cjs", "console.log(JSON.stringify({options: process.env.NODE_OPTIONS || null, events: !!process.env.STOOP_SHIM_EVENTS, run: !!process.env.STOOP_SHIM_RUN}));\n");
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let baseline = run_direct(&node, &fixture.root, None, false, false);
+    let injected = run_direct(&node, &fixture.root, Some(&event_dir), false, true);
+    assert_eq!(injected.status.code(), baseline.status.code());
+    assert_eq!(
+        injected.stdout,
+        baseline.stdout,
+        "baseline: {} hooked: {}",
+        text(&baseline),
+        text(&injected)
+    );
+    assert_eq!(injected.stderr, baseline.stderr);
+}
+
+#[test]
 fn node_inert_on_invalid_session_and_fault() {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-inert");
@@ -492,6 +512,16 @@ fn node_file_apis_and_read_intent() {
                 && event["p"] == path.to_str().unwrap()
                 && event["ok"] == true),
             "missing {name}: {records:?}"
+        );
+    }
+    for name in ["sync-missing.txt", "promise-missing.txt"] {
+        let path = fixture.root.join(name);
+        assert!(
+            records.iter().any(|event| event["t"] == "file"
+                && event["op"] == "stat"
+                && event["p"] == path.to_str().unwrap()
+                && event["ok"] == false),
+            "missing failed stat {name}: {records:?}"
         );
     }
     let write_only = fixture.root.join("write-only.txt");
@@ -718,47 +748,65 @@ fn node_npm_run_inherits_the_preload() {
 }
 
 #[cfg(unix)]
-#[test]
-fn node_typical_tools_still_skip() {
+fn typical_tool_still_skips(tool: &str) {
     let Some(npx) = require("node", "npx") else {
         return;
     };
     let Some(tools) = installed_tools() else {
         return;
     };
-    for tool in ["tsc", "vitest"] {
-        let fixture = ShimFixture::new(tool);
-        install_tool_fixture(&fixture, &tools);
-        let cache = fixture.root.join(".npm-cache");
-        let vitest = fixture.root.join("node_modules/.bin/vitest");
-        let argv: Vec<&str> = if tool == "tsc" {
-            vec![npx.to_str().unwrap(), "--no-install", "tsc", "--noEmit"]
-        } else {
-            vec![vitest.to_str().unwrap(), "run", "--maxWorkers=1"]
-        };
-        let mut env = NODE_ENV.to_vec();
-        env.extend([
-            ("npm_config_cache", cache.to_str().unwrap()),
-            ("npm_config_update_notifier", "false"),
-            ("npm_config_offline", "true"),
-        ]);
-        let first = success(&fixture.run(&argv, &env));
-        assert!(first.contains("runtime hooks: node"), "{tool}: {first}");
-        if !tracer() {
-            continue;
-        }
-        assert!(
-            first.contains("stoop: recorded") && !first.contains("not recorded"),
-            "{tool}: {first}"
-        );
-        env.extend([
-            ("GITHUB_RUN_ID", "new-run-id"),
-            ("GITHUB_SHA", "new-sha"),
-            ("RUNNER_TEMP", "/tmp/new-runner-temp"),
-        ]);
-        let explanation = fixture.explain(&argv, &env);
-        assert!(explanation.contains("skip"), "{tool}: {explanation}");
+    let fixture = ShimFixture::new(tool);
+    install_tool_fixture(&fixture, &tools);
+    let cache = fixture.root.join(".npm-cache");
+    let vitest = fixture.root.join("node_modules/.bin/vitest");
+    let argv: Vec<&str> = if tool == "tsc" {
+        vec![npx.to_str().unwrap(), "--no-install", "tsc", "--noEmit"]
+    } else {
+        vec![vitest.to_str().unwrap(), "run", "--maxWorkers=1"]
+    };
+    let mut env = NODE_ENV.to_vec();
+    env.extend([
+        ("npm_config_cache", cache.to_str().unwrap()),
+        ("npm_config_update_notifier", "false"),
+        ("npm_config_offline", "true"),
+    ]);
+    #[cfg(debug_assertions)]
+    {
+        let observed = events(&fixture, &argv, &env);
+        let enumerations = observed
+            .iter()
+            .filter(|event| event["t"] == "env" && event["op"] == "enum")
+            .count();
+        assert_eq!(enumerations, 0, "{tool} enumerated the environment");
     }
+    let first = success(&fixture.run(&argv, &env));
+    assert!(first.contains("runtime hooks: node"), "{tool}: {first}");
+    if !tracer() {
+        return;
+    }
+    assert!(
+        first.contains("stoop: recorded") && !first.contains("not recorded"),
+        "{tool}: {first}"
+    );
+    env.extend([
+        ("GITHUB_RUN_ID", "new-run-id"),
+        ("GITHUB_SHA", "new-sha"),
+        ("RUNNER_TEMP", "/tmp/new-runner-temp"),
+    ]);
+    let explanation = fixture.explain(&argv, &env);
+    assert!(explanation.contains("skip"), "{tool}: {explanation}");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_tsc_typical_tool_still_skips() {
+    typical_tool_still_skips("tsc");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_vitest_typical_tool_still_skips() {
+    typical_tool_still_skips("vitest");
 }
 
 #[cfg(all(debug_assertions, unix))]

@@ -68,7 +68,7 @@
 
     fs = require('node:fs');
     fsPath = require('node:path');
-    const { fileURLToPath } = require('node:url');
+    const { URL, fileURLToPath } = require('node:url');
     const { randomBytes } = require('node:crypto');
     const { promisify } = require('node:util');
     const metadata = fs.lstatSync(eventDir);
@@ -207,7 +207,7 @@
         const path = trackedPath(args, flags);
         try {
           const result = Reflect.apply(original, this, args);
-          fileEvent(op, path, exists ? Boolean(result) : true);
+          fileEvent(op, path, exists ? Boolean(result) : !((op === 'stat' || op === 'lstat') && result === undefined));
           return result;
         } catch (error) {
           fileEvent(op, path, false);
@@ -226,7 +226,7 @@
         try { result = Reflect.apply(original, this, args); }
         catch (error) { fileEvent(op, path, false); throw error; }
         return result.then(
-          value => { fileEvent(op, path, exists ? Boolean(value) : true); return value; },
+          value => { fileEvent(op, path, exists ? Boolean(value) : !((op === 'stat' || op === 'lstat') && value === undefined)); return value; },
           error => { fileEvent(op, path, false); throw error; },
         );
       }

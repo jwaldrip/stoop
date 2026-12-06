@@ -8,6 +8,7 @@ async function main() {
   fs.closeSync(fs.openSync('sync-open.txt', 'r+'));
   fs.statSync('sync-stat.txt');
   fs.lstatSync('sync-lstat.txt');
+  if (fs.statSync('sync-missing.txt', { throwIfNoEntry: false }) !== undefined) throw new Error('unexpected stat');
   fs.accessSync('sync-access.txt');
   fs.existsSync('sync-exists.txt');
   fs.readdirSync('sync-directory');
@@ -21,6 +22,7 @@ async function main() {
   await promisify(fs.access)('callback-access.txt');
   if (!await promisify(fs.exists)('callback-exists.txt')) throw new Error('missing exists fixture');
   await fs.promises.readFile(pathToFileURL(path.resolve('promise-read.txt')));
+  if (await fs.promises.stat('promise-missing.txt', { throwIfNoEntry: false }) !== undefined) throw new Error('unexpected promise stat');
   const handle = await fs.promises.open('promise-open.txt', 'r');
   await handle.close();
   await fs.promises.readdir('promise-directory');
