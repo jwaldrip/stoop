@@ -17,12 +17,27 @@ try:
     events = os.path.join(root, 'events')
     os.mkdir(user)
     os.mkdir(events, 0o700)
+    site_source = ("import os\n"
+                   "_file = 'file-sentinel'\n"
+                   "_archive = 'archive-sentinel'\n"
+                   "_name = 'name-sentinel'\n"
+                   "_description = 'description-sentinel'\n"
+                   "_self = 'self-sentinel'\n"
+                   "_module = 'module-sentinel'\n"
+                   "os.environ['USER_SITE_CHAINED'] = 'yes'\n")
     with open(os.path.join(user, 'sitecustomize.py'), 'w') as site:
-        site.write("import os\nos.environ['USER_SITE_CHAINED'] = 'yes'\n")
+        site.write(site_source)
+    user_zip = os.path.join(root, 'user.zip')
+    with zipfile.ZipFile(user_zip, 'w', compression=zipfile.ZIP_STORED) as bundle:
+        bundle.writestr('sitecustomize.py', site_source)
     with open(os.path.join(root, 'main.py'), 'w') as program:
         program.write("from __future__ import print_function\nimport os, sys\n"
                       "print(os.environ['USER_SITE_CHAINED'])\n"
-                      "print('_stoop_hook' in sys.modules)\n")
+                      "print('_stoop_hook' in sys.modules)\n"
+                      "import sitecustomize\n"
+                      "print(sitecustomize._file, sitecustomize._archive, "
+                      "sitecustomize._name, sitecustomize._description, "
+                      "sitecustomize._self, sitecustomize._module)\n")
 
     def run(path, hooked):
         env = dict(os.environ)
@@ -37,11 +52,18 @@ try:
         out, err = process.communicate()
         return process.returncode, out, err
 
-    baseline = run(user, False)
-    hooked = run(archive + os.pathsep + user, True)
-    assert baseline == hooked, (baseline, hooked)
-    assert hooked == (0, b'yes\nFalse\n', b''), hooked
-    assert not os.listdir(events), os.listdir(events)
-    print('legacy Python %s startup is inert and chains sitecustomize' % sys.version.split()[0])
+    for user_path in (user, user_zip):
+        baseline = run(user_path, False)
+        hooked = run(archive + os.pathsep + user_path, True)
+        assert baseline == hooked, (user_path, baseline, hooked)
+        assert hooked == (
+            0,
+            b'yes\nFalse\nfile-sentinel archive-sentinel name-sentinel '
+            b'description-sentinel self-sentinel module-sentinel\n',
+            b''
+        ), hooked
+        assert not os.listdir(events), os.listdir(events)
+    print('legacy Python %s startup is inert and chains directory and ZIP sitecustomize' %
+          sys.version.split()[0])
 finally:
     shutil.rmtree(root)

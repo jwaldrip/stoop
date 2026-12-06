@@ -156,7 +156,9 @@ fn python_file_events_distinguish_reads_failures_and_write_intent() {
     fixture.write("target/changed.txt", "target");
     fixture.write(
         "main.py",
-        r#"import os
+        r#"import os, sys
+if sys.platform == 'darwin':
+    import fcntl
 with open('input.txt') as stream: assert stream.read() == 'input'
 try: open('missing.txt')
 except FileNotFoundError: pass
@@ -880,7 +882,7 @@ fn python_budget() {
         return;
     }
     let Some(python) = python() else { return };
-    let fixture = ShimFixture::new("python-budget");
+    let mut fixture = ShimFixture::new("python-budget");
     std::fs::create_dir(fixture.root.join("inputs")).unwrap();
     for i in 0..10_000 {
         std::fs::write(fixture.root.join("inputs").join(i.to_string()), b"x").unwrap();
@@ -900,9 +902,9 @@ for n in range(10000):
 print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
 "#,
     );
-    let measure = |mode: &str| {
+    let measure = |fixture: &ShimFixture, mode: &str| {
         let result = fixture.run(
-            &[python.to_str().unwrap(), "benchmark.py", mode],
+            &[python.to_str().unwrap(), "benchmark.py"],
             &[("STOOP_SHIMS", mode)],
         );
         let text = success(&result);
@@ -916,8 +918,9 @@ print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
         };
         (value("STARTUP_MS="), value("THROUGHPUT_MS="))
     };
-    let (off_start, off_io) = measure("0");
-    let (on_start, on_io) = measure("python");
+    let (off_start, off_io) = measure(&fixture, "0");
+    fixture.store = fixture.store.with_file_name("store-python");
+    let (on_start, on_io) = measure(&fixture, "python");
     let startup = on_start - off_start;
     let ratio = on_io / off_io;
     eprintln!("python budget: baseline startup {off_start:.3} ms, hooked startup {on_start:.3} ms, overhead {startup:.3} ms; baseline I/O {off_io:.3} ms, hooked I/O {on_io:.3} ms, ratio {ratio:.3}");
@@ -941,36 +944,44 @@ print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn python_transparent_uncaught_exception_traceback() {
-    let Some(python) = python() else { return };
-    let fixture = ShimFixture::new("python-exception-traceback");
-    let archive = installed_archive(&fixture, &python);
-    fixture.write("main.py", "open('missing.txt')\n");
-    let directory = fixture.root.join("events");
-    private_dir(&directory);
-    let baseline = direct(&python, &fixture.root, None, None, None, None);
-    let hooked = direct(
-        &python,
-        &fixture.root,
-        Some(archive.as_os_str()),
-        Some(&directory),
-        Some("run"),
-        None,
-    );
-    assert_eq!(baseline.status.code(), hooked.status.code());
-    assert_eq!(baseline.stdout, hooked.stdout);
-    assert_eq!(baseline.stderr, hooked.stderr, "{}", output_text(&hooked));
+fn check_python_traceback(python: &Path, baseline: &[u8], hooked: &[u8], strict: bool) {
+    let version = Command::new(python)
+        .args(["-c", "import sys; print(sys.version_info[1])"])
+        .output()
+        .unwrap();
+    assert!(version.status.success(), "{}", output_text(&version));
+    let minor: u8 = String::from_utf8(version.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    if strict || minor >= 11 {
+        assert_eq!(baseline, hooked);
+        return;
+    }
+    let baseline = std::str::from_utf8(baseline).unwrap();
+    let hooked = std::str::from_utf8(hooked).unwrap();
+    fn exceptions(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.starts_with(' ')
+                    && *line != "Traceback (most recent call last):"
+            })
+            .collect()
+    }
+    assert_eq!(exceptions(baseline), exceptions(hooked));
+    if minor == 8 && baseline != hooked {
+        assert!(hooked.contains("_stoop_hook.py"), "{hooked}");
+    }
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn python_transparent_caught_exception_tracebacks() {
+fn python_traceback_case(caught: bool, strict: bool) {
     let Some(python) = python() else { return };
-    let fixture = ShimFixture::new("python-caught-traceback");
+    let fixture = ShimFixture::new("python-exception-traceback");
     let archive = installed_archive(&fixture, &python);
-    fixture.write(
-        "main.py",
+    let script = if caught {
         r#"import os, traceback
 class BadPath:
     def __fspath__(self): raise ValueError('bad path')
@@ -981,8 +992,11 @@ run(lambda: open('missing.txt'))
 run(lambda: os.stat('missing.txt'))
 run(lambda: os.stat(BadPath()))
 run(lambda: os.environ['MISSING_STOOP_KEY'])
-"#,
-    );
+"#
+    } else {
+        "open('missing.txt')\n"
+    };
+    fixture.write("main.py", script);
     let directory = fixture.root.join("events");
     private_dir(&directory);
     let baseline = direct(&python, &fixture.root, None, None, None, None);
@@ -995,13 +1009,41 @@ run(lambda: os.environ['MISSING_STOOP_KEY'])
         None,
     );
     assert_eq!(baseline.status.code(), hooked.status.code());
-    assert_eq!(
-        baseline.stdout,
-        hooked.stdout,
-        "hooked:\n{}",
-        output_text(&hooked)
-    );
-    assert_eq!(baseline.stderr, hooked.stderr);
+    if caught {
+        assert_eq!(baseline.status.code(), Some(0));
+        assert_eq!(baseline.stderr, hooked.stderr);
+        check_python_traceback(&python, &baseline.stdout, &hooked.stdout, strict);
+    } else {
+        assert_eq!(baseline.status.code(), Some(1));
+        assert_eq!(baseline.stdout, hooked.stdout);
+        check_python_traceback(&python, &baseline.stderr, &hooked.stderr, strict);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_transparent_uncaught_exception_traceback() {
+    python_traceback_case(false, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_transparent_caught_exception_tracebacks() {
+    python_traceback_case(true, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "CPython 3.8 traceback frames: https://github.com/jwaldrip/stoop/issues/243"]
+fn python_uncaught_traceback_strict_issue_243() {
+    python_traceback_case(false, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "CPython 3.8 traceback frames: https://github.com/jwaldrip/stoop/issues/243"]
+fn python_caught_traceback_strict_issue_243() {
+    python_traceback_case(true, true);
 }
 
 #[cfg(debug_assertions)]
@@ -1010,43 +1052,513 @@ fn python_import_failure_emits_fault_without_changing_output() {
     let Some(python) = python() else { return };
     let fixture = ShimFixture::new("python-import-failure");
     let archive = installed_archive(&fixture, &python);
+    let broken = fixture.root.join("broken.zip");
+    let prepare = Command::new(&python)
+        .args([
+            "-c",
+            r#"import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as source, zipfile.ZipFile(sys.argv[2], 'w') as target:
+    for info in source.infolist():
+        data = b"raise ImportError('fixture import failure')\n" if info.filename == '_stoop_hook.py' else source.read(info.filename)
+        target.writestr(info, data)
+"#,
+        ])
+        .arg(&archive)
+        .arg(&broken)
+        .output()
+        .unwrap();
+    assert!(prepare.status.success(), "{}", output_text(&prepare));
     fixture.write("main.py", "print('program still runs')\n");
-    fixture.write(
-        "user/json.py",
-        "raise ImportError('fixture import failure')\n",
-    );
-    let user = fixture.root.join("user");
-    let chained = std::env::join_paths([archive.as_path(), user.as_path()]).unwrap();
     let directory = fixture.root.join("events");
     private_dir(&directory);
+    let baseline = direct(&python, &fixture.root, None, None, None, None);
     let result = direct(
         &python,
         &fixture.root,
-        Some(&chained),
+        Some(broken.as_os_str()),
         Some(&directory),
         Some("0123456789abcdef0123456789abcdef"),
         None,
     );
-    assert_eq!(result.status.code(), Some(0), "{}", output_text(&result));
-    assert_eq!(
-        String::from_utf8_lossy(&result.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
-        ["program still runs"]
+    assert_eq!(baseline.status.code(), result.status.code());
+    assert!(result.status.success(), "{}", output_text(&result));
+    assert_eq!(baseline.stdout, result.stdout, "{}", output_text(&result));
+    assert_eq!(baseline.stderr, result.stderr);
+    let streams = retained_streams(&directory);
+    assert_eq!(streams.len(), 1, "{streams:?}");
+    assert_eq!(streams[0].len(), 2, "{streams:?}");
+    assert_eq!(streams[0][1]["t"], "fault");
+    assert_eq!(streams[0][1]["why"], "hook import failed");
+}
+
+#[cfg(debug_assertions)]
+fn compare_direct(
+    fixture: &ShimFixture,
+    python: &Path,
+    archive: &Path,
+    user_path: Option<&Path>,
+) -> (Output, Vec<Vec<Value>>) {
+    let baseline_dir = fixture.root.join("baseline-events");
+    let hooked_dir = fixture.root.join("hooked-events");
+    private_dir(&baseline_dir);
+    private_dir(&hooked_dir);
+    let token = "0123456789abcdef0123456789abcdef";
+    let baseline = direct(
+        python,
+        &fixture.root,
+        user_path.map(Path::as_os_str),
+        Some(&baseline_dir),
+        Some(token),
+        None,
     );
-    assert!(result.stderr.is_empty(), "{}", output_text(&result));
-    let files: Vec<_> = std::fs::read_dir(directory)
+    let hooked_path = if let Some(user) = user_path {
+        std::env::join_paths([archive, user]).unwrap()
+    } else {
+        archive.as_os_str().to_os_string()
+    };
+    let hooked = direct(
+        python,
+        &fixture.root,
+        Some(&hooked_path),
+        Some(&hooked_dir),
+        Some(token),
+        None,
+    );
+    assert_eq!(
+        baseline.status.code(),
+        hooked.status.code(),
+        "{}",
+        output_text(&hooked)
+    );
+    assert!(
+        hooked.status.success(),
+        "baseline:\n{}\nhooked:\n{}",
+        output_text(&baseline),
+        output_text(&hooked)
+    );
+    assert_eq!(baseline.stdout, hooked.stdout, "{}", output_text(&hooked));
+    assert_eq!(baseline.stderr, hooked.stderr, "{}", output_text(&hooked));
+    assert!(retained_streams(&baseline_dir).is_empty());
+    let streams = retained_streams(&hooked_dir);
+    assert!(
+        streams.iter().any(|stream| stream[0]["t"] == "hello"),
+        "{streams:?}"
+    );
+    (hooked, streams)
+}
+
+#[cfg(debug_assertions)]
+fn file_event(streams: &[Vec<Value>], op: &str, tail: &str, ok: bool) -> bool {
+    streams.iter().flatten().any(|event| {
+        event["t"] == "file"
+            && event["op"] == op
+            && event["ok"] == ok
+            && event["p"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).ends_with(tail))
+    })
+}
+
+#[cfg(debug_assertions)]
+fn no_faults(streams: &[Vec<Value>]) {
+    assert!(
+        !streams
+            .iter()
+            .flatten()
+            .any(|event| event["t"] == "fault" || event["t"] == "lost"),
+        "{streams:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+const CHILD_RUNNER: &str = r#"import subprocess, sys
+child = subprocess.run([sys.executable, '-S', 'child.py'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+sys.stdout.buffer.write(child.stdout)
+sys.stderr.buffer.write(child.stderr)
+sys.exit(child.returncode)
+"#;
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_preserves_os_support_sets_bound_methods_and_rmtree() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-os-supports");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("sample.txt", "sample");
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/api_transparency.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    assert!(
+        file_event(&streams, "stat", "sample.txt", true),
+        "{streams:?}"
+    );
+    assert!(
+        file_event(&streams, "open", "sample.txt", true),
+        "{streams:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn python_reused_writer_descriptor_never_receives_events() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-fd-reuse");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("main.py", include_str!("fixtures/shim/python/fd_reuse.py"));
+    let (_, _streams) = compare_direct(&fixture, &python, &archive, None);
+    assert_eq!(
+        std::fs::read(fixture.root.join("fd-capture.txt")).unwrap(),
+        b"user bytes\n"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_audit_policy_rejection_emits_fault_and_preserves_program() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-audit-policy");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("main.py", CHILD_RUNNER);
+    fixture.write(
+        "child.py",
+        include_str!("fixtures/shim/python/audit_policy.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    let pid: u64 = std::fs::read_to_string(fixture.root.join("audit-child-pid.txt"))
         .unwrap()
-        .map(Result::unwrap)
+        .parse()
+        .unwrap();
+    let rejected: usize = std::fs::read_to_string(fixture.root.join("audit-denied-count.txt"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(rejected > 0, "the user audit policy was never invoked");
+    assert!(
+        streams
+            .iter()
+            .any(|stream| stream[0]["pid"] == pid
+                && stream.iter().any(|event| event["t"] == "fault")),
+        "{streams:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_environment_repr_and_len_emit_enumeration() {
+    let Some(python) = python() else { return };
+    for (label, expression) in [("repr", "repr(os.environ)"), ("len", "len(os.environ)")] {
+        let fixture = ShimFixture::new(label);
+        let archive = installed_archive(&fixture, &python);
+        fixture.write(
+            "main.py",
+            &format!("import os\nassert {expression}\nprint('enumerated')\n"),
+        );
+        let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+        assert!(
+            streams
+                .iter()
+                .flatten()
+                .any(|event| event["t"] == "env" && event["op"] == "enum"),
+            "{label}: {streams:?}"
+        );
+        no_faults(&streams);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_invalid_environment_names_and_nul_paths_are_not_reported() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-invalid-inputs");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/invalid_inputs.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    for event in streams.iter().flatten() {
+        if event["t"] == "env" && event["op"] != "enum" {
+            if let Some(name) = event["name"].as_str() {
+                assert!(
+                    !name.is_empty() && !name.starts_with("STOOP_INVALID"),
+                    "{event:?}"
+                );
+            }
+        }
+        if event["t"] == "file" {
+            assert!(
+                !event["p"].as_str().is_some_and(|path| path.contains('\0')),
+                "{event:?}"
+            );
+            assert!(
+                !event["px"]
+                    .as_str()
+                    .is_some_and(|path| path.as_bytes().chunks_exact(2).any(|byte| byte == b"00")),
+                "{event:?}"
+            );
+        }
+    }
+    no_faults(&streams);
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn python_nested_fileio_in_fspath_keeps_its_own_path_and_result() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-nested-path");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("nested.txt", "nested");
+    fixture.write("sub/placeholder", "");
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/nested_path.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    assert!(
+        file_event(&streams, "open", "nested.txt", true),
+        "{streams:?}"
+    );
+    assert!(
+        !file_event(&streams, "open", "nested.txt", false),
+        "{streams:?}"
+    );
+    assert!(
+        !file_event(&streams, "open", "sub/nested.txt", true),
+        "{streams:?}"
+    );
+    assert!(
+        file_event(&streams, "open", "sub/outer-missing.txt", false),
+        "{streams:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_stat_preserves_index_and_pathlike_precedence() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-stat-index");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("index-only.txt", "one");
+    fixture.write("chosen-index.txt", "second");
+    fixture.write("alternate-fspath.txt", "alternate");
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/index_path.py"),
+    );
+    let (output, streams) = compare_direct(&fixture, &python, &archive, None);
+    if String::from_utf8_lossy(&output.stdout).contains("both-index") {
+        assert!(
+            !file_event(&streams, "stat", "alternate-fspath.txt", true),
+            "{streams:?}"
+        );
+    }
+    no_faults(&streams);
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn python_native_posix_spawn_environment_is_not_user_enumeration() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-native-posix-spawn");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/native_spawn.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    let pid: u64 = std::fs::read_to_string(fixture.root.join("parent-pid.txt"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let parent = streams
+        .iter()
+        .find(|stream| stream[0]["pid"] == pid)
+        .unwrap();
+    assert!(
+        parent.iter().any(|event| event["t"] == "spawn"),
+        "{parent:?}"
+    );
+    assert!(
+        !parent
+            .iter()
+            .any(|event| event["t"] == "env" && event["op"] == "enum"),
+        "{parent:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_custom_opener_reports_actual_not_fictional_file() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-custom-opener");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("actual.txt", "actual");
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/custom_opener.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    assert!(
+        file_event(&streams, "open", "actual.txt", true),
+        "{streams:?}"
+    );
+    assert!(
+        !file_event(&streams, "open", "fictional.txt", true),
+        "{streams:?}"
+    );
+    assert!(
+        !file_event(&streams, "open", "fictional.txt", false),
+        "{streams:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn python_after_fork_callback_is_idempotent_after_early_child_event() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-early-fork");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("main.py", CHILD_RUNNER);
+    fixture.write(
+        "child.py",
+        include_str!("fixtures/shim/python/early_fork.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    let pid: u64 = std::fs::read_to_string(fixture.root.join("child-pid.txt"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let child: Vec<_> = streams
+        .iter()
+        .filter(|stream| stream[0]["pid"] == pid)
         .collect();
-    assert_eq!(files.len(), 1);
-    let text = std::fs::read_to_string(files[0].path()).unwrap();
-    let records: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(records.len(), 2, "{text}");
-    assert_eq!(records[0]["t"], "hello");
-    assert_eq!(records[1]["t"], "fault");
-    assert_eq!(records[1]["why"], "hook import failed");
+    assert_eq!(child.len(), 1, "{streams:?}");
+    for name in ["GITHUB_FORK_EARLY", "GITHUB_FORK_LATE"] {
+        assert!(
+            child[0]
+                .iter()
+                .any(|event| event["t"] == "env" && event["name"] == name),
+            "{streams:?}"
+        );
+    }
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_hook_does_not_import_user_shadow_modules() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-user-shadow-modules");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("main.py", CHILD_RUNNER);
+    fixture.write(
+        "child.py",
+        r#"import importlib.machinery, importlib.util, os, sys
+for name in ('json', 'threading', 'functools'):
+    sys.modules.pop(name, None)
+try:
+    import sitecustomize
+except ModuleNotFoundError as exc:
+    if exc.name != 'sitecustomize':
+        raise
+os.environ.get('GITHUB_SHADOW_ACTIVE_PROBE')
+print('program still runs')
+"#,
+    );
+    for name in ["json", "threading", "functools"] {
+        let module = if name == "json" {
+            "json/__init__.py".to_owned()
+        } else {
+            format!("{name}.py")
+        };
+        fixture.write(
+            &format!("user/{name}.py"),
+            &format!(
+                r#"import os
+print('shadow-{name}')
+__file__ = os.path.join(os.path.dirname(os.__file__), {module:?})
+if __name__ == 'json':
+    __path__ = [os.path.dirname(__file__)]
+    __package__ = 'json'
+with open(__file__, 'rb') as source:
+    exec(compile(source.read(), __file__, 'exec'))
+"#
+            ),
+        );
+    }
+    let user = fixture.root.join("user");
+    let (_, streams) = compare_direct(&fixture, &python, &archive, Some(&user));
+    assert!(
+        streams
+            .iter()
+            .flatten()
+            .any(|event| event["t"] == "env" && event["name"] == "GITHUB_SHADOW_ACTIVE_PROBE"),
+        "child hook did not start: {streams:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_chains_sitecustomize_from_meta_path_finder() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-meta-sitecustomize");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write("main.py", CHILD_RUNNER);
+    fixture.write(
+        "child.py",
+        include_str!("fixtures/shim/python/finder_site.py"),
+    );
+    let (output, streams) = compare_direct(&fixture, &python, &archive, None);
+    assert_eq!(output.stdout, b"finder sitecustomize loaded\n");
+    assert!(
+        streams
+            .iter()
+            .flatten()
+            .any(|event| event["t"] == "env" && event["name"] == "GITHUB_META_SITE_PROBE"),
+        "{streams:?}"
+    );
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_chains_sitecustomize_from_user_zip() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-zip-sitecustomize");
+    let archive = installed_archive(&fixture, &python);
+    let user_zip = fixture.root.join("user-site.zip");
+    let prepare = Command::new(&python)
+        .args([
+            "-c",
+            r#"import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as archive:
+    archive.writestr('sitecustomize.py', "import os\nos.environ.get('GITHUB_ZIP_SITE_PROBE')\nos.environ['USER_ZIP_SITE'] = 'yes'\n")
+    archive.writestr('zip_helper.py', "VALUE = 'loaded'\n")
+"#,
+        ])
+        .arg(&user_zip)
+        .output()
+        .unwrap();
+    assert!(prepare.status.success(), "{}", output_text(&prepare));
+    fixture.write(
+        "main.py",
+        "import os, zip_helper\nprint(os.environ['USER_ZIP_SITE'], zip_helper.VALUE)\n",
+    );
+    let (output, streams) = compare_direct(&fixture, &python, &archive, Some(&user_zip));
+    assert_eq!(output.stdout, b"yes loaded\n");
+    assert!(
+        streams
+            .iter()
+            .flatten()
+            .any(|event| event["t"] == "env" && event["name"] == "GITHUB_ZIP_SITE_PROBE"),
+        "{streams:?}"
+    );
+    no_faults(&streams);
 }

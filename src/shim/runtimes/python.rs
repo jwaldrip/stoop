@@ -103,8 +103,17 @@ fn assets() -> Vec<Asset> {
 }
 
 fn plan(ctx: &PlanCtx<'_>) -> Result<Vec<EnvEdit>, Skip> {
+    // CPython ignores an entirely empty PYTHONPATH, unlike an empty component
+    // within a nonempty path list. Preserve the latter through the shared helper.
+    let get = |name: &std::ffi::OsStr| (ctx.get)(name).filter(|value| !value.is_empty());
+    let python_ctx = PlanCtx {
+        install: ctx.install,
+        events: ctx.events,
+        token: ctx.token,
+        get: &get,
+    };
     Ok(vec![prepend_path_list(
-        ctx,
+        &python_ctx,
         "PYTHONPATH",
         &ctx.install.join("python/stoop.zip"),
     )?])
@@ -160,6 +169,54 @@ mod tests {
                 ctx.install.join("python/stoop.zip"),
                 Path::new("old").to_path_buf()
             ]
+        );
+    }
+
+    #[test]
+    fn plan_treats_empty_pythonpath_as_unset() {
+        for original in [None, Some("")] {
+            let get = |name: &OsStr| {
+                (name == OsStr::new("PYTHONPATH"))
+                    .then_some(original)
+                    .flatten()
+                    .map(Into::into)
+            };
+            let ctx = PlanCtx {
+                install: Path::new("/hooks"),
+                events: Path::new("/events"),
+                token: "run",
+                get: &get,
+            };
+            assert_eq!(
+                plan(&ctx).unwrap(),
+                [EnvEdit::Set(
+                    "PYTHONPATH".into(),
+                    ctx.install.join("python/stoop.zip").into_os_string()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn plan_preserves_empty_components_in_nonempty_pythonpath() {
+        let original = if cfg!(windows) {
+            ";first;;last;"
+        } else {
+            ":first::last:"
+        };
+        let get = |name: &OsStr| (name == OsStr::new("PYTHONPATH")).then(|| original.into());
+        let ctx = PlanCtx {
+            install: Path::new("/hooks"),
+            events: Path::new("/events"),
+            token: "run",
+            get: &get,
+        };
+        let mut expected = ctx.install.join("python/stoop.zip").into_os_string();
+        expected.push(if cfg!(windows) { ";" } else { ":" });
+        expected.push(original);
+        assert_eq!(
+            plan(&ctx).unwrap(),
+            [EnvEdit::Set("PYTHONPATH".into(), expected)]
         );
     }
 
