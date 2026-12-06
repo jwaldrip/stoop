@@ -4986,7 +4986,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             relevance.write_targets = Some(persistent_write_targets(
                 root,
                 &trace.file_command_writes,
-                None,
+                trace.shim_verified_root.as_deref(),
             ));
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let mut env: BTreeMap<_, _> = cx

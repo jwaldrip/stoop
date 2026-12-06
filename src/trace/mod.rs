@@ -184,7 +184,6 @@ pub struct Trace {
     /// Kernel evidence about changes to the active runtime-hook scratch tree.
     pub(crate) shim_activity: Option<ShimActivity>,
     /// Scratch tree proven safe to omit from persistent write targets.
-    #[allow(dead_code)]
     pub(crate) shim_verified_root: Option<PathBuf>,
     /// All named write targets, including ignored and outside paths.
     pub file_command_writes: HashSet<PathBuf>,

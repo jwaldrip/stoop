@@ -961,7 +961,7 @@ struct ModelStoredProof {
     provenance: Option<ModelProvenance>,
 }
 
-fn model_proof_digest(value: &Value) -> String {
+pub(crate) fn model_proof_digest(value: &Value) -> String {
     let proof: ModelStoredProof =
         serde_json::from_value(value.clone()).expect("a stored proof must match the model");
     let mut bytes = serde_json::to_vec(&(

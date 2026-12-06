@@ -299,6 +299,82 @@ echo streams-created
     );
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn forced_fake_recordings_keep_their_identity_and_refuse_scratch_destruction() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("stable-scratch-proof");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+/bin/sh "$1" env get GITHUB_STOOP_PROBE
+if [ "${BAD_SCRATCH:-0}" = 1 ]; then
+  for file in "$STOOP_SHIM_EVENTS"/*.ndjson; do
+    : > "$file"
+  done
+fi
+echo completed
+"#,
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let destination = fixture.root.join("uncreated-github-output");
+    let destination = destination.to_str().unwrap();
+    let force = [("STOOP_FULL", "1"), ("GITHUB_OUTPUT", destination)];
+    let proof_path = fixture.store.join("proofs/shim.json");
+    let first_output = success(&fixture.run(&argv, &force));
+    assert!(first_output.contains("stoop: recorded"), "{first_output}");
+    let first: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&proof_path).unwrap()).unwrap();
+    assert_eq!(
+        first["proofs"][0]["env_relevance"]["runtime_hooks"]["fake"],
+        1
+    );
+    let digest = units_common::model_proof_digest(&first["proofs"][0]);
+    let second_output = success(&fixture.run(&argv, &force));
+    assert!(second_output.contains("stoop: recorded"), "{second_output}");
+    let second: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&proof_path).unwrap()).unwrap();
+    assert_eq!(second["proofs"].as_array().unwrap().len(), 1, "{second}");
+    assert_eq!(
+        units_common::model_proof_digest(&second["proofs"][0]),
+        digest
+    );
+    let explanation = fixture.explain(&argv, &[("GITHUB_OUTPUT", destination)]);
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+
+    let destructive = [
+        ("STOOP_FULL", "1"),
+        ("GITHUB_OUTPUT", destination),
+        ("BAD_SCRATCH", "1"),
+    ];
+    let refused = success(&fixture.run(&argv, &destructive));
+    assert!(
+        refused.contains("not recorded")
+            && refused.contains("runtime hook evidence: a command destructively changed"),
+        "{refused}"
+    );
+    let retained: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&proof_path).unwrap()).unwrap();
+    assert_eq!(
+        retained["proofs"].as_array().unwrap().len(),
+        1,
+        "{retained}"
+    );
+    assert_eq!(
+        units_common::model_proof_digest(&retained["proofs"][0]),
+        digest
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_scratch_destructive_operations_refuse_recording() {
