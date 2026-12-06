@@ -1294,9 +1294,12 @@ fn python_invalid_environment_names_and_nul_paths_are_not_reported() {
                 "{event:?}"
             );
             assert!(
-                !event["px"]
-                    .as_str()
-                    .is_some_and(|path| path.as_bytes().chunks_exact(2).any(|byte| byte == b"00")),
+                !event["px"].as_str().is_some_and(|path| path
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|byte| byte == b"00")),
                 "{event:?}"
             );
         }
@@ -1516,7 +1519,12 @@ fn python_chains_sitecustomize_from_meta_path_finder() {
         include_str!("fixtures/shim/python/finder_site.py"),
     );
     let (output, streams) = compare_direct(&fixture, &python, &archive, None);
-    assert_eq!(output.stdout, b"finder sitecustomize loaded\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["finder sitecustomize loaded"]
+    );
     assert!(
         streams
             .iter()
@@ -1552,7 +1560,12 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
         "import os, zip_helper\nprint(os.environ['USER_ZIP_SITE'], zip_helper.VALUE)\n",
     );
     let (output, streams) = compare_direct(&fixture, &python, &archive, Some(&user_zip));
-    assert_eq!(output.stdout, b"yes loaded\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["yes loaded"]
+    );
     assert!(
         streams
             .iter()
@@ -1560,5 +1573,28 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
             .any(|event| event["t"] == "env" && event["name"] == "GITHUB_ZIP_SITE_PROBE"),
         "{streams:?}"
     );
+    no_faults(&streams);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn python_reentrant_audit_reads_do_not_deadlock_or_disappear() {
+    let Some(python) = python() else { return };
+    let fixture = ShimFixture::new("python-reentrant-audit");
+    let archive = installed_archive(&fixture, &python);
+    fixture.write(
+        "main.py",
+        include_str!("fixtures/shim/python/audit_reentrant.py"),
+    );
+    let (_, streams) = compare_direct(&fixture, &python, &archive, None);
+    for name in ["GITHUB_PRIMARY", "GITHUB_REENTRANT", "GITHUB_WORKER"] {
+        assert!(
+            streams
+                .iter()
+                .flatten()
+                .any(|event| event["t"] == "env" && event["name"] == name),
+            "{name}: {streams:?}"
+        );
+    }
     no_faults(&streams);
 }
