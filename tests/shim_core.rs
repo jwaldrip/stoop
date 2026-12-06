@@ -604,7 +604,15 @@ printf '\n'
         "run-folder file leaked into inputs: {inputs}"
     );
     let explanation = fixture.explain(&argv, &env);
+    #[cfg(target_os = "linux")]
     assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        explanation.contains("stoop: would run shim:")
+            && explanation.contains("proof environment relevance missing or changed")
+            && !explanation.contains("stoop: skip shim:"),
+        "{explanation}"
+    );
 }
 
 #[cfg(unix)]
