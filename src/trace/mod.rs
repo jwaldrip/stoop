@@ -165,6 +165,7 @@ impl SocketRootSnapshot {
 }
 
 /// Evidence captured only while a Linux runtime-hook session is active.
+#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct ShimActivity {
     pub destructive_paths: HashSet<PathBuf>,
@@ -182,6 +183,7 @@ pub struct Trace {
     /// Runtime hook evidence for this launch, absent when no hook ran.
     pub(crate) shim: Option<crate::shim::Evidence>,
     /// Kernel evidence about changes to the active runtime-hook scratch tree.
+    #[cfg(unix)]
     pub(crate) shim_activity: Option<ShimActivity>,
     /// Scratch tree proven safe to omit from persistent write targets.
     pub(crate) shim_verified_root: Option<PathBuf>,
