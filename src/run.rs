@@ -1182,6 +1182,22 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn verified_scratch_witness_preserves_external_hardlinks() {
+        let root = std::env::temp_dir().join(format!("stoop-scratch-link-{}", std::process::id()));
+        let scratch = root.join("run");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let outside = root.join("ordinary");
+        let alias = scratch.join("event");
+        std::fs::write(&outside, b"ordinary").unwrap();
+        std::fs::hard_link(&outside, &alias).unwrap();
+        let targets = HashSet::from([alias.clone()]);
+        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
+        assert_eq!(filtered, vec![to_key(&root, &alias)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn changed_value_names_the_variable() {
         let (diffs, count) =
             environment_differences(&env(&[("FOO", "old")]), &env(&[("FOO", "new")]), 1);
@@ -3582,6 +3598,14 @@ fn persistent_write_targets(
                 .ok()
                 .map(|physical| (path, physical))
         });
+    #[cfg(unix)]
+    let single_link_file = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
+    };
+    #[cfg(not(unix))]
+    let single_link_file = |_: &Path| false;
     let mut keys: Vec<_> = targets
         .iter()
         .filter(|path| {
@@ -3591,6 +3615,7 @@ fn persistent_write_targets(
                         && relative
                             .components()
                             .all(|part| matches!(part, std::path::Component::Normal(_)))
+                        && single_link_file(path)
                         && std::fs::canonicalize(path).is_ok_and(|resolved| {
                             resolved != *physical && resolved.starts_with(physical)
                         })
