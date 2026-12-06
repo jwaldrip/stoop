@@ -185,17 +185,16 @@ fn predictable_home(home: &Path) -> bool {
     }
     match fs::symlink_metadata(home.join(".session.lock")) {
         Ok(metadata) => {
-            if !metadata.file_type().is_file() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o600
+                metadata.file_type().is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o7777 == 0o600
             }
             #[cfg(not(unix))]
             {
-                true
+                metadata.file_type().is_file()
             }
         }
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,

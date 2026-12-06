@@ -1527,7 +1527,7 @@ impl Pass {
 
     /// Replaces every member's version as one record. A singleton is exact; a shared launch is inexact.
     /// A refused record restores every member and the table before any write is made.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn record(
         &mut self,
         members: &[String],
