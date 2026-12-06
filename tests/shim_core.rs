@@ -449,7 +449,11 @@ else:
     if case == "link":
         os.link(source, destination)
     elif case == "linkat-proc-fd":
-        os.link("/proc/self/fd/" + str(fd), destination, follow_symlinks=True)
+        libc = ctypes.CDLL(None, use_errno=True)
+        result = libc.linkat(-100, os.fsencode("/proc/self/fd/" + str(fd)),
+                             -100, os.fsencode(destination), 0x400)
+        if result != 0:
+            raise OSError(ctypes.get_errno(), "linkat AT_SYMLINK_FOLLOW")
     else:
         libc = ctypes.CDLL(None, use_errno=True)
         result = libc.linkat(fd, b"", -100, os.fsencode(destination), 0x1000)
