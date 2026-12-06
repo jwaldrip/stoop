@@ -57,6 +57,51 @@ if [ -n "$value" ]; then printf 'VALUE=%s\n' "$value"; else printf 'VALUE=<unset
 
 #[cfg(unix)]
 #[test]
+fn enabling_runtime_hooks_requires_a_hooked_proof() {
+    let Some(shell) = shell() else { return };
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    for (name, options) in [
+        ("runtime-enable", &[][..]),
+        (
+            "runtime-enable-ignored",
+            &["--ignore-env", "STOOP_SHIMS"][..],
+        ),
+    ] {
+        let fixture = ShimFixture::new(name);
+        fixture.write("driver.sh", "printf 'EXECUTED\\n'\n");
+        let disabled = [("STOOP_SHIMS", "0")];
+        let first = success(&fixture.run_with_options(options, &argv, &disabled));
+        assert!(
+            first.contains("stoop: recorded") && first.contains("EXECUTED"),
+            "{first}"
+        );
+
+        let explanation = fixture.explain_with_options(options, &argv, &[]);
+        assert!(
+            explanation.contains("stoop: would run shim:")
+                && explanation.contains("runtime hook fake"),
+            "{explanation}"
+        );
+        let enabled = success(&fixture.run_with_options(options, &argv, &[]));
+        assert!(
+            enabled.contains("stoop: recorded") && enabled.contains("EXECUTED"),
+            "{enabled}"
+        );
+        let repeated = success(&fixture.run_with_options(options, &argv, &[]));
+        assert!(
+            repeated.contains("stoop: skip") && !repeated.contains("EXECUTED"),
+            "{repeated}"
+        );
+        let disabled_again = success(&fixture.run_with_options(options, &argv, &disabled));
+        assert!(
+            disabled_again.contains("stoop: skip") && !disabled_again.contains("EXECUTED"),
+            "{disabled_again}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
     let Some(shell) = shell() else { return };
     let emitter = emitter();
