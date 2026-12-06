@@ -24,7 +24,17 @@ fn plan(ctx: &PlanCtx<'_>) -> Result<Vec<EnvEdit>, Skip> {
     // NODE_OPTIONS accepts forward slashes on Windows; backslashes are rejected
     // by the shared quoting helper rather than passed through ambiguously.
     #[cfg(windows)]
-    let path = std::path::PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+    let path = {
+        let value = path.to_string_lossy();
+        let value = if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+            format!("//{}", rest.replace('\\', "/"))
+        } else if let Some(rest) = value.strip_prefix(r"\\?\") {
+            rest.replace('\\', "/")
+        } else {
+            value.replace('\\', "/")
+        };
+        std::path::PathBuf::from(value)
+    };
     Ok(vec![prepend_words(
         ctx,
         "NODE_OPTIONS",
@@ -82,5 +92,23 @@ mod tests {
             };
             assert!(matches!(plan(&ctx), Err(Skip(_))));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn node_options_removes_verbatim_windows_prefix() {
+        let ctx = PlanCtx {
+            install: Path::new(r"\\?\C:\shim home"),
+            events: Path::new(r"C:\events"),
+            token: "token",
+            get: &|_| None,
+        };
+        assert_eq!(
+            plan(&ctx).unwrap(),
+            [EnvEdit::Set(
+                "NODE_OPTIONS".into(),
+                "--require \"C:/shim home/node/hook.cjs\"".into(),
+            )]
+        );
     }
 }

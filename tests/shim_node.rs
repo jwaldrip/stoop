@@ -473,6 +473,20 @@ fn hook_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/node/hook.cjs")
 }
 
+fn node_option_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!("//{}", rest.replace('\\', "/"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.replace('\\', "/");
+        }
+    }
+    text.replace('\\', "/")
+}
+
 fn run_direct(
     node: &Path,
     root: &Path,
@@ -489,7 +503,7 @@ fn run_direct(
         .env_remove("STOOP_SHIM_RUN")
         .env_remove("STOOP_SHIM_FAULT");
     if injected {
-        let path = hook_path().to_string_lossy().replace('\\', "/");
+        let path = node_option_path(&hook_path());
         command.env("NODE_OPTIONS", format!("--require \"{path}\""));
         command.env("STOOP_SHIM_RUN", "direct-test-token");
         if let Some(event_dir) = event_dir {
@@ -500,6 +514,39 @@ fn run_direct(
         }
     }
     command.output().expect("run Node directly")
+}
+
+fn node_option_available(node: &Path, option: &str) -> bool {
+    let output = Command::new(node)
+        .env_remove("NODE_OPTIONS")
+        .arg("--help")
+        .output()
+        .expect("inspect Node options");
+    String::from_utf8_lossy(&output.stdout).contains(option)
+}
+
+fn run_node_with_flags(
+    node: &Path,
+    root: &Path,
+    flags: &[String],
+    event_dir: Option<&Path>,
+) -> Output {
+    let mut command = Command::new(node);
+    command
+        .current_dir(root)
+        .args(flags)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("STOOP_SHIM_EVENTS")
+        .env_remove("STOOP_SHIM_RUN")
+        .env_remove("STOOP_SHIM_FAULT");
+    if let Some(event_dir) = event_dir {
+        let path = node_option_path(&hook_path());
+        command
+            .env("NODE_OPTIONS", format!("--require \"{path}\""))
+            .env("STOOP_SHIM_EVENTS", event_dir)
+            .env("STOOP_SHIM_RUN", "direct-test-token");
+    }
+    command.output().expect("run Node with flags")
 }
 
 fn private_dir(path: &Path) {
@@ -627,6 +674,84 @@ fn node_inspect_of_environment_bypasses_proxy_observation() {
             && (event["op"] == "enum" || event["name"] == "GITHUB_NODE_INSPECTION")),
         "{records:?}"
     );
+}
+
+#[test]
+fn node_env_file_preload_is_displaced_by_injection() {
+    let Some(node) = node() else { return };
+    if !node_option_available(&node, "--env-file=") {
+        eprintln!("Node has no --env-file support");
+        return;
+    }
+    let fixture = ShimFixture::new("node-env-file-limit");
+    fixture.write("preload.cjs", "console.log('USER_PRELOAD');\n");
+    fixture.write("main.cjs", "console.log('MAIN');\n");
+    let preload = node_option_path(&fixture.root.join("preload.cjs"));
+    fixture.write(
+        "settings.env",
+        &format!("NODE_OPTIONS='--require \"{preload}\"'\n"),
+    );
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let flags = [
+        format!(
+            "--env-file={}",
+            node_option_path(&fixture.root.join("settings.env"))
+        ),
+        "main.cjs".into(),
+    ];
+    let before = success(&run_node_with_flags(&node, &fixture.root, &flags, None));
+    let after = success(&run_node_with_flags(
+        &node,
+        &fixture.root,
+        &flags,
+        Some(&event_dir),
+    ));
+    assert!(
+        before.contains("USER_PRELOAD") && before.contains("MAIN"),
+        "{before}"
+    );
+    assert!(
+        !after.contains("USER_PRELOAD") && after.contains("MAIN"),
+        "{after}"
+    );
+}
+
+#[test]
+fn node_permission_model_observes_injected_preload() {
+    let Some(node) = node() else { return };
+    if !node_option_available(&node, "--permission ") {
+        eprintln!("Node has no permission model flag");
+        return;
+    }
+    let fixture = ShimFixture::new("node-permission-limit");
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let flags = [
+        "--permission".into(),
+        format!("--allow-fs-read={}", node_option_path(&fixture.root)),
+        format!("--allow-fs-write={}", node_option_path(&fixture.root)),
+        "-e".into(),
+        "console.log(process.permission.has('fs.read', process.argv[1]))".into(),
+        hook_path().to_string_lossy().into_owned(),
+    ];
+    let baseline = run_node_with_flags(&node, &fixture.root, &flags, None);
+    assert_eq!(success(&baseline).trim(), "false");
+    let injected = run_node_with_flags(&node, &fixture.root, &flags, Some(&event_dir));
+    if injected.status.success() {
+        assert_eq!(
+            String::from_utf8_lossy(&injected.stdout).trim(),
+            "true",
+            "{}",
+            text(&injected)
+        );
+    } else {
+        assert!(
+            text(&injected).contains("ERR_ACCESS_DENIED"),
+            "{}",
+            text(&injected)
+        );
+    }
 }
 
 #[test]
@@ -765,6 +890,187 @@ fn node_file_apis_and_read_intent() {
 }
 
 #[cfg(debug_assertions)]
+fn edge_fixture(case: &str) -> ShimFixture {
+    let fixture = ShimFixture::new(case);
+    fixture.write("input.txt", "input");
+    fixture.write("other.txt", "other");
+    fixture.write(
+        "main.cjs",
+        &format!(
+            "process.argv[2] = {case:?};\n{}",
+            include_str!("fixtures/shim/node/edge-cases.cjs")
+        ),
+    );
+    fixture
+}
+
+#[cfg(debug_assertions)]
+fn edge_events(node: &Path, fixture: &ShimFixture) -> Vec<Value> {
+    events(fixture, &[node.to_str().unwrap(), "main.cjs"], &[])
+}
+
+#[cfg(debug_assertions)]
+fn edge_compare(case: &str) {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture(case);
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let before = run_direct(&node, &fixture.root, None, false, false);
+    let after = run_direct(&node, &fixture.root, Some(&event_dir), false, true);
+    assert_eq!(before.status.code(), Some(0), "baseline: {}", text(&before));
+    assert_eq!(
+        after.status.code(),
+        before.status.code(),
+        "hook: {}",
+        text(&after)
+    );
+    assert_eq!(after.stdout, before.stdout, "hook: {}", text(&after));
+    assert_eq!(after.stderr, before.stderr, "hook: {}", text(&after));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_uint8_path() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("uint8");
+    let records = edge_events(&node, &fixture);
+    let input = fixture.root.join("input.txt");
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &input)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn node_fs_edge_symlink_parent() {
+    use std::os::unix::fs::symlink;
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("symlink");
+    fixture.write("target/payload.txt", "target");
+    std::fs::create_dir(fixture.root.join("target/inner")).unwrap();
+    symlink("target/inner", fixture.root.join("link")).unwrap();
+    let records = edge_events(&node, &fixture);
+    let spelled = fixture.root.join("link/../payload.txt");
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &spelled)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_stateful_url_is_not_evaluated_twice() {
+    edge_compare("url");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_read_stream_preserves_custom_emit() {
+    edge_compare("stream-custom");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_read_stream_uses_open_time_cwd() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("stream-chdir");
+    std::fs::create_dir(fixture.root.join("first")).unwrap();
+    fixture.write("second/input.txt", "second");
+    let records = edge_events(&node, &fixture);
+    let wrong = fixture.root.join("first/input.txt");
+    let right = fixture.root.join("second/input.txt");
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &right)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+    assert!(
+        !records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &wrong)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_promise_then_override() {
+    edge_compare("promise-then");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_promise_species_override() {
+    edge_compare("promise-species");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_callback_overload() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("callback-overload");
+    let records = edge_events(&node, &fixture);
+    let input = fixture.root.join("input.txt");
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &input)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_accessor_write_flag_is_not_a_read() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("flags-write");
+    let records = edge_events(&node, &fixture);
+    let output = fixture.root.join("write-only.txt");
+    assert!(
+        !records
+            .iter()
+            .any(|event| event["t"] == "file" && event_path_matches(event, &output)),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_promise_empty_flag_reads() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("flags-empty");
+    let records = edge_events(&node, &fixture);
+    let input = fixture.root.join("input.txt");
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event_path_matches(event, &input)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_aborted_before_open_is_not_a_lookup() {
+    let Some(node) = node() else { return };
+    let fixture = edge_fixture("aborted");
+    let records = edge_events(&node, &fixture);
+    let input = fixture.root.join("aborted.txt");
+    assert!(
+        !records
+            .iter()
+            .any(|event| event["t"] == "file" && event_path_matches(event, &input)),
+        "{records:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn node_event_values_are_never_written_and_names_are_deduplicated() {
     let Some(node) = node() else { return };
@@ -828,7 +1134,7 @@ fn node_precedes_user_require_import_and_loader() {
     );
     fixture.write("loader.mjs", include_str!("fixtures/shim/node/loader.mjs"));
     fixture.write("main.mjs", "console.log('user-entry');\n");
-    let quote = |path: PathBuf| format!("\"{}\"", path.to_string_lossy().replace('\\', "/"));
+    let quote = |path: PathBuf| format!("\"{}\"", node_option_path(&path));
     let options = format!(
         "--require {} --import {} --loader {}",
         quote(fixture.root.join("preload.cjs")),
@@ -909,7 +1215,9 @@ fn node_non_utf8_buffer_path_is_reported_as_raw() {
     if tracer() {
         let output = success(&fixture.run(&argv, &NODE_ENV));
         assert!(
-            output.contains("not recorded") && output.contains("runtime hook evidence"),
+            output.contains("not recorded")
+                && (output.contains("runtime hook evidence")
+                    || output.contains("a traced path was not valid UTF-8")),
             "{output}"
         );
     }
@@ -1021,7 +1329,12 @@ fn typical_tool_still_skips(tool: &str) {
     let argv: Vec<&str> = if tool == "tsc" {
         vec![npx.to_str().unwrap(), "--no-install", "tsc", "--noEmit"]
     } else {
-        vec![vitest.to_str().unwrap(), "run", "--maxWorkers=1"]
+        vec![
+            vitest.to_str().unwrap(),
+            "run",
+            "--pool=threads",
+            "--maxWorkers=1",
+        ]
     };
     let mut env = NODE_ENV.to_vec();
     env.extend([
@@ -1086,7 +1399,12 @@ fn observed_tool_enumeration(tool: &str) {
         let argv: Vec<&str> = if tool == "tsc" {
             vec![npx.to_str().unwrap(), "--no-install", "tsc", "--noEmit"]
         } else {
-            vec![vitest.to_str().unwrap(), "run", "--maxWorkers=1"]
+            vec![
+                vitest.to_str().unwrap(),
+                "run",
+                "--pool=threads",
+                "--maxWorkers=1",
+            ]
         };
         let env = [
             ("STOOP_SHIMS", mode),

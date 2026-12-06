@@ -73,13 +73,22 @@
     fsPath = require('node:path');
     const { URL, fileURLToPath } = require('node:url');
     const { randomBytes } = require('node:crypto');
-    const { promisify, types: { isProxy } } = require('node:util');
+    const { promisify, types: { isProxy, isUint8Array, isPromise } } = require('node:util');
     const arrayIsArray = Array.isArray;
     const arrayPrototype = Array.prototype;
     const getPrototypeOf = Object.getPrototypeOf;
     const getDescriptor = Object.getOwnPropertyDescriptor;
     const ownKeys = Reflect.ownKeys;
     const stringFromIndex = String;
+    const typedArrayPrototype = getPrototypeOf(Uint8Array.prototype);
+    const typedBuffer = getDescriptor(typedArrayPrototype, 'buffer').get;
+    const typedOffset = getDescriptor(typedArrayPrototype, 'byteOffset').get;
+    const typedLength = getDescriptor(typedArrayPrototype, 'byteLength').get;
+    const promiseConstructor = Promise;
+    const promisePrototype = Promise.prototype;
+    const promiseThen = Promise.prototype.then;
+    const promiseSpecies = getDescriptor(Promise, Symbol.species);
+    const urlGetters = ['protocol', 'hostname', 'pathname'].map(key => [key, getDescriptor(URL.prototype, key)]);
     const metadata = fs.lstatSync(eventDir);
     if (!metadata.isDirectory()) return;
     if (process.platform !== 'win32' &&
@@ -132,38 +141,40 @@
       });
     }
 
-    // Construct an absolute path before the asynchronous operation starts,
-    // since the caller can change cwd before its callback runs.
+    // Keep parent segments intact: resolving them lexically can cross a symlink.
     function absolutePath(value) {
       try {
-        if (Buffer.isBuffer(value)) {
-          const text = value.toString('utf8');
-          if (Buffer.from(text).equals(value)) value = text;
+        if (isProxy(value)) return null;
+        if (isUint8Array(value)) {
+          const bytes = Buffer.from(
+            Reflect.apply(typedBuffer, value, []),
+            Reflect.apply(typedOffset, value, []),
+            Reflect.apply(typedLength, value, []),
+          );
+          const text = bytes.toString('utf8');
+          if (Buffer.from(text).equals(bytes)) value = text;
           else if (process.platform !== 'win32') {
-            const cwd = Buffer.from(process.cwd());
-            const joined = value[0] === 47 ? value : Buffer.concat([cwd, Buffer.from('/'), value]);
-            const segments = [];
-            let start = 0;
-            for (let i = 0; i <= joined.length; i++) {
-              if (i !== joined.length && joined[i] !== 47) continue;
-              const part = joined.subarray(start, i);
-              start = i + 1;
-              if (!part.length || (part.length === 1 && part[0] === 46)) continue;
-              if (part.length === 2 && part[0] === 46 && part[1] === 46) segments.pop();
-              else segments.push(part);
-            }
-            const parts = [Buffer.from('/')];
-            for (let i = 0; i < segments.length; i++) {
-              if (i) parts.push(Buffer.from('/'));
-              parts.push(segments[i]);
-            }
-            const path = Buffer.concat(parts);
+            const path = bytes[0] === 47 ? bytes : Buffer.concat([Buffer.from(process.cwd() + '/'), bytes]);
             return path.includes(0) ? null : { px: path.toString('hex') };
           } else return null;
         }
-        if (value instanceof URL) value = fileURLToPath(value);
+        if (value instanceof URL) {
+          if (getPrototypeOf(value) !== URL.prototype ||
+              urlGetters.some(([key, descriptor]) => getDescriptor(value, key) ||
+                getDescriptor(URL.prototype, key)?.get !== descriptor?.get)) return null;
+          value = fileURLToPath(value);
+        }
         if (typeof value !== 'string' || value.includes('\0')) return null;
-        return { p: fsPath.resolve(value) };
+        if (process.platform === 'win32') {
+          if (fsPath.isAbsolute(value)) {
+            if (/^[\\/](?![\\/])/.test(value)) return { p: fsPath.parse(process.cwd()).root + value.slice(1) };
+            return { p: value };
+          }
+          if (/^[A-Za-z]:/.test(value)) {
+            return { p: fsPath.resolve(value.slice(0, 2) + '.') + '\\' + value.slice(2) };
+          }
+        } else if (fsPath.isAbsolute(value)) return { p: value };
+        return { p: process.cwd() + fsPath.sep + value };
       } catch (_) {
         return null;
       }
@@ -200,21 +211,37 @@
     }
 
     function optionFlag(options) {
-      if (!options || typeof options !== 'object') return undefined;
+      if (!options || typeof options !== 'object') return { known: true, flag: undefined };
       try {
-        const descriptor = Object.getOwnPropertyDescriptor(options, 'flag');
-        return descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')
-          ? descriptor.value : undefined;
+        for (let current = options; current !== null; current = getPrototypeOf(current)) {
+          if (isProxy(current)) return { known: false };
+          const descriptor = getDescriptor(current, 'flag');
+          if (descriptor) {
+            if (!getDescriptor(descriptor, 'value')) return { known: false };
+            return { known: true, flag: descriptor.value };
+          }
+        }
+        return { known: true, flag: undefined };
       } catch (_) {
-        return undefined;
+        return { known: false };
       }
     }
 
     function trackedPath(args, flags) {
       if (inside) return null;
       if (flags === 'open' && !isReadFlag(args[1])) return null;
-      if (flags === 'options' && !isReadFlag(optionFlag(args[1]))) return null;
-      return absolutePath(args[0]);
+      if (flags === 'options') {
+        const option = optionFlag(args[1]);
+        if (!option.known || (option.flag !== '' && !isReadFlag(option.flag))) return null;
+      }
+      inside++;
+      try { return absolutePath(args[0]); } finally { inside--; }
+    }
+
+    function failedFileEvent(op, path, error) {
+      if (!error || typeof error !== 'object' || isProxy(error)) return;
+      const syscall = getDescriptor(error, 'syscall');
+      if (syscall && typeof syscall.value === 'string') fileEvent(op, path, false);
     }
 
     function wrapSync(original, op, flags, exists) {
@@ -225,7 +252,7 @@
           fileEvent(op, path, exists ? Boolean(result) : !((op === 'stat' || op === 'lstat') && result === undefined));
           return result;
         } catch (error) {
-          fileEvent(op, path, false);
+          failedFileEvent(op, path, error);
           throw error;
         }
       }
@@ -239,11 +266,15 @@
         const path = trackedPath(args, flags);
         let result;
         try { result = Reflect.apply(original, this, args); }
-        catch (error) { fileEvent(op, path, false); throw error; }
-        return result.then(
+        catch (error) { failedFileEvent(op, path, error); throw error; }
+        const constructor = getDescriptor(promisePrototype, 'constructor');
+        const species = getDescriptor(promiseConstructor, Symbol.species);
+        if (!isPromise(result) || getPrototypeOf(result) !== promisePrototype ||
+            constructor?.value !== promiseConstructor || species?.get !== promiseSpecies?.get) return result;
+        return Reflect.apply(promiseThen, result, [
           value => { fileEvent(op, path, exists ? Boolean(value) : !((op === 'stat' || op === 'lstat') && value === undefined)); return value; },
-          error => { fileEvent(op, path, false); throw error; },
-        );
+          error => { failedFileEvent(op, path, error); throw error; },
+        ]);
       }
       return copyFunctionProperties(wrapped, original);
     }
@@ -251,16 +282,21 @@
     function wrapCallback(original, op, flags, exists) {
       function wrapped(...args) {
         const path = trackedPath(args, flags);
-        const last = args.length - 1;
-        if (typeof args[last] === 'function') {
-          const callback = args[last];
-          args[last] = function (...values) {
-            fileEvent(op, path, exists ? Boolean(values[0]) : values[0] == null);
+        let callbackIndex = -1;
+        for (let i = 1; i < args.length; i++) {
+          if (typeof args[i] === 'function') { callbackIndex = i; break; }
+        }
+        if (callbackIndex >= 0) {
+          const callback = args[callbackIndex];
+          args[callbackIndex] = function (...values) {
+            if (exists) fileEvent(op, path, Boolean(values[0]));
+            else if (values[0] == null) fileEvent(op, path, true);
+            else failedFileEvent(op, path, values[0]);
             return Reflect.apply(callback, this, values);
           };
         }
         try { return Reflect.apply(original, this, args); }
-        catch (error) { fileEvent(op, path, false); throw error; }
+        catch (error) { failedFileEvent(op, path, error); throw error; }
       }
       const custom = {};
       if (typeof original.native === 'function') custom.native = wrapCallback(original.native, op, flags, exists);
@@ -270,26 +306,6 @@
       return copyFunctionProperties(wrapped, original, custom);
     }
 
-    function wrapReadStream(original) {
-      function wrapped(...args) {
-        const path = trackedPath(args, 'options');
-        let stream;
-        try { stream = Reflect.apply(original, this, args); }
-        catch (error) { fileEvent('open', path, false); throw error; }
-        if (!path || !stream || typeof stream.emit !== 'function') return stream;
-        const originalEmit = stream.emit;
-        function emitStream(type, ...values) {
-          if (type === 'open' || type === 'error') {
-            fileEvent('open', path, type === 'open');
-            if (stream.emit === emitStream) delete stream.emit;
-          }
-          return Reflect.apply(originalEmit, this, [type, ...values]);
-        }
-        stream.emit = copyFunctionProperties(emitStream, originalEmit);
-        return stream;
-      }
-      return copyFunctionProperties(wrapped, original);
-    }
 
     const operations = [
       ['readFile', 'open', 'options'], ['open', 'open', 'open'],
@@ -306,7 +322,6 @@
       if (typeof fs[syncName] === 'function') patch(fs, syncName, wrapSync(fs[syncName], op, flags, exists));
       if (typeof fs.promises[name] === 'function') patch(fs.promises, name, wrapPromise(fs.promises[name], op, flags));
     }
-    if (typeof fs.createReadStream === 'function') patch(fs, 'createReadStream', wrapReadStream(fs.createReadStream));
 
     // Only suppress runtime forwarding when no user-provided getter can run
     // inside the synchronous spawn call. Complex arguments retain every read.
