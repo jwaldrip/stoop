@@ -805,7 +805,8 @@ mod env_diagnostics_tests {
         );
         assert!(has_environment_floor(
             &saved[0],
-            &crate::proof::environment_floor(&saved)
+            &crate::proof::environment_floor(&saved),
+            &opts,
         ));
         let rel = String::new();
         let scope = None;
@@ -905,7 +906,7 @@ mod env_diagnostics_tests {
         let floor = crate::proof::environment_floor(&proofs);
         let hit = |cx: &RunCx<'_>| {
             proofs.iter().find(|proof| {
-                has_environment_floor(proof, &floor)
+                has_environment_floor(proof, &floor, cx.o)
                     && relevant_environment(cx, proof).is_some_and(|env| env.saved == env.current)
             })
         };
@@ -3216,7 +3217,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
         let floor = crate::proof::environment_floor(&lookup.proofs);
         if lookup.proofs.iter().any(|proof| {
-            !has_environment_floor(proof, &floor)
+            !has_environment_floor(proof, &floor, &o)
                 || proof
                     .env_relevance
                     .as_ref()
@@ -3804,18 +3805,25 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         &o.env,
     )?;
     let policy = env_policy(cx, reasons, relevance.full_environment);
-    let saved = proof
+    let saved: BTreeMap<_, _> = proof
         .env
         .iter()
         .filter(|(name, _)| included(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let current = cx
+    let mut current: BTreeMap<_, _> = cx
         .env_now
         .iter()
         .filter(|(name, _)| policy.reasons.contains_key(*name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    for (name, value) in &saved {
+        if value == ENV_UNSET && policy.reasons.contains_key(name) {
+            current
+                .entry(name.clone())
+                .or_insert_with(|| ENV_UNSET.to_owned());
+        }
+    }
     Some(EnvComparison {
         saved,
         current,
@@ -3825,8 +3833,16 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     })
 }
 
-fn has_environment_floor(proof: &Proof, floor: &BTreeSet<String>) -> bool {
-    crate::proof::satisfies_environment_floor(proof, floor)
+fn env_is_included(opts: &Opts, name: &str) -> bool {
+    !opts.ignore_env.iter().any(|ignored| ignored == name)
+        || opts.env.iter().any(|forced| forced == name)
+}
+
+fn has_environment_floor(proof: &Proof, floor: &BTreeSet<String>, opts: &Opts) -> bool {
+    crate::proof::satisfies_environment_floor(
+        proof,
+        floor.iter().filter(|name| env_is_included(opts, name)),
+    )
 }
 
 fn exclusions_match(
@@ -4189,10 +4205,13 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
-            } else if !has_environment_floor(p, &floor)
-                || environment
-                    .as_ref()
-                    .is_some_and(|env| !floor.iter().all(|name| env.reasons.contains_key(name)))
+            } else if !has_environment_floor(p, &floor, o)
+                || environment.as_ref().is_some_and(|env| {
+                    floor
+                        .iter()
+                        .filter(|name| env_is_included(o, name))
+                        .any(|name| !env.reasons.contains_key(name) || !p.env.contains_key(name))
+                })
             {
                 candidate_reason = "environment";
                 vec![(
@@ -4966,12 +4985,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 None,
             ));
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
-            let env = cx
+            let mut env: BTreeMap<_, _> = cx
                 .env_now
                 .iter()
                 .filter(|(name, _)| policy.reasons.contains_key(*name))
                 .map(|(name, hash)| (name.clone(), hash.clone()))
                 .collect();
+            for name in relevance.hook_floor.iter().flatten() {
+                if env_is_included(o, name) && policy.reasons.contains_key(name) {
+                    env.entry(name.clone())
+                        .or_insert_with(|| ENV_UNSET.to_owned());
+                }
+            }
             let mut proof = Proof {
                 created: now(),
                 duration_ms: Some(duration_ms),

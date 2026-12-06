@@ -173,12 +173,15 @@ pub(crate) fn environment_floor(proofs: &[Proof]) -> BTreeSet<String> {
     floor
 }
 
-pub(crate) fn satisfies_environment_floor(proof: &Proof, floor: &BTreeSet<String>) -> bool {
+pub(crate) fn satisfies_environment_floor<'a>(
+    proof: &Proof,
+    floor: impl IntoIterator<Item = &'a String>,
+) -> bool {
     proof.env_relevance.as_ref().is_some_and(|relevance| {
         relevance.hook_floor.is_some()
             && !relevance.hook_floor_legacy
             && floor
-                .iter()
+                .into_iter()
                 .all(|name| relevance.reasons.contains_key(name))
     })
 }

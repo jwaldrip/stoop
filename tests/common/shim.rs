@@ -20,11 +20,14 @@ pub struct ShimFixture {
 
 impl ShimFixture {
     pub fn new(test: &str) -> Self {
-        let base = std::env::temp_dir().join(format!(
-            "stoop-shim-{}-{}-{test}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let base = std::env::var_os("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "stoop-shim-{}-{}-{test}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir(&base).expect("create unique shim fixture");
         let base = fs::canonicalize(base).expect("canonicalize fixture");
         let root = base.join("root");

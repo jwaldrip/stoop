@@ -370,9 +370,14 @@ cat "$file"
     let proof: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.store.join("proofs/shim.json")).unwrap())
             .unwrap();
-    assert!(proof["proofs"][0]["inputs"]
-        .to_string()
-        .contains(outside.to_str().unwrap()));
+    assert!(
+        proof["proofs"][0]["inputs"]
+            .to_string()
+            .contains(outside.to_str().unwrap()),
+        "external input {outside:?} missing from proof; TMPDIR={:?}, RUNNER_TEMP={:?}: {proof}",
+        std::env::var_os("TMPDIR"),
+        std::env::var_os("RUNNER_TEMP")
+    );
     std::fs::write(&outside, b"changed").unwrap();
     let explanation = fixture.explain(&argv, &[]);
     assert!(
@@ -518,6 +523,72 @@ fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ignored_hook_name_must_be_bound_when_it_becomes_included() {
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let fixture = ShimFixture::new("ignored-then-included");
+    fixture.write("driver.sh", DYNAMIC_DRIVER);
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let first = success(&fixture.run_with_options(
+        &["--ignore-env", "GITHUB_STOOP_PROBE"],
+        &argv,
+        &[("GITHUB_STOOP_PROBE", "initial")],
+    ));
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let included = success(&fixture.run(&argv, &[]));
+    assert!(
+        included.contains("VALUE=<unset>") && !included.contains("stoop: skip"),
+        "{included}"
+    );
+    let unchanged = success(&fixture.run(&argv, &[]));
+    assert!(unchanged.contains("stoop: skip"), "{unchanged}");
+}
+
+#[cfg(unix)]
+#[test]
+fn enumeration_respects_ignored_and_included_names() {
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let fixture = ShimFixture::new("enumeration-ignore");
+    fixture.write(
+        "driver.sh",
+        "/bin/sh \"$1\" env enum\nprintf 'IGNORED=%s COUNTED=%s\\n' \"$GITHUB_STOOP_PROBE\" \"$GITHUB_STOOP_OTHER\"\n",
+    );
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let options = ["--ignore-env", "GITHUB_STOOP_PROBE"];
+    let first = success(&fixture.run_with_options(
+        &options,
+        &argv,
+        &[("GITHUB_STOOP_PROBE", "a"), ("GITHUB_STOOP_OTHER", "a")],
+    ));
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let ignored = success(&fixture.run_with_options(
+        &options,
+        &argv,
+        &[("GITHUB_STOOP_PROBE", "b"), ("GITHUB_STOOP_OTHER", "a")],
+    ));
+    assert!(ignored.contains("stoop: skip"), "{ignored}");
+    let counted = success(&fixture.run_with_options(
+        &options,
+        &argv,
+        &[("GITHUB_STOOP_PROBE", "b"), ("GITHUB_STOOP_OTHER", "b")],
+    ));
+    assert!(
+        !counted.contains("stoop: skip") && counted.contains("COUNTED=b"),
+        "{counted}"
+    );
 }
 
 #[cfg(unix)]
