@@ -289,6 +289,63 @@ printf 'VECTOR=%s\n' "$2"
 
 #[cfg(target_os = "linux")]
 #[test]
+fn anonymous_tmpfile_does_not_taint_a_runtime_install() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("anonymous-tmpfile");
+    fixture.write(
+        "driver.py",
+        r#"import os
+fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600)
+os.write(fd, b"temporary")
+os.close(fd)
+print("ANONYMOUS_TMPFILE")
+"#,
+    );
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("ANONYMOUS_TMPFILE") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn anonymous_tmpfile_link_into_runtime_install_is_refused() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("anonymous-install-link");
+    fixture.write(
+        "driver.py",
+        r#"import ctypes, os
+events = os.environ["STOOP_SHIM_EVENTS"]
+home = os.path.dirname(os.path.dirname(os.path.dirname(events)))
+install = next(os.path.join(home, name) for name in os.listdir(home) if name.startswith("v1-"))
+fd = os.open(home, os.O_TMPFILE | os.O_RDWR, 0o600)
+try:
+    os.write(fd, b"temporary")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.linkat(fd, b"", -100, os.fsencode(os.path.join(install, "intruder")), 0x1000)
+finally:
+    os.close(fd)
+print("ATTEMPTED_INSTALL_LINK")
+"#,
+    );
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("ATTEMPTED_INSTALL_LINK")
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence: a command changed stoop's runtime hooks"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_complete_prefix_truncation_refuses_recording() {
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("complete-prefix-truncation");
