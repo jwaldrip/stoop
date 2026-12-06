@@ -2587,6 +2587,9 @@ mod tests {
                 recorded.allow_network = Some(false);
                 recorded.created = 90;
                 recorded.provenance = proof(vec![]).provenance;
+                // This fixture predates floor markers; exercise the prior-pair logic with
+                // the environment evidence a fresh recording would carry.
+                recorded.env_relevance = proof(vec![]).env_relevance;
                 recorded.env.clear();
                 recorded.env_excluded.clear();
                 recorded.inputs.retain(|input| input.path != "config.txt");

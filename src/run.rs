@@ -1065,6 +1065,27 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn only_verified_scratch_write_targets_are_omitted() {
+        let root = Path::new("/repository");
+        let scratch = Path::new("/tmp/shim/run");
+        let targets = HashSet::from([
+            PathBuf::from("/tmp/shim/run/l1/1.ndjson"),
+            PathBuf::from("/tmp/shim/run-other/file"),
+            PathBuf::from("/tmp/shim/run/../outside"),
+            PathBuf::from("/repository/output"),
+        ]);
+        let all = persistent_write_targets(root, &targets, None);
+        assert_eq!(all.len(), targets.len());
+        let filtered = persistent_write_targets(root, &targets, Some(scratch));
+        assert_eq!(filtered.len(), targets.len() - 1);
+        assert!(!filtered.contains(&"/tmp/shim/run/l1/1.ndjson".to_owned()));
+        assert!(filtered.contains(&"/tmp/shim/run-other/file".to_owned()));
+        assert!(filtered.contains(&"/tmp/shim/run/../outside".to_owned()));
+        assert!(filtered.contains(&"output".to_owned()));
+    }
+
+    #[test]
     fn changed_value_names_the_variable() {
         let (diffs, count) =
             environment_differences(&env(&[("FOO", "old")]), &env(&[("FOO", "new")]), 1);
@@ -3448,6 +3469,35 @@ fn file_command_targets_match_with(
     }
 }
 
+fn persistent_write_targets(
+    root: &Path,
+    targets: &HashSet<PathBuf>,
+    scratch: Option<&Path>,
+) -> Vec<String> {
+    let scratch = scratch.filter(|path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    });
+    let mut keys: Vec<_> = targets
+        .iter()
+        .filter(|path| {
+            !scratch.is_some_and(|root| {
+                path.strip_prefix(root).ok().is_some_and(|relative| {
+                    !relative.as_os_str().is_empty()
+                        && relative
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                })
+            })
+        })
+        .map(|path| to_key(root, path))
+        .collect();
+    keys.sort();
+    keys
+}
+
 pub(crate) struct EnvComparison {
     pub(crate) saved: BTreeMap<String, String>,
     pub(crate) current: BTreeMap<String, String>,
@@ -4707,13 +4757,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         .collect()
                 })
             });
-            let mut write_targets: Vec<_> = trace
-                .file_command_writes
-                .iter()
-                .map(|path| to_key(root, path))
-                .collect();
-            write_targets.sort();
-            relevance.write_targets = Some(write_targets);
+            relevance.write_targets = Some(persistent_write_targets(
+                root,
+                &trace.file_command_writes,
+                None,
+            ));
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let env = cx
                 .env_now
