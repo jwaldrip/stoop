@@ -168,8 +168,18 @@ pub(crate) fn implicit(name: &str) -> bool {
 }
 
 fn scannable(name: &str) -> bool {
-    // Non-UTF-8 names are encoded with a leading NUL by run::env_key.
-    !name.is_empty() && !name.contains('\0')
+    if !name.contains('\0') {
+        return !name.is_empty();
+    }
+    // The reserved prefix is ASCII, so its encoded raw name can be searched
+    // in input bytes without treating all other non-UTF-8 names as text.
+    #[cfg(unix)]
+    if let Some(hex) = name.strip_prefix('\0') {
+        return reserved_shim_name(name)
+            && hex.len() % 2 == 0
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    false
 }
 
 fn open_input(path: &Path) -> std::io::Result<File> {
@@ -209,11 +219,14 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     // A binary may pass a pointer into the middle of a stored string.
     // Substring matching also works across arbitrary non-UTF-8 delimiters.
     let matcher = match regex::bytes::RegexSet::new(wanted.iter().map(|name| {
-        let encoded: String = name
-            .as_bytes()
-            .iter()
-            .map(|byte| format!(r"\x{byte:02X}"))
-            .collect();
+        let decoded;
+        let bytes = if name.starts_with('\0') {
+            decoded = crate::run::env_name(name);
+            decoded.as_encoded_bytes()
+        } else {
+            name.as_bytes()
+        };
+        let encoded: String = bytes.iter().map(|byte| format!(r"\x{byte:02X}")).collect();
         format!("(?-u:{encoded})")
     })) {
         Ok(matcher) => matcher,
@@ -344,10 +357,19 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// A runtime-control key, including raw Unix names encoded by `env_key`.
+pub(crate) fn reserved_shim_name(name: &str) -> bool {
+    name.starts_with("STOOP_SHIM")
+        || name.strip_prefix('\0').is_some_and(|hex| {
+            hex.get(..20)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("53544f4f505f5348494d"))
+        })
+}
+
 /// Stoop's own mode selectors are not command inputs unless the command names them.
 pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name)
-        || name.starts_with("STOOP_SHIM")
+        || reserved_shim_name(name)
         || name == "STOOP_TEST_TRACE_DROP"
         || matches!(
             name,
@@ -730,6 +752,47 @@ mod tests {
         ] {
             assert!(requires_mention(name), "{name}");
             assert_unmentioned_variable_is_irrelevant(name);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn encoded_shim_controls_share_the_reserved_prefix_policy() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut bytes = b"STOOP_SHIM_PRIVATE_".to_vec();
+        bytes.push(0xff);
+        let name = crate::run::env_key(&std::ffi::OsString::from_vec(bytes.clone()));
+        let fixture = Fixture::new();
+        let absent = fixture.file("script", b"echo nothing");
+        let named = fixture.file("script-with-name", &bytes);
+        let candidates = vec![name.clone()];
+        assert!(requires_mention(&name));
+        for full in [false, true] {
+            let classify = |input: &Input| {
+                if full {
+                    record_full(
+                        &fixture.0,
+                        std::slice::from_ref(input),
+                        &candidates,
+                        "run",
+                        &[],
+                    )
+                } else {
+                    record(
+                        &fixture.0,
+                        std::slice::from_ref(input),
+                        &candidates,
+                        "run",
+                        &[],
+                    )
+                }
+            };
+            assert!(
+                !classify(&absent).reasons.contains_key(&name),
+                "full={full}"
+            );
+            assert!(classify(&named).reasons.contains_key(&name), "full={full}");
         }
     }
 
