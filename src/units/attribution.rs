@@ -226,6 +226,14 @@ fn unbound_hook_name(
     ignore_env: &[String],
     forced: &[String],
 ) -> Option<String> {
+    if trace
+        .shim
+        .as_ref()
+        .is_some_and(|evidence| evidence.enumerated.is_some())
+    {
+        // Even Bound::All is built from env_now, which excludes some runner variables.
+        return Some("runtime hook evidence: a unit enumerated an environment not fully covered by the enclosing guard".into());
+    }
     let Bound::Named(names) = bound else {
         return None;
     };
@@ -1277,6 +1285,24 @@ mod shim_boundary_tests {
     use crate::shim::Evidence;
     use crate::trace::Trace;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn unit_hook_enumeration_refuses_without_full_environment_guard() {
+        let trace = Trace {
+            shim: Some(Evidence {
+                enumerated: Some("enumerated through the fake hook"),
+                ..Evidence::default()
+            }),
+            reads_full_environment: true,
+            ..Trace::default()
+        };
+        for bound in [Bound::Named(BTreeSet::new()), Bound::All] {
+            assert!(
+                unbound_hook_name(&trace, &bound, &BTreeMap::new(), &[], &[]).is_some(),
+                "a unit can enumerate runner variables missing from the guard"
+            );
+        }
+    }
 
     #[test]
     fn unit_hook_names_respect_the_guard_boundary() {

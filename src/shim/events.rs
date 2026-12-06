@@ -513,11 +513,7 @@ fn env_name(event: &Value) -> Result<String, String> {
 }
 
 fn is_shim_name(name: &str) -> bool {
-    // Non-UTF-8 keys are NUL followed by hexadecimal encoded bytes.
-    name.starts_with("STOOP_SHIM")
-        || name
-            .strip_prefix('\0')
-            .is_some_and(|hex| hex.starts_with("53544f4f505f5348494d"))
+    crate::env_relevance::reserved_shim_name(name)
 }
 
 pub(crate) fn refusal_for_display(reason: &str, redact_paths: bool) -> String {

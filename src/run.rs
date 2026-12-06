@@ -763,6 +763,212 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
+        let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(root.join("store"));
+        let opts = Opts::default();
+        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
+        let mut old: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [],
+            "env_relevance": {
+                "reasons": {}, "ignored": ["GITHUB_DYNAMIC"], "complete": true,
+                "mention_hash": mention_hash, "write_targets": [], "hook_floor": []
+            }
+        }))
+        .unwrap();
+        let mut newer: Proof = serde_json::from_value(serde_json::json!({
+            "created": 2, "argv": [], "env": {"GITHUB_DYNAMIC": "old"}, "inputs": [],
+            "env_relevance": {
+                "reasons": {"GITHUB_DYNAMIC": "read through a hook"}, "ignored": [],
+                "complete": true, "mention_hash": mention_hash, "write_targets": [],
+                "hook_floor": ["GITHUB_DYNAMIC"]
+            }
+        }))
+        .unwrap();
+        for proof in [&mut old, &mut newer] {
+            proof.cwd = Some(String::new());
+            proof.provenance = Some(trace::Provenance::current());
+            proof.allow_network = Some(false);
+            proof.ignore = Some(
+                units::universe::catalog_ignore(&root, &[], &[])
+                    .unwrap()
+                    .patterns(),
+            );
+        }
+        store.save("k", old).unwrap();
+        store.save("k", newer).unwrap();
+        let proofs = store.load_checked("k").unwrap();
+        assert_eq!(proofs.len(), 2);
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let mut cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: env(&[("GITHUB_DYNAMIC", "old")]),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let floor = crate::proof::environment_floor(&proofs);
+        let hit = |cx: &RunCx<'_>| {
+            proofs.iter().find(|proof| {
+                has_environment_floor(proof, &floor)
+                    && relevant_environment(cx, proof).is_some_and(|env| env.saved == env.current)
+            })
+        };
+        assert_eq!(hit(&cx).unwrap().created, 2);
+        if trace::supported() {
+            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
+        }
+        cx.env_now = env(&[("GITHUB_DYNAMIC", "changed")]);
+        assert!(
+            hit(&cx).is_none(),
+            "a weaker earlier proof supplied a stale hit"
+        );
+        if trace::supported() {
+            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    fn shim_diagnostic_failure_keeps_existing_proof() {
+        const CHILD: &str = "STOOP_TEST_SHIM_DIAGNOSTIC_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let store_path = root.join("store");
+            let store = Store::new(store_path.clone());
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
+            }))
+            .unwrap();
+            store.save("diagnostic", proof).unwrap();
+            let outcome = run_internal(
+                Opts {
+                    key: Some("diagnostic".into()),
+                    root: Some(root),
+                    store: Some(store_path),
+                    argv: vec!["/usr/bin/false".into()],
+                    literal: true,
+                    no_metrics: true,
+                    quiet: true,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_ne!(outcome.status, 0);
+            assert!(
+                !store.load_checked("diagnostic").unwrap().is_empty(),
+                "a failed diagnostic deleted the earlier proof"
+            );
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("stoop-diagnostic-proof-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("run::env_diagnostics_tests::shim_diagnostic_failure_keeps_existing_proof")
+            .arg("--nocapture")
+            .env(CHILD, &root)
+            .env("STOOP_SHIM_HOME", root.join("shims"))
+            .env("STOOP_SHIMS", "fake")
+            .env("STOOP_SHIM_DIAGNOSTIC", "1")
+            .env("STOOP_DROP_ON_FAILURE", "1")
+            .env("STOOP_FULL", "1")
+            .env_remove("STOOP_MACOS_TRACE")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn disabled_shims_keep_failed_run_proof_invalidation() {
+        const CHILD: &str = "STOOP_TEST_DISABLED_SHIM_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let store_path = root.join("store");
+            let store = Store::new(store_path.clone());
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
+            }))
+            .unwrap();
+            store.save("disabled", proof).unwrap();
+            let outcome = run_internal(
+                Opts {
+                    key: Some("disabled".into()),
+                    root: Some(root),
+                    store: Some(store_path),
+                    argv: vec!["/usr/bin/false".into()],
+                    literal: true,
+                    no_metrics: true,
+                    quiet: true,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_ne!(outcome.status, 0);
+            assert!(store.load_checked("disabled").unwrap().is_empty());
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("stoop-disabled-shims-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for mode in ["0", "default"] {
+            let child_root = root.join(mode);
+            std::fs::create_dir_all(&child_root).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "run::env_diagnostics_tests::disabled_shims_keep_failed_run_proof_invalidation",
+                )
+                .arg("--nocapture")
+                .env(CHILD, &child_root)
+                .env("STOOP_SHIM_HOME", child_root.join("shims"))
+                .env("STOOP_SHIMS", mode)
+                .env("STOOP_SHIM_DIAGNOSTIC", "1")
+                .env("STOOP_DROP_ON_FAILURE", "1")
+                .env("STOOP_FULL", "1")
+                .env_remove("STOOP_MACOS_TRACE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode {mode} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn marker_learning_never_excludes_a_relevant_name() {
         let env = BTreeMap::from([
             ("NSC_VM_ID".to_owned(), "hash".to_owned()),
@@ -869,7 +1075,7 @@ mod env_diagnostics_tests {
             write_targets: Some(vec!["removed/run/marker".into()]),
             ..Default::default()
         };
-        assert!(file_command_targets_match_with(
+        assert!(!file_command_targets_match_with(
             &root,
             &nested,
             &[root.join("output")]
@@ -880,6 +1086,65 @@ mod env_diagnostics_tests {
             &[root.join("alias/removed/run/marker")]
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_file_command_parents_are_not_resolved_lexically() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-file-command-case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Scratch/sub")).unwrap();
+        let case_insensitive = root.join("scratch/sub").is_dir();
+        std::fs::remove_dir_all(root.join("Scratch")).unwrap();
+        let relevance = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["Scratch/sub/output".into()]),
+            ..Default::default()
+        };
+        assert!(
+            !file_command_targets_match_with(&root, &relevance, &[root.join("scratch/sub/output")]),
+            "missing parents must refuse regardless of whether this filesystem folds case ({case_insensitive})"
+        );
+        assert!(
+            !file_command_targets_match_with(&root, &relevance, &[root.join("other")]),
+            "a missing ordinary target parent must refuse even for unrelated spellings"
+        );
+        std::fs::write(root.join("existing"), b"").unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("existing")]
+        ));
+        let same_parent = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["OUTPUT".into()]),
+            ..Default::default()
+        };
+        assert!(!file_command_targets_match_with(
+            &root,
+            &same_parent,
+            &[root.join("output")]
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_verified_scratch_write_targets_are_omitted() {
+        let root = Path::new("/repository");
+        let scratch = Path::new("/tmp/shim/run");
+        let targets = HashSet::from([
+            PathBuf::from("/tmp/shim/run/l1/1.ndjson"),
+            PathBuf::from("/tmp/shim/run-other/file"),
+            PathBuf::from("/tmp/shim/run/../outside"),
+            PathBuf::from("/repository/output"),
+        ]);
+        let all = persistent_write_targets(root, &targets, None);
+        assert_eq!(all.len(), targets.len());
+        let filtered = persistent_write_targets(root, &targets, Some(scratch));
+        assert_eq!(filtered.len(), targets.len() - 1);
+        assert!(!filtered.contains(&"/tmp/shim/run/l1/1.ndjson".to_owned()));
+        assert!(filtered.contains(&"/tmp/shim/run-other/file".to_owned()));
+        assert!(filtered.contains(&"/tmp/shim/run/../outside".to_owned()));
+        assert!(filtered.contains(&"output".to_owned()));
     }
 
     #[test]
@@ -2806,11 +3071,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // even when another stored proof supplied the lookup's first miss reason.
     if cx.hook.is_some() {
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
+        let floor = crate::proof::environment_floor(&lookup.proofs);
         if lookup.proofs.iter().any(|proof| {
-            proof
-                .env_relevance
-                .as_ref()
-                .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
+            !has_environment_floor(proof, &floor)
+                || proof
+                    .env_relevance
+                    .as_ref()
+                    .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
         }) {
             return finish_legacy(&cx, key, &mut lookup);
         }
@@ -3186,28 +3453,17 @@ fn file_command_targets_match_with(
                 }
                 Err(_) => return false,
             };
-            let missing_location = |path: &Path| {
-                let mut current = path;
-                let mut tail = Vec::new();
-                loop {
-                    match std::fs::symlink_metadata(current) {
-                        Ok(_) => {
-                            if !std::fs::metadata(current).ok()?.is_dir() {
-                                return None;
-                            }
-                            let mut resolved = std::fs::canonicalize(current).ok()?;
-                            for component in tail.iter().rev() {
-                                resolved.push(component);
-                            }
-                            return Some(resolved);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            tail.push(current.file_name()?.to_os_string());
-                            current = current.parent()?;
-                        }
-                        Err(_) => return None,
-                    }
-                }
+            let missing_parent = |path: &Path| {
+                let parent = std::fs::metadata(path.parent()?).ok()?;
+                parent.is_dir().then_some(parent)
+            };
+            let dest_parent = if dest_meta.is_none() {
+                let Some(parent) = missing_parent(dest) else {
+                    return false;
+                };
+                Some(parent)
+            } else {
+                None
             };
             for target in targets {
                 let path = crate::pathutil::from_key(root, target);
@@ -3225,6 +3481,14 @@ fn file_command_targets_match_with(
                     }
                     Err(_) => return false,
                 };
+                let target_parent = if meta.is_none() {
+                    let Some(parent) = missing_parent(&path) else {
+                        return false;
+                    };
+                    Some(parent)
+                } else {
+                    None
+                };
                 match (&dest_meta, &meta) {
                     (Some(dest), Some(target))
                         if dest.dev() == target.dev() && dest.ino() == target.ino() =>
@@ -3232,14 +3496,26 @@ fn file_command_targets_match_with(
                         return false
                     }
                     (None, None) => {
-                        let Some(dest) = missing_location(dest) else {
+                        let (Some(dest_parent), Some(target_parent)) =
+                            (&dest_parent, &target_parent)
+                        else {
                             return false;
                         };
-                        let Some(target) = missing_location(&path) else {
-                            return false;
-                        };
-                        if dest == target {
-                            return false;
+                        if (dest_parent.dev(), dest_parent.ino())
+                            == (target_parent.dev(), target_parent.ino())
+                        {
+                            // Filesystems may fold case or normalize non-ASCII names.
+                            // Only distinct ASCII spellings prove they cannot alias.
+                            let distinct = dest
+                                .file_name()
+                                .and_then(OsStr::to_str)
+                                .zip(path.file_name().and_then(OsStr::to_str))
+                                .is_some_and(|(a, b)| {
+                                    a.is_ascii() && b.is_ascii() && !a.eq_ignore_ascii_case(b)
+                                });
+                            if !distinct {
+                                return false;
+                            }
                         }
                     }
                     _ => {}
@@ -3253,6 +3529,35 @@ fn file_command_targets_match_with(
         let _ = (root, targets);
         false
     }
+}
+
+fn persistent_write_targets(
+    root: &Path,
+    targets: &HashSet<PathBuf>,
+    scratch: Option<&Path>,
+) -> Vec<String> {
+    let scratch = scratch.filter(|path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    });
+    let mut keys: Vec<_> = targets
+        .iter()
+        .filter(|path| {
+            !scratch.is_some_and(|root| {
+                path.strip_prefix(root).ok().is_some_and(|relative| {
+                    !relative.as_os_str().is_empty()
+                        && relative
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                })
+            })
+        })
+        .map(|path| to_key(root, path))
+        .collect();
+    keys.sort();
+    keys
 }
 
 pub(crate) struct EnvComparison {
@@ -3373,6 +3678,10 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         excluded: policy.excluded,
         learned: policy.learned,
     })
+}
+
+fn has_environment_floor(proof: &Proof, floor: &BTreeSet<String>) -> bool {
+    crate::proof::satisfies_environment_floor(proof, floor)
 }
 
 fn exclusions_match(
@@ -3717,6 +4026,7 @@ fn lookup_worker(
         reason_code = if refused { "other" } else { "no-proof" };
         first_changed_input = None;
         hit_idx = None;
+        let floor = crate::proof::environment_floor(&proofs);
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
@@ -3734,18 +4044,24 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
+            } else if !has_environment_floor(p, &floor)
+                || environment
+                    .as_ref()
+                    .is_some_and(|env| !floor.iter().all(|name| env.reasons.contains_key(name)))
+            {
+                candidate_reason = "environment";
+                vec![(
+                    "proof environment relevance".to_string(),
+                    "runtime hook dependency missing",
+                )]
             } else if environment.is_none() {
                 candidate_reason = "environment";
                 vec![(
                     "proof environment relevance".to_string(),
                     "missing or changed",
                 )]
-            } else if environment
-                .as_ref()
-                .is_some_and(|env| env.saved != env.current)
-            {
+            } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
-                let env = environment.as_ref().unwrap();
                 let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
                 let input_diffs = if record {
                     verify_seen(root, &p.inputs, true, &mut seen)
@@ -4453,11 +4769,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             let n = inputs.len();
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
-            let empty_observed = BTreeMap::new();
-            let observed = trace
+            let mut observed = trace
                 .shim
                 .as_ref()
-                .map_or(&empty_observed, |evidence| &evidence.env);
+                .map_or_else(BTreeMap::new, |evidence| evidence.env.clone());
+            let mut inherited_floor = crate::proof::environment_floor(proofs);
+            if let Ok(latest) = store.load_checked(&key) {
+                inherited_floor.extend(crate::proof::environment_floor(&latest));
+            }
+            for name in inherited_floor {
+                observed
+                    .entry(name)
+                    .or_insert("counted by an earlier runtime hook");
+            }
             env_candidates.extend(observed.keys().cloned());
             env_candidates.extend(o.env.iter().cloned());
             env_candidates.sort();
@@ -4470,7 +4794,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &env_candidates,
                     &mention,
                     &o.env,
-                    observed,
+                    &observed,
                 )
             } else {
                 crate::env_relevance::record(
@@ -4479,7 +4803,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &env_candidates,
                     &mention,
                     &o.env,
-                    observed,
+                    &observed,
                 )
             };
             relevance.runtime_hooks = trace.shim.as_ref().and_then(|evidence| {
@@ -4491,13 +4815,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         .collect()
                 })
             });
-            let mut write_targets: Vec<_> = trace
-                .file_command_writes
-                .iter()
-                .map(|path| to_key(root, path))
-                .collect();
-            write_targets.sort();
-            relevance.write_targets = Some(write_targets);
+            relevance.write_targets = Some(persistent_write_targets(
+                root,
+                &trace.file_command_writes,
+                None,
+            ));
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let env = cx
                 .env_now
@@ -8242,6 +8564,7 @@ fn shim_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
             return None;
         }
     };
+    RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
     let status = plain_with_edits(&o.argv, &[], launch.edits(), Some(cwd));
     let mut events = launch.read();
     if crate::shim::assets::verify(session.install()).is_err() {

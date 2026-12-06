@@ -3,7 +3,7 @@
 use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
@@ -108,7 +108,8 @@ impl Proof {
             let closing = bytes.pop();
             debug_assert_eq!(closing, Some(b']'));
             bytes.extend_from_slice(b",{\"env_relevance\":");
-            serde_json::to_writer(&mut bytes, relevance).expect("environment relevance serializes");
+            serde_json::to_writer(&mut bytes, &relevance.identity())
+                .expect("environment relevance serializes");
             bytes.extend_from_slice(b"}]");
         }
         if let Some(learned) = &self.env_learned {
@@ -156,6 +157,32 @@ fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
     Ok((file.v == PROOF_VERSION).then_some(file))
 }
 
+/// A legacy proof did not separate hook observations from other reasons.
+/// Carry all its relevant names forward rather than forgetting a dependency.
+pub(crate) fn environment_floor(proofs: &[Proof]) -> BTreeSet<String> {
+    let mut floor = BTreeSet::new();
+    for proof in proofs {
+        if let Some(relevance) = &proof.env_relevance {
+            if let Some(names) = &relevance.hook_floor {
+                floor.extend(names.iter().cloned());
+            } else {
+                floor.extend(relevance.reasons.keys().cloned());
+            }
+        }
+    }
+    floor
+}
+
+pub(crate) fn satisfies_environment_floor(proof: &Proof, floor: &BTreeSet<String>) -> bool {
+    proof.env_relevance.as_ref().is_some_and(|relevance| {
+        relevance.hook_floor.is_some()
+            && !relevance.hook_floor_legacy
+            && floor
+                .iter()
+                .all(|name| relevance.reasons.contains_key(name))
+    })
+}
+
 fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
     let mut added = 0;
     let mut enriched = false;
@@ -168,6 +195,20 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
         } else {
             proofs.push(proof);
             added += 1;
+        }
+    }
+    let floor = environment_floor(proofs);
+    if !floor.is_empty() {
+        // Keep the union even if trimming evicts the proof that first named it.
+        for proof in proofs.iter_mut() {
+            let relevance = proof.env_relevance.get_or_insert_with(Default::default);
+            if relevance.hook_floor.is_none() {
+                relevance.hook_floor_legacy = true;
+            }
+            if relevance.hook_floor.as_ref() != Some(&floor) {
+                relevance.hook_floor = Some(floor.clone());
+                enriched = true;
+            }
         }
     }
     if added > 0 {
@@ -256,7 +297,8 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.outputs == b.outputs
         && a.removed == b.removed
         && a.env == b.env
-        && a.env_relevance == b.env_relevance
+        && a.env_relevance.as_ref().map(|r| r.identity())
+            == b.env_relevance.as_ref().map(|r| r.identity())
         && a.probes == b.probes
         && a.env_excluded == b.env_excluded
         && a.env_learned == b.env_learned
@@ -564,6 +606,22 @@ impl Store {
         let marks = self.refusal_marks(key)?;
         after_snapshot();
         let mut proofs = self.load_checked(key)?;
+        let floor = environment_floor(&proofs);
+        if !floor.is_empty()
+            && !proof.env_relevance.as_ref().is_some_and(|relevance| {
+                relevance
+                    .hook_floor
+                    .as_ref()
+                    .is_some_and(|names| floor.is_subset(names))
+                    && floor
+                        .iter()
+                        .all(|name| relevance.reasons.contains_key(name))
+            })
+        {
+            return Err(io::Error::other(
+                "a concurrent proof added environment dependencies; run again to bind them",
+            ));
+        }
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
         self.write_proofs(key, proofs)?;
@@ -817,6 +875,80 @@ mod tests {
             unplannable: vec![],
             restore: None,
         }
+    }
+
+    fn proof_with_floor(name: &str) -> Proof {
+        let mut proof = proof(name);
+        proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            reasons: BTreeMap::from([(name.to_owned(), "read through a hook".into())]),
+            hook_floor: Some(BTreeSet::from([name.to_owned()])),
+            ..Default::default()
+        });
+        proof
+    }
+    #[test]
+    fn runtime_hook_counts_do_not_change_proof_identity() {
+        let mut first = proof_with_floor("GITHUB_A");
+        first.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 1)]));
+        let mut second = first.clone();
+        second.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 42)]));
+        assert_eq!(first.digest(), second.digest());
+        assert!(same_proof(&first, &second));
+        let store = store("hook-count-identity");
+        store.save("k", first).unwrap();
+        store.save("k", second).unwrap();
+        assert_eq!(store.load("k").len(), 1);
+    }
+
+    #[test]
+    fn imported_floor_union_survives_reordering_and_truncation() {
+        let mut proofs = vec![proof_with_floor("GITHUB_A")];
+        let mut remote = Vec::new();
+        for index in 0..MAX_PROOFS {
+            let mut proof = proof_with_floor("GITHUB_B");
+            proof.created = 100 + index as u64;
+            proof.inputs[0].id = format!("f:{index}");
+            remote.push(proof);
+        }
+        merge_imported(
+            &mut proofs,
+            ProofFile {
+                v: PROOF_VERSION,
+                key: "k".into(),
+                proofs: remote,
+            },
+        );
+        let floor = BTreeSet::from(["GITHUB_A".into(), "GITHUB_B".into()]);
+        assert_eq!(proofs.len(), MAX_PROOFS);
+        assert_eq!(environment_floor(&proofs), floor);
+        assert!(proofs
+            .iter()
+            .all(|proof| !satisfies_environment_floor(proof, &floor)));
+    }
+
+    #[test]
+    fn concurrent_new_floor_rejects_weaker_save() {
+        let store = store("floor-concurrent");
+        store.save("k", proof_with_floor("GITHUB_A")).unwrap();
+        assert!(store.save("k", proof("weaker")).is_err());
+        assert_eq!(
+            environment_floor(&store.load("k")),
+            BTreeSet::from(["GITHUB_A".into()])
+        );
+    }
+
+    #[test]
+    fn legacy_relevance_requires_refresh_before_it_can_match() {
+        let mut old = proof("legacy");
+        old.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            reasons: BTreeMap::from([("GITHUB_OLD".into(), "read through a hook".into())]),
+            ..Default::default()
+        });
+        let floor = environment_floor(std::slice::from_ref(&old));
+        assert!(floor.contains("GITHUB_OLD"));
+        assert!(!satisfies_environment_floor(&old, &floor));
     }
 
     fn legacy_proof() -> Proof {
