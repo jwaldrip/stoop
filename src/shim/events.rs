@@ -100,7 +100,7 @@ fn read_with_limits(
         }
     }
     paths.sort_unstable();
-    let mut total = 0;
+    let mut total = 0u64;
     for path in paths {
         let Some((pid, inst)) = event_name(&path) else {
             result
