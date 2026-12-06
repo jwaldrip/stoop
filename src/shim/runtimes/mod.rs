@@ -2,6 +2,7 @@
 
 #[cfg(debug_assertions)]
 mod fake;
+mod python;
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -72,7 +73,7 @@ static RUNTIMES: &[Runtime] = &[
     stub!("node", true),
     stub!("bun", true),
     stub!("deno", false),
-    stub!("python", true),
+    python::RUNTIME,
     stub!("ruby", true),
     stub!("perl", true),
     stub!("php", true),
@@ -184,8 +185,8 @@ mod tests {
     #[test]
     fn registry_has_every_stub_with_no_default_runtime() {
         for id in [
-            "node", "bun", "deno", "python", "ruby", "perl", "php", "jvm", "jvm-env", "dotnet",
-            "beam", "lua", "r", "julia", "native",
+            "node", "bun", "deno", "ruby", "perl", "php", "jvm", "jvm-env", "dotnet", "beam",
+            "lua", "r", "julia", "native",
         ] {
             let runtime = by_id(id).expect("registered runtime");
             assert!(!runtime.default_on);
@@ -204,7 +205,7 @@ mod tests {
 
     #[test]
     fn explicit_stubs_do_not_claim_to_be_installed() {
-        for id in ["node", "python", "ruby"] {
+        for id in ["node", "ruby"] {
             let selected = select(Some(OsStr::new(id)), true).unwrap();
             assert_eq!(selected.len(), 1);
             let ctx = PlanCtx {

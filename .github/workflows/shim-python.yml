@@ -1,0 +1,96 @@
+name: Shim python
+on:
+  pull_request:
+    paths: &shim_python_paths
+      - 'shims/python/**'
+      - 'src/shim/**'
+      - 'src/trace/**'
+      - 'src/run.rs'
+      - 'src/env_relevance.rs'
+      - 'src/ignore.rs'
+      - 'src/units/attribution.rs'
+      - 'tests/shim_python.rs'
+      - 'tests/fixtures/shim/python/**'
+      - 'tests/common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/shim-python.yml'
+  push:
+    branches: [main]
+    paths: *shim_python_paths
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        python: ['3.8', '3.14']
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install 'pytest<9'
+      - name: Runtime integration
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --features fault-injection --test shim_python -- --nocapture
+  macos:
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install 'pytest<9'
+      - name: DTrace integration
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --features fault-injection --test shim_python -- --nocapture --test-threads=1
+  windows:
+    runs-on: windows-latest
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+      STOOP_SHIM_DIAGNOSTIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install 'pytest<9'
+      - name: Untraced diagnostic
+        # stoop: unwrapped -- Windows has no recording tracer for a surrounding stoop run
+        run: cargo test --features fault-injection --test shim_python -- --nocapture
+  budget:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+      STOOP_MACOS_TRACE: ${{ matrix.runner == 'macos-latest' && 'dtrace' || '' }}
+      STOOP_REQUIRE_DTRACE: ${{ matrix.runner == 'macos-latest' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Runtime budget
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
