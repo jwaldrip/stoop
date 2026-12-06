@@ -4,11 +4,19 @@ exec python3 - "$@" <<'PY'
 import json
 import os
 import secrets
+import stat
 import sys
 
 folder = os.environ.get("STOOP_SHIM_EVENTS")
 token = os.environ.get("STOOP_SHIM_RUN")
-if not folder or not token or not os.path.isdir(folder):
+if not folder or not token:
+    sys.exit(0)
+try:
+    directory = os.lstat(folder)
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
+            or stat.S_IMODE(directory.st_mode) != 0o700):
+        sys.exit(0)
+except OSError:
     sys.exit(0)
 
 args = sys.argv[1:]

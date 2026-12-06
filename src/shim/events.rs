@@ -189,6 +189,12 @@ fn open_file(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT keeps an entry swap from following a link.
+        options.custom_flags(0x0020_0000);
+    }
     options.open(path)
 }
 

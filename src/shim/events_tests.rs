@@ -259,3 +259,38 @@ fn symlink_event_files_are_rejected() {
         .iter()
         .any(|why| why.contains("cannot open event file")));
 }
+
+#[cfg(unix)]
+#[test]
+fn reference_emitter_writes_a_readable_event_and_requires_private_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let emitter = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/protocol/emit.sh");
+    let execute = || {
+        Command::new("sh")
+            .arg(&emitter)
+            .args(["env", "get", "GITHUB_DYNAMIC"])
+            .env("STOOP_SHIM_EVENTS", &fixture.0)
+            .env("STOOP_SHIM_RUN", "fixture")
+            .output()
+            .unwrap()
+    };
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let inert = execute();
+    assert!(inert.status.success());
+    assert!(inert.stdout.is_empty() && inert.stderr.is_empty());
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let emitted = execute();
+    assert!(emitted.status.success(), "{:?}", emitted.stderr);
+    assert!(emitted.stdout.is_empty() && emitted.stderr.is_empty());
+    let events = fixture.read();
+    assert!(events.problems.is_empty(), "{:?}", events.problems);
+    assert_eq!(
+        events.evidence.env.get("GITHUB_DYNAMIC"),
+        Some(&"read through the fake hook")
+    );
+}
