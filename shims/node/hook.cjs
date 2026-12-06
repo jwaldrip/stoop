@@ -175,7 +175,7 @@
             return bufferIncludes(path, 0) ? null : { px: bufferText(path, 'hex') };
           } else return null;
         }
-        if (value instanceof URL) {
+        if (value !== null && typeof value === 'object') {
           if (getPrototypeOf(value) !== URL.prototype) return null;
           for (let i = 0; i < urlGetters.length; i++) {
             const key = urlGetters[i][0];

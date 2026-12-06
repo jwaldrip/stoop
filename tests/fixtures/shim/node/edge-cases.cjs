@@ -29,6 +29,13 @@ async function main() {
       finally { Reflect.apply = original; }
       break;
     }
+    case 'url-instanceof': {
+      let calls = 0;
+      Object.defineProperty(URL, Symbol.hasInstance, { configurable: true, value() { calls++; return false; } });
+      try { console.log(fs.readFileSync('input.txt', 'utf8') + ':calls=' + calls); }
+      finally { delete URL[Symbol.hasInstance]; }
+      break;
+    }
     case 'url': {
       const first = pathToFileURL(path.resolve('input.txt')).pathname;
       const second = pathToFileURL(path.resolve('other.txt')).pathname;

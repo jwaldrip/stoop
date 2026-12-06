@@ -985,6 +985,12 @@ fn node_fs_edge_stateful_url_is_not_evaluated_twice() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn node_fs_edge_url_instance_check_does_not_run_user_code() {
+    edge_compare("url-instanceof");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn node_fs_edge_path_monkeypatch_does_not_run_for_observation() {
     edge_compare("path-monkey");
 }
