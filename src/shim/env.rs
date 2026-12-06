@@ -11,6 +11,37 @@ const PATH_SEPARATOR: &str = ";";
 #[cfg(not(windows))]
 const PATH_SEPARATOR: &str = ":";
 
+fn private_control_name(name: &OsStr, case_insensitive: bool) -> bool {
+    let bytes = name.as_encoded_bytes();
+    let matches = |candidate: &[u8]| {
+        if case_insensitive {
+            bytes.eq_ignore_ascii_case(candidate)
+        } else {
+            bytes == candidate
+        }
+    };
+    let prefix = b"STOOP_SHIM_ORIG_";
+    matches(b"STOOP_SHIM_EVENTS")
+        || matches(b"STOOP_SHIM_RUN")
+        || matches(b"STOOP_SHIM_CHAIN")
+        || bytes.get(..prefix.len()).is_some_and(|start| {
+            if case_insensitive {
+                start.eq_ignore_ascii_case(prefix)
+            } else {
+                start == prefix
+            }
+        })
+}
+
+/// Remove only child-private controls; user-facing STOOP_SHIM settings remain.
+pub(crate) fn private_control_edits() -> Vec<EnvEdit> {
+    std::env::vars_os()
+        .filter_map(|(name, _)| {
+            private_control_name(&name, cfg!(windows)).then_some(EnvEdit::Unset(name))
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Quoting {
     NodeOptions,
@@ -247,5 +278,55 @@ mod tests {
             save_original(&ctx, "LUA_INIT"),
             EnvEdit::Unset("STOOP_SHIM_ORIG_LUA_INIT".into())
         );
+    }
+
+    #[test]
+    fn windows_private_control_names_ignore_ascii_case() {
+        for name in [
+            "stoop_shim_chain",
+            "Stoop_Shim_Events",
+            "stoop_shim_run",
+            "stoop_shim_orig_R_PROFILE",
+        ] {
+            assert!(private_control_name(OsStr::new(name), true), "{name}");
+            assert!(!private_control_name(OsStr::new(name), false), "{name}");
+        }
+        assert!(!private_control_name(OsStr::new("STOOP_SHIM_HOME"), true));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn plain_launch_removes_inherited_private_controls() {
+        use std::process::Command;
+        if let Some(output) = std::env::var_os("STOOP_TEST_PRIVATE_CONTROL_OUTPUT") {
+            let script = r#"printf '%s|%s|%s|%s|%s' "${STOOP_SHIM_EVENTS-unset}" "${STOOP_SHIM_RUN-unset}" "${STOOP_SHIM_CHAIN-unset}" "${STOOP_SHIM_ORIG_R_PROFILE-unset}" "$STOOP_SHIM_HOME" > "$1""#;
+            let args = [
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                "test".into(),
+                output,
+            ];
+            assert_eq!(crate::run::plain(&args, &[]), 0);
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("stoop-private-controls-{}", std::process::id()));
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shim::env::tests::plain_launch_removes_inherited_private_controls",
+            ])
+            .env("STOOP_TEST_PRIVATE_CONTROL_OUTPUT", &path)
+            .env("STOOP_SHIM_EVENTS", "hostile-events")
+            .env("STOOP_SHIM_RUN", "hostile-run")
+            .env("STOOP_SHIM_CHAIN", "hostile-chain")
+            .env("STOOP_SHIM_ORIG_R_PROFILE", "hostile-original")
+            .env("STOOP_SHIM_HOME", "user-home")
+            .status()
+            .unwrap();
+        let output = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(status.success());
+        assert_eq!(output, "unset|unset|unset|unset|user-home");
     }
 }

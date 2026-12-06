@@ -7,8 +7,39 @@ use crate::trace::Trace;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Compose a completed collection. The caller verifies the install manifest after
-/// the launch and supplies its result; no file event becomes an input directly.
+/// Capture the identities before launch, so a write through a hard link remains
+/// visible even if its name disappears before collection.
+pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, String> {
+    let mut inodes = HashSet::new();
+    let mut pending = vec![install.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("runtime hook install contains a symlink".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            inodes.insert((metadata.dev(), metadata.ino()));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
+                pending.push(entry.map_err(|error| error.to_string())?.path());
+            }
+        } else if !metadata.is_file() {
+            return Err("runtime hook install contains a special file".into());
+        }
+    }
+    Ok(inodes)
+}
+
+pub(crate) struct InstallCheck<'a> {
+    pub path: Option<&'a Path>,
+    pub intact: bool,
+    pub inodes: Option<&'a HashSet<(u64, u64)>>,
+}
+
+#[cfg(test)]
 pub(crate) fn apply(
     trace: &mut Trace,
     collection: Collected,
@@ -18,6 +49,35 @@ pub(crate) fn apply(
     install: Option<&Path>,
     install_intact: bool,
 ) {
+    let inodes = install.and_then(|path| install_inodes(path).ok());
+    apply_pinned(
+        trace,
+        collection,
+        ignore,
+        root,
+        real_root,
+        InstallCheck {
+            path: install,
+            intact: install_intact,
+            inodes: inodes.as_ref(),
+        },
+    );
+}
+
+/// Compose completed observations against install identities captured before launch.
+pub(crate) fn apply_pinned(
+    trace: &mut Trace,
+    collection: Collected,
+    ignore: &Ignore,
+    root: &Path,
+    real_root: &Path,
+    install: InstallCheck<'_>,
+) {
+    let InstallCheck {
+        path: install,
+        intact: install_intact,
+        inodes: install_inodes,
+    } = install;
     let Collected {
         evidence,
         files,
@@ -63,24 +123,28 @@ pub(crate) fn apply(
             }
         };
         let physical_path = physical.locate(&path).map(|loc| loc.path);
-        let ignored = ignore.is_ignored(&to_key(root, &path))
-            || ignore.is_ignored(&to_key(real_root, &path))
-            || physical_path.as_ref().is_some_and(|path| {
-                ignore.is_ignored(&to_key(root, path))
-                    || ignore.is_ignored(&to_key(real_root, path))
-            });
-        if ignored
-            || ["/proc", "/sys", "/dev"]
-                .iter()
-                .any(|dir| path.starts_with(dir))
-        {
+        // Exemptions apply to the final referent, never to its spelling. A
+        // missing leaf can be located only when its parent resolves and the
+        // leaf is not itself a dangling symlink.
+        let resolved = std::fs::canonicalize(&path).ok().or_else(|| {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return None;
+            }
+            let parent = std::fs::canonicalize(path.parent()?).ok()?;
+            Some(parent.join(path.file_name()?))
+        });
+        if resolved.as_ref().is_some_and(|path| {
+            ignore.is_ignored(&to_key(root, path))
+                || ignore.is_ignored(&to_key(real_root, path))
+                || ["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|dir| path.starts_with(dir))
+        }) {
             continue;
         }
-        let outside = !path.starts_with(root)
-            && !path.starts_with(real_root)
-            && physical_path
-                .as_ref()
-                .is_none_or(|path| !path.starts_with(real_root));
+        let outside = resolved
+            .as_ref()
+            .is_some_and(|path| !path.starts_with(root) && !path.starts_with(real_root));
         if !ok && outside {
             continue;
         }
@@ -127,7 +191,22 @@ pub(crate) fn apply(
                         }))
             })
     });
-    if !install_intact || install_written {
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let uncertain_written = install.is_some()
+        && trace.file_command_writes.iter().any(|path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).map_or(true, |metadata| {
+                install_inodes
+                    .is_none_or(|inodes| inodes.contains(&(metadata.dev(), metadata.ino())))
+            })
+        });
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    let uncertain_written = false;
+    let inode_written = install.is_some()
+        && (install_inodes.is_none_or(|inodes| !inodes.is_disjoint(&trace.footprint.inodes))
+            || trace.footprint.unknown
+            || uncertain_written);
+    if !install_intact || install_written || inode_written {
         trace
             .unsound
             .push(reason("a command changed stoop's runtime hooks"));

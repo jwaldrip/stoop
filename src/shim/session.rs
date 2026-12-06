@@ -14,6 +14,7 @@ pub(crate) struct Session {
     home: PathBuf,
     install: PathBuf,
     installs: Vec<PathBuf>,
+    exclusions: Vec<Exclusion>,
     run: PathBuf,
     token: String,
     runtimes: Vec<&'static Runtime>,
@@ -25,6 +26,8 @@ pub(crate) struct Session {
 
 pub(crate) struct LaunchShims {
     install: PathBuf,
+    install_inodes: std::collections::HashSet<(u64, u64)>,
+    exclusions: Vec<Exclusion>,
     run: PathBuf,
     events: PathBuf,
     token: String,
@@ -34,6 +37,68 @@ pub(crate) struct LaunchShims {
     run_id: (u64, u64),
     #[cfg(unix)]
     events_id: (u64, u64),
+    #[cfg(unix)]
+    events_directory: File,
+}
+
+#[derive(Clone)]
+struct Exclusion {
+    path: PathBuf,
+    canonical: PathBuf,
+    mode: u32,
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+impl Exclusion {
+    fn capture(path: &Path, mode: u32) -> Result<Self, String> {
+        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() {
+            return Err("runtime hook exclusion is not a directory".into());
+        }
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != mode {
+                return Err("runtime hook exclusion has unsafe permissions".into());
+            }
+            (metadata.dev(), metadata.ino())
+        };
+        let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let exclusion = Self {
+            path: path.to_path_buf(),
+            canonical,
+            mode,
+            #[cfg(unix)]
+            id,
+        };
+        if !exclusion.valid() {
+            return Err("runtime hook exclusion changed while opening".into());
+        }
+        Ok(exclusion)
+    }
+
+    fn valid(&self) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !metadata.is_dir() || fs::canonicalize(&self.path).ok().as_ref() != Some(&self.canonical)
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o7777 == self.mode
+                && (metadata.dev(), metadata.ino()) == self.id
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.mode;
+            true
+        }
+    }
 }
 
 pub(crate) fn random_token() -> Result<String, String> {
@@ -100,9 +165,10 @@ impl Session {
         clear_stale(&runs);
         let token = random_token()?;
         let run = runs.join(&token);
-        super::assets::private_dir(&run)
+        let staging = runs.join(format!(".run-{token}"));
+        super::assets::private_dir(&staging)
             .map_err(|error| format!("cannot create runtime hook run: {error}"))?;
-        let metadata = private_metadata(&run)?;
+        let metadata = private_metadata(&staging)?;
         #[cfg(unix)]
         let run_id = {
             use std::os::unix::fs::MetadataExt;
@@ -111,7 +177,7 @@ impl Session {
         #[cfg(not(unix))]
         let _ = metadata;
         let owner = serde_json::json!({"pid": std::process::id(), "install": install});
-        let owner_path = run.join("owner");
+        let owner_path = staging.join("owner");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -125,14 +191,23 @@ impl Session {
             .open(&owner_path)
             .and_then(|mut file| file.write_all(owner.to_string().as_bytes()));
         if let Err(error) = written {
-            let _ = fs::remove_dir_all(&run);
+            let _ = fs::remove_dir_all(&staging);
             return Err(format!("cannot write runtime hook owner: {error}"));
+        }
+        if fs::symlink_metadata(&run).is_ok() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("runtime hook run name is already occupied".into());
+        }
+        if let Err(error) = fs::rename(&staging, &run) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("cannot publish runtime hook run: {error}"));
         }
         let keep = cfg!(debug_assertions)
             && std::env::var_os("STOOP_SHIM_KEEP_EVENTS").is_some_and(|v| v == "1");
         Ok(Self {
             home,
             installs: vec![install.clone()],
+            exclusions: Vec::new(),
             install,
             run,
             token,
@@ -144,10 +219,10 @@ impl Session {
         })
     }
 
-    /// Exclusions cover only installs used by this session and this run's folder.
+    /// Only paths pinned for the most recent active launch can be excluded.
     pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
-        for path in self.installs.iter().chain(std::iter::once(&self.run)) {
-            exclude_path(ignore, root, path);
+        for exclusion in &self.exclusions {
+            exclude_path(ignore, root, exclusion);
         }
     }
 
@@ -161,6 +236,7 @@ impl Session {
 
     /// Plans edits against the current process environment, including a unit overlay.
     pub(crate) fn launch(&mut self) -> Result<Option<LaunchShims>, String> {
+        self.exclusions.clear();
         private_metadata(&self.home)?;
         let run_metadata = private_metadata(&self.run)?;
         #[cfg(unix)]
@@ -198,6 +274,20 @@ impl Session {
             use std::os::unix::fs::MetadataExt;
             (events_metadata.dev(), events_metadata.ino())
         };
+        #[cfg(unix)]
+        let events_directory = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&events)
+                .map_err(|error| format!("cannot pin runtime hook events: {error}"))?;
+            let metadata = directory.metadata().map_err(|error| error.to_string())?;
+            if (metadata.dev(), metadata.ino()) != events_id {
+                return Err("runtime hook evidence directory changed while opening".into());
+            }
+            directory
+        };
         #[cfg(not(unix))]
         let _ = events_metadata;
         let get = |name: &OsStr| std::env::var_os(name);
@@ -208,14 +298,7 @@ impl Session {
             get: &get,
         };
         let mut selected = Vec::new();
-        // Inherited private controls cannot impersonate an original variable.
-        let mut edits: Vec<EnvEdit> = std::env::vars_os()
-            .filter_map(|(name, _)| {
-                name.to_str()
-                    .is_some_and(|name| name.starts_with("STOOP_SHIM_ORIG_"))
-                    .then_some(EnvEdit::Unset(name))
-            })
-            .collect();
+        let mut edits = super::env::private_control_edits();
         for runtime in &self.runtimes {
             match (runtime.plan)(&context) {
                 Ok(plan) => {
@@ -249,8 +332,16 @@ impl Session {
             "STOOP_SHIM_RUN".into(),
             self.token.clone().into(),
         ));
+        let install_inodes = super::compose::install_inodes(&self.install)?;
+        let exclusions = vec![
+            Exclusion::capture(&self.install, 0o500)?,
+            Exclusion::capture(&self.run, 0o700)?,
+        ];
+        self.exclusions = exclusions.clone();
         Ok(Some(LaunchShims {
             install: self.install.clone(),
+            install_inodes,
+            exclusions,
             run: self.run.clone(),
             events,
             token: self.token.clone(),
@@ -259,6 +350,8 @@ impl Session {
             run_id: self.run_id,
             #[cfg(unix)]
             events_id,
+            #[cfg(unix)]
+            events_directory,
             edits,
         }))
     }
@@ -270,8 +363,9 @@ impl LaunchShims {
     }
 
     pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
-        exclude_path(ignore, root, &self.install);
-        exclude_path(ignore, root, &self.run);
+        for exclusion in &self.exclusions {
+            exclude_path(ignore, root, exclusion);
+        }
     }
 
     pub(crate) fn events(&self) -> &Path {
@@ -279,6 +373,15 @@ impl LaunchShims {
     }
 
     pub(crate) fn read(&self) -> super::events::Collected {
+        self.read_with_streams().0
+    }
+
+    fn read_with_streams(
+        &self,
+    ) -> (
+        super::events::Collected,
+        std::collections::HashMap<std::ffi::OsString, (u64, u64)>,
+    ) {
         let directories_valid = private_metadata(&self.run).and_then(|run| {
             let events = private_metadata(&self.events)?;
             #[cfg(unix)]
@@ -295,12 +398,15 @@ impl LaunchShims {
             Ok(())
         });
         if let Err(problem) = directories_valid {
-            return super::events::Collected {
-                problems: vec![problem],
-                ..Default::default()
-            };
+            return (
+                super::events::Collected {
+                    problems: vec![problem],
+                    ..Default::default()
+                },
+                Default::default(),
+            );
         }
-        super::events::read(&self.events, &self.token, |id| {
+        let runtime = |id: &str| {
             self.runtimes
                 .iter()
                 .find(|runtime| runtime.id == id)
@@ -308,7 +414,18 @@ impl LaunchShims {
                     id: runtime.id,
                     reason: runtime.reason,
                 })
-        })
+        };
+        #[cfg(unix)]
+        {
+            super::events::read_pinned(&self.events_directory, &self.token, runtime)
+        }
+        #[cfg(not(unix))]
+        {
+            (
+                super::events::read(&self.events, &self.token, runtime),
+                Default::default(),
+            )
+        }
     }
 
     pub(crate) fn collect(
@@ -319,15 +436,60 @@ impl LaunchShims {
         real_root: &Path,
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
-        let events = self.read();
-        super::compose::apply(
+        let (mut events, streams) = self.read_with_streams();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let canonical_events = self
+                .exclusions
+                .iter()
+                .find(|exclusion| exclusion.path == self.run)
+                .and_then(|exclusion| {
+                    self.events
+                        .file_name()
+                        .map(|name| exclusion.canonical.join(name))
+                });
+            for path in trace.file_command_writes.iter().chain(trace.written.iter()) {
+                let relative = path.strip_prefix(&self.events).ok().or_else(|| {
+                    canonical_events
+                        .as_ref()
+                        .and_then(|events| path.strip_prefix(events).ok())
+                });
+                let Some(relative) = relative else { continue };
+                let Some(name) = relative
+                    .file_name()
+                    .filter(|_| relative.components().count() == 1)
+                else {
+                    events
+                        .problems
+                        .push("event write had an ambiguous path".into());
+                    continue;
+                };
+                let matches = streams.get(name).is_some_and(|identity| {
+                    fs::symlink_metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file() && (metadata.dev(), metadata.ino()) == *identity
+                    })
+                });
+                if !matches {
+                    events
+                        .problems
+                        .push("a traced event file is missing or changed".into());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = streams;
+        super::compose::apply_pinned(
             trace,
             events,
             ignore,
             root,
             real_root,
-            Some(&self.install),
-            intact,
+            super::compose::InstallCheck {
+                path: Some(&self.install),
+                intact,
+                inodes: Some(&self.install_inodes),
+            },
         );
     }
 }
@@ -350,16 +512,15 @@ impl Drop for Session {
     }
 }
 
-fn exclude_path(ignore: &mut Ignore, root: &Path, path: &Path) {
+fn exclude_path(ignore: &mut Ignore, root: &Path, exclusion: &Exclusion) {
+    if !exclusion.valid() {
+        return;
+    }
     let mut roots = vec![root.to_path_buf()];
     if let Ok(real_root) = fs::canonicalize(root) {
         roots.push(real_root);
     }
-    let mut paths = vec![path.to_path_buf()];
-    if let Ok(real_path) = fs::canonicalize(path) {
-        paths.push(real_path);
-    }
-    for path in &paths {
+    for path in [&exclusion.path, &exclusion.canonical] {
         if let Some(text) = path.to_str() {
             ignore.exclude_folder(text);
         }
@@ -401,6 +562,21 @@ fn clear_stale(runs: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        if let Some(token) = name.strip_prefix(".run-") {
+            if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                let path = entry.path();
+                if private_metadata(&path).is_err() {
+                    continue;
+                }
+                let owner = read_owner(&path.join("owner"))
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|value| value.get("pid").and_then(serde_json::Value::as_u64));
+                if owner.is_none_or(pid_dead) {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+            continue;
+        }
         if name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
@@ -573,6 +749,7 @@ fn prune_home(home: &Path) -> Result<usize, String> {
     match fs::symlink_metadata(&runs) {
         Ok(_) => {
             private_metadata(&runs)?;
+            clear_stale(&runs);
             for entry in fs::read_dir(&runs).map_err(|error| error.to_string())? {
                 let entry = entry.map_err(|error| error.to_string())?;
                 let path = entry.path();
@@ -594,14 +771,22 @@ fn prune_home(home: &Path) -> Result<usize, String> {
                         let install = install
                             .as_str()
                             .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
-                        active.insert(PathBuf::from(install));
+                        let name = Path::new(install)
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
+                        active.insert(name.to_owned());
                     }
                 } else {
                     let install = owner
                         .get("install")
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| "a runtime hook run has no install".to_string())?;
-                    active.insert(PathBuf::from(install));
+                    let name = Path::new(install)
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
+                    active.insert(name.to_owned());
                 }
             }
         }
@@ -613,7 +798,7 @@ fn prune_home(home: &Path) -> Result<usize, String> {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !install_name(name) || active.contains(&entry.path()) {
+        if !install_name(name) || active.contains(name) {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
@@ -627,7 +812,11 @@ fn prune_home(home: &Path) -> Result<usize, String> {
                 continue;
             }
         }
+        if !super::assets::is_published(home, &entry.path(), &metadata) {
+            continue;
+        }
         super::assets::remove_install(&entry.path()).map_err(|error| error.to_string())?;
+        fs::remove_file(home.join(".published").join(name)).map_err(|error| error.to_string())?;
         removed += 1;
     }
     Ok(removed)

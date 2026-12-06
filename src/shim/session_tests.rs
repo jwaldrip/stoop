@@ -87,7 +87,7 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
     drop(first);
     fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(super::super::assets::verify(&original).is_err());
-    let second = Session::new_at(home, Vec::new()).unwrap();
+    let second = Session::new_at(home.clone(), Vec::new()).unwrap();
     assert_ne!(second.install(), original);
     assert!(super::super::assets::verify(second.install()).is_ok());
     assert_eq!(
@@ -98,12 +98,43 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
         fs::metadata(&original).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    let third = Session::new_at(home, Vec::new()).unwrap();
+    assert_eq!(third.install(), second.install());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_base_symlink_does_not_block_installation() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let base = session.install().to_path_buf();
+    drop(session);
+    super::super::assets::remove_install(&base).unwrap();
+    symlink(fixture.0.join("missing"), &base).unwrap();
+    let replacement = Session::new_at(home, Vec::new()).unwrap();
+    assert_ne!(replacement.install(), base);
+    assert!(fs::symlink_metadata(base).unwrap().file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_root_symlink_cannot_pass_verification() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let alias = fixture.0.join("install-alias");
+    symlink(session.install(), &alias).unwrap();
+    assert!(super::super::assets::verify(&alias).is_err());
 }
 
 #[test]
 fn only_own_run_and_install_are_excluded() {
     let fixture = Fixture::new();
-    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let _launch = session.launch().unwrap().unwrap();
     let mut ignore = Ignore::new(&[], None, &[]);
     session.exclude(&mut ignore, &fixture.0);
     assert!(ignore.is_ignored(&to_key(&fixture.0, &session.run().join("l0/event"))));
@@ -115,6 +146,41 @@ fn only_own_run_and_install_are_excluded() {
         &fixture.0,
         &fixture.0.join("home/runs/other/event")
     )));
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_install_never_follows_a_replacement_to_ordinary_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let _launch = session.launch().unwrap().unwrap();
+    let original = session.install().to_path_buf();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&original, fixture.0.join("old-install")).unwrap();
+    let ordinary = fixture.0.join("ordinary");
+    fs::create_dir(&ordinary).unwrap();
+    fs::write(ordinary.join("input"), b"keep").unwrap();
+    symlink(&ordinary, &original).unwrap();
+    let mut ignore = Ignore::new(&[], None, &[]);
+    session.exclude(&mut ignore, &fixture.0);
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &ordinary.join("input"))));
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &original.join("input"))));
+}
+
+#[test]
+fn inactive_session_does_not_exclude_its_paths() {
+    let fixture = Fixture::new();
+    let mut session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    assert!(session.launch().unwrap().is_none());
+    let mut ignore = Ignore::new(&[], None, &[]);
+    session.exclude(&mut ignore, &fixture.0);
+    assert!(!ignore.is_ignored(&to_key(
+        &fixture.0,
+        &session.install().join("test/session-marker")
+    )));
+    assert!(!ignore.is_ignored(&to_key(&fixture.0, &session.run().join("input"))));
 }
 
 #[test]
@@ -197,6 +263,62 @@ fn prune_keeps_live_installs_and_removes_them_after_the_last_run() {
     assert!(!replacement.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_live_owner_child() {
+    let Some(home) = std::env::var_os("STOOP_TEST_PRUNE_CHILD_HOME") else {
+        return;
+    };
+    let ready = PathBuf::from(std::env::var_os("STOOP_TEST_PRUNE_CHILD_READY").unwrap());
+    let done = ready.with_extension("done");
+    let session = Session::new_at(PathBuf::from(home), Vec::new()).unwrap();
+    fs::write(&ready, session.install().to_str().unwrap()).unwrap();
+    let started = Instant::now();
+    while !done.exists() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done.exists());
+    assert!(session.install().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_preserves_live_install_across_home_aliases_in_separate_processes() {
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let fixture = Fixture::new();
+    let real = fixture.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let alias = fixture.0.join("alias");
+    symlink(&real, &alias).unwrap();
+    let ready = fixture.0.join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "shim::session::tests::prune_live_owner_child"])
+        .env("STOOP_TEST_PRUNE_CHILD_HOME", alias.join("home"))
+        .env("STOOP_TEST_PRUNE_CHILD_READY", &ready)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before publishing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "child did not publish its session");
+    let install = PathBuf::from(fs::read_to_string(&ready).unwrap());
+    let result = prune_home(&fs::canonicalize(real.join("home")).unwrap());
+    fs::write(ready.with_extension("done"), b"done").unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(status.success());
+    assert!(install.exists());
+}
+
 #[test]
 fn prune_refuses_when_a_run_owner_is_unreadable() {
     let fixture = Fixture::new();
@@ -206,4 +328,131 @@ fn prune_refuses_when_a_run_owner_is_unreadable() {
     fs::write(session.run().join("owner"), b"invalid").unwrap();
     assert!(prune_home(&home).is_err());
     assert!(install.exists());
+}
+
+#[test]
+fn prune_leaves_unpublished_install_shaped_directory_untouched() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let installed = session.install().to_path_buf();
+    let unrelated = home.join("v1-0123456789abcdef");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("user-file"), b"keep").unwrap();
+    drop(session);
+    assert_eq!(prune_home(&home).unwrap(), 1);
+    assert!(!installed.exists());
+    assert_eq!(fs::read(unrelated.join("user-file")).unwrap(), b"keep");
+}
+
+#[test]
+fn interrupted_run_staging_is_removed_without_touching_unknown_published_owners() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    drop(session);
+    let runs = home.join("runs");
+    let staged = runs.join(".run-0123456789abcdef0123456789abcdef");
+    super::super::assets::private_dir(&staged).unwrap();
+    fs::write(staged.join("owner"), b"partial").unwrap();
+    let unknown = runs.join("0123456789abcdef0123456789abcdef");
+    super::super::assets::private_dir(&unknown).unwrap();
+    fs::write(unknown.join("owner"), b"partial").unwrap();
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(!staged.exists());
+    assert!(unknown.exists());
+    assert!(prune_home(&home).is_err());
+    drop(session);
+}
+
+#[cfg(unix)]
+#[test]
+fn active_launch_removes_hostile_inherited_chain() {
+    use std::process::Command;
+    if std::env::var_os("STOOP_TEST_ACTIVE_CHAIN_CHILD").is_some() {
+        let fixture = Fixture::new();
+        let fake = super::super::runtimes::by_id("fake").unwrap();
+        let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+        let launch = session.launch().unwrap().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "test \"${STOOP_SHIM_CHAIN+set}\" != set"]);
+        for edit in launch.edits() {
+            match edit {
+                EnvEdit::Set(key, value) => {
+                    command.env(key, value);
+                }
+                EnvEdit::Unset(key) => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        assert!(command.status().unwrap().success());
+        return;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shim::session::tests::active_launch_removes_hostile_inherited_chain",
+        ])
+        .env("STOOP_TEST_ACTIVE_CHAIN_CHILD", "1")
+        .env("STOOP_SHIM_CHAIN", "hostile")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn missing_written_event_stream_refuses_recording() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    let missing = launch.events().join("1-0123456789abcdef.ndjson");
+    fs::write(&missing, b"").unwrap();
+    fs::remove_file(&missing).unwrap();
+    let mut trace = crate::trace::Trace::default();
+    trace.file_command_writes.insert(missing);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(
+        trace.unsound.iter().any(|reason| reason.contains("event")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    fs::write(launch.events().join("1-0123456789abcdef.ndjson"), b"").unwrap();
+    let hello = format!(
+        "{{\"t\":\"hello\",\"v\":1,\"run\":\"{}\",\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":2,\"ppid\":0,\"inst\":\"0123456789abcdef\",\"sync\":true,\"seq\":0}}\n",
+        launch.token
+    );
+    fs::write(launch.events().join("2-0123456789abcdef.ndjson"), hello).unwrap();
+    let result = launch.read();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert_eq!(result.evidence.hellos["fake"], 1);
+    let mut trace = crate::trace::Trace::default();
+    trace
+        .file_command_writes
+        .insert(launch.events().join("1-0123456789abcdef.ndjson"));
+    trace
+        .file_command_writes
+        .insert(launch.events().join("2-0123456789abcdef.ndjson"));
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
 }
