@@ -316,7 +316,7 @@ mod traced {
         barrier.wait();
         let lock_timeout = format!(
             "stoop: metrics: {}",
-            std::io::Error::from_raw_os_error(libc::EWOULDBLOCK)
+            std::io::Error::from(std::io::ErrorKind::WouldBlock)
         );
         let mut successful_updates = 0u64;
         for thread in threads {
@@ -340,6 +340,37 @@ mod traced {
         let stats = w.stats();
         assert_eq!(window(&stats)["checks"], 1 + successful_updates);
         assert_eq!(window(&stats)["skipped"], successful_updates);
+    }
+
+    #[test]
+    fn held_metrics_lock_reports_the_would_block_error() {
+        let w = Workspace::new();
+        let args = ["run", "--key", "debug-lock", "--", "sh", "-c", "exit 0"];
+        let run = || {
+            w.command()
+                .env("STOOP_DEBUG", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        success(&run());
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(w.file().parent().unwrap().join("days.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let output = run();
+        assert_skip(&output);
+        let expected = format!(
+            "stoop: metrics: {}",
+            std::io::Error::from(std::io::ErrorKind::WouldBlock)
+        );
+        assert!(
+            text(&output).lines().any(|line| line == expected),
+            "{}",
+            text(&output)
+        );
     }
 
     #[test]
