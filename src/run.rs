@@ -907,6 +907,68 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn disabled_shims_keep_failed_run_proof_invalidation() {
+        const CHILD: &str = "STOOP_TEST_DISABLED_SHIM_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let store_path = root.join("store");
+            let store = Store::new(store_path.clone());
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
+            }))
+            .unwrap();
+            store.save("disabled", proof).unwrap();
+            let outcome = run_internal(
+                Opts {
+                    key: Some("disabled".into()),
+                    root: Some(root),
+                    store: Some(store_path),
+                    argv: vec!["/usr/bin/false".into()],
+                    literal: true,
+                    no_metrics: true,
+                    quiet: true,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_ne!(outcome.status, 0);
+            assert!(store.load_checked("disabled").unwrap().is_empty());
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("stoop-disabled-shims-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for mode in ["0", "default"] {
+            let child_root = root.join(mode);
+            std::fs::create_dir_all(&child_root).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "run::env_diagnostics_tests::disabled_shims_keep_failed_run_proof_invalidation",
+                )
+                .arg("--nocapture")
+                .env(CHILD, &child_root)
+                .env("STOOP_SHIM_HOME", child_root.join("shims"))
+                .env("STOOP_SHIMS", mode)
+                .env("STOOP_SHIM_DIAGNOSTIC", "1")
+                .env("STOOP_DROP_ON_FAILURE", "1")
+                .env("STOOP_FULL", "1")
+                .env_remove("STOOP_MACOS_TRACE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode {mode} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn marker_learning_never_excludes_a_relevant_name() {
         let env = BTreeMap::from([
             ("NSC_VM_ID".to_owned(), "hash".to_owned()),
@@ -3998,12 +4060,8 @@ fn lookup_worker(
                     "proof environment relevance".to_string(),
                     "missing or changed",
                 )]
-            } else if environment
-                .as_ref()
-                .is_some_and(|env| env.saved != env.current)
-            {
+            } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
-                let env = environment.as_ref().unwrap();
                 let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
                 let input_diffs = if record {
                     verify_seen(root, &p.inputs, true, &mut seen)
