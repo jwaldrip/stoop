@@ -173,13 +173,27 @@ pub(crate) fn environment_floor(proofs: &[Proof]) -> BTreeSet<String> {
     floor
 }
 
+/// Whether any candidate for this key carries hook-enumeration evidence.
+pub(crate) fn hook_enumeration_floor(proofs: &[Proof]) -> bool {
+    proofs.iter().any(|proof| {
+        proof.env_relevance.as_ref().is_some_and(|relevance| {
+            relevance.hook_enumeration_floor == Some(true)
+                || (relevance.hook_enumeration_floor.is_none() && relevance.runtime_hooks.is_some())
+        })
+    })
+}
+
 pub(crate) fn satisfies_environment_floor<'a>(
     proof: &Proof,
     floor: impl IntoIterator<Item = &'a String>,
+    enumeration_floor: bool,
 ) -> bool {
     proof.env_relevance.as_ref().is_some_and(|relevance| {
         relevance.hook_floor.is_some()
             && !relevance.hook_floor_legacy
+            && relevance.hook_enumeration_floor.is_some()
+            && (!enumeration_floor
+                || (relevance.hook_enumeration_floor == Some(true) && relevance.full_environment))
             && floor
                 .into_iter()
                 .all(|name| relevance.reasons.contains_key(name))
@@ -189,6 +203,7 @@ pub(crate) fn satisfies_environment_floor<'a>(
 fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
     let mut added = 0;
     let mut enriched = false;
+    let imported_enumeration_floor = hook_enumeration_floor(&file.proofs);
     for proof in file.proofs {
         if let Some(old) = proofs.iter_mut().find(|old| same_proof(old, &proof)) {
             if old.duration_ms.is_none() && proof.duration_ms.is_some() {
@@ -201,15 +216,23 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
         }
     }
     let floor = environment_floor(proofs);
-    if !floor.is_empty() {
-        // Keep the union even if trimming evicts the proof that first named it.
+    let enumeration_floor = hook_enumeration_floor(proofs) || imported_enumeration_floor;
+    if !floor.is_empty() || enumeration_floor {
+        // Keep both floors even if trimming evicts the proof that first supplied them.
         for proof in proofs.iter_mut() {
             let relevance = proof.env_relevance.get_or_insert_with(Default::default);
-            if relevance.hook_floor.is_none() {
-                relevance.hook_floor_legacy = true;
+            if !floor.is_empty() {
+                if relevance.hook_floor.is_none() {
+                    relevance.hook_floor_legacy = true;
+                }
+                if relevance.hook_floor.as_ref() != Some(&floor) {
+                    relevance.hook_floor = Some(floor.clone());
+                    enriched = true;
+                }
             }
-            if relevance.hook_floor.as_ref() != Some(&floor) {
-                relevance.hook_floor = Some(floor.clone());
+            if enumeration_floor && relevance.hook_enumeration_floor != Some(true) {
+                relevance.hook_floor_legacy = true;
+                relevance.hook_enumeration_floor = Some(true);
                 enriched = true;
             }
         }
@@ -610,6 +633,18 @@ impl Store {
         after_snapshot();
         let mut proofs = self.load_checked(key)?;
         let floor = environment_floor(&proofs);
+        let enumeration_floor = hook_enumeration_floor(&proofs);
+        if enumeration_floor
+            && !proof.env_relevance.as_ref().is_some_and(|relevance| {
+                relevance.hook_enumeration_floor == Some(true)
+                    && !relevance.hook_floor_legacy
+                    && relevance.full_environment
+            })
+        {
+            return Err(io::Error::other(
+                "a concurrent proof added hook enumeration; run again to bind it",
+            ));
+        }
         if !floor.is_empty()
             && !proof.env_relevance.as_ref().is_some_and(|relevance| {
                 relevance
@@ -885,6 +920,7 @@ mod tests {
         proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
             reasons: BTreeMap::from([(name.to_owned(), "read through a hook".into())]),
             hook_floor: Some(BTreeSet::from([name.to_owned()])),
+            hook_enumeration_floor: Some(false),
             ..Default::default()
         });
         proof
@@ -928,7 +964,7 @@ mod tests {
         assert_eq!(environment_floor(&proofs), floor);
         assert!(proofs
             .iter()
-            .all(|proof| !satisfies_environment_floor(proof, &floor)));
+            .all(|proof| !satisfies_environment_floor(proof, &floor, false)));
     }
 
     #[test]
@@ -951,7 +987,88 @@ mod tests {
         });
         let floor = environment_floor(std::slice::from_ref(&old));
         assert!(floor.contains("GITHUB_OLD"));
-        assert!(!satisfies_environment_floor(&old, &floor));
+        assert!(!satisfies_environment_floor(&old, &floor, false));
+    }
+
+    #[test]
+    fn imported_enumeration_floor_survives_trimming_without_warming_weaker_proofs() {
+        let mut enumerated = proof_with_floor("GITHUB_A");
+        let relevance = enumerated.env_relevance.as_mut().unwrap();
+        relevance.hook_enumeration_floor = Some(true);
+        relevance.full_environment = true;
+        let mut proofs = vec![enumerated];
+        let mut remote = Vec::new();
+        for index in 0..MAX_PROOFS {
+            let mut weaker = proof_with_floor("GITHUB_A");
+            weaker.created = 100 + index as u64;
+            weaker.inputs[0].id = format!("f:{index}");
+            remote.push(weaker);
+        }
+        merge_imported(
+            &mut proofs,
+            ProofFile {
+                v: PROOF_VERSION,
+                key: "k".into(),
+                proofs: remote,
+            },
+        );
+        assert!(hook_enumeration_floor(&proofs));
+        assert!(proofs.iter().all(|proof| !satisfies_environment_floor(
+            proof,
+            &BTreeSet::from(["GITHUB_A".into()]),
+            true,
+        )));
+    }
+
+    #[test]
+    fn missing_enumeration_marker_is_legacy() {
+        let mut old = proof_with_floor("GITHUB_A");
+        old.env_relevance.as_mut().unwrap().hook_enumeration_floor = None;
+        assert!(!satisfies_environment_floor(
+            &old,
+            &BTreeSet::from(["GITHUB_A".into()]),
+            false,
+        ));
+    }
+
+    #[test]
+    fn enumeration_floor_rejects_weaker_concurrent_save() {
+        let store = store("enumeration-concurrent");
+        let mut enumerated = proof_with_floor("GITHUB_A");
+        let relevance = enumerated.env_relevance.as_mut().unwrap();
+        relevance.hook_enumeration_floor = Some(true);
+        relevance.full_environment = true;
+        store.save("k", enumerated).unwrap();
+        assert!(store.save("k", proof_with_floor("GITHUB_A")).is_err());
+        assert!(hook_enumeration_floor(&store.load("k")));
+    }
+
+    #[test]
+    fn imported_duplicate_legacy_hook_metadata_keeps_enumeration_floor() {
+        let mut original = proof_with_floor("GITHUB_A");
+        original
+            .env_relevance
+            .as_mut()
+            .unwrap()
+            .hook_enumeration_floor = None;
+        let mut legacy_hook = original.clone();
+        legacy_hook.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 1)]));
+        let mut proofs = vec![original];
+        merge_imported(
+            &mut proofs,
+            ProofFile {
+                v: PROOF_VERSION,
+                key: "k".into(),
+                proofs: vec![legacy_hook],
+            },
+        );
+        assert!(hook_enumeration_floor(&proofs));
+        assert!(!satisfies_environment_floor(
+            &proofs[0],
+            &BTreeSet::from(["GITHUB_A".into()]),
+            true,
+        ));
     }
 
     fn legacy_proof() -> Proof {

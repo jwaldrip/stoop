@@ -885,6 +885,71 @@ fn enumeration_respects_ignored_and_included_names() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names() {
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let fixture = ShimFixture::new("enumeration-floor");
+    fixture.write(
+        "driver.sh",
+        "/usr/bin/env >/dev/null\n/bin/sh \"$1\" env enum\nprintf 'finished\\n'\n",
+    );
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let options = ["--ignore-env", "STOOP_FULL", "--ignore-env", "STOOP_SHIMS"];
+    let cold = success(&fixture.run_with_options(
+        &options,
+        &argv,
+        &[
+            ("STOOP_SHIMS", "0"),
+            ("STOOP_FULL", "1"),
+            ("GITHUB_ENUM_PRESENT", "before"),
+        ],
+    ));
+    assert!(cold.contains("stoop: recorded"), "{cold}");
+    let path = fixture.store.join("proofs/shim.json");
+    let older: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        older["proofs"][0]["env_relevance"]["hook_enumeration_floor"],
+        false
+    );
+    assert_eq!(
+        older["proofs"][0]["env_relevance"]["full_environment"],
+        true
+    );
+
+    let hooked = success(&fixture.run_with_options(
+        &options,
+        &argv,
+        &[("STOOP_FULL", "1"), ("GITHUB_ENUM_PRESENT", "before")],
+    ));
+    assert!(hooked.contains("stoop: recorded"), "{hooked}");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["proofs"][0]["env_relevance"]["hook_enumeration_floor"],
+        true
+    );
+    assert!(saved["proofs"][0]["env"]["GITHUB_ENUM_PRESENT"].is_string());
+    for env in [
+        vec![("GITHUB_ENUM_PRESENT", "after")],
+        vec![
+            ("GITHUB_ENUM_PRESENT", "before"),
+            ("GITHUB_ENUM_ADDED", "new"),
+        ],
+    ] {
+        let explanation = fixture.explain_with_options(&options, &argv, &env);
+        assert!(
+            explanation.contains("stoop: would run shim:"),
+            "{explanation}"
+        );
+        assert!(!explanation.contains("stoop: skip shim:"), "{explanation}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn explicitly_mentioned_stoop_shim_controls_count() {

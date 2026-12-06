@@ -100,7 +100,8 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
             "ignored": [],
             "complete": true,
             "mention_hash": blake3::hash(b"false:cat ./data.txt ").to_hex().to_string(),
-            "hook_floor": []
+            "hook_floor": [],
+            "hook_enumeration_floor": false
         },
         "inputs": [],
         "outputs": [],

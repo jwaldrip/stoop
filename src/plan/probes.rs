@@ -212,6 +212,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 env_learned: Some(vec![]),
                 env_relevance: Some(crate::env_relevance::EnvRelevance {
                     hook_floor: Some(Default::default()),
+                    hook_enumeration_floor: Some(false),
                     ..Default::default()
                 }),
             };
@@ -1767,6 +1768,7 @@ fn control_break_it_fixtures_all_run() {
         env_learned: None,
         env_relevance: Some(crate::env_relevance::EnvRelevance {
             hook_floor: Some(Default::default()),
+            hook_enumeration_floor: Some(false),
             ..Default::default()
         }),
     };

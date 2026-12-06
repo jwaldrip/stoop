@@ -39,6 +39,9 @@ pub(crate) struct EnvRelevance {
     /// Hook names that every candidate for this key must bind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_floor: Option<BTreeSet<String>>,
+    /// Whether this proof binds the key's hook-enumeration dependency floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_enumeration_floor: Option<bool>,
     /// A legacy proof cannot acquire a new floor without being re-recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_floor_legacy: bool,
@@ -55,6 +58,8 @@ pub(crate) struct EnvRelevanceIdentity<'a> {
     write_targets: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hook_floor: Option<&'a BTreeSet<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_enumeration_floor: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hook_floor_legacy: bool,
 }
@@ -69,6 +74,7 @@ impl EnvRelevance {
             full_environment: self.full_environment,
             write_targets: self.write_targets.as_deref(),
             hook_floor: self.hook_floor.as_ref(),
+            hook_enumeration_floor: self.hook_enumeration_floor,
             hook_floor_legacy: self.hook_floor_legacy,
         }
     }
@@ -548,6 +554,7 @@ pub(crate) fn record(
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
         hook_floor: Some(observed.keys().cloned().collect()),
+        hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
     }
 }
@@ -572,6 +579,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
         hook_floor: Some(BTreeSet::new()),
+        hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
     }
 }
@@ -641,7 +649,26 @@ pub(crate) fn current(
     if saved.mention_hash != mention_hash(mention) {
         return None;
     }
+    if saved.hook_enumeration_floor == Some(true) {
+        return Some(
+            candidates
+                .iter()
+                .map(|name| {
+                    let reason = saved
+                        .reasons
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "enumerated through a runtime hook".into());
+                    (name.clone(), reason)
+                })
+                .collect(),
+        );
+    }
     if saved.full_environment {
+        let hook_evidence = saved
+            .hook_floor
+            .as_ref()
+            .is_some_and(|names| !names.is_empty());
         let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
         let mut reasons = BTreeMap::new();
         let mut new_names = Vec::new();
@@ -656,7 +683,7 @@ pub(crate) fn current(
             } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
                 reasons.insert(name.clone(), "named in command or forced by --env".into());
             } else if !ignored.contains(name.as_str()) {
-                if !saved.complete || !scannable(name) {
+                if hook_evidence && (!saved.complete || !scannable(name)) {
                     reasons.insert(
                         name.clone(),
                         "input scan incomplete; counted conservatively".into(),
@@ -671,7 +698,7 @@ pub(crate) fn current(
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
-                } else if !scanned.complete {
+                } else if hook_evidence && !scanned.complete {
                     reasons.insert(name, "input scan incomplete; counted conservatively".into());
                 }
             }
@@ -895,7 +922,7 @@ mod tests {
         };
         let candidates = names(&["GITHUB_APPEARED"]);
         for full in [false, true] {
-            let initial = if full {
+            let mut initial = if full {
                 record_full(
                     &fixture.0,
                     std::slice::from_ref(&unreadable),
@@ -912,6 +939,9 @@ mod tests {
                     &[],
                 )
             };
+            if full {
+                initial.hook_enumeration_floor = Some(true);
+            }
             assert!(!initial.complete);
             assert!(
                 current(
@@ -928,11 +958,14 @@ mod tests {
             );
 
             let file = fixture.file("script", b"nothing relevant");
-            let initial = if full {
+            let mut initial = if full {
                 record_full(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
             } else {
                 record(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
             };
+            if full {
+                initial.hook_enumeration_floor = Some(true);
+            }
             assert!(initial.complete);
             fs::remove_file(fixture.0.join("script")).unwrap();
             assert!(
@@ -942,6 +975,36 @@ mod tests {
                 "newly incomplete scan, full={full}"
             );
         }
+    }
+
+    #[test]
+    fn no_hook_full_environment_keeps_main_incomplete_scan_behavior() {
+        let fixture = Fixture::new();
+        let unreadable = Input {
+            path: "unreadable".into(),
+            id: "u".into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let saved = record_full(
+            &fixture.0,
+            std::slice::from_ref(&unreadable),
+            &[],
+            "run",
+            &[],
+        );
+        assert_eq!(saved.hook_enumeration_floor, Some(false));
+        assert!(!saved.complete);
+        let current = current(
+            &fixture.0,
+            &[unreadable],
+            &saved,
+            &names(&["GITHUB_APPEARED"]),
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert!(!current.contains_key("GITHUB_APPEARED"));
     }
 
     #[test]

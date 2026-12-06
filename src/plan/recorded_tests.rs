@@ -143,6 +143,7 @@ impl Fixture {
                 crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
             proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(Default::default()),
+                hook_enumeration_floor: Some(false),
                 ..Default::default()
             });
             store.save(proof_key, proof.clone()).unwrap();
