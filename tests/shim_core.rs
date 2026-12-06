@@ -264,7 +264,7 @@ echo truncated
     assert!(
         text.contains("truncated")
             && text.contains("not recorded")
-            && text.contains("runtime hook evidence:"),
+            && text.contains("runtime hook evidence: a command destructively changed"),
         "{text}"
     );
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
@@ -361,7 +361,7 @@ print("EXERCISED=" + case)
         assert!(
             text.contains(&format!("EXERCISED={case}"))
                 && text.contains("not recorded")
-                && text.contains("runtime hook evidence:"),
+                && text.contains("runtime hook evidence: a command destructively changed"),
             "{case}: {text}"
         );
     }
@@ -420,7 +420,7 @@ echo truncated-alias
     assert!(
         text.contains("truncated-alias")
             && text.contains("not recorded")
-            && text.contains("runtime hook evidence:"),
+            && text.contains("runtime hook evidence: a command destructively changed"),
         "{text}"
     );
 }

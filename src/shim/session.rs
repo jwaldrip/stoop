@@ -488,9 +488,10 @@ impl LaunchShims {
                 if !activity.destructive_paths.is_empty()
                     || !activity.destructive_inodes.is_disjoint(&known_inodes)
                 {
-                    events
-                        .problems
-                        .push("a command destructively changed runtime hook scratch".into());
+                    events.problems.insert(
+                        0,
+                        "a command destructively changed runtime hook scratch".into(),
+                    );
                 }
                 if activity.uncertain {
                     events
