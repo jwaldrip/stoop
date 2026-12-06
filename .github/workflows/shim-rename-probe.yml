@@ -1,0 +1,46 @@
+name: Shim install rename probe
+on:
+  push:
+    branches: [probe/shim-rename-permissions]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Inspect private-directory rename
+        # stoop: unwrapped -- diagnostic filesystem probe, not a test suite
+        shell: bash
+        run: |
+          set -u
+          printf 'HOME=%s\nTMPDIR=%s\nUSER=%s\n' "$HOME" "${TMPDIR-}" "${USER-}"
+          id
+          sw_vers
+          root=$(mktemp -d "${TMPDIR%/}/stoop-rename-probe.XXXXXXXX")
+          trap 'chmod -R u+rwx "$root"; rm -rf "$root"' EXIT
+          mkdir -m 700 "$root/home"
+          printf 'root=%s\n' "$root"
+          stat -f 'path=%N uid=%u gid=%g mode=%Lp' "$TMPDIR" "$root" "$root/home"
+          df -h "$root"
+          for mode in 500 700; do
+            src="$root/home/.install-$mode"
+            dest="$root/home/v1-$mode"
+            mkdir -m 700 "$src" "$src/test"
+            printf 'asset' > "$src/test/asset"
+            chmod 400 "$src/test/asset"
+            chmod 500 "$src/test"
+            chmod "$mode" "$src"
+            stat -f 'before=%N uid=%u gid=%g mode=%Lp' "$root/home" "$src" "$src/test"
+            if mv "$src" "$dest"; then
+              printf 'rename-%s=success\n' "$mode"
+            else
+              code=$?
+              printf 'rename-%s=failed:%s\n' "$mode" "$code"
+              chmod 700 "$src"
+              if mv "$src" "$dest"; then printf 'rename-%s-after-chmod=success\n' "$mode"; else printf 'rename-%s-after-chmod=failed\n' "$mode"; fi
+            fi
+          done
