@@ -4370,14 +4370,34 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             let n = inputs.len();
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
+            let empty_observed = BTreeMap::new();
+            let observed = trace
+                .shim
+                .as_ref()
+                .map_or(&empty_observed, |evidence| &evidence.env);
+            env_candidates.extend(observed.keys().cloned());
             env_candidates.extend(o.env.iter().cloned());
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
             let mut relevance = if hook.is_some() || trace.reads_full_environment {
-                crate::env_relevance::record_full(root, &inputs, &env_candidates, &mention, &o.env)
+                crate::env_relevance::record_full(
+                    root,
+                    &inputs,
+                    &env_candidates,
+                    &mention,
+                    &o.env,
+                    observed,
+                )
             } else {
-                crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
+                crate::env_relevance::record(
+                    root,
+                    &inputs,
+                    &env_candidates,
+                    &mention,
+                    &o.env,
+                    observed,
+                )
             };
             let mut write_targets: Vec<_> = trace
                 .file_command_writes

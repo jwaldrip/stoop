@@ -170,6 +170,8 @@ pub struct Trace {
     pub touched: HashMap<PathBuf, Touch>,
     /// The process tree opened procfs environ or executed an environment-dump utility.
     pub reads_full_environment: bool,
+    /// Runtime hook evidence for this launch, absent when no hook ran.
+    pub(crate) shim: Option<crate::shim::Evidence>,
     /// All named write targets, including ignored and outside paths.
     pub file_command_writes: HashSet<PathBuf>,
     /// Unix socket names observed absent at connect exit, independent of ignore rules.

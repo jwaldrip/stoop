@@ -27,6 +27,8 @@ mod pathutil;
 mod plan;
 mod proof;
 mod run;
+#[allow(dead_code)]
+mod shim;
 mod stepkey;
 mod summary;
 mod sync;

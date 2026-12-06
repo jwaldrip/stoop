@@ -344,6 +344,8 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
 /// Stoop's own mode selectors are not command inputs unless the command names them.
 pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name)
+        || name.starts_with("STOOP_SHIM")
+        || name == "STOOP_TEST_TRACE_DROP"
         || matches!(
             name,
             "STOOP_FULL"
@@ -378,9 +380,16 @@ pub(crate) fn requires_mention(name: &str) -> bool {
         )
 }
 
-fn direct_reason(name: &str, mention: &str, forced: &[String]) -> Option<&'static str> {
+fn direct_reason(
+    name: &str,
+    mention: &str,
+    forced: &[String],
+    observed: Option<&BTreeMap<String, &'static str>>,
+) -> Option<&'static str> {
     if forced.iter().any(|item| item == name) {
         Some("forced by --env")
+    } else if let Some(reason) = observed.and_then(|names| names.get(name)) {
+        Some(*reason)
     } else if crate::volatile::mentioned(name, mention) {
         Some("named in command")
     } else if implicit(name) {
@@ -398,6 +407,7 @@ pub(crate) fn record(
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    observed: &BTreeMap<String, &'static str>,
 ) -> EnvRelevance {
     // Environment dumps expose every name, including names absent from input files.
     let words: Vec<_> = mention
@@ -440,14 +450,14 @@ pub(crate) fn record(
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
-        return record_full(root, inputs, candidates, mention, forced);
+        return record_full(root, inputs, candidates, mention, forced, observed);
     }
     let mut scanned = scan(root, inputs, candidates);
     if scanned.shell_dump {
-        return record_full(root, inputs, candidates, mention, forced);
+        return record_full(root, inputs, candidates, mention, forced, observed);
     }
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced) {
+        if let Some(reason) = direct_reason(name, mention, forced, Some(observed)) {
             scanned
                 .reasons
                 .entry(name.clone())
@@ -503,8 +513,9 @@ pub(crate) fn record_full(
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    observed: &BTreeMap<String, &'static str>,
 ) -> EnvRelevance {
-    record_full_inner(root, inputs, candidates, mention, forced, true)
+    record_full_inner(root, inputs, candidates, mention, forced, observed, true)
 }
 
 fn record_full_inner(
@@ -513,6 +524,7 @@ fn record_full_inner(
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    observed: &BTreeMap<String, &'static str>,
     conservative: bool,
 ) -> EnvRelevance {
     let scanned = scan(root, inputs, candidates);
@@ -523,6 +535,10 @@ fn record_full_inner(
         }
         if let Some(found) = scanned.reasons.get(name) {
             *reason = found.clone();
+            return true;
+        }
+        if let Some(found) = observed.get(name) {
+            *reason = (*found).into();
             return true;
         }
         forced.contains(name)
@@ -579,7 +595,7 @@ pub(crate) fn current(
     let mut relevant = BTreeMap::new();
     let mut maybe_new = Vec::new();
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced) {
+        if let Some(reason) = direct_reason(name, mention, forced, None) {
             let reason = if reason == "counted by default" {
                 saved
                     .reasons
@@ -622,6 +638,76 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn record(
+        root: &Path,
+        inputs: &[Input],
+        candidates: &[String],
+        mention: &str,
+        forced: &[String],
+    ) -> EnvRelevance {
+        super::record(root, inputs, candidates, mention, forced, &BTreeMap::new())
+    }
+
+    fn record_full(
+        root: &Path,
+        inputs: &[Input],
+        candidates: &[String],
+        mention: &str,
+        forced: &[String],
+    ) -> EnvRelevance {
+        super::record_full(root, inputs, candidates, mention, forced, &BTreeMap::new())
+    }
+    #[test]
+    fn observed_unset_names_are_preserved_in_both_recording_modes() {
+        let observed =
+            BTreeMap::from([("GITHUB_DYNAMIC".to_string(), "read through the fake hook")]);
+        let candidates = names(&["GITHUB_DYNAMIC", "GITHUB_UNUSED"]);
+        for proof in [
+            super::record(Path::new("."), &[], &candidates, "run", &[], &observed),
+            super::record_full(Path::new("."), &[], &candidates, "run", &[], &observed),
+        ] {
+            assert_eq!(
+                proof.reasons["GITHUB_DYNAMIC"],
+                "read through the fake hook"
+            );
+            assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
+            let now = current(Path::new("."), &[], &proof, &candidates, "run", &[]).unwrap();
+            assert_eq!(now["GITHUB_DYNAMIC"], "read through the fake hook");
+            assert!(!now.contains_key("GITHUB_UNUSED"));
+        }
+    }
+
+    #[test]
+    fn forced_names_take_precedence_over_observed_names() {
+        let observed =
+            BTreeMap::from([("GITHUB_DYNAMIC".to_string(), "read through the fake hook")]);
+        let candidates = names(&["GITHUB_DYNAMIC"]);
+        let proof = super::record(
+            Path::new("."),
+            &[],
+            &candidates,
+            "run",
+            &candidates,
+            &observed,
+        );
+        assert_eq!(proof.reasons["GITHUB_DYNAMIC"], "forced by --env");
+    }
+
+    #[test]
+    fn shim_controls_require_an_explicit_mention() {
+        for name in [
+            "STOOP_SHIMS",
+            "STOOP_SHIM_DIAGNOSTIC",
+            "STOOP_SHIM_HOME",
+            "STOOP_SHIM_EVENTS",
+            "STOOP_SHIM_ORIG_NODE_OPTIONS",
+            "STOOP_TEST_TRACE_DROP",
+        ] {
+            assert!(requires_mention(name), "{name}");
+            assert_unmentioned_variable_is_irrelevant(name);
+        }
+    }
 
     static SERIAL: AtomicU64 = AtomicU64::new(0);
 
