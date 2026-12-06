@@ -593,12 +593,25 @@ pub(crate) fn current(
             } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
                 reasons.insert(name.clone(), "named in command or forced by --env".into());
             } else if !ignored.contains(name.as_str()) {
-                new_names.push(name.clone());
+                if !saved.complete || !scannable(name) {
+                    reasons.insert(
+                        name.clone(),
+                        "input scan incomplete; counted conservatively".into(),
+                    );
+                } else {
+                    new_names.push(name.clone());
+                }
             }
         }
         if !new_names.is_empty() {
             let scanned = scan(root, inputs, &new_names);
-            reasons.extend(scanned.reasons);
+            for name in new_names {
+                if let Some(reason) = scanned.reasons.get(&name) {
+                    reasons.insert(name, reason.clone());
+                } else if !scanned.complete {
+                    reasons.insert(name, "input scan incomplete; counted conservatively".into());
+                }
+            }
         }
         return Some(reasons);
     }
@@ -765,6 +778,66 @@ mod tests {
         assert!(current(Path::new("."), &[], &hook, &added, "run", &[])
             .unwrap()
             .contains_key("NEW_UNMENTIONED"));
+    }
+
+    #[test]
+    fn incomplete_scans_count_new_runner_names_in_both_modes() {
+        let fixture = Fixture::new();
+        let unreadable = Input {
+            path: "unreadable".into(),
+            id: "u".into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let candidates = names(&["GITHUB_APPEARED"]);
+        for full in [false, true] {
+            let initial = if full {
+                record_full(
+                    &fixture.0,
+                    std::slice::from_ref(&unreadable),
+                    &[],
+                    "run",
+                    &[],
+                )
+            } else {
+                record(
+                    &fixture.0,
+                    std::slice::from_ref(&unreadable),
+                    &[],
+                    "run",
+                    &[],
+                )
+            };
+            assert!(!initial.complete);
+            assert!(
+                current(
+                    &fixture.0,
+                    std::slice::from_ref(&unreadable),
+                    &initial,
+                    &candidates,
+                    "run",
+                    &[]
+                )
+                .unwrap()
+                .contains_key("GITHUB_APPEARED"),
+                "previously incomplete scan, full={full}"
+            );
+
+            let file = fixture.file("script", b"nothing relevant");
+            let initial = if full {
+                record_full(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
+            } else {
+                record(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
+            };
+            assert!(initial.complete);
+            fs::remove_file(fixture.0.join("script")).unwrap();
+            assert!(
+                current(&fixture.0, &[file], &initial, &candidates, "run", &[])
+                    .unwrap()
+                    .contains_key("GITHUB_APPEARED"),
+                "newly incomplete scan, full={full}"
+            );
+        }
     }
 
     #[test]
