@@ -36,6 +36,12 @@ pub(crate) struct EnvRelevance {
     /// Diagnostic counts from runtime hooks for the recorded launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_hooks: Option<BTreeMap<String, u32>>,
+    /// Hook names that every candidate for this key must bind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_floor: Option<BTreeSet<String>>,
+    /// A legacy proof cannot acquire a new floor without being re-recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_floor_legacy: bool,
 }
 
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
@@ -511,6 +517,8 @@ pub(crate) fn record(
         full_environment: false,
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
+        hook_floor: Some(observed.keys().cloned().collect()),
+        hook_floor_legacy: false,
     }
 }
 
@@ -533,6 +541,8 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         full_environment: true,
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
+        hook_floor: Some(BTreeSet::new()),
+        hook_floor_legacy: false,
     }
 }
 
@@ -584,6 +594,7 @@ fn record_full_inner(
         .cloned()
         .collect();
     result.complete = scanned.complete;
+    result.hook_floor = Some(observed.keys().cloned().collect());
     result
 }
 

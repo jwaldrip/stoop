@@ -720,6 +720,7 @@ fn evaluate(
     let mut proofs: Vec<Proof> = Vec::new();
     for ((index, key, age, _), saved) in steps.iter().zip(&record.steps) {
         let loaded = ctx.proofs.load(key);
+        let floor = crate::proof::environment_floor(&loaded);
         let has_legacy = loaded.iter().any(|p| p.provenance.is_none());
         let Some(proof) = loaded.into_iter().find(|p| p.digest() == saved.proof) else {
             if has_legacy {
@@ -756,6 +757,12 @@ fn evaluate(
             return decision(
                 Code::Probe,
                 format!("step {index}: probe cannot be evaluated"),
+            );
+        }
+        if !crate::proof::satisfies_environment_floor(&proof, &floor) {
+            return decision(
+                Code::Unplannable,
+                format!("step {index}: runtime hook dependencies are not bound by its proof"),
             );
         }
         proofs.push(proof);
@@ -1503,7 +1510,10 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: Some(vec![]),
-            env_relevance: None,
+            env_relevance: Some(crate::env_relevance::EnvRelevance {
+                hook_floor: Some(BTreeSet::new()),
+                ..Default::default()
+            }),
         }
     }
 
@@ -2797,6 +2807,7 @@ mod tests {
             reasons: BTreeMap::from([("GITHUB_HEAD_REF".into(), "read through a hook".into())]),
             complete: true,
             write_targets: Some(vec![]),
+            hook_floor: Some(BTreeSet::from(["GITHUB_HEAD_REF".into()])),
             ..Default::default()
         });
         f.install(vec![p]);
@@ -2808,6 +2819,30 @@ mod tests {
             assert_eq!(decision.code, Code::Unplannable);
             assert!(!decision.skip);
         }
+    }
+
+    #[test]
+    fn planner_cannot_reuse_a_proof_older_than_hook_dependencies() {
+        let mut f = Fixture::new();
+        f.install(vec![proof(vec![])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        let mut newer = proof(vec![]);
+        newer.created = 95;
+        newer.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            reasons: BTreeMap::from([("GITHUB_HEAD_REF".into(), "read through a hook".into())]),
+            hook_floor: Some(BTreeSet::from(["GITHUB_HEAD_REF".into()])),
+            ..Default::default()
+        });
+        newer
+            .env
+            .insert("GITHUB_HEAD_REF".into(), crate::run::ENV_UNSET.into());
+        f.proofs.save("sh-0", newer).unwrap();
+        let decision = f.decide(BTreeMap::from([(
+            "GITHUB_HEAD_REF".into(),
+            "feature".into(),
+        )]));
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(!decision.skip);
     }
 
     #[test]

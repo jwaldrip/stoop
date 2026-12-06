@@ -763,6 +763,90 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
+        let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(root.join("store"));
+        let opts = Opts::default();
+        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
+        let mut old: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [],
+            "env_relevance": {
+                "reasons": {}, "ignored": ["GITHUB_DYNAMIC"], "complete": true,
+                "mention_hash": mention_hash, "write_targets": [], "hook_floor": []
+            }
+        }))
+        .unwrap();
+        let mut newer: Proof = serde_json::from_value(serde_json::json!({
+            "created": 2, "argv": [], "env": {"GITHUB_DYNAMIC": "old"}, "inputs": [],
+            "env_relevance": {
+                "reasons": {"GITHUB_DYNAMIC": "read through a hook"}, "ignored": [],
+                "complete": true, "mention_hash": mention_hash, "write_targets": [],
+                "hook_floor": ["GITHUB_DYNAMIC"]
+            }
+        }))
+        .unwrap();
+        for proof in [&mut old, &mut newer] {
+            proof.cwd = Some(String::new());
+            proof.provenance = Some(trace::Provenance::current());
+            proof.allow_network = Some(false);
+            proof.ignore = Some(
+                units::universe::catalog_ignore(&root, &[], &[])
+                    .unwrap()
+                    .patterns(),
+            );
+        }
+        store.save("k", old).unwrap();
+        store.save("k", newer).unwrap();
+        let proofs = store.load_checked("k").unwrap();
+        assert_eq!(proofs.len(), 2);
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let mut cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: env(&[("GITHUB_DYNAMIC", "old")]),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let floor = crate::proof::environment_floor(&proofs);
+        let hit = |cx: &RunCx<'_>| {
+            proofs.iter().find(|proof| {
+                has_environment_floor(proof, &floor)
+                    && relevant_environment(cx, proof).is_some_and(|env| env.saved == env.current)
+            })
+        };
+        assert_eq!(hit(&cx).unwrap().created, 2);
+        if trace::supported() {
+            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
+        }
+        cx.env_now = env(&[("GITHUB_DYNAMIC", "changed")]);
+        assert!(
+            hit(&cx).is_none(),
+            "a weaker earlier proof supplied a stale hit"
+        );
+        if trace::supported() {
+            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[cfg(all(target_os = "macos", debug_assertions))]
     fn shim_diagnostic_failure_keeps_existing_proof() {
         const CHILD: &str = "STOOP_TEST_SHIM_DIAGNOSTIC_CHILD";
@@ -2904,11 +2988,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     // even when another stored proof supplied the lookup's first miss reason.
     if cx.hook.is_some() {
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
+        let floor = crate::proof::environment_floor(&lookup.proofs);
         if lookup.proofs.iter().any(|proof| {
-            proof
-                .env_relevance
-                .as_ref()
-                .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
+            !has_environment_floor(proof, &floor)
+                || proof
+                    .env_relevance
+                    .as_ref()
+                    .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
         }) {
             return finish_legacy(&cx, key, &mut lookup);
         }
@@ -3482,6 +3568,10 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     })
 }
 
+fn has_environment_floor(proof: &Proof, floor: &BTreeSet<String>) -> bool {
+    crate::proof::satisfies_environment_floor(proof, floor)
+}
+
 fn exclusions_match(
     proof: &Proof,
     excluded_now: &BTreeSet<&String>,
@@ -3824,6 +3914,7 @@ fn lookup_worker(
         reason_code = if refused { "other" } else { "no-proof" };
         first_changed_input = None;
         hit_idx = None;
+        let floor = crate::proof::environment_floor(&proofs);
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
@@ -3841,6 +3932,16 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
+            } else if !has_environment_floor(p, &floor)
+                || environment
+                    .as_ref()
+                    .is_some_and(|env| !floor.iter().all(|name| env.reasons.contains_key(name)))
+            {
+                candidate_reason = "environment";
+                vec![(
+                    "proof environment relevance".to_string(),
+                    "runtime hook dependency missing",
+                )]
             } else if environment.is_none() {
                 candidate_reason = "environment";
                 vec![(
@@ -4560,11 +4661,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             let n = inputs.len();
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
-            let empty_observed = BTreeMap::new();
-            let observed = trace
+            let mut observed = trace
                 .shim
                 .as_ref()
-                .map_or(&empty_observed, |evidence| &evidence.env);
+                .map_or_else(BTreeMap::new, |evidence| evidence.env.clone());
+            let mut inherited_floor = crate::proof::environment_floor(proofs);
+            if let Ok(latest) = store.load_checked(&key) {
+                inherited_floor.extend(crate::proof::environment_floor(&latest));
+            }
+            for name in inherited_floor {
+                observed
+                    .entry(name)
+                    .or_insert("counted by an earlier runtime hook");
+            }
             env_candidates.extend(observed.keys().cloned());
             env_candidates.extend(o.env.iter().cloned());
             env_candidates.sort();
@@ -4577,7 +4686,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &env_candidates,
                     &mention,
                     &o.env,
-                    observed,
+                    &observed,
                 )
             } else {
                 crate::env_relevance::record(
@@ -4586,7 +4695,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &env_candidates,
                     &mention,
                     &o.env,
-                    observed,
+                    &observed,
                 )
             };
             relevance.runtime_hooks = trace.shim.as_ref().and_then(|evidence| {
