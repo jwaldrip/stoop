@@ -53,6 +53,7 @@ fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
     }
     fs::write(&marker, b"changed").unwrap();
@@ -61,6 +62,30 @@ fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
     assert_ne!(first.install(), original);
     assert!(super::super::assets::verify(first.install()).is_ok());
     assert_eq!(fs::read(&marker).unwrap(), b"changed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&original).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(first.install()).unwrap().permissions().mode() & 0o777, 0o500);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let first = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let original = first.install().to_owned();
+    drop(first);
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(super::super::assets::verify(&original).is_err());
+    let second = Session::new_at(home, Vec::new()).unwrap();
+    assert_ne!(second.install(), original);
+    assert!(super::super::assets::verify(second.install()).is_ok());
+    assert_eq!(fs::metadata(second.install()).unwrap().permissions().mode() & 0o777, 0o500);
+    assert_eq!(fs::metadata(&original).unwrap().permissions().mode() & 0o777, 0o700);
 }
 
 #[test]

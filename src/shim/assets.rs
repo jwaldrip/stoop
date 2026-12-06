@@ -100,8 +100,14 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
                 return Err(error);
             }
         }
+        // macOS 15 refuses to rename a 0500 directory (probe job 146027509745);
+        // macOS 26 accepts it (probe job 146027510019). The caller holds the home
+        // lock, so keep the staging root 0700 through rename, then seal and verify.
+        // A crash before sealing leaves an invalid install that is rebuilt, not edited.
         match fs::rename(&temporary, &destination) {
             Ok(()) => {
+                set_mode(&destination, 0o500)
+                    .map_err(|error| format!("cannot seal runtime hook install: {error}"))?;
                 verify_with(&destination, &assets)?;
                 return Ok(destination);
             }
@@ -157,7 +163,11 @@ fn create_install(path: &Path, assets: &[Asset]) -> Result<(), String> {
             .map_err(|error| format!("cannot write hook asset: {error}"))?;
         set_mode(&file_path, if asset.executable { 0o500 } else { 0o400 })?;
     }
-    for directory in directories.iter().rev() {
+    for directory in directories
+        .iter()
+        .rev()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
         set_mode(&path.join(directory), 0o500)?;
     }
     Ok(())
