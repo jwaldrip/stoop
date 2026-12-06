@@ -250,6 +250,27 @@ mod tests {
         assert!(select(Some(OsStr::new("fake")), true).is_err());
     }
 
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_registry_has_no_selectable_path_shims() {
+        // PATH injection remains disabled until the launcher meets execvp semantics.
+        for runtime in all() {
+            assert!(
+                runtime.path_shims.is_empty(),
+                "{} exposes PATH shims in a release build",
+                runtime.id
+            );
+            for diagnostic in [false, true] {
+                let selected = select(Some(OsStr::new(runtime.id)), diagnostic).unwrap();
+                assert!(selected.iter().all(|runtime| runtime.path_shims.is_empty()));
+            }
+        }
+        for value in [None, Some("default"), Some("1"), Some("on")] {
+            let selected = select(value.map(OsStr::new), true).unwrap();
+            assert!(selected.iter().all(|runtime| runtime.path_shims.is_empty()));
+        }
+    }
+
     #[test]
     fn invalid_controls_never_select_a_partial_list() {
         for value in [

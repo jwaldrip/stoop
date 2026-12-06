@@ -126,6 +126,12 @@ jobs:
       - name: Build the tracer for the budget test
         # stoop: unwrapped -- bootstraps the tracer used by the next step
         run: cargo build --locked --bin stoop
+      - name: Keep PATH runtimes unavailable in release builds
+        shell: bash
+        run: |
+          set -o pipefail
+          target/debug/stoop run -- cargo test --release --bin stoop shim::runtimes::tests::release_registry_has_no_selectable_path_shims -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/shim-release-registry.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/shim-release-registry.log"
       - name: Measure setup against the 5 ms median budget
         env:
           STOOP_FULL: '1'
