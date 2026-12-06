@@ -159,12 +159,45 @@ pub(crate) fn predicted(overlay: &std::collections::BTreeMap<String, String>) ->
     let Ok(home) = home_path() else {
         return Vec::new();
     };
+    if !predictable_home(&home) {
+        return Vec::new();
+    }
     let Ok(install) = super::assets::default_install(&home) else {
         return Vec::new();
     };
     let token = "00000000000000000000000000000000";
     let events = home.join("runs").join(token).join("l0");
     planned(&runtimes, &install, &events, token, overlay)
+}
+
+/// An existing invalid home cannot become a session without a user repair.
+fn predictable_home(home: &Path) -> bool {
+    fn valid_or_absent(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(_) => private_metadata(path).is_ok(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    if !valid_or_absent(home) || !valid_or_absent(&home.join("runs")) {
+        return false;
+    }
+    match fs::symlink_metadata(home.join(".session.lock")) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o600
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn planned(

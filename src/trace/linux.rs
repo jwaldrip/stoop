@@ -4480,9 +4480,11 @@ impl Tracer<'_> {
             }
         }
         match flags.map(|i| args[i] as i32) {
-            // O_TMPFILE creates a new unnamed inode, not an alias of an existing file.
-            // A later linkat is traced separately as a write to its destination.
+            // An O_TMPFILE open writes nothing; the later linkat names the file.
             Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
+                if self.rec.is_some() {
+                    self.t.footprint.unknown = true;
+                }
                 self.touch(p, false, false);
             }
             // creat truncates the named file.

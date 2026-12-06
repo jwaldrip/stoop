@@ -8,6 +8,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[cfg(debug_assertions)]
+mod common;
 mod support;
 mod units_common;
 
@@ -1086,8 +1088,12 @@ fn t20_a_change_that_not_every_unit_reads_is_not_global() {
 #[test]
 fn runtime_hooks_preserve_sound_unit_subsets() {
     let s = Suite::new();
+    let shim = common::shim::ShimFixture::new("unit-runtime-hooks");
     success(&passed(&s, &[], &[SPLIT]));
-    let hooks = [("STOOP_SHIMS", "fake")];
+    let hooks = [
+        ("STOOP_SHIMS", "fake"),
+        ("STOOP_SHIM_HOME", shim.home.to_str().unwrap()),
+    ];
     s.clear_log();
     agree(&s, &hooks, "full");
     assert_eq!(s.launches().len(), 4, "full run and three unit proofs");
@@ -1132,6 +1138,42 @@ fn runtime_hooks_preserve_sound_unit_subsets() {
     success(&ran);
     assert_eq!(decision(&ran), "subset", "{}", stderr(&ran));
     assert_eq!(s.launches().len(), 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn newer_unhooked_candidate_does_not_hide_a_valid_hooked_subset() {
+    let s = Suite::new();
+    let shim = common::shim::ShimFixture::new("unit-runtime-import");
+    let hooks = [
+        ("STOOP_SHIMS", "fake"),
+        ("STOOP_SHIM_HOME", shim.home.to_str().unwrap()),
+    ];
+    success(&passed(&s, &hooks, &[SPLIT]));
+
+    let path = fs::read_dir(s.root.join(".stoop/proofs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let proofs = file["proofs"].as_array_mut().unwrap();
+    let mut weaker = proofs[0].clone();
+    assert!(weaker["env_relevance"]
+        .as_object_mut()
+        .unwrap()
+        .remove("active_runtime_hooks")
+        .is_some());
+    proofs.insert(0, weaker);
+    fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    edit(&s, 3);
+    s.clear_log();
+    agree(&s, &hooks, "subset");
+    assert_eq!(s.launches().len(), 2);
 }
 
 /// T21: explain names the units a change affects and no others: the two that read the changed source, not the third.

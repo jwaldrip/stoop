@@ -40,6 +40,23 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn prediction_rejects_existing_invalid_home_and_runs_paths() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    assert!(predictable_home(&home));
+    fs::write(&home, b"not a directory").unwrap();
+    assert!(!predictable_home(&home));
+    fs::remove_file(&home).unwrap();
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(predictable_home(&home));
+    drop(session);
+    fs::remove_dir(home.join("runs")).unwrap();
+    fs::write(home.join("runs"), b"not a directory").unwrap();
+    assert!(!predictable_home(&home));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn planned_hooks_match_injected_hooks_without_requiring_events() {

@@ -4294,6 +4294,7 @@ fn lookup_worker(
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
+            let missing_runtime_hook = crate::proof::missing_runtime_hook(p, runtime_hooks);
             let mut diffs: Vec<(String, &'static str)> = if p.provenance.is_none() {
                 vec![("provenance".to_string(), "missing; run once to refresh")]
             } else if !p.provenance.as_ref().is_some_and(|p| p.is_current()) {
@@ -4305,9 +4306,6 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
-            } else if let Some(id) = crate::proof::missing_runtime_hook(p, runtime_hooks) {
-                candidate_reason = "environment";
-                vec![(format!("runtime hook {id}"), "off when recorded")]
             } else if !has_environment_floor(p, &floor, enumeration_floor, o)
                 || environment.as_ref().is_some_and(|env| {
                     floor
@@ -4379,6 +4377,7 @@ fn lookup_worker(
                     .map(|m| (format!("input {}", m.path), m.why))
                     .collect();
                 if d.is_empty()
+                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -4407,6 +4406,7 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty()
+                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -4464,6 +4464,9 @@ fn lookup_worker(
                         if m.why == "removed" { "missing" } else { m.why },
                     )
                 }));
+            }
+            if let Some(id) = missing_runtime_hook {
+                diffs.push((format!("runtime hook {id}"), "off when recorded"));
             }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {

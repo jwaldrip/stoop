@@ -102,6 +102,55 @@ fn enabling_runtime_hooks_requires_a_hooked_proof() {
 
 #[cfg(unix)]
 #[test]
+fn enabling_a_hook_preserves_changed_input_witnesses() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("runtime-enable-stale-input");
+    fixture.write(
+        "driver.sh",
+        "cat watched >/dev/null\nprintf 'EXECUTED\\n'\n",
+    );
+    fixture.write("watched", "before");
+    let watched = fixture.root.join("watched");
+    let modified = std::fs::metadata(&watched).unwrap().modified().unwrap();
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let initial = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    assert!(initial.contains("stoop: recorded"), "{initial}");
+
+    fixture.write("watched", "after!");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&watched)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let result = success(&fixture.run(&argv, &[]));
+    assert!(
+        result.contains("EXECUTED")
+            && result.contains("stoop: recorded")
+            && !result.contains("not recorded"),
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_matches_a_run_when_the_shim_home_is_unusable() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("unusable-shim-home");
+    std::fs::remove_dir(&fixture.home).unwrap();
+    std::fs::write(&fixture.home, b"not a directory").unwrap();
+    fixture.write("driver.sh", "printf 'EXECUTED\\n'\n");
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let first = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let explanation = fixture.explain(&argv, &[]);
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+    let result = success(&fixture.run(&argv, &[]));
+    assert!(result.contains("stoop: skip shim:"), "{result}");
+}
+
+#[cfg(unix)]
+#[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
     let Some(shell) = shell() else { return };
     let emitter = emitter();
@@ -285,63 +334,6 @@ printf 'VECTOR=%s\n' "$2"
             "{name}: {text}"
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn anonymous_tmpfile_does_not_taint_a_runtime_install() {
-    let Some(python) = require("fake", "python3") else {
-        return;
-    };
-    let fixture = ShimFixture::new("anonymous-tmpfile");
-    fixture.write(
-        "driver.py",
-        r#"import os
-fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600)
-os.write(fd, b"temporary")
-os.close(fd)
-print("ANONYMOUS_TMPFILE")
-"#,
-    );
-    let argv = [python.to_str().unwrap(), "driver.py"];
-    let text = success(&fixture.run(&argv, &[]));
-    assert!(
-        text.contains("ANONYMOUS_TMPFILE") && text.contains("stoop: recorded"),
-        "{text}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn anonymous_tmpfile_link_into_runtime_install_is_refused() {
-    let Some(python) = require("fake", "python3") else {
-        return;
-    };
-    let fixture = ShimFixture::new("anonymous-install-link");
-    fixture.write(
-        "driver.py",
-        r#"import ctypes, os
-events = os.environ["STOOP_SHIM_EVENTS"]
-home = os.path.dirname(os.path.dirname(os.path.dirname(events)))
-install = next(os.path.join(home, name) for name in os.listdir(home) if name.startswith("v1-"))
-fd = os.open(home, os.O_TMPFILE | os.O_RDWR, 0o600)
-try:
-    os.write(fd, b"temporary")
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.linkat(fd, b"", -100, os.fsencode(os.path.join(install, "intruder")), 0x1000)
-finally:
-    os.close(fd)
-print("ATTEMPTED_INSTALL_LINK")
-"#,
-    );
-    let argv = [python.to_str().unwrap(), "driver.py"];
-    let text = success(&fixture.run(&argv, &[]));
-    assert!(
-        text.contains("ATTEMPTED_INSTALL_LINK")
-            && text.contains("not recorded")
-            && text.contains("runtime hook evidence: a command changed stoop's runtime hooks"),
-        "{text}"
-    );
 }
 
 #[cfg(target_os = "linux")]
