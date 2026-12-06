@@ -65,8 +65,14 @@ fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&original).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(first.install()).unwrap().permissions().mode() & 0o777, 0o500);
+        assert_eq!(
+            fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(first.install()).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
     }
 }
 
@@ -84,8 +90,14 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
     let second = Session::new_at(home, Vec::new()).unwrap();
     assert_ne!(second.install(), original);
     assert!(super::super::assets::verify(second.install()).is_ok());
-    assert_eq!(fs::metadata(second.install()).unwrap().permissions().mode() & 0o777, 0o500);
-    assert_eq!(fs::metadata(&original).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(second.install()).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }
 
 #[test]
