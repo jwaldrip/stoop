@@ -5731,7 +5731,7 @@ fn landing_verified(
     id: Option<&str>,
     post: &trace::identity::Post,
 ) -> bool {
-    !trace.footprint.unknown
+    !trace.footprint.writes_unknown()
         && !trace::identity::link_route_unknown(&trace.footprint)
         && trace.atomic_landings.get(key).is_some_and(|landing| {
             matches!(post, trace::identity::Post::File { stat, hash }
@@ -7106,6 +7106,9 @@ mod landing_witness_tests {
             &trace::identity::Post::FileStat(stat)
         ));
         landed.footprint.unknown = true;
+        assert!(!landing_verified(&landed, "f", Some(&matching), &post));
+        landed.footprint.unknown = false;
+        landed.footprint.received_descriptors = true;
         assert!(!landing_verified(&landed, "f", Some(&matching), &post));
     }
 

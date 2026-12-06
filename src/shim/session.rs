@@ -27,6 +27,8 @@ pub(crate) struct Session {
 pub(crate) struct LaunchShims {
     install: PathBuf,
     install_inodes: std::collections::HashSet<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    leases: Option<super::lease::InstallLeases>,
     exclusions: Vec<Exclusion>,
     run: PathBuf,
     events: PathBuf,
@@ -421,6 +423,8 @@ impl Session {
             self.token.clone().into(),
         ));
         let install_inodes = super::compose::install_inodes(&self.install)?;
+        #[cfg(target_os = "linux")]
+        let leases = super::lease::InstallLeases::acquire(&self.install, &install_inodes);
         let exclusions = vec![
             Exclusion::capture(&self.install, 0o500)?,
             Exclusion::capture(&self.run, 0o700)?,
@@ -429,6 +433,8 @@ impl Session {
         Ok(Some(LaunchShims {
             install: self.install.clone(),
             install_inodes,
+            #[cfg(target_os = "linux")]
+            leases,
             exclusions,
             run: self.run.clone(),
             events,
@@ -525,6 +531,13 @@ impl LaunchShims {
     ) {
         trace.shim_runtimes = self.runtimes.iter().map(|runtime| runtime.id).collect();
         let intact = super::assets::verify(&self.install).is_ok();
+        #[cfg(target_os = "linux")]
+        let leases = self
+            .leases
+            .as_ref()
+            .map(super::lease::InstallLeases::intact);
+        #[cfg(not(target_os = "linux"))]
+        let leases = None;
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]
         let mut scratch_verified = false;
@@ -631,6 +644,7 @@ impl LaunchShims {
                 path: Some(&self.install),
                 intact,
                 inodes: Some(&self.install_inodes),
+                leases,
             },
             scratch_verified.then_some(self.run.as_path()),
         );
