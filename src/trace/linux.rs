@@ -1201,7 +1201,7 @@ fn run_inner<'a>(
                     tr.shared_vm_tasks.insert(p);
                 }
             } else if !tr.live_tasks.contains(&p) {
-                tr.t.footprint.unknown = true;
+                probe_unknown(&mut tr.t);
             }
         }
         wait_failed = false;
@@ -1333,7 +1333,7 @@ fn run_inner<'a>(
                         Some(child) if tr.live_tasks.len() < MAX_EXEC_TASKS => {
                             tr.live_tasks.insert(child);
                         }
-                        _ => tr.t.footprint.unknown = true,
+                        _ => probe_unknown(&mut tr.t),
                     }
                 }
                 if let Some(execs) = &mut tr.execs {
@@ -2131,18 +2131,28 @@ fn is_harmless_device(path: &Path) -> bool {
         && fs::metadata(path).is_ok_and(|metadata| harmless_device(path, &metadata))
 }
 
+#[track_caller]
 fn footprint_inode(t: &mut Trace, metadata: io::Result<fs::Metadata>) {
     match metadata {
         Ok(metadata) => {
             t.footprint.inodes.insert((metadata.dev(), metadata.ino()));
         }
-        Err(_) => t.footprint.unknown = true,
+        Err(_) => probe_unknown(t),
     }
 }
 
+#[track_caller]
+fn probe_unknown(trace: &mut Trace) {
+    if !trace.footprint.unknown {
+        eprintln!("PROBE_UNKNOWN at {}", std::panic::Location::caller());
+    }
+    trace.footprint.unknown = true;
+}
+
+#[track_caller]
 fn note_symlink_write(t: &mut Trace, symlink_route: bool, live_tasks: usize) {
     if symlink_route && live_tasks > 1 {
-        t.footprint.unknown = true;
+        probe_unknown(t);
     }
 }
 
@@ -3160,12 +3170,12 @@ impl Tracer<'_> {
             return;
         }
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-            self.t.footprint.unknown = true;
+            probe_unknown(&mut self.t);
             return;
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
                 continue;
             };
             let info = PathBuf::from(format!("/proc/{pid}/fdinfo")).join(entry.file_name());
@@ -3175,7 +3185,7 @@ impl Tracer<'_> {
                     .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
             });
             let Some(flags) = flags else {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
                 continue;
             };
             if flags & libc::O_CLOEXEC as u32 != 0
@@ -3220,11 +3230,11 @@ impl Tracer<'_> {
                             .insert((metadata.dev(), metadata.ino()));
                     }
                     Some(Err(error)) if is_absent(&error) => {}
-                    _ => self.t.footprint.unknown = true,
+                    _ => probe_unknown(&mut self.t),
                 }
                 self.t.footprint.entries.insert(location.path);
             }
-            None => self.t.footprint.unknown = true,
+            None => probe_unknown(&mut self.t),
         }
         if final_link {
             match fs::canonicalize(raw) {
@@ -3237,7 +3247,7 @@ impl Tracer<'_> {
                     );
                     self.t.footprint.entries.insert(target);
                 }
-                Err(_) => self.t.footprint.unknown = true,
+                Err(_) => probe_unknown(&mut self.t),
             }
         }
         let metadata = if follows {
@@ -3254,7 +3264,7 @@ impl Tracer<'_> {
                     .insert((metadata.dev(), metadata.ino()));
             }
             Err(error) if is_absent(&error) => {}
-            Err(_) => self.t.footprint.unknown = true,
+            Err(_) => probe_unknown(&mut self.t),
         }
     }
 
@@ -4488,7 +4498,7 @@ impl Tracer<'_> {
                         self.t.footprint.unknown,
                         p.display()
                     );
-                    self.t.footprint.unknown = true;
+                    probe_unknown(&mut self.t);
                 }
                 self.touch(p, false, false);
             }
@@ -4721,7 +4731,7 @@ impl Tracer<'_> {
     fn chmod(&mut self, raw: &Path, follows: bool) {
         if !raw.is_absolute() {
             if self.rec.is_some() {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
                 self.t.oid_attrs_changed = true;
             }
             return;
@@ -4752,12 +4762,12 @@ impl Tracer<'_> {
                 self.write(raw, follows);
             }
             Err(error) if !is_absent(&error) && self.rec.is_some() => {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
                 self.t.oid_attrs_changed = true;
             }
             Err(_) => {
                 if self.rec.is_some() {
-                    self.t.footprint.unknown = true;
+                    probe_unknown(&mut self.t);
                 }
             }
         }
@@ -4836,7 +4846,7 @@ impl Tracer<'_> {
             {
                 self.owner_fd(pid, args[fd] as i32);
             } else if self.rec.is_some() {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
             }
             return;
         };
@@ -4875,7 +4885,7 @@ impl Tracer<'_> {
             if let Some(path) = &named {
                 self.footprint_write(path, true);
             } else {
-                self.t.footprint.unknown = true;
+                probe_unknown(&mut self.t);
             }
         }
         if let Some(metadata) = &identity {
@@ -4891,7 +4901,7 @@ impl Tracer<'_> {
                     .inodes
                     .insert((metadata.dev(), metadata.ino()));
             }
-            None => self.t.footprint.unknown = true,
+            None => probe_unknown(&mut self.t),
         }
         let risky = match named {
             Some(path) => {
@@ -5181,7 +5191,7 @@ impl Tracer<'_> {
                 Op::OwnerFd { fd } => self.owner_fd(pid, args[fd] as i32),
                 Op::UncertainOidState => {
                     if self.rec.is_some() {
-                        self.t.footprint.unknown = true;
+                        probe_unknown(&mut self.t);
                         self.t.oid_attrs_changed = true;
                     }
                 }
