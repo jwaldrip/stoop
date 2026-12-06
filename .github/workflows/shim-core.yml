@@ -92,6 +92,16 @@ jobs:
       - name: Build the tracer for the PATH tests
         # stoop: unwrapped -- bootstraps the tracer used by the next step
         run: cargo build --locked --bin stoop
+      - name: Inspect Python's DTrace launch path
+        # stoop: unwrapped -- this probe starts the DTrace diagnostic itself
+        env:
+          STOOP_DTRACE_DIAGNOSTIC: raw
+          STOOP_SHIMS: '0'
+        shell: bash
+        run: |
+          file "$(command -v python3)"
+          target/debug/stoop run -- /bin/sh -c '"$@"; status=$?; exit "$status"' shim python3 -c 'print("probe")' > "$RUNNER_TEMP/shim-python.out" 2> "$RUNNER_TEMP/shim-python.trace"
+          grep -E 'DTrace diagnostic (verdict|UNSOUND)|dtrace (exec|spawn)|dtrace raw SFAH' "$RUNNER_TEMP/shim-python.trace" || true
       - name: PATH shim execvp fidelity
         shell: bash
         run: |
