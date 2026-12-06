@@ -4764,7 +4764,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
         Err(why) => {
             if !o.quiet {
-                eprintln!("stoop: not recorded: {why}");
+                eprintln!(
+                    "stoop: not recorded: {}",
+                    crate::shim::events::refusal_for_display(&why.to_string(), redact_paths())
+                );
             }
         }
     }

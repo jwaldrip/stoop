@@ -2,6 +2,7 @@
 
 use super::Evidence;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -100,21 +101,29 @@ fn read_with_limits(
         }
     }
     paths.sort_unstable();
+    let mut identities = HashSet::new();
     let mut total = 0u64;
     for path in paths {
         let Some((pid, inst)) = event_name(&path) else {
             result
                 .problems
                 .push("unexpected entry in events directory".into());
-            continue;
+            break;
         };
+        let identity = (pid, inst.trim_start_matches('0').to_ascii_lowercase());
+        if !identities.insert(identity) {
+            result
+                .problems
+                .push("duplicate event instance identity".into());
+            break;
+        }
         let file = match open_file(&path) {
             Ok(file) => file,
             Err(error) => {
                 result
                     .problems
                     .push(format!("cannot open event file: {error}"));
-                continue;
+                break;
             }
         };
         let length = match file.metadata() {
@@ -123,18 +132,18 @@ fn read_with_limits(
                 result
                     .problems
                     .push("event entry is not a regular file".into());
-                continue;
+                break;
             }
             Err(error) => {
                 result
                     .problems
                     .push(format!("cannot inspect event file: {error}"));
-                continue;
+                break;
             }
         };
         if length > limits.file {
             result.problems.push("event file exceeds size limit".into());
-            continue;
+            break;
         }
         if total.saturating_add(length) > limits.total {
             result
@@ -149,11 +158,12 @@ fn read_with_limits(
             &runtime,
             &mut total,
             &mut result,
-            limits,
+            Limits {
+                file: length,
+                ..limits
+            },
         ) {
             result.problems.push(problem);
-        }
-        if total > limits.total {
             break;
         }
     }
@@ -210,8 +220,8 @@ fn read_file(
     let mut reader = BufReader::new(file);
     let mut file_bytes = 0u64;
     let mut line = Vec::new();
-    let mut seen = Vec::<bool>::new();
-    let mut count = 0usize;
+    let mut seen = HashSet::new();
+    let mut highest = 0u64;
     let mut instance = None;
     let mut sync = true;
     let mut bye = false;
@@ -237,8 +247,9 @@ fn read_file(
         if !line.ends_with(b"\n") {
             return Err("event file ends without a newline".into());
         }
-        let event: Value = serde_json::from_slice(&line)
-            .map_err(|_| "event line is not a JSON object".to_string())?;
+        let event = serde_json::from_slice::<UniqueValue>(&line)
+            .map_err(|error| format!("event line is not a JSON object: {error}"))?
+            .0;
         if !event.is_object() {
             return Err("event line is not a JSON object".into());
         }
@@ -246,19 +257,15 @@ fn read_file(
             .get("seq")
             .and_then(Value::as_u64)
             .ok_or_else(|| "event sequence is missing or invalid".to_string())?;
-        // More sequence numbers than bytes cannot form a contiguous sequence in
-        // a file within the protocol size limit. Bound allocation before indexing.
-        if seq > limits.file {
+        // A contiguous sequence ending at seq requires at least seq + 1
+        // records, and each record requires at least one byte of this file.
+        if seq >= limits.file {
             return Err("event sequence exceeds limit".into());
         }
-        let seq = seq as usize;
-        if seen.len() <= seq {
-            seen.resize(seq + 1, false);
-        }
-        if std::mem::replace(&mut seen[seq], true) {
+        if !seen.insert(seq) {
             return Err("event sequence is duplicated".into());
         }
-        count += 1;
+        highest = highest.max(seq);
         let kind = string(&event, "t")?;
         if instance.is_none() {
             if kind != "hello" || seq != 0 {
@@ -355,22 +362,97 @@ fn read_file(
             }
             "lost" | "fault" => {
                 let why = string(&event, "why")?;
-                result.problems.push(format!("{kind}: {why}"));
+                return Err(format!("{kind}: {why}"));
             }
             "bye" => bye = true,
             _ => return Err("unknown event type".into()),
         }
     }
-    if count == 0 {
+    if seen.is_empty() {
         return Ok(());
     }
-    if seen.len() != count || seen.iter().any(|found| !found) {
+    if highest != (seen.len() - 1) as u64 {
         return Err("event sequence has a gap".into());
     }
     if !sync && !bye {
         return Err("asynchronous event file has no bye".into());
     }
     Ok(())
+}
+
+// serde_json::Value keeps the last occurrence of a member. Detect duplicates
+// while decoding, including in ignored extension values, before dispatch.
+struct UniqueValue(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate object members")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|number| UniqueValue(Value::Number(number)))
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueValue(value)) = sequence.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueValue(Value::Array(values)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = entries.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate JSON member"));
+                    }
+                    values.insert(key, entries.next_value::<UniqueValue>()?.0);
+                }
+                Ok(UniqueValue(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
 }
 
 fn string<'a>(event: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -436,6 +518,16 @@ fn is_shim_name(name: &str) -> bool {
         || name
             .strip_prefix('\0')
             .is_some_and(|hex| hex.starts_with("53544f4f505f5348494d"))
+}
+
+pub(crate) fn refusal_for_display(reason: &str, redact_paths: bool) -> String {
+    // Hook reasons can contain paths in free-form fault text as well as file
+    // events, so do not try to extract a path from an untrusted string.
+    if redact_paths && reason.starts_with("runtime hook evidence:") {
+        "runtime hook evidence: [details redacted]".into()
+    } else {
+        crate::run::safe(reason)
+    }
 }
 
 #[cfg(test)]

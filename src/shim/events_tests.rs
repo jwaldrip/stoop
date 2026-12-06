@@ -95,6 +95,215 @@ fn vectors_cover_ordering_names_enumeration_and_refusals() {
 }
 
 #[test]
+fn duplicate_json_members_refuse_even_when_the_last_value_looks_valid() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!("{HELLO}{{\"t\":\"bye\",\"extension\":{{\"one\":1}},\"seq\":1}}\n"),
+    );
+    assert!(fixture.read().problems.is_empty());
+
+    let vectors = [
+        (
+            "type",
+            include_bytes!("../../shims/protocol/bad-duplicate-type.ndjson").as_slice(),
+        ),
+        (
+            "sequence",
+            include_bytes!("../../shims/protocol/bad-duplicate-sequence.ndjson").as_slice(),
+        ),
+        (
+            "sync",
+            include_bytes!("../../shims/protocol/bad-duplicate-sync.ndjson").as_slice(),
+        ),
+        (
+            "unknown",
+            include_bytes!("../../shims/protocol/bad-duplicate-unknown.ndjson").as_slice(),
+        ),
+        (
+            "nested",
+            include_bytes!("../../shims/protocol/bad-duplicate-nested.ndjson").as_slice(),
+        ),
+    ];
+    let failures: Vec<_> = vectors
+        .into_iter()
+        .filter_map(|(name, vector)| {
+            fixture.write(INSTANCE, vector);
+            let result = fixture.read();
+            (!result
+                .problems
+                .iter()
+                .any(|problem| problem.contains("duplicate JSON member")))
+            .then_some((name, result.problems))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "missing duplicate-member refusals: {failures:?}"
+    );
+}
+
+#[test]
+fn oversized_sequence_is_bounded_by_the_stream_and_stops_collection() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"bye\",\"seq\":{MAX_FILE_BYTES}}}\n\
+             {{\"t\":\"env\",\"op\":\"get\",\"name\":\"GITHUB_AFTER\",\"seq\":1}}\n"
+        ),
+    );
+    fixture.write(
+        "fedcba9876543210",
+        HELLO.replace(INSTANCE, "fedcba9876543210"),
+    );
+
+    let result = fixture.read();
+    assert_eq!(result.problems.len(), 1, "{:?}", result.problems);
+    assert!(
+        result.problems[0].contains("sequence exceeds"),
+        "{:?}",
+        result.problems
+    );
+    assert_eq!(result.evidence.hellos.get("fake"), Some(&1));
+    assert!(!result.evidence.env.contains_key("GITHUB_AFTER"));
+}
+
+#[test]
+fn lost_event_stops_later_records_and_files() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"lost\",\"why\":\"lost evidence\",\"seq\":1}}\n\
+             {{\"t\":\"env\",\"op\":\"get\",\"name\":\"GITHUB_AFTER\",\"seq\":2}}\n"
+        ),
+    );
+    fixture.write(
+        "fedcba9876543210",
+        HELLO.replace(INSTANCE, "fedcba9876543210"),
+    );
+
+    let result = fixture.read();
+    assert_eq!(result.problems, ["lost: lost evidence"]);
+    assert_eq!(result.evidence.hellos.get("fake"), Some(&1));
+    assert!(!result.evidence.env.contains_key("GITHUB_AFTER"));
+}
+
+#[test]
+fn duplicate_instance_identities_refuse_even_with_distinct_filenames() {
+    let mut accepted = Vec::new();
+    for (case, filename, contents) in [
+        (
+            "pid padding",
+            format!("01-{INSTANCE}.ndjson"),
+            HELLO.to_owned(),
+        ),
+        (
+            "hex case",
+            "01-0123456789ABCDEF.ndjson".to_owned(),
+            HELLO.replace(INSTANCE, "0123456789ABCDEF"),
+        ),
+        (
+            "hex padding",
+            "1-000123456789abcdef.ndjson".to_owned(),
+            HELLO.replace(INSTANCE, "000123456789abcdef"),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(INSTANCE, HELLO);
+        fs::write(fixture.0.join(filename), contents).unwrap();
+        let result = fixture.read();
+        if !result
+            .problems
+            .iter()
+            .any(|problem| problem.contains("duplicate event instance identity"))
+        {
+            accepted.push((case, result.problems));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "duplicate identities accepted: {accepted:?}"
+    );
+
+    let distinct = Fixture::new();
+    distinct.write(INSTANCE, HELLO);
+    fs::write(
+        distinct.0.join(format!("2-{INSTANCE}.ndjson")),
+        HELLO.replace("\"pid\":1", "\"pid\":2"),
+    )
+    .unwrap();
+    assert!(distinct.read().problems.is_empty());
+}
+
+fn event_refusal(event: Value) -> String {
+    let fixture = Fixture::new();
+    fixture.write(INSTANCE, format!("{HELLO}{event}\n"));
+    let mut trace = crate::trace::Trace::default();
+    let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+    crate::shim::compose::apply(
+        &mut trace,
+        fixture.read(),
+        &ignore,
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    trace.unsound.into_iter().next().expect("expected refusal")
+}
+
+#[test]
+fn refusal_display_escapes_hook_text_and_paths() {
+    let text = "/secret-refusal-path\n::error::forged\u{1b}[31m\u{202e}";
+    let events = [
+        serde_json::json!({"t":"lost", "why":text, "seq":1}),
+        serde_json::json!({"t":"fault", "why":text, "seq":1}),
+        serde_json::json!({"t":"file", "op":"open", "p":text, "ok":true, "seq":1}),
+    ];
+    let failures: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| {
+            let reason = event_refusal(event);
+            let shown = refusal_for_display(&reason, false);
+            (!(shown.contains("\\u{a}")
+                && shown.contains("\\u{1b}")
+                && shown.contains("\\u{202e}")
+                && shown.contains("%3A%3A")
+                && !shown.contains('\n')
+                && !shown.contains('\u{1b}')))
+            .then_some(shown)
+        })
+        .collect();
+    assert!(failures.is_empty(), "unsafe refusal output: {failures:?}");
+}
+
+#[test]
+fn refusal_display_redacts_hook_paths_and_freeform_details() {
+    let text = "/secret-refusal-path";
+    let events = [
+        serde_json::json!({"t":"lost", "why":text, "seq":1}),
+        serde_json::json!({"t":"fault", "why":text, "seq":1}),
+        serde_json::json!({"t":"file", "op":"open", "p":text, "ok":true, "seq":1}),
+    ];
+    let failures: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| {
+            let reason = event_refusal(event);
+            assert!(reason.contains("secret-refusal-path"), "{reason}");
+            let shown = refusal_for_display(&reason, true);
+            (shown.contains("secret-refusal-path") || !shown.contains("[details redacted]"))
+                .then_some(shown)
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "unredacted refusal output: {failures:?}"
+    );
+}
+
+#[test]
 fn framing_hello_sequence_and_record_validation_are_fail_closed() {
     let fixture = Fixture::new();
     let cases = [
