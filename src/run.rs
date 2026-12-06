@@ -763,6 +763,84 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn fresh_unhooked_recording_binds_empty_floor_and_matches_unchanged_inputs() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-unhooked-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("input"), b"unchanged").unwrap();
+        let input: Input = serde_json::from_value(serde_json::json!({
+            "path": "input",
+            "id": format!("f:{}", blake3::hash(b"unchanged").to_hex())
+        }))
+        .unwrap();
+        let store = Store::new(root.join("store"));
+        let opts = Opts::default();
+        let relevance = crate::env_relevance::record(
+            &root,
+            std::slice::from_ref(&input),
+            &[],
+            &command_mentions(&opts),
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(relevance.hook_floor, Some(BTreeSet::new()));
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "env": {}, "inputs": [input],
+            "env_relevance": relevance
+        }))
+        .unwrap();
+        proof.cwd = Some(String::new());
+        proof.provenance = Some(trace::Provenance::current());
+        proof.allow_network = Some(false);
+        proof.ignore = Some(
+            units::universe::catalog_ignore(&root, &[], &[])
+                .unwrap()
+                .patterns(),
+        );
+        store.save("k", proof).unwrap();
+        let saved = store.load_checked("k").unwrap();
+        assert_eq!(
+            saved[0].env_relevance.as_ref().unwrap().hook_floor,
+            Some(BTreeSet::new())
+        );
+        assert!(has_environment_floor(
+            &saved[0],
+            &crate::proof::environment_floor(&saved)
+        ));
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let environment = relevant_environment(&cx, &saved[0]).unwrap();
+        assert_eq!(environment.saved, environment.current);
+        assert!(verify(&root, &saved[0].inputs, true).is_empty());
+        if trace::supported() {
+            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
         let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1109,10 +1187,19 @@ mod env_diagnostics_tests {
             "a missing ordinary target parent must refuse even for unrelated spellings"
         );
         std::fs::write(root.join("existing"), b"").unwrap();
-        assert!(!file_command_targets_match_with(
+        assert!(file_command_targets_match_with(
             &root,
             &relevance,
             &[root.join("existing")]
+        ));
+        let existing_target = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["existing".into()]),
+            ..Default::default()
+        };
+        assert!(file_command_targets_match_with(
+            &root,
+            &existing_target,
+            &[root.join("Scratch/sub/output")]
         ));
         let same_parent = crate::env_relevance::EnvRelevance {
             write_targets: Some(vec!["OUTPUT".into()]),
@@ -3513,14 +3600,6 @@ fn file_command_targets_match_with(
                 let parent = std::fs::metadata(path.parent()?).ok()?;
                 parent.is_dir().then_some(parent)
             };
-            let dest_parent = if dest_meta.is_none() {
-                let Some(parent) = missing_parent(dest) else {
-                    return false;
-                };
-                Some(parent)
-            } else {
-                None
-            };
             for target in targets {
                 let path = crate::pathutil::from_key(root, target);
                 if path == *dest {
@@ -3537,14 +3616,6 @@ fn file_command_targets_match_with(
                     }
                     Err(_) => return false,
                 };
-                let target_parent = if meta.is_none() {
-                    let Some(parent) = missing_parent(&path) else {
-                        return false;
-                    };
-                    Some(parent)
-                } else {
-                    None
-                };
                 match (&dest_meta, &meta) {
                     (Some(dest), Some(target))
                         if dest.dev() == target.dev() && dest.ino() == target.ino() =>
@@ -3553,7 +3624,7 @@ fn file_command_targets_match_with(
                     }
                     (None, None) => {
                         let (Some(dest_parent), Some(target_parent)) =
-                            (&dest_parent, &target_parent)
+                            (missing_parent(dest), missing_parent(&path))
                         else {
                             return false;
                         };

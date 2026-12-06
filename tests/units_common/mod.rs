@@ -924,6 +924,10 @@ struct ModelEnvRelevance {
     full_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_floor: Option<std::collections::BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hook_floor_legacy: bool,
 }
 
 #[derive(serde::Deserialize)]

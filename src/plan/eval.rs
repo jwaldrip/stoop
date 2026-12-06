@@ -2803,6 +2803,33 @@ mod tests {
     }
 
     #[test]
+    fn fresh_unhooked_recording_plans_a_skip() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![input("dir/a", &file_id(b"tracked"))]);
+        p.env_relevance = Some(crate::env_relevance::record(
+            &f.root,
+            &p.inputs,
+            &[],
+            "",
+            &[],
+            &BTreeMap::new(),
+        ));
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Proved);
+        assert!(decision.skip);
+    }
+
+    #[test]
+    fn planner_refuses_a_proof_without_the_hook_floor_marker() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.env_relevance.as_mut().unwrap().hook_floor = None;
+        f.install(vec![p]);
+        assert!(!f.decide(BTreeMap::new()).skip);
+    }
+
+    #[test]
     fn planner_refuses_hook_observations_without_recorded_values() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);

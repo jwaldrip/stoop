@@ -145,6 +145,13 @@ impl Fixture {
         }
         // Preserve the recorded trace but give the current-format tests an explicit option.
         proof.allow_network = Some(false);
+        if current_semantics {
+            // Model a fresh recording while leaving the historical fixture untouched.
+            proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
+                hook_floor: Some(Default::default()),
+                ..Default::default()
+            });
+        }
         let proof = if with_ids {
             with_blob_ids(&root, proof)
         } else {

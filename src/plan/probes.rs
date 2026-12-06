@@ -210,7 +210,10 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 env_excluded: vec![],
                 restore: None,
                 env_learned: Some(vec![]),
-                env_relevance: None,
+                env_relevance: Some(crate::env_relevance::EnvRelevance {
+                    hook_floor: Some(Default::default()),
+                    ..Default::default()
+                }),
             };
             proof::Store::new(r.store()).save(step, p.clone()).unwrap();
             steps.push(StepRecord {
