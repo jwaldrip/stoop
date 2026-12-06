@@ -970,6 +970,18 @@ fn node_fs_edge_stateful_url_is_not_evaluated_twice() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn node_fs_edge_path_monkeypatch_does_not_run_for_observation() {
+    edge_compare("path-monkey");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_fs_edge_reflect_monkeypatch_does_not_run_for_observation() {
+    edge_compare("reflect-monkey");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn node_fs_edge_read_stream_preserves_custom_emit() {
     edge_compare("stream-custom");
 }

@@ -80,6 +80,23 @@
     const getDescriptor = Object.getOwnPropertyDescriptor;
     const ownKeys = Reflect.ownKeys;
     const stringFromIndex = String;
+    const apply = Reflect.apply;
+    const isWindows = process.platform === 'win32';
+    const currentDirectory = process.cwd.bind(process);
+    const pathIsAbsolute = fsPath.isAbsolute;
+    const pathParse = fsPath.parse;
+    const pathResolve = fsPath.resolve;
+    const pathSeparator = fsPath.sep;
+    const bufferFrom = Buffer.from.bind(Buffer);
+    const bufferConcat = Buffer.concat.bind(Buffer);
+    const bufferText = Function.call.bind(Buffer.prototype.toString);
+    const bufferEquals = Function.call.bind(Buffer.prototype.equals);
+    const bufferIncludes = Function.call.bind(Buffer.prototype.includes);
+    const stringIncludes = Function.call.bind(String.prototype.includes);
+    const stringSlice = Function.call.bind(String.prototype.slice);
+    const stringStartsWith = Function.call.bind(String.prototype.startsWith);
+    const stringUpper = Function.call.bind(String.prototype.toUpperCase);
+    const { O_CREAT, O_TRUNC, O_APPEND, O_WRONLY, O_RDWR } = fs.constants;
     const typedArrayPrototype = getPrototypeOf(Uint8Array.prototype);
     const typedBuffer = getDescriptor(typedArrayPrototype, 'buffer').get;
     const typedOffset = getDescriptor(typedArrayPrototype, 'byteOffset').get;
@@ -91,7 +108,7 @@
     const urlGetters = ['protocol', 'hostname', 'pathname'].map(key => [key, getDescriptor(URL.prototype, key)]);
     const metadata = fs.lstatSync(eventDir);
     if (!metadata.isDirectory()) return;
-    if (process.platform !== 'win32' &&
+    if (!isWindows &&
         ((metadata.mode & 0o7777) !== 0o700 || metadata.uid !== process.geteuid())) return;
 
     const inst = randomBytes(16).toString('hex');
@@ -120,9 +137,9 @@
       if (spawnDepth || (name !== undefined && typeof name !== 'string')) return;
       guarded(() => {
         if (name !== undefined) {
-          if (!name || name.includes('\0') || name.includes('=')) return;
-          const reserved = process.platform === 'win32' ? name.toUpperCase() : name;
-          if (reserved.startsWith('STOOP_SHIM')) return;
+          if (!name || stringIncludes(name, '\0') || stringIncludes(name, '=')) return;
+          const reserved = isWindows ? stringUpper(name) : name;
+          if (stringStartsWith(reserved, 'STOOP_SHIM')) return;
         }
         if (name !== undefined && !names.has(name)) {
           if (names.size >= 4096) {
@@ -146,35 +163,40 @@
       try {
         if (isProxy(value)) return null;
         if (isUint8Array(value)) {
-          const bytes = Buffer.from(
-            Reflect.apply(typedBuffer, value, []),
-            Reflect.apply(typedOffset, value, []),
-            Reflect.apply(typedLength, value, []),
+          const bytes = bufferFrom(
+            apply(typedBuffer, value, []),
+            apply(typedOffset, value, []),
+            apply(typedLength, value, []),
           );
-          const text = bytes.toString('utf8');
-          if (Buffer.from(text).equals(bytes)) value = text;
-          else if (process.platform !== 'win32') {
-            const path = bytes[0] === 47 ? bytes : Buffer.concat([Buffer.from(process.cwd() + '/'), bytes]);
-            return path.includes(0) ? null : { px: path.toString('hex') };
+          const text = bufferText(bytes, 'utf8');
+          if (bufferEquals(bufferFrom(text), bytes)) value = text;
+          else if (!isWindows) {
+            const path = bytes[0] === 47 ? bytes : bufferConcat([bufferFrom(currentDirectory() + '/'), bytes]);
+            return bufferIncludes(path, 0) ? null : { px: bufferText(path, 'hex') };
           } else return null;
         }
         if (value instanceof URL) {
-          if (getPrototypeOf(value) !== URL.prototype ||
-              urlGetters.some(([key, descriptor]) => getDescriptor(value, key) ||
-                getDescriptor(URL.prototype, key)?.get !== descriptor?.get)) return null;
+          if (getPrototypeOf(value) !== URL.prototype) return null;
+          for (let i = 0; i < urlGetters.length; i++) {
+            const key = urlGetters[i][0];
+            const descriptor = urlGetters[i][1];
+            if (getDescriptor(value, key) || getDescriptor(URL.prototype, key)?.get !== descriptor?.get) return null;
+          }
           value = fileURLToPath(value);
         }
-        if (typeof value !== 'string' || value.includes('\0')) return null;
-        if (process.platform === 'win32') {
-          if (fsPath.isAbsolute(value)) {
-            if (/^[\\/](?![\\/])/.test(value)) return { p: fsPath.parse(process.cwd()).root + value.slice(1) };
+        if (typeof value !== 'string' || stringIncludes(value, '\0')) return null;
+        if (isWindows) {
+          if (pathIsAbsolute(value)) {
+            const slash = c => c === '/' || c === '\\';
+            if (slash(value[0]) && !slash(value[1])) return { p: pathParse(currentDirectory()).root + stringSlice(value, 1) };
             return { p: value };
           }
-          if (/^[A-Za-z]:/.test(value)) {
-            return { p: fsPath.resolve(value.slice(0, 2) + '.') + '\\' + value.slice(2) };
+          const letter = value[0];
+          if (value[1] === ':' && ((letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z'))) {
+            return { p: pathResolve(stringSlice(value, 0, 2) + '.') + '\\' + stringSlice(value, 2) };
           }
-        } else if (fsPath.isAbsolute(value)) return { p: value };
-        return { p: process.cwd() + fsPath.sep + value };
+        } else if (pathIsAbsolute(value)) return { p: value };
+        return { p: currentDirectory() + pathSeparator + value };
       } catch (_) {
         return null;
       }
@@ -202,9 +224,8 @@
       if (typeof flag === 'string') return flag === 'r' || flag === 'r+' || flag === 'rs' ||
         flag === 'rs+' || flag === 'sr' || flag === 'sr+';
       if (typeof flag === 'number') {
-        const c = fs.constants;
-        return !(flag & (c.O_CREAT | c.O_TRUNC | c.O_APPEND)) &&
-          (flag & (c.O_WRONLY | c.O_RDWR)) !== c.O_WRONLY;
+        return !(flag & (O_CREAT | O_TRUNC | O_APPEND)) &&
+          (flag & (O_WRONLY | O_RDWR)) !== O_WRONLY;
       }
       // An unusual argument is left to Node's own validation.
       return true;
@@ -248,7 +269,7 @@
       function wrapped(...args) {
         const path = trackedPath(args, flags);
         try {
-          const result = Reflect.apply(original, this, args);
+          const result = apply(original, this, args);
           fileEvent(op, path, exists ? Boolean(result) : !((op === 'stat' || op === 'lstat') && result === undefined));
           return result;
         } catch (error) {
@@ -265,13 +286,13 @@
       function wrapped(...args) {
         const path = trackedPath(args, flags);
         let result;
-        try { result = Reflect.apply(original, this, args); }
+        try { result = apply(original, this, args); }
         catch (error) { failedFileEvent(op, path, error); throw error; }
         const constructor = getDescriptor(promisePrototype, 'constructor');
         const species = getDescriptor(promiseConstructor, Symbol.species);
         if (!isPromise(result) || getPrototypeOf(result) !== promisePrototype ||
             constructor?.value !== promiseConstructor || species?.get !== promiseSpecies?.get) return result;
-        return Reflect.apply(promiseThen, result, [
+        return apply(promiseThen, result, [
           value => { fileEvent(op, path, exists ? Boolean(value) : !((op === 'stat' || op === 'lstat') && value === undefined)); return value; },
           error => { failedFileEvent(op, path, error); throw error; },
         ]);
@@ -292,10 +313,10 @@
             if (exists) fileEvent(op, path, Boolean(values[0]));
             else if (values[0] == null) fileEvent(op, path, true);
             else failedFileEvent(op, path, values[0]);
-            return Reflect.apply(callback, this, values);
+            return apply(callback, this, values);
           };
         }
-        try { return Reflect.apply(original, this, args); }
+        try { return apply(original, this, args); }
         catch (error) { failedFileEvent(op, path, error); throw error; }
       }
       const custom = {};
@@ -350,7 +371,7 @@
         const suppress = plainInheritedSpawn(name, args);
         if (suppress) spawnDepth++;
         if (shell) shellDepth++;
-        try { return Reflect.apply(original, this, args); }
+        try { return apply(original, this, args); }
         finally {
           if (suppress) spawnDepth--;
           if (shell) shellDepth--;

@@ -13,6 +13,22 @@ async function main() {
     case 'symlink':
       console.log(fs.readFileSync('link/../payload.txt', 'utf8'));
       break;
+    case 'path-monkey': {
+      const original = path.isAbsolute;
+      let calls = 0;
+      path.isAbsolute = function (...args) { calls++; return original(...args); };
+      try { console.log(fs.readFileSync('input.txt', 'utf8') + ':calls=' + calls); }
+      finally { path.isAbsolute = original; }
+      break;
+    }
+    case 'reflect-monkey': {
+      const original = Reflect.apply;
+      let calls = 0;
+      Reflect.apply = function (...args) { calls++; return original(...args); };
+      try { console.log(fs.readFileSync('input.txt', 'utf8') + ':calls=' + calls); }
+      finally { Reflect.apply = original; }
+      break;
+    }
     case 'url': {
       const first = pathToFileURL(path.resolve('input.txt')).pathname;
       const second = pathToFileURL(path.resolve('other.txt')).pathname;
