@@ -792,11 +792,13 @@ mod env_diagnostics_tests {
         proof.cwd = Some(String::new());
         proof.provenance = Some(trace::Provenance::current());
         proof.allow_network = Some(false);
-        proof.ignore = Some(
-            units::universe::catalog_ignore(&root, &[], &[])
-                .unwrap()
-                .patterns(),
-        );
+        if trace::supported() {
+            proof.ignore = Some(
+                units::universe::catalog_ignore(&root, &[], &[])
+                    .unwrap()
+                    .patterns(),
+            );
+        }
         store.save("k", proof).unwrap();
         let saved = store.load_checked("k").unwrap();
         assert_eq!(
@@ -869,11 +871,13 @@ mod env_diagnostics_tests {
             proof.cwd = Some(String::new());
             proof.provenance = Some(trace::Provenance::current());
             proof.allow_network = Some(false);
-            proof.ignore = Some(
-                units::universe::catalog_ignore(&root, &[], &[])
-                    .unwrap()
-                    .patterns(),
-            );
+            if trace::supported() {
+                proof.ignore = Some(
+                    units::universe::catalog_ignore(&root, &[], &[])
+                        .unwrap()
+                        .patterns(),
+                );
+            }
         }
         store.save("k", old).unwrap();
         store.save("k", newer).unwrap();

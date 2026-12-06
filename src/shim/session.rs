@@ -436,9 +436,7 @@ impl LaunchShims {
         real_root: &Path,
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
-        let (events, streams) = self.read_with_streams();
-        #[cfg(unix)]
-        let mut events = events;
+        let (mut events, streams) = self.read_with_streams();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -480,7 +478,19 @@ impl LaunchShims {
             }
         }
         #[cfg(not(unix))]
-        let _ = streams;
+        {
+            let _ = streams;
+            if trace
+                .file_command_writes
+                .iter()
+                .chain(trace.written.iter())
+                .any(|path| path.starts_with(&self.events))
+            {
+                events
+                    .problems
+                    .push("a traced event file cannot be reconciled on this platform".into());
+            }
+        }
         super::compose::apply_pinned(
             trace,
             events,

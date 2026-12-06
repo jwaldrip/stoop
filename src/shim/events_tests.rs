@@ -256,7 +256,11 @@ fn event_refusal(event: Value) -> String {
 
 #[test]
 fn refusal_display_escapes_hook_text_and_paths() {
-    let text = "/secret-refusal-path\n::error::forged\u{1b}[31m\u{202e}";
+    let text = if cfg!(windows) {
+        "C:\\secret-refusal-path\n::error::forged\u{1b}[31m\u{202e}"
+    } else {
+        "/secret-refusal-path\n::error::forged\u{1b}[31m\u{202e}"
+    };
     let events = [
         serde_json::json!({"t":"lost", "why":text, "seq":1}),
         serde_json::json!({"t":"fault", "why":text, "seq":1}),
@@ -281,7 +285,11 @@ fn refusal_display_escapes_hook_text_and_paths() {
 
 #[test]
 fn refusal_display_redacts_hook_paths_and_freeform_details() {
-    let text = "/secret-refusal-path";
+    let text = if cfg!(windows) {
+        "C:\\secret-refusal-path"
+    } else {
+        "/secret-refusal-path"
+    };
     let events = [
         serde_json::json!({"t":"lost", "why":text, "seq":1}),
         serde_json::json!({"t":"fault", "why":text, "seq":1}),
