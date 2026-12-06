@@ -34,7 +34,7 @@ pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, Stri
 }
 
 #[cfg(test)]
-fn apply(
+pub(crate) fn apply(
     trace: &mut Trace,
     collection: Collected,
     ignore: &Ignore,
@@ -180,11 +180,21 @@ pub(crate) fn apply_pinned(
                         }))
             })
     });
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let uncertain_written = install.is_some()
+        && trace.file_command_writes.iter().any(|path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).map_or(true, |metadata| {
+                install_inodes
+                    .is_none_or(|inodes| inodes.contains(&(metadata.dev(), metadata.ino())))
+            })
+        });
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    let uncertain_written = false;
     let inode_written = install.is_some()
         && (install_inodes.is_none_or(|inodes| !inodes.is_disjoint(&trace.footprint.inodes))
             || trace.footprint.unknown
-            || (cfg!(not(target_os = "linux"))
-                && (!trace.written.is_empty() || !trace.file_command_writes.is_empty())));
+            || uncertain_written);
     if !install_intact || install_written || inode_written {
         trace
             .unsound

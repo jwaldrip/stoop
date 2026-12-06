@@ -424,3 +424,35 @@ fn missing_written_event_stream_refuses_recording() {
         trace.unsound
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    fs::write(launch.events().join("1-0123456789abcdef.ndjson"), b"").unwrap();
+    let hello = format!(
+        "{{\"t\":\"hello\",\"v\":1,\"run\":\"{}\",\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":2,\"ppid\":0,\"inst\":\"0123456789abcdef\",\"sync\":true,\"seq\":0}}\n",
+        launch.token
+    );
+    fs::write(launch.events().join("2-0123456789abcdef.ndjson"), hello).unwrap();
+    let result = launch.read();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert_eq!(result.evidence.hellos["fake"], 1);
+    let mut trace = crate::trace::Trace::default();
+    trace
+        .file_command_writes
+        .insert(launch.events().join("1-0123456789abcdef.ndjson"));
+    trace
+        .file_command_writes
+        .insert(launch.events().join("2-0123456789abcdef.ndjson"));
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}

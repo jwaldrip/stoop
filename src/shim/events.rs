@@ -66,6 +66,180 @@ pub(crate) fn read(
     read_with_limits(directory, token, runtime, LIMITS)
 }
 
+/// Read through the directory opened before launch, rather than reopening its name.
+#[cfg(unix)]
+pub(crate) fn read_pinned(
+    directory: &File,
+    token: &str,
+    runtime: impl Fn(&str) -> Option<Runtime>,
+) -> (Collected, std::collections::HashMap<OsString, (u64, u64)>) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
+
+    let mut result = Collected::default();
+    let mut streams = std::collections::HashMap::new();
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        result.problems.push(format!(
+            "cannot open events directory: {}",
+            io::Error::last_os_error()
+        ));
+        return (result, streams);
+    }
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        result
+            .problems
+            .push(format!("cannot read events directory: {error}"));
+        return (result, streams);
+    }
+    let mut names = Vec::new();
+    loop {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                result
+                    .problems
+                    .push(format!("cannot read events directory: {error}"));
+            }
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if names.len() == LIMITS.files {
+            result
+                .problems
+                .push("event file count exceeds limit".into());
+            break;
+        }
+        names.push(OsString::from_vec(name.to_vec()));
+    }
+    unsafe { libc::closedir(dir) };
+    if !result.problems.is_empty() {
+        return (result, streams);
+    }
+    names.sort_unstable();
+    let mut identities = HashSet::new();
+    let mut total = 0u64;
+    for name in names {
+        let Some((pid, inst)) = event_name(Path::new(&name)) else {
+            result
+                .problems
+                .push("unexpected entry in events directory".into());
+            break;
+        };
+        if !identities.insert((pid, inst.trim_start_matches('0').to_ascii_lowercase())) {
+            result
+                .problems
+                .push("duplicate event instance identity".into());
+            break;
+        }
+        let Ok(cname) = std::ffi::CString::new(name.as_bytes()) else {
+            result.problems.push("invalid event file name".into());
+            break;
+        };
+        let open = || {
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(unsafe { File::from_raw_fd(fd) })
+            }
+        };
+        let file = match open() {
+            Ok(file) => file,
+            Err(error) => {
+                result
+                    .problems
+                    .push(format!("cannot open event file: {error}"));
+                break;
+            }
+        };
+        let before = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                result
+                    .problems
+                    .push("event entry is not a regular file".into());
+                break;
+            }
+        };
+        if before.len() > LIMITS.file || total.saturating_add(before.len()) > LIMITS.total {
+            result.problems.push("event bytes exceed size limit".into());
+            break;
+        }
+        if let Err(problem) = read_file(
+            file,
+            token,
+            (pid, &inst),
+            &runtime,
+            &mut total,
+            &mut result,
+            Limits {
+                file: before.len(),
+                ..LIMITS
+            },
+        ) {
+            result.problems.push(problem);
+            break;
+        }
+        let unchanged = open().and_then(|file| file.metadata()).is_ok_and(|after| {
+            after.is_file()
+                && (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ) == (
+                    after.dev(),
+                    after.ino(),
+                    after.len(),
+                    after.mtime(),
+                    after.mtime_nsec(),
+                    after.ctime(),
+                    after.ctime_nsec(),
+                )
+        });
+        if !unchanged {
+            result
+                .problems
+                .push("event file changed during collection".into());
+            break;
+        }
+        streams.insert(name, (before.dev(), before.ino()));
+    }
+    (result, streams)
+}
+
 fn read_with_limits(
     directory: &Path,
     token: &str,

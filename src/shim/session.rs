@@ -37,6 +37,8 @@ pub(crate) struct LaunchShims {
     run_id: (u64, u64),
     #[cfg(unix)]
     events_id: (u64, u64),
+    #[cfg(unix)]
+    events_directory: File,
 }
 
 #[derive(Clone)]
@@ -272,6 +274,20 @@ impl Session {
             use std::os::unix::fs::MetadataExt;
             (events_metadata.dev(), events_metadata.ino())
         };
+        #[cfg(unix)]
+        let events_directory = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&events)
+                .map_err(|error| format!("cannot pin runtime hook events: {error}"))?;
+            let metadata = directory.metadata().map_err(|error| error.to_string())?;
+            if (metadata.dev(), metadata.ino()) != events_id {
+                return Err("runtime hook evidence directory changed while opening".into());
+            }
+            directory
+        };
         #[cfg(not(unix))]
         let _ = events_metadata;
         let get = |name: &OsStr| std::env::var_os(name);
@@ -334,6 +350,8 @@ impl Session {
             run_id: self.run_id,
             #[cfg(unix)]
             events_id,
+            #[cfg(unix)]
+            events_directory,
             edits,
         }))
     }
@@ -355,6 +373,15 @@ impl LaunchShims {
     }
 
     pub(crate) fn read(&self) -> super::events::Collected {
+        self.read_with_streams().0
+    }
+
+    fn read_with_streams(
+        &self,
+    ) -> (
+        super::events::Collected,
+        std::collections::HashMap<std::ffi::OsString, (u64, u64)>,
+    ) {
         let directories_valid = private_metadata(&self.run).and_then(|run| {
             let events = private_metadata(&self.events)?;
             #[cfg(unix)]
@@ -371,12 +398,15 @@ impl LaunchShims {
             Ok(())
         });
         if let Err(problem) = directories_valid {
-            return super::events::Collected {
-                problems: vec![problem],
-                ..Default::default()
-            };
+            return (
+                super::events::Collected {
+                    problems: vec![problem],
+                    ..Default::default()
+                },
+                Default::default(),
+            );
         }
-        super::events::read(&self.events, &self.token, |id| {
+        let runtime = |id: &str| {
             self.runtimes
                 .iter()
                 .find(|runtime| runtime.id == id)
@@ -384,7 +414,18 @@ impl LaunchShims {
                     id: runtime.id,
                     reason: runtime.reason,
                 })
-        })
+        };
+        #[cfg(unix)]
+        {
+            super::events::read_pinned(&self.events_directory, &self.token, runtime)
+        }
+        #[cfg(not(unix))]
+        {
+            (
+                super::events::read(&self.events, &self.token, runtime),
+                Default::default(),
+            )
+        }
     }
 
     pub(crate) fn collect(
@@ -395,7 +436,49 @@ impl LaunchShims {
         real_root: &Path,
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
-        let events = self.read();
+        let (mut events, streams) = self.read_with_streams();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let canonical_events = self
+                .exclusions
+                .iter()
+                .find(|exclusion| exclusion.path == self.run)
+                .and_then(|exclusion| {
+                    self.events
+                        .file_name()
+                        .map(|name| exclusion.canonical.join(name))
+                });
+            for path in trace.file_command_writes.iter().chain(trace.written.iter()) {
+                let relative = path.strip_prefix(&self.events).ok().or_else(|| {
+                    canonical_events
+                        .as_ref()
+                        .and_then(|events| path.strip_prefix(events).ok())
+                });
+                let Some(relative) = relative else { continue };
+                let Some(name) = relative
+                    .file_name()
+                    .filter(|_| relative.components().count() == 1)
+                else {
+                    events
+                        .problems
+                        .push("event write had an ambiguous path".into());
+                    continue;
+                };
+                let matches = streams.get(name).is_some_and(|identity| {
+                    fs::symlink_metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file() && (metadata.dev(), metadata.ino()) == *identity
+                    })
+                });
+                if !matches {
+                    events
+                        .problems
+                        .push("a traced event file is missing or changed".into());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = streams;
         super::compose::apply_pinned(
             trace,
             events,
