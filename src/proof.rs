@@ -108,7 +108,8 @@ impl Proof {
             let closing = bytes.pop();
             debug_assert_eq!(closing, Some(b']'));
             bytes.extend_from_slice(b",{\"env_relevance\":");
-            serde_json::to_writer(&mut bytes, relevance).expect("environment relevance serializes");
+            serde_json::to_writer(&mut bytes, &relevance.identity())
+                .expect("environment relevance serializes");
             bytes.extend_from_slice(b"}]");
         }
         if let Some(learned) = &self.env_learned {
@@ -296,7 +297,8 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.outputs == b.outputs
         && a.removed == b.removed
         && a.env == b.env
-        && a.env_relevance == b.env_relevance
+        && a.env_relevance.as_ref().map(|r| r.identity())
+            == b.env_relevance.as_ref().map(|r| r.identity())
         && a.probes == b.probes
         && a.env_excluded == b.env_excluded
         && a.env_learned == b.env_learned
@@ -883,6 +885,21 @@ mod tests {
             ..Default::default()
         });
         proof
+    }
+    #[test]
+    fn runtime_hook_counts_do_not_change_proof_identity() {
+        let mut first = proof_with_floor("GITHUB_A");
+        first.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 1)]));
+        let mut second = first.clone();
+        second.env_relevance.as_mut().unwrap().runtime_hooks =
+            Some(BTreeMap::from([("fake".into(), 42)]));
+        assert_eq!(first.digest(), second.digest());
+        assert!(same_proof(&first, &second));
+        let store = store("hook-count-identity");
+        store.save("k", first).unwrap();
+        store.save("k", second).unwrap();
+        assert_eq!(store.load("k").len(), 1);
     }
 
     #[test]

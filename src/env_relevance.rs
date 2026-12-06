@@ -44,6 +44,36 @@ pub(crate) struct EnvRelevance {
     pub hook_floor_legacy: bool,
 }
 
+#[derive(Serialize, Eq, PartialEq)]
+pub(crate) struct EnvRelevanceIdentity<'a> {
+    reasons: &'a BTreeMap<String, String>,
+    ignored: &'a [String],
+    complete: bool,
+    mention_hash: &'a str,
+    full_environment: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_targets: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_floor: Option<&'a BTreeSet<String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hook_floor_legacy: bool,
+}
+
+impl EnvRelevance {
+    pub(crate) fn identity(&self) -> EnvRelevanceIdentity<'_> {
+        EnvRelevanceIdentity {
+            reasons: &self.reasons,
+            ignored: &self.ignored,
+            complete: self.complete,
+            mention_hash: &self.mention_hash,
+            full_environment: self.full_environment,
+            write_targets: self.write_targets.as_deref(),
+            hook_floor: self.hook_floor.as_ref(),
+            hook_floor_legacy: self.hook_floor_legacy,
+        }
+    }
+}
+
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
 pub(crate) fn implicit(name: &str) -> bool {
     if name.starts_with("CI_") {
