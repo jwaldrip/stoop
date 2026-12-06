@@ -5191,6 +5191,22 @@ impl Tracer<'_> {
                 Op::OwnerFd { fd } => self.owner_fd(pid, args[fd] as i32),
                 Op::UncertainOidState => {
                     if self.rec.is_some() {
+                        let control = if nr == libc::SYS_recvmsg {
+                            read_mem(pid, args[1], 48).map(|bytes| {
+                                let pointer = u64::from_ne_bytes(bytes[32..40].try_into().unwrap());
+                                let length = u64::from_ne_bytes(bytes[40..48].try_into().unwrap());
+                                (pointer, length)
+                            })
+                        } else {
+                            None
+                        };
+                        eprintln!(
+                            "PROBE_UNCERTAIN nr={nr} pid={pid} fd={} live={} shared={} socket={:?} control={control:?}",
+                            args[0],
+                            self.live_tasks.len(),
+                            self.shared_vm_tasks.contains(&pid),
+                            fs::read_link(format!("/proc/{pid}/fd/{}", args[0])).ok()
+                        );
                         probe_unknown(&mut self.t);
                         self.t.oid_attrs_changed = true;
                     }
