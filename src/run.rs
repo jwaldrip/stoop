@@ -763,6 +763,66 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    fn shim_diagnostic_failure_keeps_existing_proof() {
+        const CHILD: &str = "STOOP_TEST_SHIM_DIAGNOSTIC_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let store_path = root.join("store");
+            let store = Store::new(store_path.clone());
+            let proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
+            }))
+            .unwrap();
+            store.save("diagnostic", proof).unwrap();
+            let outcome = run_internal(
+                Opts {
+                    key: Some("diagnostic".into()),
+                    root: Some(root),
+                    store: Some(store_path),
+                    argv: vec!["/usr/bin/false".into()],
+                    literal: true,
+                    no_metrics: true,
+                    quiet: true,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_ne!(outcome.status, 0);
+            assert!(
+                !store.load_checked("diagnostic").unwrap().is_empty(),
+                "a failed diagnostic deleted the earlier proof"
+            );
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("stoop-diagnostic-proof-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("run::env_diagnostics_tests::shim_diagnostic_failure_keeps_existing_proof")
+            .arg("--nocapture")
+            .env(CHILD, &root)
+            .env("STOOP_SHIM_HOME", root.join("shims"))
+            .env("STOOP_SHIMS", "fake")
+            .env("STOOP_SHIM_DIAGNOSTIC", "1")
+            .env("STOOP_DROP_ON_FAILURE", "1")
+            .env("STOOP_FULL", "1")
+            .env_remove("STOOP_MACOS_TRACE")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn marker_learning_never_excludes_a_relevant_name() {
         let env = BTreeMap::from([
             ("NSC_VM_ID".to_owned(), "hash".to_owned()),
@@ -8239,6 +8299,7 @@ fn shim_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
             return None;
         }
     };
+    RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
     let status = plain_with_edits(&o.argv, &[], launch.edits(), Some(cwd));
     let mut events = launch.read();
     if crate::shim::assets::verify(session.install()).is_err() {
