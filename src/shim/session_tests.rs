@@ -132,6 +132,77 @@ fn install_root_symlink_cannot_pass_verification() {
     assert!(super::super::assets::verify(&alias).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn install_publication_race_child() {
+    let Some(home) = std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_HOME") else {
+        return;
+    };
+    let result = Session::new_at(PathBuf::from(home), Vec::new());
+    let outcome = if result.is_ok() {
+        "published"
+    } else {
+        "refused"
+    };
+    fs::write(
+        std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_RESULT").unwrap(),
+        outcome,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_install_replacement_never_seals_the_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    super::super::assets::private_dir(&home).unwrap();
+    let ready = fixture.0.join("publish-ready");
+    let done = fixture.0.join("publish-done");
+    let result = fixture.0.join("publish-result");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shim::session::tests::install_publication_race_child",
+        ])
+        .env("STOOP_TEST_INSTALL_PUBLISH_HOME", &home)
+        .env("STOOP_TEST_INSTALL_PUBLISH_READY", &ready)
+        .env("STOOP_TEST_INSTALL_PUBLISH_DONE", &done)
+        .env("STOOP_TEST_INSTALL_PUBLISH_RESULT", &result)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "publisher exited early"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.exists(), "publisher did not reach the checkpoint");
+    let destination = PathBuf::from(fs::read_to_string(&ready).unwrap());
+    let displaced = fixture.0.join("displaced-install");
+    fs::rename(&destination, &displaced).unwrap();
+    super::super::assets::private_dir(&destination).unwrap();
+    fs::write(&done, b"continue").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "publisher failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(result).unwrap(), "refused");
+    assert_eq!(
+        fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "publication sealed the replacement inode"
+    );
+}
+
 #[test]
 fn only_own_run_and_install_are_excluded() {
     let fixture = Fixture::new();
@@ -389,6 +460,35 @@ fn interrupted_run_staging_is_removed_without_touching_unknown_published_owners(
 
 #[cfg(unix)]
 #[test]
+fn interrupted_install_staging_preserves_live_and_unknown_owners() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let live = home.join(".install-11111111111111111111111111111111");
+    let stale = home.join(".install-22222222222222222222222222222222");
+    super::super::assets::private_dir(&live).unwrap();
+    super::super::assets::private_dir(&stale).unwrap();
+    fs::write(stale.join("partial"), b"interrupted").unwrap();
+    write_owner(session.run(), &live, std::slice::from_ref(&live)).unwrap();
+    let next = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(!stale.exists(), "stale staging tree was retained");
+    assert!(live.exists(), "live owner's staging tree was removed");
+
+    let unknown = home.join(".install-33333333333333333333333333333333");
+    super::super::assets::private_dir(&unknown).unwrap();
+    let unknown_run = home.join("runs/44444444444444444444444444444444");
+    super::super::assets::private_dir(&unknown_run).unwrap();
+    fs::write(unknown_run.join("owner"), b"incomplete").unwrap();
+    let later = Session::new_at(home, Vec::new()).unwrap();
+    assert!(
+        unknown.exists(),
+        "staging with an unknown owner was removed"
+    );
+    drop((session, next, later));
+}
+
+#[cfg(unix)]
+#[test]
 fn active_launch_removes_hostile_inherited_chain() {
     use std::process::Command;
     if std::env::var_os("STOOP_TEST_ACTIVE_CHAIN_CHILD").is_some() {
@@ -464,6 +564,10 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
     assert!(result.problems.is_empty(), "{:?}", result.problems);
     assert_eq!(result.evidence.hellos["fake"], 1);
     let mut trace = crate::trace::Trace::default();
+    #[cfg(target_os = "linux")]
+    {
+        trace.shim_activity = Some(crate::trace::ShimActivity::default());
+    }
     trace
         .file_command_writes
         .insert(launch.events().join("1-0123456789abcdef.ndjson"));
@@ -477,4 +581,116 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
         &fixture.0,
     );
     assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
+#[cfg(unix)]
+#[test]
+fn multiply_linked_event_stream_refuses_recording() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    let stream = launch.events().join("1-0123456789abcdef.ndjson");
+    fs::write(&stream, b"").unwrap();
+    fs::hard_link(&stream, fixture.0.join("outside-alias")).unwrap();
+    let mut trace = crate::trace::Trace::default();
+    trace.file_command_writes.insert(stream);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(
+        trace.unsound.iter().any(|reason| reason.contains("link")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn destructive_and_unreconciled_shim_activity_refuses_recording() {
+    use std::os::unix::fs::MetadataExt;
+    for case in ["path", "inode", "write-identity", "uncertain"] {
+        let fixture = Fixture::new();
+        let fake = super::super::runtimes::by_id("fake").unwrap();
+        let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+        let launch = session.launch().unwrap().unwrap();
+        let name = "1-0123456789abcdef.ndjson";
+        let stream = launch.events().join(name);
+        fs::write(&stream, b"").unwrap();
+        let metadata = fs::metadata(&stream).unwrap();
+        let mut activity = crate::trace::ShimActivity::default();
+        match case {
+            "path" => {
+                activity.destructive_paths.insert(stream.clone());
+            }
+            "inode" => {
+                activity
+                    .destructive_inodes
+                    .insert((metadata.dev(), metadata.ino()));
+            }
+            "write-identity" => {
+                activity
+                    .event_writes
+                    .entry(name.into())
+                    .or_default()
+                    .insert((0, 0));
+            }
+            "uncertain" => activity.uncertain = true,
+            _ => unreachable!(),
+        }
+        let mut trace = crate::trace::Trace {
+            shim_activity: Some(activity),
+            ..Default::default()
+        };
+        trace.file_command_writes.insert(stream);
+        launch.collect(
+            &mut trace,
+            &Ignore::new(&[], None, &[]),
+            &fixture.0,
+            &fixture.0,
+        );
+        assert!(!trace.unsound.is_empty(), "{case}: {:?}", trace.unsound);
+        assert!(trace.shim_verified_root.is_none(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reconciled_scratch_root_requires_linux_evidence() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let root = session.run().to_path_buf();
+    let launch = session.launch().unwrap().unwrap();
+    let name = "1-0123456789abcdef.ndjson";
+    let stream = launch.events().join(name);
+    fs::write(&stream, b"").unwrap();
+    let metadata = fs::metadata(&stream).unwrap();
+    let mut activity = crate::trace::ShimActivity::default();
+    activity
+        .event_writes
+        .entry(name.into())
+        .or_default()
+        .insert((metadata.dev(), metadata.ino()));
+    let mut trace = crate::trace::Trace {
+        shim_activity: Some(activity),
+        ..Default::default()
+    };
+    trace.file_command_writes.insert(stream);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    if cfg!(target_os = "linux") {
+        assert_eq!(trace.shim_verified_root, Some(root));
+    } else {
+        assert_eq!(trace.shim_verified_root, None);
+    }
 }

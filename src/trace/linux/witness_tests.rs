@@ -60,6 +60,8 @@ fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
         pending_consumption: HashSet::new(),
         pending_connect: HashMap::new(),
         pending_openat2: HashMap::new(),
+        pending_shim_open: HashMap::new(),
+        shim_scope: None,
         pending_accept: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: false,

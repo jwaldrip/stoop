@@ -5336,13 +5336,24 @@ pub(crate) fn launch_traced(
     let mut result = {
         let edits = launch.as_ref().map_or(&[][..], |shims| shims.edits());
         let _environment = LaunchEnvGuard::apply(edits);
-        trace::run(
-            argv,
-            cx.cwd,
-            allow_network,
-            trace_scope.as_ref(),
-            observe_execs,
-        )
+        if let Some(shims) = &launch {
+            trace::run_with_shim(
+                argv,
+                cx.cwd,
+                allow_network,
+                trace_scope.as_ref(),
+                observe_execs,
+                shims.events(),
+            )
+        } else {
+            trace::run(
+                argv,
+                cx.cwd,
+                allow_network,
+                trace_scope.as_ref(),
+                observe_execs,
+            )
+        }
     };
     match &mut result {
         Ok(trace) => {
