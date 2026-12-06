@@ -5622,6 +5622,8 @@ def connect(raw):
             assert_eq!(whole.status, 0, "{name}");
             assert_eq!(unit.status, 0, "{name}");
             assert_eq!(whole.unsound, unit.unsound, "{name}");
+            assert!(whole.shim_activity.is_none(), "{name}");
+            assert!(unit.shim_activity.is_none(), "{name}");
             if name == "connect" {
                 assert_eq!(whole.unsound, ["it used the network (connect to 127.0.0.1:9), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway"]);
             } else if name == "connect-unix" {
