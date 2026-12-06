@@ -1,0 +1,57 @@
+name: Lease filesystem probe
+
+on:
+  push:
+    branches: [shim/lease-filesystem-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure runner filesystems and lease behavior
+        run: |
+          set -eu
+          printf 'RUNNER_TEMP_FS '
+          findmnt -n -o FSTYPE --target "$RUNNER_TEMP"
+          printf 'RUNNER_TEMP_MAGIC '
+          stat -f -c '%T %t' "$RUNNER_TEMP"
+          printf 'DEV_SHM_FS '
+          findmnt -n -o FSTYPE --target /dev/shm
+          python3 - <<'PY'
+          import errno, fcntl, mmap, os, signal, tempfile
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as directory:
+              path = os.path.join(directory, 'hook')
+              with open(path, 'wb') as stream:
+                  stream.write(b'hook')
+              fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+              fcntl.fcntl(fd, 10, signal.SIGURG)
+              fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+              assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK
+              try:
+                  os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                  raise AssertionError('conflicting open succeeded')
+              except OSError as error:
+                  assert error.errno == errno.EWOULDBLOCK, error
+              assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_UNLCK
+              os.close(fd)
+              writer = os.open(path, os.O_RDWR)
+              mapping = mmap.mmap(writer, 0, flags=mmap.MAP_SHARED, prot=mmap.PROT_WRITE)
+              os.close(writer)
+              reader = os.open(path, os.O_RDONLY)
+              try:
+                  fcntl.fcntl(reader, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                  raise AssertionError('lease succeeded with writable mapping')
+              except OSError as error:
+                  assert error.errno == errno.EAGAIN, error
+              os.close(reader)
+              mapping.close()
+          print('LEASE_FILESYSTEM_PROBE_OK')
+          PY
