@@ -67,6 +67,17 @@ jobs:
           strace -f -qq -yy -s 200 -e trace=clone,clone3,fork,vfork,execve,socket,connect \
             -o "$RUNNER_TEMP/stoop-vitest-network.log" ./node_modules/.bin/vitest run --pool=threads --maxWorkers=1
           grep -E 'clone|fork|execve\(.*(node|esbuild)|socket\(|connect\(' "$RUNNER_TEMP/stoop-vitest-network.log" || true
+          probe=$(mktemp -d "$RUNNER_TEMP/stoop-npm-probe.XXXXXX")
+          trap 'rm -rf "$probe"' EXIT
+          cp package.json probe.cjs "$probe/"
+          printf 'npm input\n' > "$probe/input.txt"
+          ln -s "$PWD/node_modules" "$probe/node_modules"
+          cd "$probe"
+          export npm_config_cache="$probe/.npm-cache"
+          export npm_config_update_notifier=false
+          strace -f -qq -yy -s 80 -e trace=clone,clone3,fork,vfork,execve,socket,socketpair,dup,dup2,dup3,fcntl,recvmsg \
+            -e raw=recvmsg -o "$RUNNER_TEMP/stoop-npm-ipc.log" npm run probe
+          grep -E 'clone|fork|execve|socketpair\(|dup[23]?\(|fcntl\(|recvmsg\(' "$RUNNER_TEMP/stoop-npm-ipc.log" || true
       - name: Runtime integration
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --locked --features fault-injection --test shim_node -- --nocapture
