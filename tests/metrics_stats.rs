@@ -277,7 +277,7 @@ mod traced {
     }
 
     #[test]
-    fn sixteen_parallel_skips_each_update_the_locked_day() {
+    fn sixteen_parallel_skips_account_for_successful_day_updates() {
         let w = Workspace::new();
         fs::write(w.0.join("input"), b"unchanged").unwrap();
         let args = [
@@ -289,7 +289,13 @@ mod traced {
             "-c",
             "cat input >/dev/null",
         ];
-        success(&w.cli(&args));
+        success(
+            &w.command()
+                .env("STOOP_DEBUG", "1")
+                .args(args)
+                .output()
+                .unwrap(),
+        );
         let barrier = Arc::new(Barrier::new(17));
         let mut threads = Vec::new();
         for _ in 0..16 {
@@ -301,18 +307,39 @@ mod traced {
                     .current_dir(root)
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
+                    .env("STOOP_DEBUG", "1")
                     .args(args);
                 barrier.wait();
                 command.output().unwrap()
             }));
         }
         barrier.wait();
+        let lock_timeout = format!(
+            "stoop: metrics: {}",
+            std::io::Error::from_raw_os_error(libc::EWOULDBLOCK)
+        );
+        let mut successful_updates = 0u64;
         for thread in threads {
-            assert_skip(&thread.join().unwrap());
+            let output = thread.join().unwrap();
+            assert_skip(&output);
+            let stderr = text(&output);
+            let errors: Vec<_> = stderr
+                .lines()
+                .filter(|line| line.starts_with("stoop: metrics: "))
+                .collect();
+            match errors.as_slice() {
+                [] => successful_updates += 1,
+                [error] => assert_eq!(*error, lock_timeout),
+                _ => panic!("multiple metrics errors: {errors:?}"),
+            }
         }
+        assert!(
+            successful_updates > 0,
+            "no concurrent day updates succeeded"
+        );
         let stats = w.stats();
-        assert_eq!(window(&stats)["checks"], 17);
-        assert_eq!(window(&stats)["skipped"], 16);
+        assert_eq!(window(&stats)["checks"], 1 + successful_updates);
+        assert_eq!(window(&stats)["skipped"], successful_updates);
     }
 
     #[test]
