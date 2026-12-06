@@ -307,3 +307,23 @@ fn prune_leaves_unpublished_install_shaped_directory_untouched() {
     assert!(!installed.exists());
     assert_eq!(fs::read(unrelated.join("user-file")).unwrap(), b"keep");
 }
+
+#[test]
+fn interrupted_run_staging_is_removed_without_touching_unknown_published_owners() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    drop(session);
+    let runs = home.join("runs");
+    let staged = runs.join(".run-0123456789abcdef0123456789abcdef");
+    super::super::assets::private_dir(&staged).unwrap();
+    fs::write(staged.join("owner"), b"partial").unwrap();
+    let unknown = runs.join("0123456789abcdef0123456789abcdef");
+    super::super::assets::private_dir(&unknown).unwrap();
+    fs::write(unknown.join("owner"), b"partial").unwrap();
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(!staged.exists());
+    assert!(unknown.exists());
+    assert!(prune_home(&home).is_err());
+    drop(session);
+}

@@ -101,9 +101,10 @@ impl Session {
         clear_stale(&runs);
         let token = random_token()?;
         let run = runs.join(&token);
-        super::assets::private_dir(&run)
+        let staging = runs.join(format!(".run-{token}"));
+        super::assets::private_dir(&staging)
             .map_err(|error| format!("cannot create runtime hook run: {error}"))?;
-        let metadata = private_metadata(&run)?;
+        let metadata = private_metadata(&staging)?;
         #[cfg(unix)]
         let run_id = {
             use std::os::unix::fs::MetadataExt;
@@ -112,7 +113,7 @@ impl Session {
         #[cfg(not(unix))]
         let _ = metadata;
         let owner = serde_json::json!({"pid": std::process::id(), "install": install});
-        let owner_path = run.join("owner");
+        let owner_path = staging.join("owner");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -126,8 +127,16 @@ impl Session {
             .open(&owner_path)
             .and_then(|mut file| file.write_all(owner.to_string().as_bytes()));
         if let Err(error) = written {
-            let _ = fs::remove_dir_all(&run);
+            let _ = fs::remove_dir_all(&staging);
             return Err(format!("cannot write runtime hook owner: {error}"));
+        }
+        if fs::symlink_metadata(&run).is_ok() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("runtime hook run name is already occupied".into());
+        }
+        if let Err(error) = fs::rename(&staging, &run) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("cannot publish runtime hook run: {error}"));
         }
         let keep = cfg!(debug_assertions)
             && std::env::var_os("STOOP_SHIM_KEEP_EVENTS").is_some_and(|v| v == "1");
@@ -404,6 +413,21 @@ fn clear_stale(runs: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        if let Some(token) = name.strip_prefix(".run-") {
+            if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                let path = entry.path();
+                if private_metadata(&path).is_err() {
+                    continue;
+                }
+                let owner = read_owner(&path.join("owner"))
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|value| value.get("pid").and_then(serde_json::Value::as_u64));
+                if owner.is_none_or(pid_dead) {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+            continue;
+        }
         if name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
@@ -576,6 +600,7 @@ fn prune_home(home: &Path) -> Result<usize, String> {
     match fs::symlink_metadata(&runs) {
         Ok(_) => {
             private_metadata(&runs)?;
+            clear_stale(&runs);
             for entry in fs::read_dir(&runs).map_err(|error| error.to_string())? {
                 let entry = entry.map_err(|error| error.to_string())?;
                 let path = entry.path();
