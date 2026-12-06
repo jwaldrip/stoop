@@ -300,3 +300,31 @@ fn recorded_write_footprint_refuses_after_the_alias_disappears() {
         .iter()
         .any(|why| why.contains("changed stoop's runtime hooks")));
 }
+
+#[cfg(unix)]
+#[test]
+fn ignored_spelling_does_not_exempt_an_outside_referent() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let missed = fixture.file("missed");
+    fs::create_dir(fixture.0.join("ignored")).unwrap();
+    symlink(&missed, fixture.0.join("ignored/link")).unwrap();
+    let mut trace = Trace::default();
+    apply(
+        &mut trace,
+        Collected {
+            files: vec![
+                event(fixture.0.join("ignored/link"), true),
+                event(fixture.0.join("ignored/../missed"), true),
+            ],
+            ..Collected::default()
+        },
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    assert_eq!(trace.unsound.len(), 2, "{:?}", trace.unsound);
+}

@@ -63,24 +63,28 @@ pub(crate) fn apply(
             }
         };
         let physical_path = physical.locate(&path).map(|loc| loc.path);
-        let ignored = ignore.is_ignored(&to_key(root, &path))
-            || ignore.is_ignored(&to_key(real_root, &path))
-            || physical_path.as_ref().is_some_and(|path| {
-                ignore.is_ignored(&to_key(root, path))
-                    || ignore.is_ignored(&to_key(real_root, path))
-            });
-        if ignored
-            || ["/proc", "/sys", "/dev"]
-                .iter()
-                .any(|dir| path.starts_with(dir))
-        {
+        // Exemptions apply to the final referent, never to its spelling. A
+        // missing leaf can be located only when its parent resolves and the
+        // leaf is not itself a dangling symlink.
+        let resolved = std::fs::canonicalize(&path).ok().or_else(|| {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return None;
+            }
+            let parent = std::fs::canonicalize(path.parent()?).ok()?;
+            Some(parent.join(path.file_name()?))
+        });
+        if resolved.as_ref().is_some_and(|path| {
+            ignore.is_ignored(&to_key(root, path))
+                || ignore.is_ignored(&to_key(real_root, path))
+                || ["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|dir| path.starts_with(dir))
+        }) {
             continue;
         }
-        let outside = !path.starts_with(root)
-            && !path.starts_with(real_root)
-            && physical_path
-                .as_ref()
-                .is_none_or(|path| !path.starts_with(real_root));
+        let outside = resolved
+            .as_ref()
+            .is_some_and(|path| !path.starts_with(root) && !path.starts_with(real_root));
         if !ok && outside {
             continue;
         }
