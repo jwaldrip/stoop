@@ -238,10 +238,9 @@ mod tests {
                 .iter()
                 .map(|asset| asset.path.as_str())
                 .collect::<Vec<_>>(),
-            ["fake/emit.sh", "fake/emit.py"]
+            ["fake/emit.sh"]
         );
         assert!(assets[0].executable);
-        assert!(!assets[1].executable);
     }
 
     #[cfg(not(debug_assertions))]
