@@ -1129,22 +1129,56 @@ mod env_diagnostics_tests {
     #[test]
     #[cfg(unix)]
     fn only_verified_scratch_write_targets_are_omitted() {
-        let root = Path::new("/repository");
-        let scratch = Path::new("/tmp/shim/run");
+        let root =
+            std::env::temp_dir().join(format!("stoop-scratch-witness-{}", std::process::id()));
+        let scratch = root.join("shim/run");
+        let event = scratch.join("l1/1.ndjson");
+        let sibling = root.join("shim/run-other/file");
+        let escaped = scratch.join("../outside");
+        let ordinary = root.join("output");
+        let missing = scratch.join("missing");
+        std::fs::create_dir_all(event.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        for path in [&event, &sibling, &escaped, &ordinary] {
+            std::fs::write(path, b"data").unwrap();
+        }
         let targets = HashSet::from([
-            PathBuf::from("/tmp/shim/run/l1/1.ndjson"),
-            PathBuf::from("/tmp/shim/run-other/file"),
-            PathBuf::from("/tmp/shim/run/../outside"),
-            PathBuf::from("/repository/output"),
+            event.clone(),
+            sibling.clone(),
+            escaped.clone(),
+            ordinary.clone(),
+            missing.clone(),
         ]);
-        let all = persistent_write_targets(root, &targets, None);
+        let all = persistent_write_targets(&root, &targets, None);
         assert_eq!(all.len(), targets.len());
-        let filtered = persistent_write_targets(root, &targets, Some(scratch));
+        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
         assert_eq!(filtered.len(), targets.len() - 1);
-        assert!(!filtered.contains(&"/tmp/shim/run/l1/1.ndjson".to_owned()));
-        assert!(filtered.contains(&"/tmp/shim/run-other/file".to_owned()));
-        assert!(filtered.contains(&"/tmp/shim/run/../outside".to_owned()));
-        assert!(filtered.contains(&"output".to_owned()));
+        assert!(!filtered.contains(&to_key(&root, &event)));
+        for path in [&sibling, &escaped, &ordinary, &missing] {
+            assert!(filtered.contains(&to_key(&root, path)));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn verified_scratch_witness_never_hides_a_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("stoop-scratch-route-{}", std::process::id()));
+        let scratch = root.join("run");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("output"), b"ordinary").unwrap();
+        std::os::unix::fs::symlink(&outside, scratch.join("escape")).unwrap();
+        let escaped = scratch.join("escape/output");
+        let targets = HashSet::from([escaped.clone()]);
+        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
+        assert_eq!(
+            filtered,
+            vec![to_key(&root, &escaped)],
+            "a verified scratch root must not hide writes through a symlink to an ordinary path"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3536,21 +3570,30 @@ fn persistent_write_targets(
     targets: &HashSet<PathBuf>,
     scratch: Option<&Path>,
 ) -> Vec<String> {
-    let scratch = scratch.filter(|path| {
-        path.is_absolute()
-            && !path
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-    });
+    let scratch = scratch
+        .filter(|path| {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        })
+        .and_then(|path| {
+            std::fs::canonicalize(path)
+                .ok()
+                .map(|physical| (path, physical))
+        });
     let mut keys: Vec<_> = targets
         .iter()
         .filter(|path| {
-            !scratch.is_some_and(|root| {
+            !scratch.as_ref().is_some_and(|(root, physical)| {
                 path.strip_prefix(root).ok().is_some_and(|relative| {
                     !relative.as_os_str().is_empty()
                         && relative
                             .components()
                             .all(|part| matches!(part, std::path::Component::Normal(_)))
+                        && std::fs::canonicalize(path).is_ok_and(|resolved| {
+                            resolved != *physical && resolved.starts_with(physical)
+                        })
                 })
             })
         })
