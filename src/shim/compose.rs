@@ -110,6 +110,8 @@ pub(crate) fn apply(
             .written
             .iter()
             .chain(trace.created_dirs.iter())
+            .chain(trace.file_command_writes.iter())
+            .chain(trace.footprint.entries.iter())
             .any(|path| {
                 path.starts_with(install)
                     || real_install.as_ref().is_some_and(|install| {
@@ -117,6 +119,12 @@ pub(crate) fn apply(
                             .locate(path)
                             .is_some_and(|loc| loc.path.starts_with(install))
                     })
+                    || (trace.file_command_writes.contains(path)
+                        && trace.touched.contains_key(path)
+                        && real_install.as_ref().is_some_and(|install| {
+                            std::fs::canonicalize(path)
+                                .is_ok_and(|target| target.starts_with(install))
+                        }))
             })
     });
     if !install_intact || install_written {

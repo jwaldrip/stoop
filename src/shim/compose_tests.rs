@@ -245,3 +245,58 @@ fn physical_aliases_and_same_parent_inodes_are_covered_but_other_parents_are_not
     assert_eq!(trace.unsound.len(), 1, "{:?}", trace.unsound);
     assert!(trace.unsound[0].contains(&other.display().to_string()));
 }
+
+#[cfg(unix)]
+#[test]
+fn followed_write_alias_into_install_refuses_the_recording() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let hook = fixture.file("ignored/install/hook");
+    let install = fixture.0.join("ignored/install");
+    let alias = fixture.0.join("alias");
+    symlink(&hook, &alias).unwrap();
+    let mut trace = Trace::default();
+    // Followed writes are tracked separately and deliberately omitted from written.
+    trace.file_command_writes.insert(alias.clone());
+    trace.touched.insert(alias, Touch::default());
+    apply(
+        &mut trace,
+        Collected::default(),
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        Some(&install),
+        true,
+    );
+    assert!(trace
+        .unsound
+        .iter()
+        .any(|why| why.contains("changed stoop's runtime hooks")));
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_write_footprint_refuses_after_the_alias_disappears() {
+    let fixture = Fixture::new();
+    let hook = fixture.file("ignored/install/hook");
+    let install = fixture.0.join("ignored/install");
+    let mut trace = Trace::default();
+    trace
+        .file_command_writes
+        .insert(fixture.0.join("removed-alias"));
+    trace.footprint.entries.insert(hook);
+    apply(
+        &mut trace,
+        Collected::default(),
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        Some(&install),
+        true,
+    );
+    assert!(trace
+        .unsound
+        .iter()
+        .any(|why| why.contains("changed stoop's runtime hooks")));
+}
