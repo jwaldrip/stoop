@@ -2,7 +2,7 @@
 
 use super::runtimes::{self, Asset};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -77,8 +77,74 @@ fn valid_relative(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn open_directory(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0200_0000 | 0x0020_0000);
+    }
+    let named = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !named.file_type().is_dir() {
+        return Err("runtime hook directory has the wrong type".into());
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    if !same_inode(&named, &opened) || !opened.is_dir() {
+        return Err("runtime hook directory changed while opening".into());
+    }
+    Ok(file)
+}
+
+fn same_inode(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (first.dev(), first.ino()) == (second.dev(), second.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (first, second);
+        true
+    }
+}
+
+#[cfg(unix)]
+fn rename_in_home(home: &File, source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let source = std::ffi::CString::new(source.file_name().unwrap().as_bytes())?;
+    let destination = std::ffi::CString::new(destination.file_name().unwrap().as_bytes())?;
+    let result = unsafe {
+        libc::renameat(
+            home.as_raw_fd(),
+            source.as_ptr(),
+            home.as_raw_fd(),
+            destination.as_ptr(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn rename_in_home(_home: &File, source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
 /// Use a verified existing install or construct another immutable install beside it.
 pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
+    let home_handle = open_directory(home)?;
+    let home_metadata = home_handle.metadata().map_err(|error| error.to_string())?;
     let (digest, assets) = manifest()?;
     let base = home.join(format!("v1-{digest}"));
     if verify_with(&base, &expected(&base, assets)?).is_ok() {
@@ -100,15 +166,36 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
                 return Err(error);
             }
         }
+        let staging = open_directory(&temporary)?;
+        let staging_metadata = staging.metadata().map_err(|error| error.to_string())?;
+        let named_home = fs::symlink_metadata(home).map_err(|error| error.to_string())?;
+        if !named_home.is_dir() || !same_inode(&home_metadata, &named_home) {
+            return Err("runtime hook home changed while installing".into());
+        }
         // macOS 15 refuses to rename a 0500 directory (probe job 146027509745);
         // macOS 26 accepts it (probe job 146027510019). The caller holds the home
         // lock, so keep the staging root 0700 through rename, then seal and verify.
         // A crash before sealing leaves an invalid install that is rebuilt, not edited.
-        match fs::rename(&temporary, &destination) {
+        match rename_in_home(&home_handle, &temporary, &destination) {
             Ok(()) => {
-                set_mode(&destination, 0o500)
-                    .map_err(|error| format!("cannot seal runtime hook install: {error}"))?;
+                let named =
+                    fs::symlink_metadata(&destination).map_err(|error| error.to_string())?;
+                if !named.is_dir() || !same_inode(&staging_metadata, &named) {
+                    return Err("runtime hook install changed during publication".into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    staging
+                        .set_permissions(fs::Permissions::from_mode(0o500))
+                        .map_err(|error| format!("cannot seal runtime hook install: {error}"))?;
+                }
                 verify_with(&destination, &assets)?;
+                let named =
+                    fs::symlink_metadata(&destination).map_err(|error| error.to_string())?;
+                if !same_inode(&staging_metadata, &named) {
+                    return Err("runtime hook install changed after publication".into());
+                }
                 return Ok(destination);
             }
             Err(error) => {
@@ -196,6 +283,9 @@ pub(crate) fn remove_install(path: &Path) -> io::Result<()> {
 }
 
 fn verify_with(install: &Path, assets: &[Asset]) -> Result<(), String> {
+    let root = open_directory(install)?;
+    let root_metadata = root.metadata().map_err(|error| error.to_string())?;
+    validate_metadata(&root_metadata, true, 0o500)?;
     let mut files = BTreeMap::new();
     let mut directories = BTreeSet::from([PathBuf::new()]);
     for asset in assets {
@@ -215,7 +305,11 @@ fn verify_with(install: &Path, assets: &[Asset]) -> Result<(), String> {
         if !directories.contains(&relative) || !seen_dirs.insert(relative.clone()) {
             return Err("unexpected runtime hook directory".into());
         }
-        let directory = install.join(&relative);
+        let directory = if relative.as_os_str().is_empty() {
+            install.to_path_buf()
+        } else {
+            install.join(&relative)
+        };
         validate_metadata(
             &fs::symlink_metadata(&directory).map_err(|error| error.to_string())?,
             true,
@@ -238,6 +332,11 @@ fn verify_with(install: &Path, assets: &[Asset]) -> Result<(), String> {
     }
     if seen_files.len() != files.len() || seen_dirs.len() != directories.len() {
         return Err("missing runtime hook entry".into());
+    }
+    let named = fs::symlink_metadata(install).map_err(|error| error.to_string())?;
+    validate_metadata(&named, true, 0o500)?;
+    if !same_inode(&root_metadata, &named) {
+        return Err("runtime hook install changed while verifying".into());
     }
     Ok(())
 }

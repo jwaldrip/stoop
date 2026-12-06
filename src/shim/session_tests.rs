@@ -100,6 +100,17 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn install_root_symlink_cannot_pass_verification() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let alias = fixture.0.join("install-alias");
+    symlink(session.install(), &alias).unwrap();
+    assert!(super::super::assets::verify(&alias).is_err());
+}
+
 #[test]
 fn only_own_run_and_install_are_excluded() {
     let fixture = Fixture::new();
