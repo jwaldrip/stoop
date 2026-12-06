@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 /// Capture the identities before launch, so a write through a hard link remains
 /// visible even if its name disappears before collection.
 pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, String> {
+    #[cfg(unix)]
     let mut inodes = HashSet::new();
+    #[cfg(not(unix))]
+    let inodes = HashSet::new();
     let mut pending = vec![install.to_path_buf()];
     while let Some(path) = pending.pop() {
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;

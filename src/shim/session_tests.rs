@@ -48,7 +48,10 @@ fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
     let original = first.install().to_owned();
     assert!(super::super::assets::verify(&original).is_ok());
     let second = Session::new_at(home, Vec::new()).unwrap();
+    #[cfg(unix)]
     assert_eq!(second.install(), original);
+    #[cfg(not(unix))]
+    assert_ne!(second.install(), original);
     let marker = original.join("test/session-marker");
     #[cfg(unix)]
     {
@@ -255,12 +258,23 @@ fn prune_keeps_live_installs_and_removes_them_after_the_last_run() {
     assert_ne!(original, replacement);
     assert_eq!(prune_home(&home).unwrap(), 0);
     drop(first);
-    assert_eq!(prune_home(&home).unwrap(), 1);
-    assert!(!original.exists());
-    assert!(replacement.exists());
-    drop(second);
-    assert_eq!(prune_home(&home).unwrap(), 1);
-    assert!(!replacement.exists());
+    #[cfg(unix)]
+    {
+        assert_eq!(prune_home(&home).unwrap(), 1);
+        assert!(!original.exists());
+        assert!(replacement.exists());
+        drop(second);
+        assert_eq!(prune_home(&home).unwrap(), 1);
+        assert!(!replacement.exists());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(prune_home(&home).unwrap(), 0);
+        drop(second);
+        assert_eq!(prune_home(&home).unwrap(), 0);
+        assert!(original.exists());
+        assert!(replacement.exists());
+    }
 }
 
 #[cfg(unix)]
@@ -340,8 +354,16 @@ fn prune_leaves_unpublished_install_shaped_directory_untouched() {
     fs::create_dir(&unrelated).unwrap();
     fs::write(unrelated.join("user-file"), b"keep").unwrap();
     drop(session);
-    assert_eq!(prune_home(&home).unwrap(), 1);
-    assert!(!installed.exists());
+    #[cfg(unix)]
+    {
+        assert_eq!(prune_home(&home).unwrap(), 1);
+        assert!(!installed.exists());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(prune_home(&home).unwrap(), 0);
+        assert!(installed.exists());
+    }
     assert_eq!(fs::read(unrelated.join("user-file")).unwrap(), b"keep");
 }
 

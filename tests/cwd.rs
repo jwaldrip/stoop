@@ -99,7 +99,8 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
             "reasons": {"PATH": "allowlisted"},
             "ignored": [],
             "complete": true,
-            "mention_hash": blake3::hash(b"false:cat ./data.txt ").to_hex().to_string()
+            "mention_hash": blake3::hash(b"false:cat ./data.txt ").to_hex().to_string(),
+            "hook_floor": []
         },
         "inputs": [],
         "outputs": [],

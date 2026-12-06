@@ -436,7 +436,9 @@ impl LaunchShims {
         real_root: &Path,
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
-        let (mut events, streams) = self.read_with_streams();
+        let (events, streams) = self.read_with_streams();
+        #[cfg(unix)]
+        let mut events = events;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

@@ -121,15 +121,7 @@ fn inode_key(metadata: &fs::Metadata) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         Some((metadata.dev(), metadata.ino()))
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Some((
-            u64::from(metadata.volume_serial_number()?),
-            metadata.file_index()?,
-        ))
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = metadata;
         None
@@ -137,7 +129,10 @@ fn inode_key(metadata: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 fn register_install(home: &Path, install: &Path, metadata: &fs::Metadata) -> Result<(), String> {
-    let identity = inode_key(metadata).ok_or("runtime hook install identity is unavailable")?;
+    let Some(identity) = inode_key(metadata) else {
+        // Without a stable identity this install cannot be safely reused or pruned.
+        return Ok(());
+    };
     let records = home.join(".published");
     match private_dir(&records) {
         Ok(()) => {}
@@ -236,13 +231,21 @@ fn rename_in_home(_home: &File, source: &Path, destination: &Path) -> io::Result
     fs::rename(source, destination)
 }
 
+fn reusable(install: &Path, assets: &[Asset]) -> bool {
+    fs::symlink_metadata(install)
+        .ok()
+        .and_then(|metadata| inode_key(&metadata))
+        .is_some()
+        && verify_with(install, assets).is_ok()
+}
+
 /// Use a verified existing install or construct another immutable install beside it.
 pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
     let home_handle = open_directory(home)?;
     let home_metadata = home_handle.metadata().map_err(|error| error.to_string())?;
     let (digest, assets) = manifest()?;
     let base = home.join(format!("v1-{digest}"));
-    if verify_with(&base, &expected(&base, assets)?).is_ok() {
+    if reusable(&base, &expected(&base, assets)?) {
         return Ok(base);
     }
     let prefix = format!("v1-{digest}-");
@@ -257,7 +260,7 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
         }
         let candidate = entry.path();
         let (_, assets) = manifest()?;
-        if verify_with(&candidate, &expected(&candidate, assets)?).is_ok() {
+        if reusable(&candidate, &expected(&candidate, assets)?) {
             return Ok(candidate);
         }
     }
@@ -314,7 +317,7 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
             }
             Err(error) => {
                 let _ = remove_install(&temporary);
-                if verify_with(&destination, &assets).is_ok() {
+                if reusable(&destination, &assets) {
                     return Ok(destination);
                 }
                 if error.kind() != io::ErrorKind::AlreadyExists && !destination.exists() {

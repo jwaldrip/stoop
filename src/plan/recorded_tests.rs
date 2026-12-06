@@ -141,17 +141,14 @@ impl Fixture {
             // v12 fixture itself remains unchanged and is tested separately as too old.
             proof.provenance.as_mut().unwrap().version =
                 crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
-            store.save(proof_key, proof.clone()).unwrap();
-        }
-        // Preserve the recorded trace but give the current-format tests an explicit option.
-        proof.allow_network = Some(false);
-        if current_semantics {
-            // Model a fresh recording while leaving the historical fixture untouched.
             proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(Default::default()),
                 ..Default::default()
             });
+            store.save(proof_key, proof.clone()).unwrap();
         }
+        // Preserve the recorded trace but give the current-format tests an explicit option.
+        proof.allow_network = Some(false);
         let proof = if with_ids {
             with_blob_ids(&root, proof)
         } else {
