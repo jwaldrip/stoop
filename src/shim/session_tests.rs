@@ -129,6 +129,77 @@ fn install_root_symlink_cannot_pass_verification() {
     assert!(super::super::assets::verify(&alias).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn install_publication_race_child() {
+    let Some(home) = std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_HOME") else {
+        return;
+    };
+    let result = Session::new_at(PathBuf::from(home), Vec::new());
+    let outcome = if result.is_ok() {
+        "published"
+    } else {
+        "refused"
+    };
+    fs::write(
+        std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_RESULT").unwrap(),
+        outcome,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_install_replacement_never_seals_the_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    super::super::assets::private_dir(&home).unwrap();
+    let ready = fixture.0.join("publish-ready");
+    let done = fixture.0.join("publish-done");
+    let result = fixture.0.join("publish-result");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shim::session::tests::install_publication_race_child",
+        ])
+        .env("STOOP_TEST_INSTALL_PUBLISH_HOME", &home)
+        .env("STOOP_TEST_INSTALL_PUBLISH_READY", &ready)
+        .env("STOOP_TEST_INSTALL_PUBLISH_DONE", &done)
+        .env("STOOP_TEST_INSTALL_PUBLISH_RESULT", &result)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "publisher exited early"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.exists(), "publisher did not reach the checkpoint");
+    let destination = PathBuf::from(fs::read_to_string(&ready).unwrap());
+    let displaced = fixture.0.join("displaced-install");
+    fs::rename(&destination, &displaced).unwrap();
+    super::super::assets::private_dir(&destination).unwrap();
+    fs::write(&done, b"continue").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "publisher failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(result).unwrap(), "refused");
+    assert_eq!(
+        fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "publication sealed the replacement inode"
+    );
+}
+
 #[test]
 fn only_own_run_and_install_are_excluded() {
     let fixture = Fixture::new();

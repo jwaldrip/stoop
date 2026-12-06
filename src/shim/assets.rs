@@ -236,6 +236,25 @@ fn rename_in_home(_home: &File, source: &Path, destination: &Path) -> io::Result
     fs::rename(source, destination)
 }
 
+#[cfg(all(test, unix))]
+fn publication_checkpoint(destination: &Path) -> Result<(), String> {
+    let Some(ready) = std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_READY") else {
+        return Ok(());
+    };
+    let done = std::env::var_os("STOOP_TEST_INSTALL_PUBLISH_DONE")
+        .ok_or("missing install publication checkpoint")?;
+    fs::write(&ready, destination.as_os_str().as_encoded_bytes())
+        .map_err(|error| error.to_string())?;
+    let start = std::time::Instant::now();
+    while !Path::new(&done).exists() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            return Err("install publication checkpoint timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 /// Use a verified existing install or construct another immutable install beside it.
 pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
     let home_handle = open_directory(home)?;
@@ -296,6 +315,8 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
                 if !named.is_dir() || !same_inode(&staging_metadata, &named) {
                     return Err("runtime hook install changed during publication".into());
                 }
+                #[cfg(all(test, unix))]
+                publication_checkpoint(&destination)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
