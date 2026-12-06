@@ -835,6 +835,7 @@ mod tests {
             env_learned: None,
             env_relevance: Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(Default::default()),
+                hook_enumeration_floor: Some(false),
                 ..Default::default()
             }),
         };

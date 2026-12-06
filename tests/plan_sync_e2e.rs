@@ -86,7 +86,7 @@ fn fixture_proof_digest(ignore: &Value, allow_network: Option<bool>) -> String {
     let version = tracer_version::TRACER_VERSION;
     let option = serde_json::to_string(&allow_network).unwrap();
     let bytes = format!(
-        r#"[[],[],[],{{}},{{}},[],{ignore},{option},[],[],"",null,{{"os":"linux","arch":"x86_64","tracer":"ptrace-seccomp","version":{version}}},{{"env_relevance":{{"reasons":{{}},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[]}}}}]"#
+        r#"[[],[],[],{{}},{{}},[],{ignore},{option},[],[],"",null,{{"os":"linux","arch":"x86_64","tracer":"ptrace-seccomp","version":{version}}},{{"env_relevance":{{"reasons":{{}},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false}}}}]"#
     );
     format!("p-{}", &blake3::hash(bytes.as_bytes()).to_hex()[..32])
 }
@@ -203,7 +203,7 @@ impl Fixture {
             let mut steps = Vec::new();
             for n in 1..=2 {
                 let key = sh_key(&format!("echo {id}{n}"), id);
-                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"env_relevance":{"reasons":{},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[]},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
+                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"env_relevance":{"reasons":{},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
                 put_ref(
                     &self.remote,
                     &key,
