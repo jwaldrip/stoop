@@ -1270,6 +1270,32 @@ fn removed_write_target_does_not_block_unrelated_file_command_destination() {
 }
 
 #[test]
+fn absent_sandbox_file_commands_do_not_block_unrelated_writes() {
+    let w = Ws::new("absent-file-commands");
+    let dest = w.root.with_extension("sandbox").join("output");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let script = "touch temporary; rm temporary";
+    let first = env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        dest.to_str().unwrap(),
+        &[],
+        "run",
+        script,
+    );
+    assert!(first.contains("recorded"), "{first}");
+    let second = env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        dest.to_str().unwrap(),
+        &[],
+        "run",
+        script,
+    );
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
 fn unmentioned_github_execution_context_changes_skip() {
     let w = Ws::new("cross-event-context");
     let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {

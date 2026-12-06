@@ -835,6 +835,40 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn absent_file_command_destination_allows_unrelated_write_target() {
+        let root = std::env::temp_dir().join(format!("stoop-file-command-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let relevance = crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec!["unrelated".into()]),
+            ..Default::default()
+        };
+        assert!(file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("output")]
+        ));
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("unrelated")]
+        ));
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("alias/unrelated")]
+        ));
+        std::os::unix::fs::symlink(root.join("unrelated"), root.join("dangling")).unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance,
+            &[root.join("dangling")]
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn changed_value_names_the_variable() {
         let (diffs, count) =
             environment_differences(&env(&[("FOO", "old")]), &env(&[("FOO", "new")]), 1);
@@ -3064,6 +3098,14 @@ fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::Env
     .filter_map(std::env::var_os)
     .map(PathBuf::from)
     .collect();
+    file_command_targets_match_with(root, relevance, &destinations)
+}
+
+fn file_command_targets_match_with(
+    root: &Path,
+    relevance: &crate::env_relevance::EnvRelevance,
+    destinations: &[PathBuf],
+) -> bool {
     if destinations.is_empty() {
         return true;
     }
@@ -3077,21 +3119,58 @@ fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::Env
     {
         use std::os::unix::fs::MetadataExt;
         for dest in destinations {
-            let Ok(dest_meta) = std::fs::metadata(&dest) else {
-                return false;
+            let dest_meta = match std::fs::metadata(dest) {
+                Ok(meta) => Some(meta),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !matches!(std::fs::symlink_metadata(dest), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return false;
+                    }
+                    None
+                }
+                Err(_) => return false,
+            };
+            let missing_location = |path: &Path| {
+                Some(
+                    std::fs::canonicalize(path.parent()?)
+                        .ok()?
+                        .join(path.file_name()?),
+                )
             };
             for target in targets {
                 let path = crate::pathutil::from_key(root, target);
-                if path == dest {
+                if path == *dest {
                     return false;
                 }
-                let meta = match std::fs::metadata(path) {
-                    Ok(meta) => meta,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                let meta = match std::fs::metadata(&path) {
+                    Ok(meta) => Some(meta),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            return false;
+                        }
+                        None
+                    }
                     Err(_) => return false,
                 };
-                if meta.dev() == dest_meta.dev() && meta.ino() == dest_meta.ino() {
-                    return false;
+                match (&dest_meta, &meta) {
+                    (Some(dest), Some(target))
+                        if dest.dev() == target.dev() && dest.ino() == target.ino() =>
+                    {
+                        return false
+                    }
+                    (None, None) => {
+                        let Some(dest) = missing_location(dest) else {
+                            return false;
+                        };
+                        let Some(target) = missing_location(&path) else {
+                            return false;
+                        };
+                        if dest == target {
+                            return false;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
