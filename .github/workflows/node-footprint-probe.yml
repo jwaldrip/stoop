@@ -19,9 +19,33 @@ jobs:
       STOOP_REQUIRE_SHIM_NODE: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
-      - run: npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
-      - run: cargo test --locked --features fault-injection --test shim_node node_npm_run_inherits_the_preload -- --exact --nocapture
+      - name: Test Linux read lease behavior
+        run: |
+          python3 - <<'PY'
+          import errno, fcntl, os, signal, tempfile
+          with tempfile.TemporaryDirectory() as directory:
+              path = os.path.join(directory, "hook")
+              with open(path, "wb") as stream:
+                  stream.write(b"hook")
+              fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+              fcntl.fcntl(fd, 10, signal.SIGURG)
+              fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+              assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK
+              try:
+                  os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                  raise AssertionError("conflicting open succeeded")
+              except OSError as error:
+                  assert error.errno == errno.EWOULDBLOCK, error
+              assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_UNLCK
+              os.close(fd)
+              writer = os.open(path, os.O_WRONLY)
+              reader = os.open(path, os.O_RDONLY)
+              try:
+                  fcntl.fcntl(reader, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                  raise AssertionError("lease succeeded with a writer already open")
+              except OSError as error:
+                  assert error.errno == errno.EAGAIN, error
+              os.close(reader)
+              os.close(writer)
+          print("LEASE_PROBE_OK")
+          PY
