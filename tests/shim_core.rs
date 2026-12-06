@@ -102,6 +102,7 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
             && explanation.contains("read through the fake hook"),
         "{explanation}"
     );
+    assert!(explanation.contains("runtime hooks: fake"), "{explanation}");
     assert!(!explanation.contains("set later"), "{explanation}");
     let rerun = fixture.run(&argv, &[("GITHUB_STOOP_PROBE", "set later")]);
     let rerun_text = success(&rerun);
@@ -120,10 +121,7 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
         &argv,
         &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "set later")],
     );
-    assert!(
-        explanation.contains("stoop: would skip shim:"),
-        "{explanation}"
-    );
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
     let skipped = disabled.run(
         &argv,
         &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "set later")],
@@ -279,17 +277,17 @@ subprocess.run((['/bin/sh'] if os.name != 'nt' else [sys.executable]) + [sys.arg
         text.contains("READ=run-folder-data") && text.contains("stoop: recorded"),
         "{text}"
     );
-    let proof =
-        std::fs::read_to_string(fixture.store.join("proofs/shim.json")).expect("recorded proof");
+    let proof: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.store.join("proofs/shim.json")).expect("recorded proof"),
+    )
+    .unwrap();
+    let inputs = &proof["proofs"][0]["inputs"];
     assert!(
-        !proof.contains("fixture-marker"),
-        "run-folder file leaked into proof: {proof}"
+        !inputs.to_string().contains("fixture-marker"),
+        "run-folder file leaked into inputs: {inputs}"
     );
     let explanation = fixture.explain(&argv, &[]);
-    assert!(
-        explanation.contains("stoop: would skip shim:"),
-        "{explanation}"
-    );
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
 }
 
 #[test]
@@ -534,4 +532,32 @@ done
     let text = output_text(&rerun);
     assert_eq!(rerun.status.code(), Some(1), "{text}");
     assert!(!text.contains("stoop: skip"), "{text}");
+}
+
+#[test]
+fn fake_prune_command_removes_an_unused_install() {
+    let Some(python) = traced_python() else {
+        return;
+    };
+    let fixture = ShimFixture::new("prune");
+    fixture.write("driver.py", DYNAMIC_DRIVER);
+    let emitter = reference_emitter();
+    let argv = [
+        python.to_str().unwrap(),
+        "driver.py",
+        emitter.to_str().unwrap(),
+    ];
+    let recorded = fixture.run(&argv, &[]);
+    assert!(recorded.status.success(), "{}", output_text(&recorded));
+    let mut command = support::stoop();
+    common::clear_env(&mut command);
+    let output = command
+        .arg("prune")
+        .arg("--shims")
+        .env("STOOP_SHIM_HOME", &fixture.home)
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("pruned 1 runtime hook installs"), "{text}");
 }

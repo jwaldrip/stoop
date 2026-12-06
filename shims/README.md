@@ -4,7 +4,7 @@ Runtime shims add observations to a recording tracer. An observed environment na
 
 Linux x86-64 and arm64 use ptrace. macOS uses DTrace only with `STOOP_MACOS_TRACE=dtrace`. Windows and macOS without DTrace run untraced. `STOOP_SHIM_DIAGNOSTIC=1` can report hook observations on an untraced host, but it never records a proof. `--no-record` does not inject hooks.
 
-No real runtime is enabled by default until its correctness, transparency and performance gates pass. On macOS, fail-closed handling of writes through aliases to the install folder is also a prerequisite for enabling any runtime by default. That work is tracked separately.
+No real runtime is enabled by default until its correctness, transparency and performance gates pass. On macOS, fail-closed handling of writes through aliases to the install folder is also a prerequisite for enabling any runtime by default. That work is tracked in [issue #227](https://github.com/jwaldrip/stoop/issues/227).
 
 ## Controls
 
@@ -12,12 +12,13 @@ No real runtime is enabled by default until its correctness, transparency and pe
 - `STOOP_SHIM_HOME` overrides the per-user installation and run directory.
 - `STOOP_SHIM_DIAGNOSTIC=1` runs supported hooks for an untraced diagnostic.
 - Debug builds provide `STOOP_SHIMS=fake` as a reference emitter, not an automatically injected runtime. Call `shims/protocol/emit.sh` directly, or call `shims/protocol/emit.py` with Python on Windows. The launch supplies `STOOP_SHIM_EVENTS` and `STOOP_SHIM_RUN` to the child. `STOOP_SHIM_KEEP_EVENTS=1` retains debug event files for inspection. `STOOP_SHIM_FAULT` and the fault-injection-only `STOOP_TEST_TRACE_DROP` are test controls.
+- `stoop prune --shims` removes installs not referenced by live or uncertain runs. Installs are otherwise retained because a surviving process may still use one.
 
 Explicit mentions of `STOOP_SHIM*` controls count toward environment relevance. `--ignore-env NAME` overrides a hook observation or explicit mention; `--env NAME` forces that same name to count even when it is also ignored. Event files contain names, never environment values.
 
 ## Adding a runtime
 
-1. Register the runtime in `src/shim/runtimes/` with deterministic assets and a plan that chains any user-provided settings. Keep `default_on` false until all gates pass. Avoid compile-time injection: compiled outputs can be restored from a proof.
+1. Register the runtime in `src/shim/runtimes/` with deterministic assets and a plan that chains any user-provided settings. Keep `default_on` false until all gates pass. Compile-time injection is limited to test-like subcommands. Never inject into builds whose outputs ship.
 
    Prefer runtime environment injection over PATH shims so absolute executable paths and child processes are covered. Preserve displaced values in `STOOP_SHIM_ORIG_<VAR>` when the hook must replace a variable. The installed assets are read-only; the per-launch event folder is private and excluded from proof inputs.
 2. Make the hook inert unless the child has a valid events directory and run token. On Unix the directory must be owned by the effective user with mode `0700`; on Windows it must exist. Below the supported runtime version, or on a hook error, preserve the program's behavior. Hook errors should emit `fault` when possible.

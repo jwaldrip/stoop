@@ -163,8 +163,8 @@ fn create_install(path: &Path, assets: &[Asset]) -> Result<(), String> {
     Ok(())
 }
 
-/// Temporary install folders can be made writable again because they were never published.
-fn remove_install(path: &Path) -> io::Result<()> {
+/// Remove an unpublished temporary folder or an install proved unused under the home lock.
+pub(crate) fn remove_install(path: &Path) -> io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
@@ -325,13 +325,17 @@ fn validate_metadata(metadata: &fs::Metadata, directory: bool, mode: u32) -> Res
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
+        builder.create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {

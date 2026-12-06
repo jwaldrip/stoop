@@ -133,3 +133,40 @@ fn core_setup_budget() {
         "session setup exceeded 5 ms median: {median:?}"
     );
 }
+
+#[test]
+fn prune_keeps_live_installs_and_removes_them_after_the_last_run() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let first = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let original = first.install().to_owned();
+    let marker = original.join("test/session-marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(marker, b"changed").unwrap();
+    let second = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let replacement = second.install().to_owned();
+    assert_ne!(original, replacement);
+    assert_eq!(prune_home(&home).unwrap(), 0);
+    drop(first);
+    assert_eq!(prune_home(&home).unwrap(), 1);
+    assert!(!original.exists());
+    assert!(replacement.exists());
+    drop(second);
+    assert_eq!(prune_home(&home).unwrap(), 1);
+    assert!(!replacement.exists());
+}
+
+#[test]
+fn prune_refuses_when_a_run_owner_is_unreadable() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let install = session.install().to_owned();
+    fs::write(session.run().join("owner"), b"invalid").unwrap();
+    assert!(prune_home(&home).is_err());
+    assert!(install.exists());
+}

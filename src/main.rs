@@ -94,6 +94,7 @@ USAGE
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop prune --outputs [--grace DUR]            remove unused local outputs
+  stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
                           keeps unrecognized files and locked keys if still over size
                           uses pinned no-follow directories. A same-user rename of a
@@ -334,6 +335,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "gha" {
         return gha::lint::command(&args);
+    }
+    if cmd == "prune" && prune_flag_requested(&args, "--shims") {
+        return shim_prune(&args);
     }
     if cmd == "prune" && local_prune_requested(&args) {
         return local_prune(&args);
@@ -973,9 +977,13 @@ fn store_command(args: &[OsString]) -> i32 {
 }
 
 fn local_prune_requested(args: &[OsString]) -> bool {
+    prune_flag_requested(args, "--local")
+}
+
+fn prune_flag_requested(args: &[OsString], requested: &str) -> bool {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--local" {
+        if arg == requested {
             return true;
         }
         let Some(flag) = arg.to_str() else {
@@ -1005,6 +1013,33 @@ fn local_prune_requested(args: &[OsString]) -> bool {
         }
     }
     false
+}
+
+fn shim_prune(args: &[OsString]) -> i32 {
+    let mut seen = false;
+    let mut quiet = false;
+    for arg in args {
+        if arg == "--shims" && !seen {
+            seen = true;
+        } else if arg == "--quiet" && !quiet {
+            quiet = true;
+        } else {
+            eprintln!("stoop: prune --shims accepts only --quiet");
+            return 2;
+        }
+    }
+    match shim::session::prune() {
+        Ok(removed) => {
+            if !quiet {
+                println!("stoop: pruned {removed} runtime hook installs");
+            }
+            0
+        }
+        Err(reason) => {
+            eprintln!("stoop: cannot prune runtime hooks: {}", run::safe(&reason));
+            1
+        }
+    }
 }
 
 #[cfg(windows)]

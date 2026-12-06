@@ -5,7 +5,7 @@ use crate::ignore::Ignore;
 use crate::pathutil::to_key;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -75,10 +75,10 @@ pub(crate) fn home_path() -> Result<PathBuf, String> {
 }
 
 fn absolute_home(path: PathBuf) -> Result<PathBuf, String> {
-    if path.is_absolute() && !path.as_os_str().is_empty() {
+    if path.is_absolute() && !path.as_os_str().is_empty() && path.to_str().is_some() {
         Ok(path)
     } else {
-        Err("runtime hook home must be an absolute path".into())
+        Err("runtime hook home must be an absolute UTF-8 path".into())
     }
 }
 
@@ -93,6 +93,7 @@ impl Session {
                 .map_err(|error| format!("cannot create runtime hook parent: {error}"))?;
         }
         ensure_private(&home)?;
+        let _lock = home_lock(&home)?;
         let install = super::assets::ensure(&home)?;
         let runs = home.join("runs");
         ensure_private(&runs)?;
@@ -172,9 +173,16 @@ impl Session {
         #[cfg(not(unix))]
         let _ = run_metadata;
         if super::assets::verify(&self.install).is_err() {
-            self.install = super::assets::ensure(&self.home)?;
-            if !self.installs.contains(&self.install) {
-                self.installs.push(self.install.clone());
+            let _lock = home_lock(&self.home)?;
+            if super::assets::verify(&self.install).is_err() {
+                let install = super::assets::ensure(&self.home)?;
+                let mut installs = self.installs.clone();
+                if !installs.contains(&install) {
+                    installs.push(install.clone());
+                }
+                write_owner(&self.run, &install, &installs)?;
+                self.install = install;
+                self.installs = installs;
             }
         }
         let events = self.run.join(format!("l{}", self.next));
@@ -473,6 +481,175 @@ fn pid_dead(pid: u64) -> bool {
         let _ = pid;
         // A portable process-liveness check is unavailable; retain unknown sessions.
         false
+    }
+}
+
+fn home_lock(home: &Path) -> Result<File, String> {
+    private_metadata(home)?;
+    let path = home.join(".session.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("cannot open runtime hook lock: {error}"))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_file() {
+        return Err("runtime hook lock is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o600 {
+            return Err("runtime hook lock has unsafe ownership or permissions".into());
+        }
+    }
+    file.lock()
+        .map_err(|error| format!("cannot lock runtime hook home: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if !named.file_type().is_file()
+            || (named.dev(), named.ino()) != (metadata.dev(), metadata.ino())
+        {
+            return Err("runtime hook lock was replaced".into());
+        }
+    }
+    Ok(file)
+}
+
+fn write_owner(run: &Path, install: &Path, installs: &[PathBuf]) -> Result<(), String> {
+    let temporary = run.join(format!(".owner-{}", random_token()?));
+    let owner = serde_json::json!({
+        "pid": std::process::id(),
+        "install": install,
+        "installs": installs,
+    });
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let result = options.open(&temporary).and_then(|mut file| {
+        file.write_all(owner.to_string().as_bytes())?;
+        fs::rename(&temporary, run.join("owner"))
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(format!("cannot update runtime hook owner: {error}"));
+    }
+    Ok(())
+}
+
+/// Remove only installations not referenced by any live or uncertain run.
+pub(crate) fn prune() -> Result<usize, String> {
+    prune_home(&home_path()?)
+}
+
+fn prune_home(home: &Path) -> Result<usize, String> {
+    if !home.exists() {
+        return Ok(0);
+    }
+    private_metadata(home)?;
+    let _lock = home_lock(home)?;
+    let runs = home.join("runs");
+    let mut active = std::collections::BTreeSet::new();
+    match fs::symlink_metadata(&runs) {
+        Ok(_) => {
+            private_metadata(&runs)?;
+            for entry in fs::read_dir(&runs).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let path = entry.path();
+                private_metadata(&path)?;
+                let bytes = read_owner(&path.join("owner"))
+                    .ok_or_else(|| "a runtime hook run has no readable owner".to_string())?;
+                let owner: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "a runtime hook run has an invalid owner".to_string())?;
+                let pid = owner
+                    .get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| "a runtime hook run has no valid owner pid".to_string())?;
+                if pid_dead(pid) {
+                    continue;
+                }
+                if let Some(installs) = owner.get("installs").and_then(serde_json::Value::as_array)
+                {
+                    for install in installs {
+                        let install = install
+                            .as_str()
+                            .ok_or_else(|| "invalid runtime hook owner install".to_string())?;
+                        active.insert(PathBuf::from(install));
+                    }
+                } else {
+                    let install = owner
+                        .get("install")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| "a runtime hook run has no install".to_string())?;
+                    active.insert(PathBuf::from(install));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(home).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !install_name(name) || active.contains(&entry.path()) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+        if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } {
+                continue;
+            }
+        }
+        super::assets::remove_install(&entry.path()).map_err(|error| error.to_string())?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn install_name(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("v1-") else {
+        return false;
+    };
+    let mut parts = name.split('-');
+    let Some(hash) = parts.next() else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(suffix), None) => {
+            suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+        _ => false,
     }
 }
 

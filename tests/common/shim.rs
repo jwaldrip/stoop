@@ -79,8 +79,18 @@ impl ShimFixture {
             .env_remove("STOOP_TEST_TRACE_DROP")
             .args([subcommand, "--root", ".", "--key", key])
             .args(options)
-            .arg("--")
+            .arg("--");
+        #[cfg(target_os = "macos")]
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                "\"$@\"; status=$?; exit \"$status\"",
+                "shim-test",
+            ])
             .args(argv);
+        #[cfg(not(target_os = "macos"))]
+        command.args(argv);
         for (name, value) in env {
             command.env(name, value);
         }
@@ -172,15 +182,13 @@ impl Drop for ShimFixture {
             if metadata.file_type().is_symlink() {
                 return;
             }
-            let mut permissions = metadata.permissions();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                let mut permissions = metadata.permissions();
                 permissions.set_mode(0o700);
+                let _ = fs::set_permissions(path, permissions);
             }
-            #[cfg(not(unix))]
-            permissions.set_readonly(false);
-            let _ = fs::set_permissions(path, permissions);
             if metadata.is_dir() {
                 if let Ok(entries) = fs::read_dir(path) {
                     for entry in entries.flatten() {
@@ -216,17 +224,14 @@ pub fn require(id: &str, program: &str) -> Option<PathBuf> {
         let Ok(metadata) = fs::metadata(path) else {
             return false;
         };
-        if !metadata.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            metadata.is_file()
         }
     });
     if found.is_none() {

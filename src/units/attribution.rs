@@ -1287,15 +1287,16 @@ mod shim_boundary_tests {
             "STOOP_SHIM_HOME".to_owned(),
         ]));
         let all = Bound::All;
-        let cases: &[(
-            &str,
-            Option<&str>,
-            &Bound,
-            &[&str],
-            &[&str],
-            &[&str],
-            Option<&str>,
-        )] = &[
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            &'a Bound,
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            Option<&'a str>,
+        );
+        let cases: &[Case<'_>] = &[
             (
                 "unbound",
                 Some("GITHUB_DYNAMIC"),
