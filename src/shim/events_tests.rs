@@ -1,0 +1,261 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const INSTANCE: &str = "0123456789abcdef";
+const HELLO: &str = "{\"t\":\"hello\",\"v\":1,\"run\":\"fixture\",\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":1,\"ppid\":0,\"inst\":\"0123456789abcdef\",\"sync\":true,\"seq\":0}\n";
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "stoop-shim-events-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, instance: &str, bytes: impl AsRef<[u8]>) {
+        fs::write(self.0.join(format!("1-{instance}.ndjson")), bytes).unwrap();
+    }
+
+    fn read(&self) -> Collected {
+        read(&self.0, "fixture", runtime)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn runtime(name: &str) -> Option<Runtime> {
+    (name == "fake").then_some(Runtime {
+        id: "fake",
+        reason: "read through the fake hook",
+    })
+}
+
+#[test]
+fn vectors_cover_ordering_names_enumeration_and_refusals() {
+    let fixture = Fixture::new();
+    let path = serde_json::to_string(&fixture.0.join("input")).unwrap();
+    let vector = include_str!("../../shims/protocol/good.ndjson").replace("\"/path/input\"", &path);
+    fixture.write(INSTANCE, vector);
+    let good = fixture.read();
+    assert!(good.problems.is_empty(), "{:?}", good.problems);
+    assert_eq!(good.evidence.hellos.get("fake"), Some(&1));
+    assert_eq!(
+        good.evidence.env.get("GITHUB_DYNAMIC"),
+        Some(&"read through the fake hook")
+    );
+    assert_eq!(
+        good.evidence.env.get("GITHUB_RAW"),
+        Some(&"read through the fake hook")
+    );
+    assert_eq!(good.evidence.enumerated, Some("read through the fake hook"));
+    assert_eq!(good.evidence.file_events, 1);
+    assert!(good.evidence.capped);
+    assert_eq!(good.files.len(), 1);
+
+    for (vector, expected) in [
+        (
+            include_bytes!("../../shims/protocol/bad-sequence.ndjson").as_slice(),
+            "sequence has a gap",
+        ),
+        (
+            include_bytes!("../../shims/protocol/bad-truncated.ndjson").as_slice(),
+            "without a newline",
+        ),
+        (
+            include_bytes!("../../shims/protocol/bad-lost.ndjson").as_slice(),
+            "lost: too many names",
+        ),
+        (
+            include_bytes!("../../shims/protocol/bad-operation.ndjson").as_slice(),
+            "unknown file operation",
+        ),
+        (
+            include_bytes!("../../shims/protocol/bad-async.ndjson").as_slice(),
+            "no bye",
+        ),
+    ] {
+        fixture.write(INSTANCE, vector);
+        let bad = fixture.read();
+        assert!(
+            bad.problems.iter().any(|why| why.contains(expected)),
+            "{expected}: {:?}",
+            bad.problems
+        );
+    }
+}
+
+#[test]
+fn framing_hello_sequence_and_record_validation_are_fail_closed() {
+    let fixture = Fixture::new();
+    let cases = [
+        ("not json\n".to_owned(), "not a JSON object"),
+        ("[]\n".to_owned(), "not a JSON object"),
+        ("{\"t\":\"env\",\"op\":\"enum\",\"seq\":0}\n".to_owned(), "first event"),
+        (HELLO.replace("\"v\":1", "\"v\":2"), "unsupported"),
+        (HELLO.replace("fixture", "another"), "run token"),
+        (HELLO.replace("\"fake\"", "\"unknown\""), "unknown event runtime"),
+        (HELLO.replace("0123456789abcdef", "fedcba9876543210"), "filename"),
+        (format!("{HELLO}{{\"t\":\"bye\",\"seq\":0}}\n"), "duplicated"),
+        (format!("{HELLO}{{\"t\":\"bye\",\"seq\":18446744073709551615}}\n"), "sequence exceeds"),
+        (format!("{HELLO}{{\"t\":\"mystery\",\"seq\":1}}\n"), "unknown event type"),
+        (format!("{HELLO}{{\"t\":\"env\",\"op\":\"lookup\",\"name\":\"X\",\"seq\":1}}\n"), "unknown environment operation"),
+        (format!("{HELLO}{{\"t\":\"env\",\"op\":\"get\",\"name\":\"X\",\"namex\":\"58\",\"seq\":1}}\n"), "missing or ambiguous"),
+        (format!("{HELLO}{{\"t\":\"env\",\"op\":\"enum\",\"name\":\"X\",\"seq\":1}}\n"), "enumeration has a name"),
+        (format!("{HELLO}{{\"t\":\"file\",\"op\":\"open\",\"p\":\"relative\",\"ok\":true,\"seq\":1}}\n"), "not an absolute path"),
+        (format!("{HELLO}{{\"t\":\"cap\",\"what\":\"env\",\"seq\":1}}\n"), "unknown event cap"),
+        (format!("{HELLO}{{\"t\":\"fault\",\"why\":\"broken\",\"seq\":1}}\n"), "fault: broken"),
+    ];
+    for (contents, expected) in cases {
+        fixture.write(INSTANCE, contents);
+        let result = fixture.read();
+        assert!(
+            result.problems.iter().any(|why| why.contains(expected)),
+            "{expected}: {:?}",
+            result.problems
+        );
+    }
+}
+
+#[test]
+fn empty_and_synchronous_files_need_no_bye() {
+    let fixture = Fixture::new();
+    fixture.write(INSTANCE, "");
+    assert!(fixture.read().problems.is_empty());
+    fixture.write(INSTANCE, HELLO);
+    assert!(fixture.read().problems.is_empty());
+}
+
+#[test]
+fn names_ignore_writes_and_internal_controls() {
+    let fixture = Fixture::new();
+    let text = format!(
+        "{HELLO}{{\"t\":\"env\",\"op\":\"set\",\"name\":\"GITHUB_WRITE\",\"seq\":1}}\n\
+         {{\"t\":\"env\",\"op\":\"get\",\"name\":\"STOOP_SHIM_EVENTS\",\"seq\":2}}\n\
+         {{\"t\":\"env\",\"op\":\"has\",\"name\":\"GITHUB_READ\",\"seq\":3}}\n"
+    );
+    fixture.write(INSTANCE, text);
+    let result = fixture.read();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert_eq!(result.evidence.env.len(), 1);
+    assert!(result.evidence.env.contains_key("GITHUB_READ"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_names_use_env_keys_and_internal_prefixes_are_excluded() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"env\",\"op\":\"get\",\"namex\":\"4749544855425fff\",\"seq\":1}}\n\
+         {{\"t\":\"env\",\"op\":\"get\",\"namex\":\"53544f4f505f5348494dff\",\"seq\":2}}\n"
+        ),
+    );
+    let result = fixture.read();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert_eq!(result.evidence.env.len(), 1);
+    assert!(result.evidence.env.contains_key("\u{0}4749544855425fff"));
+}
+
+#[test]
+fn bounded_reader_checks_every_limit_and_the_boundary() {
+    let fixture = Fixture::new();
+    fixture.write(INSTANCE, HELLO);
+    let boundary = Limits {
+        files: 1,
+        line: HELLO.len(),
+        file: HELLO.len() as u64,
+        total: HELLO.len() as u64,
+    };
+    assert!(read_with_limits(&fixture.0, "fixture", runtime, boundary)
+        .problems
+        .is_empty());
+    for (limits, message) in [
+        (
+            Limits {
+                line: HELLO.len() - 1,
+                ..boundary
+            },
+            "line exceeds",
+        ),
+        (
+            Limits {
+                file: HELLO.len() as u64 - 1,
+                ..boundary
+            },
+            "file exceeds",
+        ),
+        (
+            Limits {
+                total: HELLO.len() as u64 - 1,
+                ..boundary
+            },
+            "total event bytes",
+        ),
+    ] {
+        let result = read_with_limits(&fixture.0, "fixture", runtime, limits);
+        assert!(
+            result.problems.iter().any(|why| why.contains(message)),
+            "{message}: {:?}",
+            result.problems
+        );
+    }
+    fixture.write(
+        "fedcba9876543210",
+        HELLO.replace(INSTANCE, "fedcba9876543210"),
+    );
+    let too_many = read_with_limits(&fixture.0, "fixture", runtime, boundary);
+    assert!(too_many
+        .problems
+        .iter()
+        .any(|why| why.contains("file count")));
+    let too_large = read_with_limits(
+        &fixture.0,
+        "fixture",
+        runtime,
+        Limits {
+            files: 2,
+            ..boundary
+        },
+    );
+    assert!(too_large
+        .problems
+        .iter()
+        .any(|why| why.contains("total event bytes")));
+}
+
+#[test]
+fn unexpected_directory_entry_is_a_refusal() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("extra"), "").unwrap();
+    assert!(fixture
+        .read()
+        .problems
+        .iter()
+        .any(|why| why.contains("unexpected entry")));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_event_files_are_rejected() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let target = fixture.0.join("target");
+    fs::write(&target, HELLO).unwrap();
+    symlink(&target, fixture.0.join(format!("1-{INSTANCE}.ndjson"))).unwrap();
+    let result = fixture.read();
+    assert!(result
+        .problems
+        .iter()
+        .any(|why| why.contains("cannot open event file")));
+}

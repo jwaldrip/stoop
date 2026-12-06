@@ -458,10 +458,14 @@ pub(crate) fn record(
     }
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced, Some(observed)) {
-            scanned
-                .reasons
-                .entry(name.clone())
-                .or_insert_with(|| reason.into());
+            if forced.contains(name) || observed.contains_key(name) {
+                scanned.reasons.insert(name.clone(), reason.into());
+            } else {
+                scanned
+                    .reasons
+                    .entry(name.clone())
+                    .or_insert_with(|| reason.into());
+            }
         } else if !scanned.complete {
             scanned
                 .reasons
@@ -530,6 +534,14 @@ fn record_full_inner(
     let scanned = scan(root, inputs, candidates);
     let mut result = record_all(candidates, mention);
     result.reasons.retain(|name, reason| {
+        if forced.contains(name) {
+            *reason = "forced by --env".into();
+            return true;
+        }
+        if let Some(found) = observed.get(name) {
+            *reason = (*found).into();
+            return true;
+        }
         if !requires_mention(name) {
             return true;
         }
@@ -537,13 +549,7 @@ fn record_full_inner(
             *reason = found.clone();
             return true;
         }
-        if let Some(found) = observed.get(name) {
-            *reason = (*found).into();
-            return true;
-        }
-        forced.contains(name)
-            || crate::volatile::mentioned(name, mention)
-            || (conservative && !scanned.complete)
+        crate::volatile::mentioned(name, mention) || (conservative && !scanned.complete)
     });
     result.ignored = candidates
         .iter()

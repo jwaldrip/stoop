@@ -1,5 +1,8 @@
 //! Runtime hook evidence, combined with the tracer rather than used in its place.
 
+pub(crate) mod compose;
+pub(crate) mod events;
+
 use std::collections::BTreeMap;
 
 /// The hook observations retained for this launch. Values never enter evidence.

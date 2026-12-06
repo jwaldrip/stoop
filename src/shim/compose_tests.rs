@@ -1,0 +1,247 @@
+use super::*;
+use crate::shim::events::FileEvent;
+use crate::shim::Evidence;
+use crate::trace::Touch;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "stoop-shim-compose-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"input").unwrap();
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn event(path: PathBuf, ok: bool) -> FileEvent {
+    FileEvent {
+        runtime: "fake",
+        op: "open".into(),
+        path: FilePath::Utf8(path),
+        ok,
+    }
+}
+
+fn ignore() -> Ignore {
+    Ignore::new(&["ignored".into()], None, &[])
+}
+
+#[test]
+fn additions_preserve_existing_trace_state_and_refuse_uncovered_files() {
+    let fixture = Fixture::new();
+    let covered = fixture.file("input");
+    let missed = fixture.file("missed");
+    let ignored = fixture.file("ignored/input");
+    let mut trace = Trace::default();
+    trace.unsound.push("prior refusal".into());
+    trace.touched.insert(covered.clone(), Touch::default());
+    trace.shim = Some(Evidence {
+        env: [("EXISTING".into(), "existing reason")].into(),
+        ..Evidence::default()
+    });
+    let collection = Collected {
+        evidence: Evidence {
+            env: [("GITHUB_DYNAMIC".into(), "read through the fake hook")].into(),
+            enumerated: Some("read through the fake hook"),
+            hellos: [("fake", 1)].into(),
+            file_events: 3,
+            capped: true,
+        },
+        files: vec![
+            event(covered.clone(), true),
+            event(missed.clone(), true),
+            event(ignored, true),
+        ],
+        problems: vec!["a damaged event".into()],
+    };
+    apply(
+        &mut trace,
+        collection,
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    assert!(trace.reads_full_environment);
+    assert_eq!(trace.unsound.len(), 3);
+    assert_eq!(trace.unsound[0], "prior refusal");
+    assert!(trace.unsound[1].contains("runtime hook evidence: a damaged event"));
+    assert!(trace.unsound[2].contains(&format!("the fake hook saw open {}", missed.display())));
+    assert!(trace.touched.contains_key(&covered));
+    let evidence = trace.shim.as_ref().unwrap();
+    assert_eq!(evidence.env["EXISTING"], "existing reason");
+    assert_eq!(evidence.env["GITHUB_DYNAMIC"], "read through the fake hook");
+    assert_eq!(evidence.hellos["fake"], 1);
+    assert_eq!(evidence.file_events, 3);
+    assert!(evidence.capped);
+}
+
+#[test]
+fn tracer_writes_listings_created_directories_and_outside_misses_are_covered() {
+    let fixture = Fixture::new();
+    let written = fixture.0.join("write");
+    let listing = fixture.0.join("listing");
+    let generated = fixture.0.join("generated");
+    let outside = fixture
+        .0
+        .parent()
+        .unwrap()
+        .join("stoop-shim-missing-outside");
+    let mut trace = Trace::default();
+    trace.written.insert(written.clone());
+    trace.created_dirs.push(generated.clone());
+    trace.listings.insert(
+        listing.clone(),
+        crate::trace::identity::ListSeen {
+            stat: crate::trace::identity::DirSeen {
+                dev: 0,
+                ino: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+            },
+            names: None,
+        },
+    );
+    let files = vec![
+        event(written, true),
+        event(listing, true),
+        event(generated.join("new/input"), true),
+        event(outside, false),
+    ];
+    apply(
+        &mut trace,
+        Collected {
+            files,
+            ..Collected::default()
+        },
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
+#[test]
+fn missing_inside_and_raw_paths_refuse_the_recording() {
+    let fixture = Fixture::new();
+    let mut trace = Trace::default();
+    let files = vec![
+        event(fixture.0.join("missing"), false),
+        FileEvent {
+            runtime: "fake",
+            op: "stat".into(),
+            path: FilePath::Raw("ff".into()),
+            ok: false,
+        },
+    ];
+    apply(
+        &mut trace,
+        Collected {
+            files,
+            ..Collected::default()
+        },
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    assert_eq!(trace.unsound.len(), 2);
+    assert!(trace.unsound[0].contains("tracer did not see"));
+    assert!(trace.unsound[1].contains("non-UTF-8 path"));
+}
+
+#[test]
+fn writes_into_install_or_failed_verification_refuse_even_when_ignored() {
+    let fixture = Fixture::new();
+    let install = fixture.0.join("ignored/install");
+    let mut trace = Trace::default();
+    trace.written.insert(install.join("hook"));
+    apply(
+        &mut trace,
+        Collected::default(),
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        Some(&install),
+        true,
+    );
+    assert!(trace
+        .unsound
+        .iter()
+        .any(|why| why.contains("changed stoop's runtime hooks")));
+
+    let mut trace = Trace::default();
+    apply(
+        &mut trace,
+        Collected::default(),
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        Some(&install),
+        false,
+    );
+    assert!(trace
+        .unsound
+        .iter()
+        .any(|why| why.contains("changed stoop's runtime hooks")));
+}
+
+#[cfg(unix)]
+#[test]
+fn physical_aliases_and_same_parent_inodes_are_covered_but_other_parents_are_not() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let input = fixture.file("actual/input");
+    let hardlink = fixture.0.join("actual/hardlink");
+    fs::hard_link(&input, &hardlink).unwrap();
+    fs::create_dir(fixture.0.join("other")).unwrap();
+    let other = fixture.0.join("other/hardlink");
+    fs::hard_link(&input, &other).unwrap();
+    symlink(fixture.0.join("actual"), fixture.0.join("alias")).unwrap();
+    let mut trace = Trace::default();
+    trace.touched.insert(input, Touch::default());
+    let files = vec![
+        event(fixture.0.join("alias/input"), true),
+        event(hardlink, true),
+        event(other.clone(), true),
+    ];
+    apply(
+        &mut trace,
+        Collected {
+            files,
+            ..Collected::default()
+        },
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    assert_eq!(trace.unsound.len(), 1, "{:?}", trace.unsound);
+    assert!(trace.unsound[0].contains(&other.display().to_string()));
+}

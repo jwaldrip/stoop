@@ -1,0 +1,8 @@
+{"t":"hello","v":1,"run":"fixture","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":false,"seq":0,"ignored":"field"}
+{"t":"env","op":"has","name":"GITHUB_DYNAMIC","seq":2}
+{"t":"env","op":"get","namex":"4749544855425f524157","seq":1}
+{"t":"env","op":"enum","seq":3}
+{"t":"file","op":"stat","p":"/path/input","ok":true,"seq":4}
+{"t":"spawn","exe":"child","seq":5}
+{"t":"cap","what":"file","seq":6}
+{"t":"bye","seq":7}

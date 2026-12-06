@@ -1,0 +1,434 @@
+//! Bounded reader for the runtime hook v1 newline-delimited JSON protocol.
+
+use super::Evidence;
+use serde_json::Value;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+const MAX_FILES: usize = 100_000;
+const MAX_LINE_BYTES: usize = 65_536;
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    files: usize,
+    line: usize,
+    file: u64,
+    total: u64,
+}
+
+const LIMITS: Limits = Limits {
+    files: MAX_FILES,
+    line: MAX_LINE_BYTES,
+    file: MAX_FILE_BYTES,
+    total: MAX_TOTAL_BYTES,
+};
+
+/// A runtime is resolved by the registry, which supplies stable diagnostic strings.
+#[derive(Clone, Copy)]
+pub(crate) struct Runtime {
+    pub id: &'static str,
+    pub reason: &'static str,
+}
+
+#[derive(Debug)]
+pub(crate) enum FilePath {
+    Utf8(PathBuf),
+    Raw(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct FileEvent {
+    pub runtime: &'static str,
+    pub op: String,
+    pub path: FilePath,
+    pub ok: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Collected {
+    pub evidence: Evidence,
+    pub files: Vec<FileEvent>,
+    /// These are prefixed when applied to a trace.
+    pub problems: Vec<String>,
+}
+
+/// Read each event file once. Any damaged or unreadable evidence refuses a proof.
+pub(crate) fn read(
+    directory: &Path,
+    token: &str,
+    runtime: impl Fn(&str) -> Option<Runtime>,
+) -> Collected {
+    read_with_limits(directory, token, runtime, LIMITS)
+}
+
+fn read_with_limits(
+    directory: &Path,
+    token: &str,
+    runtime: impl Fn(&str) -> Option<Runtime>,
+    limits: Limits,
+) -> Collected {
+    let mut result = Collected::default();
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            result
+                .problems
+                .push(format!("cannot read events directory: {error}"));
+            return result;
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        if paths.len() == limits.files {
+            result
+                .problems
+                .push("event file count exceeds limit".into());
+            return result;
+        }
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) => {
+                result
+                    .problems
+                    .push(format!("cannot read event directory entry: {error}"));
+                return result;
+            }
+        }
+    }
+    paths.sort_unstable();
+    let mut total = 0;
+    for path in paths {
+        let Some((pid, inst)) = event_name(&path) else {
+            result
+                .problems
+                .push("unexpected entry in events directory".into());
+            continue;
+        };
+        let file = match open_file(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                result
+                    .problems
+                    .push(format!("cannot open event file: {error}"));
+                continue;
+            }
+        };
+        let length = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            Ok(_) => {
+                result
+                    .problems
+                    .push("event entry is not a regular file".into());
+                continue;
+            }
+            Err(error) => {
+                result
+                    .problems
+                    .push(format!("cannot inspect event file: {error}"));
+                continue;
+            }
+        };
+        if length > limits.file {
+            result.problems.push("event file exceeds size limit".into());
+            continue;
+        }
+        if total.saturating_add(length) > limits.total {
+            result
+                .problems
+                .push("total event bytes exceed limit".into());
+            break;
+        }
+        if let Err(problem) = read_file(
+            file,
+            token,
+            (pid, &inst),
+            &runtime,
+            &mut total,
+            &mut result,
+            limits,
+        ) {
+            result.problems.push(problem);
+        }
+        if total > limits.total {
+            break;
+        }
+    }
+    result
+}
+
+fn event_name(path: &Path) -> Option<(u64, String)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".ndjson")?;
+    let (pid, inst) = name.split_once('-')?;
+    if pid.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || inst.len() < 16
+        || !inst.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((pid.parse().ok()?, inst.to_owned()))
+}
+
+fn open_file(path: &Path) -> io::Result<File> {
+    // A FIFO or a symlink is not an event file. Nonblocking prevents a substituted
+    // FIFO from holding up collection between the metadata check and open.
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
+fn read_file(
+    file: File,
+    token: &str,
+    filename: (u64, &str),
+    runtime: &impl Fn(&str) -> Option<Runtime>,
+    total: &mut u64,
+    result: &mut Collected,
+    limits: Limits,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(file);
+    let mut file_bytes = 0u64;
+    let mut line = Vec::new();
+    let mut seen = Vec::<bool>::new();
+    let mut count = 0usize;
+    let mut instance = None;
+    let mut sync = true;
+    let mut bye = false;
+    loop {
+        line.clear();
+        let n = Read::take(&mut reader, (limits.line + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|error| format!("cannot read event file: {error}"))?;
+        if n == 0 {
+            break;
+        }
+        file_bytes = file_bytes.saturating_add(n as u64);
+        *total = total.saturating_add(n as u64);
+        if file_bytes > limits.file {
+            return Err("event file exceeds size limit".into());
+        }
+        if *total > limits.total {
+            return Err("total event bytes exceed limit".into());
+        }
+        if n > limits.line {
+            return Err("event line exceeds size limit".into());
+        }
+        if !line.ends_with(b"\n") {
+            return Err("event file ends without a newline".into());
+        }
+        let event: Value = serde_json::from_slice(&line)
+            .map_err(|_| "event line is not a JSON object".to_string())?;
+        if !event.is_object() {
+            return Err("event line is not a JSON object".into());
+        }
+        let seq = event
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "event sequence is missing or invalid".to_string())?;
+        // More sequence numbers than bytes cannot form a contiguous sequence in
+        // a file within the protocol size limit. Bound allocation before indexing.
+        if seq > limits.file {
+            return Err("event sequence exceeds limit".into());
+        }
+        let seq = seq as usize;
+        if seen.len() <= seq {
+            seen.resize(seq + 1, false);
+        }
+        if std::mem::replace(&mut seen[seq], true) {
+            return Err("event sequence is duplicated".into());
+        }
+        count += 1;
+        let kind = string(&event, "t")?;
+        if instance.is_none() {
+            if kind != "hello" || seq != 0 {
+                return Err("first event is not hello sequence zero".into());
+            }
+            if event.get("v").and_then(Value::as_u64) != Some(1) {
+                return Err("unsupported event protocol version".into());
+            }
+            if string(&event, "run")? != token {
+                return Err("event run token does not match".into());
+            }
+            let id = string(&event, "rt")?;
+            let found = runtime(id).ok_or_else(|| "unknown event runtime".to_string())?;
+            string(&event, "rtv")?;
+            let pid = unsigned(&event, "pid")?;
+            unsigned(&event, "ppid")?;
+            let inst = string(&event, "inst")?;
+            if pid != filename.0 || inst != filename.1 {
+                return Err("hello does not match event filename".into());
+            }
+            sync = event
+                .get("sync")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "hello sync is missing or invalid".to_string())?;
+            let count = result.evidence.hellos.entry(found.id).or_insert(0);
+            *count = count.saturating_add(1);
+            instance = Some(found);
+            continue;
+        }
+        let runtime = instance.expect("hello established the runtime");
+        match kind {
+            "env" => {
+                let op = string(&event, "op")?;
+                match op {
+                    "enum" => {
+                        if event.get("name").is_some() || event.get("namex").is_some() {
+                            return Err("environment enumeration has a name".into());
+                        }
+                        result.evidence.enumerated.get_or_insert(runtime.reason);
+                    }
+                    "get" | "has" | "set" | "unset" => {
+                        let name = env_name(&event)?;
+                        if matches!(op, "get" | "has") && !is_shim_name(&name) {
+                            result.evidence.env.entry(name).or_insert(runtime.reason);
+                        }
+                    }
+                    _ => return Err("unknown environment operation".into()),
+                }
+            }
+            "file" => {
+                let op = string(&event, "op")?;
+                if !matches!(
+                    op,
+                    "open" | "stat" | "lstat" | "access" | "readlink" | "readdir" | "realpath"
+                ) {
+                    return Err("unknown file operation".into());
+                }
+                let path = match (event.get("p"), event.get("px")) {
+                    (Some(Value::String(path)), None) => {
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+                            return Err("file event path is not an absolute path".into());
+                        }
+                        FilePath::Utf8(path)
+                    }
+                    (None, Some(Value::String(hex)))
+                        if hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                    {
+                        FilePath::Raw(hex.clone())
+                    }
+                    _ => return Err("file event path is missing or invalid".into()),
+                };
+                let ok = event
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "file event result is missing or invalid".to_string())?;
+                result.evidence.file_events = result.evidence.file_events.saturating_add(1);
+                result.files.push(FileEvent {
+                    runtime: runtime.id,
+                    op: op.to_owned(),
+                    path,
+                    ok,
+                });
+            }
+            "spawn" => {
+                string(&event, "exe")?;
+            }
+            "cap" => {
+                if string(&event, "what")? != "file" {
+                    return Err("unknown event cap".into());
+                }
+                result.evidence.capped = true;
+            }
+            "lost" | "fault" => {
+                let why = string(&event, "why")?;
+                result.problems.push(format!("{kind}: {why}"));
+            }
+            "bye" => bye = true,
+            _ => return Err("unknown event type".into()),
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if seen.len() != count || seen.iter().any(|found| !found) {
+        return Err("event sequence has a gap".into());
+    }
+    if !sync && !bye {
+        return Err("asynchronous event file has no bye".into());
+    }
+    Ok(())
+}
+
+fn string<'a>(event: &'a Value, key: &str) -> Result<&'a str, String> {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("event {key} is missing or invalid"))
+}
+
+fn unsigned(event: &Value, key: &str) -> Result<u64, String> {
+    event
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("event {key} is missing or invalid"))
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digit = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+            Some((digit(pair[0])? << 4) | digit(pair[1])?)
+        })
+        .collect()
+}
+
+fn env_name(event: &Value) -> Result<String, String> {
+    let name: OsString = match (event.get("name"), event.get("namex")) {
+        (Some(Value::String(name)), None) => OsString::from(name),
+        (None, Some(Value::String(hex))) => {
+            let bytes =
+                decode_hex(hex).ok_or_else(|| "environment name hex is invalid".to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(bytes)
+            }
+            #[cfg(not(unix))]
+            {
+                OsString::from(
+                    String::from_utf8(bytes)
+                        .map_err(|_| "environment name is not UTF-8".to_string())?,
+                )
+            }
+        }
+        _ => return Err("environment name is missing or ambiguous".into()),
+    };
+    let bytes = name.as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'=') {
+        return Err("environment name is invalid".into());
+    }
+    Ok(crate::run::env_key(OsStr::new(&name)))
+}
+
+fn is_shim_name(name: &str) -> bool {
+    // Non-UTF-8 keys are NUL followed by hexadecimal encoded bytes.
+    name.starts_with("STOOP_SHIM")
+        || name
+            .strip_prefix('\0')
+            .is_some_and(|hex| hex.starts_with("53544f4f505f5348494d"))
+}
+
+#[cfg(test)]
+#[path = "events_tests.rs"]
+mod tests;
