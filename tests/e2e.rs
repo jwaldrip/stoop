@@ -1272,26 +1272,46 @@ fn removed_write_target_does_not_block_unrelated_file_command_destination() {
 #[test]
 fn absent_sandbox_file_commands_do_not_block_unrelated_writes() {
     let w = Ws::new("absent-file-commands");
-    let dest = w.root.with_extension("sandbox").join("output");
-    fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    let script = "touch temporary; rm temporary";
-    let first = env_case_script(
-        &w,
-        "GITHUB_OUTPUT",
-        dest.to_str().unwrap(),
-        &[],
-        "run",
-        script,
-    );
+    let invoke = |event: &str, state: &str, directory: &str| {
+        let sandbox = w.root.with_extension(directory);
+        fs::create_dir_all(&sandbox).unwrap();
+        let mut command = support::stoop();
+        command
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("sandbox-store"))
+            .env("STOOP_STORE_STATE", state)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_RUN_ID", event)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "sandbox",
+                "--",
+                "sh",
+                "-c",
+                "touch temporary; rm temporary",
+            ]);
+        for name in [
+            "GITHUB_OUTPUT",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+        ] {
+            command.env(name, sandbox.join(name));
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let first = invoke("push", "cold", "sandbox-record");
     assert!(first.contains("recorded"), "{first}");
-    let second = env_case_script(
-        &w,
-        "GITHUB_OUTPUT",
-        dest.to_str().unwrap(),
-        &[],
-        "run",
-        script,
-    );
+    let second = invoke("pull_request", "verified", "sandbox-check");
     assert!(skipped(&second), "{second}");
 }
 
