@@ -358,6 +358,7 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_LOOKUP_TIMEOUT"
                 | "STOOP_ENV_SCAN_ALL"
                 | "STOOP_STORE"
+                | "STOOP_STORE_STATE"
                 | "STOOP_OUTPUTS_STORE"
                 | "STOOP_RESTORE"
                 | "STOOP_SYNC"
@@ -721,7 +722,12 @@ mod tests {
     fn mode_controls_count_only_when_named_but_passed_values_still_count() {
         let fixture = Fixture::new();
         let input = fixture.file("script", b"echo $STOOP_FULL");
-        let candidates = names(&["STOOP_FULL", "STOOP_SPLIT", "STOOP_CHANGED"]);
+        let candidates = names(&[
+            "STOOP_FULL",
+            "STOOP_SPLIT",
+            "STOOP_STORE_STATE",
+            "STOOP_CHANGED",
+        ]);
         for proof in [
             record(
                 &fixture.0,
@@ -740,6 +746,7 @@ mod tests {
         ] {
             assert!(proof.reasons.contains_key("STOOP_FULL"));
             assert!(!proof.reasons.contains_key("STOOP_SPLIT"));
+            assert!(!proof.reasons.contains_key("STOOP_STORE_STATE"));
             assert!(proof.reasons.contains_key("STOOP_CHANGED"));
         }
     }

@@ -1270,6 +1270,52 @@ fn removed_write_target_does_not_block_unrelated_file_command_destination() {
 }
 
 #[test]
+fn absent_sandbox_file_commands_do_not_block_unrelated_writes() {
+    let w = Ws::new("absent-file-commands");
+    let invoke = |event: &str, state: &str, directory: &str| {
+        let sandbox = w.root.with_extension(directory);
+        fs::create_dir_all(&sandbox).unwrap();
+        let mut command = support::stoop();
+        command
+            .current_dir(&w.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", w.root.with_extension("sandbox-store"))
+            .env("STOOP_STORE_STATE", state)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_RUN_ID", event)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "sandbox",
+                "--",
+                "sh",
+                "-c",
+                "touch temporary; rm temporary",
+            ]);
+        for name in [
+            "GITHUB_OUTPUT",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+        ] {
+            command.env(name, sandbox.join(name));
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let first = invoke("push", "cold", "sandbox-record");
+    assert!(first.contains("recorded"), "{first}");
+    let second = invoke("pull_request", "verified", "sandbox-check");
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
 fn unmentioned_github_execution_context_changes_skip() {
     let w = Ws::new("cross-event-context");
     let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {
