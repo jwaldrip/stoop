@@ -243,6 +243,8 @@ name = 'GITHUB_' + 'STOOP_PROBE'
 assert name not in os.environ
 assert os.environ.get(name) is None
 subprocess.check_call([sys.executable, '-c', 'pass'], env=os.environ)
+if os.name == 'nt':
+    subprocess.check_call('exit 0', shell=True, env=os.environ)
 "#,
     );
     let argv = [python.to_str().unwrap(), "spawn.py"];
@@ -268,6 +270,13 @@ subprocess.check_call([sys.executable, '-c', 'pass'], env=os.environ)
             .any(|e| e["name"] == "GITHUB_STOOP_SPAWN_SENTINEL"),
         "{seen:?}"
     );
+    if cfg!(windows) {
+        assert!(
+            seen.iter()
+                .any(|e| e["name"] == "ComSpec" && e["op"] == "get"),
+            "{seen:?}"
+        );
+    }
     fixture.write("enumerate.py", "import os\nos.environ.copy()\n");
     let seen = events(&fixture, &[python.to_str().unwrap(), "enumerate.py"], &[]);
     assert!(
@@ -315,36 +324,42 @@ fn python_read_recorded_and_dynamic_environment_is_additive() {
     let Some(python) = python() else { return };
     let fixture = ShimFixture::new("python-record");
     fixture.write("input.txt", "read me");
-    fixture.write("main.py", "import os\nprint(open('input.txt').read())\nprint(os.environ.get('GITHUB_' + 'STOOP_PROBE', 'unset'))\n");
+    fixture.write("main.py", "import os\nprint(open('input.txt').read())\nprint(os.environ.get('GITHUB_' + 'STOOP_E2E', 'unset'))\n");
     let argv = [python.to_str().unwrap(), "main.py"];
-    let seen = events(&fixture, &argv, &[]);
+    let seen = events(&fixture, &argv, &[("GITHUB_STOOP_E2E", "1")]);
     assert!(seen.iter().any(|e| e["op"] == "open" && e["p"].as_str().is_some_and(|p| p.ends_with("input.txt"))), "{seen:?}");
-    let text = success(&fixture.run(&argv, &[("STOOP_SHIMS", "python")]));
+    let text = success(&fixture.run(
+        &argv,
+        &[("STOOP_SHIMS", "python"), ("GITHUB_STOOP_E2E", "1")],
+    ));
+    println!("SPEC_E2E_STEP_1:\n{text}");
     assert!(text.contains("stoop: recorded"), "{text}");
     let why = fixture.explain(
         &argv,
-        &[("STOOP_SHIMS", "python"), ("GITHUB_STOOP_PROBE", "changed")],
+        &[("STOOP_SHIMS", "python"), ("GITHUB_STOOP_E2E", "2")],
     );
     assert!(
         why.contains("would run")
-            && why.contains("GITHUB_STOOP_PROBE")
+            && why.contains("GITHUB_STOOP_E2E")
             && why.contains("read through the python hook"),
         "{why}"
     );
+    println!("SPEC_E2E_STEP_2:\n{why}");
     fixture.write("input.txt", "changed");
-    let why = fixture.explain(&argv, &[("STOOP_SHIMS", "python")]);
+    let why = fixture.explain(
+        &argv,
+        &[("STOOP_SHIMS", "python"), ("GITHUB_STOOP_E2E", "1")],
+    );
     assert!(why.contains("input.txt"), "{why}");
 
     let off = ShimFixture::new("python-env-off");
     off.write("input.txt", "read me");
-    off.write("main.py", "import os\nprint(open('input.txt').read())\nprint(os.environ.get('GITHUB_' + 'STOOP_PROBE', 'unset'))\n");
-    let text = success(&off.run(&argv, &[("STOOP_SHIMS", "0")]));
+    off.write("main.py", "import os\nprint(open('input.txt').read())\nprint(os.environ.get('GITHUB_' + 'STOOP_E2E', 'unset'))\n");
+    let text = success(&off.run(&argv, &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_E2E", "1")]));
     assert!(text.contains("stoop: recorded"), "{text}");
-    let why = off.explain(
-        &argv,
-        &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_PROBE", "changed")],
-    );
+    let why = off.explain(&argv, &[("STOOP_SHIMS", "0"), ("GITHUB_STOOP_E2E", "2")]);
     assert!(why.contains("stoop: skip"), "{why}");
+    println!("SPEC_E2E_STEP_3:\n{why}");
 }
 
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
@@ -490,8 +505,10 @@ fn python_chains_sitecustomize_preserves_pythonpath_and_install() {
     assert_eq!(baseline.stdout, hooked.stdout, "{}", output_text(&hooked));
     assert_eq!(baseline.stderr, hooked.stderr);
     assert_eq!(
-        String::from_utf8_lossy(&hooked.stdout),
-        "child yes helper loaded\nyes\nhelper loaded\nFalse\n"
+        String::from_utf8_lossy(&hooked.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["child yes helper loaded", "yes", "helper loaded", "False"]
     );
     assert_eq!(std::fs::read(&archive).unwrap(), before);
     let entries: Vec<_> = std::fs::read_dir(archive.parent().unwrap())
@@ -584,7 +601,12 @@ fn python_invalid_launch_does_not_import_hook() {
             None,
         );
         assert_eq!(result.status.code(), Some(0), "{}", output_text(&result));
-        assert_eq!(result.stdout, b"False\n");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["False"]
+        );
         assert!(result.stderr.is_empty(), "{}", output_text(&result));
     }
     assert_eq!(std::fs::read_dir(valid).unwrap().count(), 0);
@@ -1006,7 +1028,12 @@ fn python_import_failure_emits_fault_without_changing_output() {
         None,
     );
     assert_eq!(result.status.code(), Some(0), "{}", output_text(&result));
-    assert_eq!(result.stdout, b"program still runs\n");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["program still runs"]
+    );
     assert!(result.stderr.is_empty(), "{}", output_text(&result));
     let files: Vec<_> = std::fs::read_dir(directory)
         .unwrap()

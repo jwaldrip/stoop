@@ -56,7 +56,7 @@ def _encoded(value, field):
             return None
 
 
-def _spawn_environment(op):
+def _spawn_environment(op, local):
     # subprocess builds an exec environment from a supplied os.environ mapping.
     # That copying is not user enumeration. Do not suppress arbitrary user code.
     try:
@@ -67,6 +67,12 @@ def _spawn_environment(op):
             if module in ('_collections_abc', 'collections.abc') and frame.f_code.co_name == '__iter__':
                 iterating = True
             if module == 'subprocess' and frame.f_code.co_name == '_execute_child':
+                if os.name == 'nt':
+                    position = (id(frame), frame.f_lasti)
+                    if op == 'enum':
+                        local.windows_env_copy = position
+                    elif getattr(local, 'windows_env_copy', None) == position:
+                        return True
                 return op == 'enum' or iterating
             if module not in (__name__, 'os', '_collections_abc', 'collections.abc'):
                 return False
@@ -155,7 +161,7 @@ class _Writer:
                 return
             with self.lock:
                 if kind == 'env':
-                    if _spawn_environment(op):
+                    if _spawn_environment(op, self.local):
                         return
                     event = {'t': 'env', 'op': op}
                     if op != 'enum':
