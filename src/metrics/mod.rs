@@ -116,10 +116,8 @@ pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
             return;
         };
         let result = update(contribution);
-        if let Err(reason) = &result {
-            if crate::run::env_flag("STOOP_DEBUG") {
-                eprintln!("stoop: metrics: job state unavailable: {reason}");
-            }
+        if result.is_err() && crate::run::env_flag("STOOP_DEBUG") {
+            eprintln!("stoop: metrics: job state unavailable");
         }
         if result.is_ok() && mode == Mode::On {
             transmit(false);

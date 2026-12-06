@@ -672,7 +672,6 @@ mod traced {
                 fixture
                     .command(&server.url)
                     .env("STOOP_REPORT", "on")
-                    .env("STOOP_DEBUG", "1")
                     .args([
                         "run",
                         "--no-record",
