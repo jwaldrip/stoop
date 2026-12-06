@@ -498,6 +498,11 @@ impl LaunchShims {
                         .problems
                         .push("runtime hook scratch activity could not be inspected".into());
                 }
+                if cfg!(target_os = "linux") && streams.len() != activity.event_writes.len() {
+                    events
+                        .problems
+                        .push("a collected event file lacks a traced identity".into());
+                }
                 for (name, identities) in &activity.event_writes {
                     if !streams.get(name).is_some_and(|identity| {
                         identities.len() == 1 && identities.contains(identity)

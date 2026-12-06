@@ -566,7 +566,17 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
     let mut trace = crate::trace::Trace::default();
     #[cfg(target_os = "linux")]
     {
-        trace.shim_activity = Some(crate::trace::ShimActivity::default());
+        use std::os::unix::fs::MetadataExt;
+        let mut activity = crate::trace::ShimActivity::default();
+        for name in ["1-0123456789abcdef.ndjson", "2-0123456789abcdef.ndjson"] {
+            let metadata = fs::metadata(launch.events().join(name)).unwrap();
+            activity
+                .event_writes
+                .entry(name.into())
+                .or_default()
+                .insert((metadata.dev(), metadata.ino()));
+        }
+        trace.shim_activity = Some(activity);
     }
     trace
         .file_command_writes
@@ -606,6 +616,60 @@ fn multiply_linked_event_stream_refuses_recording() {
         "{:?}",
         trace.unsound
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn collected_event_stream_requires_a_matching_traced_identity() {
+    use std::os::unix::fs::MetadataExt;
+    for case in ["untraced", "wrong-name", "wrong-inode"] {
+        let fixture = Fixture::new();
+        let fake = super::super::runtimes::by_id("fake").unwrap();
+        let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+        let launch = session.launch().unwrap().unwrap();
+        let name = "1-0123456789abcdef.ndjson";
+        let stream = launch.events().join(name);
+        fs::write(&stream, b"").unwrap();
+        let metadata = fs::metadata(&stream).unwrap();
+        let mut activity = crate::trace::ShimActivity::default();
+        match case {
+            "untraced" => {}
+            "wrong-name" => {
+                activity
+                    .event_writes
+                    .entry("2-0123456789abcdef.ndjson".into())
+                    .or_default()
+                    .insert((metadata.dev(), metadata.ino()));
+            }
+            "wrong-inode" => {
+                activity
+                    .event_writes
+                    .entry(name.into())
+                    .or_default()
+                    .insert((0, 0));
+            }
+            _ => unreachable!(),
+        }
+        let mut trace = crate::trace::Trace {
+            shim_activity: Some(activity),
+            ..Default::default()
+        };
+        launch.collect(
+            &mut trace,
+            &Ignore::new(&[], None, &[]),
+            &fixture.0,
+            &fixture.0,
+        );
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("identity")),
+            "{case}: {:?}",
+            trace.unsound
+        );
+        assert!(trace.shim_verified_root.is_none(), "{case}");
+    }
 }
 
 #[cfg(unix)]

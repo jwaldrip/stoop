@@ -272,6 +272,35 @@ echo truncated
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_traced_empty_and_synchronous_streams_without_bye_record() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("traced-empty-and-sync-streams");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+: > "$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson"
+printf '{"t":"hello","v":1,"run":"%s","rt":"fake","rtv":"1","pid":2,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" > "$STOOP_SHIM_EVENTS/2-0123456789abcdef.ndjson"
+echo streams-created
+"#,
+    );
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("streams-created") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+    let proof: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.store.join("proofs/shim.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        proof["proofs"][0]["env_relevance"]["runtime_hooks"]["fake"],
+        1
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_scratch_destructive_operations_refuse_recording() {
     let Some(python) = require("fake", "python3") else {
         return;
