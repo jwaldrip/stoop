@@ -400,3 +400,27 @@ fn active_launch_removes_hostile_inherited_chain() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn missing_written_event_stream_refuses_recording() {
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
+    let launch = session.launch().unwrap().unwrap();
+    let missing = launch.events().join("1-0123456789abcdef.ndjson");
+    fs::write(&missing, b"").unwrap();
+    fs::remove_file(&missing).unwrap();
+    let mut trace = crate::trace::Trace::default();
+    trace.file_command_writes.insert(missing);
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert!(
+        trace.unsound.iter().any(|reason| reason.contains("event")),
+        "{:?}",
+        trace.unsound
+    );
+}
