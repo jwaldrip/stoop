@@ -152,6 +152,9 @@ ENVIRONMENT
                     drop their prior proofs; other failed runs retain them
   STOOP_OFF=1       do not trace or skip anything
                     (switches: empty, 0, false, no and off mean off; anything else is on)
+  STOOP_SHIMS       default, off, or a comma-separated list of opt-in runtime hooks
+  STOOP_SHIM_HOME   per-user runtime hook installation and event directory
+  STOOP_SHIM_DIAGNOSTIC=1  report hook evidence without recording on untraced hosts
   STOOP_DTRACE_DIAGNOSTIC=1  macOS with passwordless sudo: run the command under DTrace and print
                     what it saw. Records nothing (see BLIND SPOTS). `list` adds the paths and
                     the process tree, `raw` also prints every tracer line
@@ -208,6 +211,9 @@ fn doctor_command(args: &[OsString]) -> i32 {
     if !args.is_empty() {
         eprintln!("stoop: doctor takes no arguments");
         return 2;
+    }
+    for line in shim::diagnostic::doctor() {
+        println!("stoop: {line}");
     }
     #[cfg(target_os = "macos")]
     {

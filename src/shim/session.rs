@@ -1,0 +1,481 @@
+//! Per-user installs and per-command runtime evidence sessions.
+
+use super::runtimes::{EnvEdit, PlanCtx, Runtime};
+use crate::ignore::Ignore;
+use crate::pathutil::to_key;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub(crate) struct Session {
+    home: PathBuf,
+    install: PathBuf,
+    installs: Vec<PathBuf>,
+    run: PathBuf,
+    token: String,
+    runtimes: Vec<&'static Runtime>,
+    next: u64,
+    keep: bool,
+    #[cfg(unix)]
+    run_id: (u64, u64),
+}
+
+pub(crate) struct LaunchShims {
+    install: PathBuf,
+    run: PathBuf,
+    events: PathBuf,
+    token: String,
+    runtimes: Vec<&'static Runtime>,
+    edits: Vec<EnvEdit>,
+    #[cfg(unix)]
+    run_id: (u64, u64),
+    #[cfg(unix)]
+    events_id: (u64, u64),
+}
+
+pub(crate) fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "cannot create a runtime hook token".to_string())?;
+    let mut text = String::with_capacity(32);
+    use std::fmt::Write as _;
+    for byte in bytes {
+        write!(&mut text, "{byte:02x}").expect("writing a string cannot fail");
+    }
+    Ok(text)
+}
+
+/// The home is chosen without touching the filesystem, so doctor can report it.
+pub(crate) fn home_path() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("STOOP_SHIM_HOME") {
+        return absolute_home(value.into());
+    }
+    if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return absolute_home(PathBuf::from(value).join("stoop/shims"));
+    }
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return absolute_home(PathBuf::from(home).join(".local/share/stoop/shims"));
+    }
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        return absolute_home(PathBuf::from(home).join("stoop/shims"));
+    }
+    #[cfg(unix)]
+    let id = unsafe { libc::geteuid() }.to_string();
+    #[cfg(not(unix))]
+    let id = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    #[cfg(not(unix))]
+    let id = blake3::hash(id.as_bytes()).to_hex()[..16].to_owned();
+    absolute_home(std::env::temp_dir().join(format!("stoop-{id}/shims")))
+}
+
+fn absolute_home(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_absolute() && !path.as_os_str().is_empty() {
+        Ok(path)
+    } else {
+        Err("runtime hook home must be an absolute path".into())
+    }
+}
+
+impl Session {
+    pub(crate) fn new(runtimes: Vec<&'static Runtime>) -> Result<Self, String> {
+        Self::new_at(home_path()?, runtimes)
+    }
+
+    fn new_at(home: PathBuf, runtimes: Vec<&'static Runtime>) -> Result<Self, String> {
+        if let Some(parent) = home.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create runtime hook parent: {error}"))?;
+        }
+        ensure_private(&home)?;
+        let install = super::assets::ensure(&home)?;
+        let runs = home.join("runs");
+        ensure_private(&runs)?;
+        clear_stale(&runs);
+        let token = random_token()?;
+        let run = runs.join(&token);
+        super::assets::private_dir(&run)
+            .map_err(|error| format!("cannot create runtime hook run: {error}"))?;
+        let metadata = private_metadata(&run)?;
+        #[cfg(unix)]
+        let run_id = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let _ = metadata;
+        let owner = serde_json::json!({"pid": std::process::id(), "install": install});
+        let owner_path = run.join("owner");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let written = options
+            .open(&owner_path)
+            .and_then(|mut file| file.write_all(owner.to_string().as_bytes()));
+        if let Err(error) = written {
+            let _ = fs::remove_dir_all(&run);
+            return Err(format!("cannot write runtime hook owner: {error}"));
+        }
+        let keep = cfg!(debug_assertions)
+            && std::env::var_os("STOOP_SHIM_KEEP_EVENTS").is_some_and(|v| v == "1");
+        Ok(Self {
+            home,
+            installs: vec![install.clone()],
+            install,
+            run,
+            token,
+            runtimes,
+            next: 0,
+            keep,
+            #[cfg(unix)]
+            run_id,
+        })
+    }
+
+    /// Exclusions cover only installs used by this session and this run's folder.
+    pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
+        for path in self.installs.iter().chain(std::iter::once(&self.run)) {
+            exclude_path(ignore, root, path);
+        }
+    }
+
+    pub(crate) fn install(&self) -> &Path {
+        &self.install
+    }
+
+    pub(crate) fn run(&self) -> &Path {
+        &self.run
+    }
+
+    /// Plans edits against the current process environment, including a unit overlay.
+    pub(crate) fn launch(&mut self) -> Result<Option<LaunchShims>, String> {
+        private_metadata(&self.home)?;
+        let run_metadata = private_metadata(&self.run)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (run_metadata.dev(), run_metadata.ino()) != self.run_id {
+                return Err("runtime hook run directory was replaced".into());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = run_metadata;
+        if super::assets::verify(&self.install).is_err() {
+            self.install = super::assets::ensure(&self.home)?;
+            if !self.installs.contains(&self.install) {
+                self.installs.push(self.install.clone());
+            }
+        }
+        let events = self.run.join(format!("l{}", self.next));
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| "too many runtime hook launches".to_string())?;
+        super::assets::private_dir(&events)
+            .map_err(|error| format!("cannot create runtime hook events: {error}"))?;
+        let events_metadata = private_metadata(&events)?;
+        #[cfg(unix)]
+        let events_id = {
+            use std::os::unix::fs::MetadataExt;
+            (events_metadata.dev(), events_metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let _ = events_metadata;
+        let get = |name: &OsStr| std::env::var_os(name);
+        let context = PlanCtx {
+            install: &self.install,
+            events: &events,
+            token: &self.token,
+            get: &get,
+        };
+        let mut selected = Vec::new();
+        // Inherited private controls cannot impersonate an original variable.
+        let mut edits: Vec<EnvEdit> = std::env::vars_os()
+            .filter_map(|(name, _)| {
+                name.to_str()
+                    .is_some_and(|name| name.starts_with("STOOP_SHIM_ORIG_"))
+                    .then_some(EnvEdit::Unset(name))
+            })
+            .collect();
+        for runtime in &self.runtimes {
+            match (runtime.plan)(&context) {
+                Ok(plan) => {
+                    selected.push(*runtime);
+                    edits.extend(plan);
+                }
+                Err(reason) => eprintln!("stoop: runtime hook {} is off: {}", runtime.id, reason.0),
+            }
+        }
+        if selected.is_empty() {
+            let _ = fs::remove_dir(&events);
+            return Ok(None);
+        }
+        let jvm_env = selected.iter().any(|runtime| runtime.id == "jvm-env");
+        let path_mode = selected
+            .iter()
+            .any(|runtime| !runtime.path_shims.is_empty() && !(runtime.id == "jvm" && jvm_env));
+        if path_mode {
+            match super::env::prepend_path_list(&context, "PATH", &self.install.join("bin")) {
+                Ok(edit) => edits.push(edit),
+                Err(reason) => {
+                    return Err(format!("cannot enable runtime PATH hooks: {}", reason.0))
+                }
+            }
+        }
+        edits.push(EnvEdit::Set(
+            "STOOP_SHIM_EVENTS".into(),
+            events.as_os_str().to_owned(),
+        ));
+        edits.push(EnvEdit::Set(
+            "STOOP_SHIM_RUN".into(),
+            self.token.clone().into(),
+        ));
+        Ok(Some(LaunchShims {
+            install: self.install.clone(),
+            run: self.run.clone(),
+            events,
+            token: self.token.clone(),
+            runtimes: selected,
+            #[cfg(unix)]
+            run_id: self.run_id,
+            #[cfg(unix)]
+            events_id,
+            edits,
+        }))
+    }
+}
+
+impl LaunchShims {
+    pub(crate) fn edits(&self) -> &[EnvEdit] {
+        &self.edits
+    }
+
+    pub(crate) fn exclude(&self, ignore: &mut Ignore, root: &Path) {
+        exclude_path(ignore, root, &self.install);
+        exclude_path(ignore, root, &self.run);
+    }
+
+    pub(crate) fn events(&self) -> &Path {
+        &self.events
+    }
+
+    pub(crate) fn read(&self) -> super::events::Collected {
+        let directories_valid = private_metadata(&self.run).and_then(|run| {
+            let events = private_metadata(&self.events)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (run.dev(), run.ino()) != self.run_id
+                    || (events.dev(), events.ino()) != self.events_id
+                {
+                    return Err("runtime hook evidence directory was replaced".to_owned());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (run, events);
+            Ok(())
+        });
+        if let Err(problem) = directories_valid {
+            return super::events::Collected {
+                problems: vec![problem],
+                ..Default::default()
+            };
+        }
+        super::events::read(&self.events, &self.token, |id| {
+            self.runtimes
+                .iter()
+                .find(|runtime| runtime.id == id)
+                .map(|runtime| super::events::Runtime {
+                    id: runtime.id,
+                    reason: runtime.reason,
+                })
+        })
+    }
+
+    pub(crate) fn collect(
+        self,
+        trace: &mut crate::trace::Trace,
+        ignore: &Ignore,
+        root: &Path,
+        real_root: &Path,
+    ) {
+        let intact = super::assets::verify(&self.install).is_ok();
+        let events = self.read();
+        super::compose::apply(
+            trace,
+            events,
+            ignore,
+            root,
+            real_root,
+            Some(&self.install),
+            intact,
+        );
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !fs::symlink_metadata(&self.run).is_ok_and(|metadata| {
+                metadata.file_type().is_dir() && (metadata.dev(), metadata.ino()) == self.run_id
+            }) {
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(&self.run);
+    }
+}
+
+fn exclude_path(ignore: &mut Ignore, root: &Path, path: &Path) {
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(real_root) = fs::canonicalize(root) {
+        roots.push(real_root);
+    }
+    let mut paths = vec![path.to_path_buf()];
+    if let Ok(real_path) = fs::canonicalize(path) {
+        paths.push(real_path);
+    }
+    for path in &paths {
+        if let Some(text) = path.to_str() {
+            ignore.exclude_folder(text);
+        }
+        for root in &roots {
+            ignore.exclude_folder(&to_key(root, path));
+        }
+    }
+}
+
+fn ensure_private(path: &Path) -> Result<(), String> {
+    match super::assets::private_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("cannot create runtime hook directory: {error}")),
+    }
+    private_metadata(path).map(|_| ())
+}
+
+fn private_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect runtime hook directory: {error}"))?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err("runtime hook directory is not a real directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+            return Err("runtime hook directory has unsafe ownership or permissions".into());
+        }
+    }
+    Ok(metadata)
+}
+
+fn clear_stale(runs: &Path) {
+    let Ok(entries) = fs::read_dir(runs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = private_metadata(&path) else {
+            continue;
+        };
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .is_some_and(|elapsed| elapsed > Duration::from_secs(3600));
+        if !old {
+            continue;
+        }
+        let Some(bytes) = read_owner(&path.join("owner")) else {
+            continue;
+        };
+        let Some(pid) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("pid").and_then(serde_json::Value::as_u64))
+        else {
+            continue;
+        };
+        if !pid_dead(pid) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !private_metadata(&path)
+                .is_ok_and(|now| (now.dev(), now.ino()) == (metadata.dev(), metadata.ino()))
+            {
+                continue;
+            }
+        }
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn read_owner(path: &Path) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > 4096 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 4096).then_some(bytes)
+}
+
+fn pid_dead(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        let result = unsafe { libc::kill(pid, 0) };
+        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        // A portable process-liveness check is unavailable; retain unknown sessions.
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

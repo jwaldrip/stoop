@@ -1,0 +1,281 @@
+//! Local fixture and capability helpers for runtime shim integration tests.
+#![allow(dead_code)]
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub struct ShimFixture {
+    pub root: PathBuf,
+    pub store: PathBuf,
+    pub home: PathBuf,
+    base: PathBuf,
+}
+
+impl ShimFixture {
+    pub fn new(test: &str) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-shim-{}-{}-{test}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&base).expect("create unique shim fixture");
+        let base = fs::canonicalize(base).expect("canonicalize fixture");
+        let root = base.join("root");
+        let store = base.join("store");
+        let home = base.join("shims");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            root,
+            store,
+            home,
+            base,
+        }
+    }
+
+    pub fn write(&self, rel: &str, body: &str) {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn command(
+        &self,
+        subcommand: &str,
+        key: &str,
+        options: &[&str],
+        argv: &[&str],
+        env: &[(&str, &str)],
+    ) -> Output {
+        assert!(!argv.is_empty(), "fixture needs a command");
+        let mut command = crate::support::stoop();
+        super::clear_env(&mut command);
+        // No runner's shim launch or test-fault controls may leak into a fixture.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("STOOP_SHIM") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .env("STOOP_STORE", &self.store)
+            .env("STOOP_SHIM_HOME", &self.home)
+            .env("STOOP_SHIMS", "fake")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env_remove("GITHUB_STOOP_PROBE")
+            .env_remove("STOOP_TEST_TRACE_DROP")
+            .args([subcommand, "--root", ".", "--key", key])
+            .args(options)
+            .arg("--")
+            .args(argv);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().expect("run fixture command")
+    }
+
+    pub fn run(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command("run", "shim", &[], argv, env)
+    }
+
+    pub fn run_with_options(
+        &self,
+        options: &[&str],
+        argv: &[&str],
+        env: &[(&str, &str)],
+    ) -> Output {
+        self.command("run", "shim", options, argv, env)
+    }
+
+    pub fn explain(&self, argv: &[&str], env: &[(&str, &str)]) -> String {
+        self.explain_with_options(&[], argv, env)
+    }
+
+    pub fn explain_with_options(
+        &self,
+        options: &[&str],
+        argv: &[&str],
+        env: &[(&str, &str)],
+    ) -> String {
+        let output = self.command("explain", "shim", options, argv, env);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    pub fn events(&self, argv: &[&str], env: &[(&str, &str)]) -> Vec<Value> {
+        let mut before = Vec::new();
+        event_files(&self.home.join("runs"), &mut before);
+        let mut env = env.to_vec();
+        env.push(("STOOP_SHIM_KEEP_EVENTS", "1"));
+        let key = format!("shim-events-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let output = self.command("run", &key, &[], argv, &env);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut after = Vec::new();
+        event_files(&self.home.join("runs"), &mut after);
+        after.sort();
+        after
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .flat_map(|path| {
+                fs::read_to_string(path)
+                    .expect("read event file")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("parse event"))
+                    .collect::<Vec<Value>>()
+            })
+            .collect()
+    }
+}
+
+fn event_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.expect("read events directory entry");
+        let kind = entry.file_type().expect("inspect events directory entry");
+        if kind.is_dir() {
+            event_files(&entry.path(), files);
+        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "ndjson") {
+            files.push(entry.path());
+        }
+    }
+}
+
+impl Drop for ShimFixture {
+    fn drop(&mut self) {
+        // Install directories are deliberately read-only. Make only this fixture removable.
+        fn make_removable(path: &Path) {
+            let Ok(metadata) = fs::symlink_metadata(path) else {
+                return;
+            };
+            if metadata.file_type().is_symlink() {
+                return;
+            }
+            let mut permissions = metadata.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                permissions.set_mode(0o700);
+            }
+            #[cfg(not(unix))]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+            if metadata.is_dir() {
+                if let Ok(entries) = fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        make_removable(&entry.path());
+                    }
+                }
+            }
+        }
+        make_removable(&self.base);
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// Resolve an optional runtime. Required CI runtimes fail rather than silently skip.
+pub fn require(id: &str, program: &str) -> Option<PathBuf> {
+    let name = std::ffi::OsStr::new(program);
+    let candidate = Path::new(name);
+    let mut candidates = Vec::new();
+    if candidate.components().count() > 1 {
+        candidates.push(candidate.to_path_buf());
+    } else if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(name));
+            #[cfg(windows)]
+            if candidate.extension().is_none() {
+                for extension in ["exe", "cmd", "bat"] {
+                    candidates.push(dir.join(format!("{program}.{extension}")));
+                }
+            }
+        }
+    }
+    let found = candidates.into_iter().find(|path| {
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    });
+    if found.is_none() {
+        let required = format!(
+            "STOOP_REQUIRE_SHIM_{}",
+            id.to_ascii_uppercase().replace('-', "_")
+        );
+        assert!(
+            std::env::var_os(&required).is_none(),
+            "{program} is required by {required}"
+        );
+        eprintln!("{id}: skipped, {program} is unavailable");
+    }
+    found
+}
+
+/// Whether the selected host tracer can run; a required DTrace never silently skips.
+pub fn tracer() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let required = std::env::var_os("STOOP_REQUIRE_DTRACE").is_some();
+        let requested = std::env::var("STOOP_MACOS_TRACE").as_deref() == Ok("dtrace");
+        let usable = requested
+            && Command::new("sudo")
+                .args(["-n", "/usr/sbin/dtrace", "-V"])
+                .output()
+                .is_ok_and(|output| output.status.success());
+        assert!(
+            !required || usable,
+            "STOOP_REQUIRE_DTRACE requires STOOP_MACOS_TRACE=dtrace and usable sudo -n dtrace"
+        );
+        if !usable {
+            eprintln!("shim tracer tests skipped: opt-in DTrace is unavailable");
+        }
+        usable
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            std::env::var_os("STOOP_REQUIRE_DTRACE").is_none(),
+            "DTrace is required on a non-macOS host"
+        );
+        let supported = cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ));
+        if !supported {
+            eprintln!("shim tracer tests skipped: this host has no recording tracer");
+        }
+        supported
+    }
+}

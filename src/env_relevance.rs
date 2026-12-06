@@ -33,6 +33,9 @@ pub(crate) struct EnvRelevance {
     /// Every observed write target, used to guard future Actions file-command paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_targets: Option<Vec<String>>,
+    /// Diagnostic counts from runtime hooks for the recorded launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_hooks: Option<BTreeMap<String, u32>>,
 }
 
 /// Libraries and toolchains read these names implicitly rather than spelling them in a file.
@@ -485,6 +488,7 @@ pub(crate) fn record(
         mention_hash: mention_hash(mention),
         full_environment: false,
         write_targets: Some(Vec::new()),
+        runtime_hooks: None,
     }
 }
 
@@ -506,6 +510,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         mention_hash: mention_hash(mention),
         full_environment: true,
         write_targets: Some(Vec::new()),
+        runtime_hooks: None,
     }
 }
 

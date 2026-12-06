@@ -49,7 +49,7 @@ pub(crate) fn pass(
     // 8 and 9: the bundle is checked without the lock, then again under it. The store's unit folder is
     // excluded by its literal name, wherever the store sits, so no trace of it becomes an input (spec 4.7).
     let ignore = ignore_for(cx, store);
-    let guard = guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
+    let (guard, bound) = guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
     let quiet = cx.o.quiet;
     let mut bundle_pass: Pass = match bundle::start(store, pending, key, guard) {
         Start::Pass(bundle_pass) => bundle_pass,
@@ -113,6 +113,7 @@ pub(crate) fn pass(
         cx,
         hook,
         &ignore,
+        &bound,
         &mut bundle_pass,
         &launches,
         &roster,
@@ -156,6 +157,7 @@ pub(super) fn ignore_for(cx: &RunCx<'_>, store: &Path) -> Ignore {
     for folder in store_folders(cx.root, store) {
         ignore.exclude_folder(&folder);
     }
+    run::shim_exclude(&mut ignore, cx.root);
     ignore
 }
 
@@ -169,34 +171,75 @@ pub(super) fn guard_of(cx: &RunCx<'_>, ignore: &Ignore, pending: &Pending) -> La
     }
 }
 
+/// Names whose presence or absence is covered by the whole proofs' environment guard.
+pub(super) enum Bound {
+    All,
+    Named(BTreeSet<String>),
+}
+
 pub(super) fn guard_of_with_proofs(
     cx: &RunCx<'_>,
     ignore: &Ignore,
     pending: &Pending,
     proofs: &[crate::proof::Proof],
-) -> LaunchGuard {
+) -> (LaunchGuard, Bound) {
+    let bound = bound_names(cx, proofs);
     let mut guard = guard_of(cx, ignore, pending);
-    guard.env = guard_env(cx, proofs);
-    guard
+    guard.env = bound_env(&cx.env_now, &bound);
+    (guard, bound)
+}
+
+fn bound_names(cx: &RunCx<'_>, proofs: &[crate::proof::Proof]) -> Bound {
+    let mut names = BTreeSet::new();
+    for proof in proofs {
+        if let Some(comparison) = run::relevant_environment(cx, proof) {
+            // Reasons include names that are unset, whereas current contains only present values.
+            names.extend(comparison.reasons.into_keys());
+        } else {
+            return Bound::All;
+        }
+    }
+    Bound::Named(names)
+}
+
+fn bound_env(env: &BTreeMap<String, String>, bound: &Bound) -> BTreeMap<String, String> {
+    let Bound::Named(names) = bound else {
+        return env.clone();
+    };
+    env.iter()
+        .filter(|(name, _)| !crate::env_relevance::requires_mention(name) || names.contains(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 pub(super) fn guard_env(
     cx: &RunCx<'_>,
     proofs: &[crate::proof::Proof],
 ) -> BTreeMap<String, String> {
-    let mut names = BTreeSet::new();
-    for proof in proofs {
-        if let Some(comparison) = run::relevant_environment(cx, proof) {
-            names.extend(comparison.current.into_keys());
-        } else {
-            return cx.env_now.clone();
-        }
-    }
-    cx.env_now
-        .iter()
-        .filter(|(name, _)| !crate::env_relevance::requires_mention(name) || names.contains(*name))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    bound_env(&cx.env_now, &bound_names(cx, proofs))
+}
+
+fn unbound_hook_name(
+    trace: &crate::trace::Trace,
+    bound: &Bound,
+    unit_env: &BTreeMap<String, String>,
+    ignore_env: &[String],
+    forced: &[String],
+) -> Option<String> {
+    let Bound::Named(names) = bound else {
+        return None;
+    };
+    trace.shim.as_ref()?.env.iter().find_map(|(name, reason)| {
+        (crate::env_relevance::requires_mention(name)
+            && !names.contains(name)
+            && !unit_env.contains_key(name)
+            && (!ignore_env.contains(name) || forced.contains(name)))
+        .then(|| {
+            format!(
+                "runtime hook evidence: {name} was {reason}, and the full command's proof does not name it"
+            )
+        })
+    })
 }
 
 /// A skipped unit whose proof a run's own writes broke (spec 3.7). `dir` is set for the listing level, which names the
@@ -271,6 +314,8 @@ pub(super) struct Ran {
     /// The changed inputs of the whole proof that no kept version and no new proof of this run reads by content (spec
     /// 3.10, PR 86 review round 2). Nothing covers them after the run, so the run has no verdict.
     pub(super) uncovered: Vec<String>,
+    /// A hook saw an environment name not covered by the guard or unit environment.
+    pub(super) hook_unbound: bool,
     /// The first unit whose launch failed, in launch order. A learning run names it as the disagreement (spec 3.10).
     pub(super) failed: Option<String>,
     /// The first launch that exited 0 without reading one of its members, when that launch was grouped (spec 3.7, C5).
@@ -322,6 +367,7 @@ pub(super) fn launch_each(
     cx: &RunCx<'_>,
     hook: &Hook,
     ignore: &Ignore,
+    bound: &Bound,
     pass: &mut Pass,
     launches: &[Vec<String>],
     roster: &Roster,
@@ -410,9 +456,19 @@ pub(super) fn launch_each(
                 not_launched(&mut ran, quiet, &name, &"its command could not be started");
                 continue;
             }
-            Ok(trace) => {
+            Ok(mut trace) => {
                 ran.ran += 1;
-                let observed = Observed::of(&trace, cx.root, real_root, ignore);
+                if let Some(reason) =
+                    unbound_hook_name(&trace, bound, unit_env, &cx.o.ignore_env, &cx.o.env)
+                {
+                    trace.unit_refusals.push(reason);
+                    ran.hook_unbound = true;
+                    // A later record must not persist a known residue beside this refusal.
+                    pass.unsettle();
+                }
+                let mut launch_ignore = ignore.clone();
+                run::shim_exclude(&mut launch_ignore, cx.root);
+                let observed = Observed::of(&trace, cx.root, real_root, &launch_ignore);
                 // A launch that exits 0 must have read the own file of each member, whatever judge reports first (spec
                 // 3.7, C5). A coupling diagnostic can come before NeverRan, and it must not turn that into a verdict.
                 if let Some(unit) = unverified_member(
@@ -427,7 +483,7 @@ pub(super) fn launch_each(
                 let context = launch::Context {
                     root: cx.root,
                     real_root,
-                    ignore,
+                    ignore: &launch_ignore,
                     roster,
                     members,
                     written: &written,
@@ -674,11 +730,16 @@ pub(super) fn finish(
     let unknown = stopped_early
         || ran.unlaunched
         || ran.grouped_over_budget
+        || ran.hook_unbound
         || !ran.breaches.is_empty()
         || replaced_unread
         || stat_unread
         || stored_uncovered;
     pass.settle_residue(&lookup.proofs, pending.listings(), unknown);
+    // A fresh attribution pass does not honor `unknown` in settle_residue, so clear it explicitly.
+    if ran.hook_unbound {
+        pass.unsettle();
+    }
     let id = pending.suite();
     // The state a stopped run stores is decided by `disabling` (spec 3.6). It is stored under the lock this run holds.
     if let Some(Disabling {
@@ -1207,6 +1268,265 @@ fn write_form(
     Ok(folder
         .write(expand::list_name(mode, base), &bytes)?
         .into_os_string())
+}
+
+#[cfg(test)]
+mod shim_boundary_tests {
+    use super::super::bundle::LaunchGuard;
+    use super::{bound_env, unbound_hook_name, Bound};
+    use crate::shim::Evidence;
+    use crate::trace::Trace;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn unit_hook_names_respect_the_guard_boundary() {
+        let none = Bound::Named(BTreeSet::new());
+        let named = Bound::Named(BTreeSet::from([
+            "GITHUB_UNSET".to_owned(),
+            "GITHUB_FORCED".to_owned(),
+            "STOOP_SHIM_HOME".to_owned(),
+        ]));
+        let all = Bound::All;
+        let cases: &[(
+            &str,
+            Option<&str>,
+            &Bound,
+            &[&str],
+            &[&str],
+            &[&str],
+            Option<&str>,
+        )] = &[
+            (
+                "unbound",
+                Some("GITHUB_DYNAMIC"),
+                &none,
+                &[],
+                &[],
+                &[],
+                Some("GITHUB_DYNAMIC"),
+            ),
+            (
+                "unset but named",
+                Some("GITHUB_UNSET"),
+                &named,
+                &[],
+                &[],
+                &[],
+                None,
+            ),
+            (
+                "conservative all",
+                Some("GITHUB_DYNAMIC"),
+                &all,
+                &[],
+                &[],
+                &[],
+                None,
+            ),
+            (
+                "unit environment",
+                Some("GITHUB_DYNAMIC"),
+                &none,
+                &["GITHUB_DYNAMIC"],
+                &[],
+                &[],
+                None,
+            ),
+            (
+                "ignored",
+                Some("GITHUB_DYNAMIC"),
+                &none,
+                &[],
+                &["GITHUB_DYNAMIC"],
+                &[],
+                None,
+            ),
+            (
+                "forced wins",
+                Some("GITHUB_DYNAMIC"),
+                &none,
+                &[],
+                &["GITHUB_DYNAMIC"],
+                &["GITHUB_DYNAMIC"],
+                Some("GITHUB_DYNAMIC"),
+            ),
+            (
+                "forced and bound",
+                Some("GITHUB_FORCED"),
+                &named,
+                &[],
+                &["GITHUB_FORCED"],
+                &["GITHUB_FORCED"],
+                None,
+            ),
+            ("normal path", Some("PATH"), &none, &[], &[], &[], None),
+            (
+                "unit variable",
+                Some("STOOP_CHANGED_INPUTS"),
+                &none,
+                &[],
+                &[],
+                &[],
+                None,
+            ),
+            (
+                "shim selector unbound",
+                Some("STOOP_SHIM_HOME"),
+                &none,
+                &[],
+                &[],
+                &[],
+                Some("STOOP_SHIM_HOME"),
+            ),
+            (
+                "shim selector named",
+                Some("STOOP_SHIM_HOME"),
+                &named,
+                &[],
+                &[],
+                &[],
+                None,
+            ),
+            ("no shim", None, &none, &[], &[], &[], None),
+        ];
+        for &(label, name, bound, unit, ignored, forced, expected) in cases {
+            let mut trace = Trace::default();
+            if let Some(name) = name {
+                trace.shim = Some(Evidence {
+                    env: BTreeMap::from([(name.to_owned(), "read through the fake hook")]),
+                    ..Evidence::default()
+                });
+            }
+            let unit_env = unit
+                .iter()
+                .map(|name| ((*name).to_owned(), "value".to_owned()))
+                .collect();
+            let ignore_env = ignored
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let forced = forced
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let expected = expected.map(|name| {
+                format!("runtime hook evidence: {name} was read through the fake hook, and the full command's proof does not name it")
+            });
+            assert_eq!(
+                unbound_hook_name(&trace, bound, &unit_env, &ignore_env, &forced),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn unset_bound_names_preserve_the_existing_guard_digest() {
+        let env = BTreeMap::from([
+            ("HOME".to_owned(), "home".to_owned()),
+            ("GITHUB_BOUND".to_owned(), "present".to_owned()),
+            ("GITHUB_IGNORED".to_owned(), "ignored".to_owned()),
+        ]);
+        let reasons = BTreeSet::from(["GITHUB_BOUND".to_owned(), "GITHUB_UNSET".to_owned()]);
+        let previously_current: BTreeSet<_> = reasons
+            .iter()
+            .filter(|name| env.contains_key(*name))
+            .cloned()
+            .collect();
+        let old_env = env
+            .iter()
+            .filter(|(name, _)| {
+                !crate::env_relevance::requires_mention(name) || previously_current.contains(*name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let bound = Bound::Named(reasons);
+        let guard = |env| LaunchGuard {
+            env,
+            env_excluded: vec!["EXCLUDED".to_owned()],
+            ignore: vec!["ignored".to_owned()],
+            unit_env: None,
+        };
+        assert_eq!(
+            guard(old_env).digest(),
+            guard(bound_env(&env, &bound)).digest()
+        );
+        assert_eq!(bound_env(&env, &Bound::All), env);
+        let mut appeared = env.clone();
+        appeared.insert("GITHUB_UNSET".to_owned(), "now set".to_owned());
+        assert_ne!(
+            guard(bound_env(&env, &bound)).digest(),
+            guard(bound_env(&appeared, &bound)).digest()
+        );
+    }
+
+    #[test]
+    fn whole_proof_reasons_bind_unset_names_and_missing_relevance_binds_all() {
+        use crate::env_relevance::{mention_hash, EnvRelevance};
+        use crate::proof::{Proof, Store};
+        use crate::run::{Opts, RunCx};
+
+        let root = std::env::temp_dir().join("stoop-unit-hook-boundary");
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let salt = None;
+        let store = Store::new(root.join(".stoop"));
+        let options = Opts::default();
+        let hook = None;
+        let cx = RunCx {
+            o: &options,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: true,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [], "ignore": []
+        }))
+        .unwrap();
+        proof.env_relevance = Some(EnvRelevance {
+            reasons: BTreeMap::from([(
+                "GITHUB_UNSET".to_owned(),
+                "read through a hook".to_owned(),
+            )]),
+            complete: true,
+            mention_hash: mention_hash(" "),
+            write_targets: Some(vec![]),
+            ..EnvRelevance::default()
+        });
+        let comparison = crate::run::relevant_environment(&cx, &proof).unwrap();
+        assert!(comparison.current.is_empty());
+        assert!(comparison.reasons.contains_key("GITHUB_UNSET"));
+        let bound = super::bound_names(&cx, std::slice::from_ref(&proof));
+        assert!(matches!(&bound, Bound::Named(names) if names.contains("GITHUB_UNSET")));
+
+        let trace = Trace {
+            shim: Some(Evidence {
+                env: BTreeMap::from([("GITHUB_UNSET".to_owned(), "read through the fake hook")]),
+                ..Evidence::default()
+            }),
+            ..Trace::default()
+        };
+        assert_eq!(
+            unbound_hook_name(&trace, &bound, &BTreeMap::new(), &[], &[]),
+            None
+        );
+        proof.env_relevance = None;
+        assert!(matches!(super::bound_names(&cx, &[proof]), Bound::All));
+    }
 }
 
 #[cfg(all(test, unix))]

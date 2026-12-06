@@ -1110,24 +1110,34 @@ pub(crate) fn maintenance_env() -> Vec<(OsString, OsString)> {
     entries
 }
 
-/// The tracer uses fork/execvp, so its child inherits a temporary environment.
-struct MaintenanceGuard(Vec<(OsString, Option<OsString>)>);
+/// The tracer inherits these edits at fork/exec and the parent restores them afterwards.
+struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>);
 
-impl MaintenanceGuard {
-    fn apply() -> Self {
-        let entries = maintenance_env();
-        let mut previous = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
+impl LaunchEnvGuard {
+    fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
+        use crate::shim::runtimes::EnvEdit;
+        let mut previous = Vec::new();
+        for (key, value) in maintenance_env() {
             previous.push((key.clone(), std::env::var_os(&key)));
             std::env::set_var(key, value);
+        }
+        for edit in edits {
+            let key = match edit {
+                EnvEdit::Set(key, _) | EnvEdit::Unset(key) => key,
+            };
+            previous.push((key.clone(), std::env::var_os(key)));
+            match edit {
+                EnvEdit::Set(key, value) => std::env::set_var(key, value),
+                EnvEdit::Unset(key) => std::env::remove_var(key),
+            }
         }
         Self(previous)
     }
 }
 
-impl Drop for MaintenanceGuard {
+impl Drop for LaunchEnvGuard {
     fn drop(&mut self) {
-        for (key, value) in &self.0 {
+        for (key, value) in self.0.iter().rev() {
             if let Some(value) = value {
                 std::env::set_var(key, value);
             } else {
@@ -1148,6 +1158,15 @@ pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
 }
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
+    plain_with_edits(argv, pass_env, &[], None)
+}
+
+fn plain_with_edits(
+    argv: &[OsString],
+    pass_env: &[&str],
+    edits: &[crate::shim::runtimes::EnvEdit],
+    cwd: Option<&Path>,
+) -> i32 {
     claim_launch();
     #[cfg(feature = "fault-injection")]
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
@@ -1174,6 +1193,19 @@ pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     command.envs(maintenance_env());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    for edit in edits {
+        match edit {
+            crate::shim::runtimes::EnvEdit::Set(key, value) => {
+                command.env(key, value);
+            }
+            crate::shim::runtimes::EnvEdit::Unset(key) => {
+                command.env_remove(key);
+            }
+        }
+    }
     for name in pass_env {
         if let Some(value) = id_token_value(name) {
             command.env(name, value);
@@ -1211,7 +1243,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
     let paths = raw || mode == "list";
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
-    let _maintenance = MaintenanceGuard::apply();
+    let _maintenance = LaunchEnvGuard::apply(&[]);
     let diagnostic = match trace::macos::diagnose(&o.argv, cwd, raw) {
         Ok(diagnostic) => diagnostic,
         Err(e) => {
@@ -1306,6 +1338,7 @@ struct Runtime {
     matched: Option<u64>,
     compared: bool,
     command_duration_ms: Option<u64>,
+    shims: Option<crate::shim::session::Session>,
 }
 
 struct LaunchCell {
@@ -2486,6 +2519,11 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if !trace::supported() {
+        if !explain && !o.no_record && env_switch("STOOP_SHIM_DIAGNOSTIC", false) {
+            if let Some(outcome) = shim_diagnostic(&o, &cwd, &key) {
+                return outcome;
+            }
+        }
         units::profile::record("run.prepare", profile_started);
         units::profile::record("run.total", profile_started);
         units::profile::print();
@@ -2634,6 +2672,10 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 }
             }
         });
+    if !o.no_record && !explain {
+        let shims = create_shim_session(false);
+        RUNTIME.with(|runtime| runtime.borrow_mut().shims = shims);
+    }
     let cx = RunCx {
         o: &o,
         cwd: &cwd,
@@ -3833,6 +3875,15 @@ fn lookup_worker(
                 }
             }
             if explain && !o.quiet {
+                if i == 0 {
+                    if let Some(hooks) = p
+                        .env_relevance
+                        .as_ref()
+                        .and_then(|relevance| relevance.runtime_hooks.as_ref())
+                    {
+                        print_shim_summary(hooks);
+                    }
+                }
                 let different = p.restore.as_ref().filter(|r| r.roots != o.restore);
                 if !diffs.is_empty() || different.is_some() {
                     eprintln!("proof {} ({}):", i + 1, ago(p.created));
@@ -4158,7 +4209,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 
     // The ignore rules must still be those used by the lookup before tracing.
-    let ignore = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
+    let mut ignore = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) if same_ignore_patterns(ignore_patterns, &ignore) => ignore,
         _ => {
             if !o.quiet {
@@ -4173,6 +4224,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
         }
     };
+    shim_exclude(&mut ignore, root);
     // 2. Run it, watched. Anything that stops the watch from working just runs the command.
     let probes_before = match run_probes_until(&o.probes, cwd, o.quiet, probe_deadline(), None) {
         Ok(probes) => Some(probes),
@@ -4355,6 +4407,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 
     // 3. It passed: write down what it read, what it wrote, and what each written path held before.
+    shim_exclude(&mut ignore, root);
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
             inputs,
@@ -4399,6 +4452,15 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     observed,
                 )
             };
+            relevance.runtime_hooks = trace.shim.as_ref().and_then(|evidence| {
+                (!evidence.hellos.is_empty()).then(|| {
+                    evidence
+                        .hellos
+                        .iter()
+                        .map(|(name, count)| ((*name).to_owned(), *count))
+                        .collect()
+                })
+            });
             let mut write_targets: Vec<_> = trace
                 .file_command_writes
                 .iter()
@@ -4725,21 +4787,46 @@ pub(crate) fn launch_traced(
         .then(|| trace::SocketRootSnapshot::capture(cx.root))
         .flatten()
         .filter(|snapshot| snapshot.path == real_root);
-    let trace_scope = (!cx.o.no_record)
-        .then(|| trace_scope(cx.root, real_root, ignore, kind, consumption_candidates));
+    let launch = prepare_shims();
+    let mut launch_ignore = ignore.clone();
+    if let Some(shims) = &launch {
+        shims.exclude(&mut launch_ignore, cx.root);
+    }
+    let trace_scope = (!cx.o.no_record).then(|| {
+        trace_scope(
+            cx.root,
+            real_root,
+            &launch_ignore,
+            kind,
+            consumption_candidates,
+        )
+    });
     set_launch_kind(kind);
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
-    let _maintenance = MaintenanceGuard::apply();
-    let mut result = trace::run(
-        argv,
-        cx.cwd,
-        allow_network,
-        trace_scope.as_ref(),
-        observe_execs,
-    );
+    let mut result = {
+        let edits = launch.as_ref().map_or(&[][..], |shims| shims.edits());
+        let _environment = LaunchEnvGuard::apply(edits);
+        trace::run(
+            argv,
+            cx.cwd,
+            allow_network,
+            trace_scope.as_ref(),
+            observe_execs,
+        )
+    };
     match &mut result {
         Ok(trace) => {
+            #[cfg(feature = "fault-injection")]
+            drop_trace_for_test(trace);
+            if let Some(shims) = launch {
+                shims.collect(trace, &launch_ignore, cx.root, real_root);
+                if !cx.o.quiet {
+                    if let Some(evidence) = &trace.shim {
+                        print_shim_summary(&evidence.hellos);
+                    }
+                }
+            }
             trace.socket_root_snapshot = root_snapshot;
             command_finished(started, trace.status);
         }
@@ -7582,14 +7669,14 @@ mod maintenance_guard_tests {
         std::env::set_var("GIT_CONFIG_KEY_1", "original-key");
         std::env::set_var("GIT_CONFIG_VALUE_1", "original-value");
         {
-            let _first = MaintenanceGuard::apply();
+            let _first = LaunchEnvGuard::apply(&[]);
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "3");
             assert_eq!(
                 std::env::var("GIT_CONFIG_KEY_1").unwrap(),
                 "maintenance.auto"
             );
             {
-                let _second = MaintenanceGuard::apply();
+                let _second = LaunchEnvGuard::apply(&[]);
                 assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "5");
                 assert_eq!(
                     std::env::var("GIT_CONFIG_KEY_3").unwrap(),
@@ -7608,6 +7695,27 @@ mod maintenance_guard_tests {
     }
 
     #[test]
+    fn repeated_shim_edits_restore_the_parent_environment() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::repeated_shim_edits_restore_the_parent_environment",
+        ) {
+            return;
+        }
+        use crate::shim::runtimes::EnvEdit;
+        std::env::set_var("STOOP_SHIM_TEST_GUARD", "original");
+        let edits = [
+            EnvEdit::Set("STOOP_SHIM_TEST_GUARD".into(), "first".into()),
+            EnvEdit::Set("STOOP_SHIM_TEST_GUARD".into(), "second".into()),
+            EnvEdit::Unset("STOOP_SHIM_TEST_GUARD".into()),
+        ];
+        {
+            let _guard = LaunchEnvGuard::apply(&edits);
+            assert!(std::env::var_os("STOOP_SHIM_TEST_GUARD").is_none());
+        }
+        assert_eq!(std::env::var("STOOP_SHIM_TEST_GUARD").unwrap(), "original");
+    }
+
+    #[test]
     fn invalid_or_overflowing_git_config_count_is_left_alone() {
         if super::launch_state_tests::isolated(
             "run::maintenance_guard_tests::invalid_or_overflowing_git_config_count_is_left_alone",
@@ -7621,7 +7729,7 @@ mod maintenance_guard_tests {
                 maintenance_env().is_empty(),
                 "accepted invalid GIT_CONFIG_COUNT={value}"
             );
-            let guard = MaintenanceGuard::apply();
+            let guard = LaunchEnvGuard::apply(&[]);
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
             drop(guard);
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
@@ -8030,5 +8138,122 @@ mod plain_guard_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!ran, "plain command ran despite a failed guard");
+    }
+}
+
+fn create_shim_session(diagnostic: bool) -> Option<crate::shim::session::Session> {
+    let value = std::env::var_os("STOOP_SHIMS");
+    let runtimes = match crate::shim::runtimes::select(value.as_deref(), diagnostic) {
+        Ok(runtimes) => runtimes,
+        Err(reason) => {
+            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
+            return None;
+        }
+    };
+    if runtimes.is_empty() {
+        return None;
+    }
+    match crate::shim::session::Session::new(runtimes) {
+        Ok(session) => Some(session),
+        Err(reason) => {
+            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
+            None
+        }
+    }
+}
+
+pub(crate) fn shim_exclude(ignore: &mut Ignore, root: &Path) {
+    RUNTIME.with(|runtime| {
+        if let Some(session) = &runtime.borrow().shims {
+            session.exclude(ignore, root);
+        }
+    });
+}
+
+fn prepare_shims() -> Option<crate::shim::session::LaunchShims> {
+    let result = RUNTIME.with(|runtime| {
+        runtime
+            .borrow_mut()
+            .shims
+            .as_mut()
+            .map(crate::shim::session::Session::launch)
+    });
+    match result {
+        Some(Ok(launch)) => launch,
+        Some(Err(reason)) => {
+            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
+            None
+        }
+        None => None,
+    }
+}
+
+fn print_shim_summary<K: AsRef<str> + Ord>(hellos: &BTreeMap<K, u32>) {
+    if !hellos.is_empty() {
+        let runtimes = hellos
+            .iter()
+            .map(|(id, count)| format!("{} ({count})", id.as_ref()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("stoop: runtime hooks: {runtimes}");
+    }
+}
+
+fn shim_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
+    let mut session = create_shim_session(true)?;
+    let launch = match session.launch() {
+        Ok(Some(launch)) => launch,
+        Ok(None) => return None,
+        Err(reason) => {
+            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
+            return None;
+        }
+    };
+    let status = plain_with_edits(&o.argv, &[], launch.edits(), Some(cwd));
+    let mut events = launch.read();
+    if crate::shim::assets::verify(session.install()).is_err() {
+        events
+            .problems
+            .push("a command changed stoop's runtime hooks".into());
+    }
+    print_shim_summary(&events.evidence.hellos);
+    for name in events.evidence.env.keys() {
+        eprintln!("stoop: runtime hook env: {}", safe(name));
+    }
+    eprintln!(
+        "stoop: runtime hook file events: {}",
+        events.evidence.file_events
+    );
+    for problem in events.problems {
+        eprintln!("stoop: runtime hook evidence: {}", safe(&problem));
+    }
+    Some(Outcome {
+        status,
+        key: key.to_owned(),
+        measure: Default::default(),
+        report: Report::default(),
+        how: How::Untraced,
+    })
+}
+
+#[cfg(feature = "fault-injection")]
+fn drop_trace_for_test(trace: &mut Trace) {
+    let Some(path) = std::env::var_os("STOOP_TEST_TRACE_DROP").map(PathBuf::from) else {
+        return;
+    };
+    if !path.is_absolute() {
+        return;
+    }
+    let real = std::fs::canonicalize(&path).ok();
+    let matches = |candidate: &PathBuf| {
+        candidate == &path
+            || real.as_ref().is_some_and(|real| {
+                std::fs::canonicalize(candidate).is_ok_and(|candidate| &candidate == real)
+            })
+    };
+    trace.touched.retain(|path, _| !matches(path));
+    trace.listings.retain(|path, _| !matches(path));
+    if let Some(seen) = &mut trace.seen {
+        seen.retain(|path, _| !matches(path));
     }
 }

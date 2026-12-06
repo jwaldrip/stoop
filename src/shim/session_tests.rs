@@ -1,0 +1,135 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "stoop-shim-session-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        fn writable(path: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                if metadata.file_type().is_dir() {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                    if let Ok(entries) = fs::read_dir(path) {
+                        for entry in entries.flatten() {
+                            writable(&entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let mut first = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let original = first.install().to_owned();
+    assert!(super::super::assets::verify(&original).is_ok());
+    let second = Session::new_at(home, Vec::new()).unwrap();
+    assert_eq!(second.install(), original);
+    let marker = original.join("test/session-marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(&marker, b"changed").unwrap();
+    assert!(super::super::assets::verify(&original).is_err());
+    assert!(first.launch().unwrap().is_none());
+    assert_ne!(first.install(), original);
+    assert!(super::super::assets::verify(first.install()).is_ok());
+    assert_eq!(fs::read(&marker).unwrap(), b"changed");
+}
+
+#[test]
+fn only_own_run_and_install_are_excluded() {
+    let fixture = Fixture::new();
+    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let mut ignore = Ignore::new(&[], None, &[]);
+    session.exclude(&mut ignore, &fixture.0);
+    assert!(ignore.is_ignored(&to_key(&fixture.0, &session.run().join("l0/event"))));
+    assert!(ignore.is_ignored(&to_key(
+        &fixture.0,
+        &session.install().join("test/session-marker")
+    )));
+    assert!(!ignore.is_ignored(&to_key(
+        &fixture.0,
+        &fixture.0.join("home/runs/other/event")
+    )));
+}
+
+#[test]
+fn session_removes_its_run_directory_on_drop() {
+    let fixture = Fixture::new();
+    let session = Session::new_at(fixture.0.join("home"), Vec::new()).unwrap();
+    let run = session.run().to_owned();
+    drop(session);
+    assert!(!run.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_existing_home_and_symlinks_are_rejected() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Session::new_at(home.clone(), Vec::new()).is_err());
+    let link = fixture.0.join("link");
+    symlink(home, &link).unwrap();
+    assert!(Session::new_at(link, Vec::new()).is_err());
+}
+
+#[test]
+fn tokens_are_distinct_and_hex_encoded() {
+    let first = random_token().unwrap();
+    let second = random_token().unwrap();
+    assert_eq!(first.len(), 32);
+    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(first, second);
+}
+
+#[test]
+#[ignore]
+fn core_setup_budget() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    drop(Session::new_at(home.clone(), Vec::new()).unwrap());
+    let mut durations = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let start = Instant::now();
+        let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+        durations.push(start.elapsed());
+        drop(session);
+    }
+    durations.sort_unstable();
+    let median = durations[durations.len() / 2];
+    println!("runtime hook session setup median: {median:?}");
+    assert!(
+        median <= Duration::from_millis(5),
+        "session setup exceeded 5 ms median: {median:?}"
+    );
+}

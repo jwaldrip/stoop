@@ -1,0 +1,146 @@
+name: Shim core
+
+on:
+  pull_request:
+    paths: &shim_paths
+      - 'shims/protocol/**'
+      - 'shims/README.md'
+      - 'src/shim/**'
+      - 'src/trace/**'
+      - 'src/run.rs'
+      - 'src/env_relevance.rs'
+      - 'src/ignore.rs'
+      - 'src/units/attribution.rs'
+      - 'src/units/subset.rs'
+      - 'tests/shim_core.rs'
+      - 'tests/common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/shim-core.yml'
+  push:
+    branches: [main]
+    paths: *shim_paths
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: 'off'
+
+jobs:
+  linux:
+    name: Core recording (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_FAKE: '1'
+      STOOP_REQUIRE_PATH_SHIM_SHELLS: dash,bash,zsh,busybox
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PATH shim shells
+        # stoop: unwrapped -- installs system packages
+        run: sudo apt-get update && sudo apt-get install -y dash bash zsh busybox
+      - name: Build the tracer for the PATH tests
+        # stoop: unwrapped -- bootstraps the tracer used by the next step
+        run: cargo build --locked --bin stoop
+      - name: Check packaged shim assets
+        # stoop: unwrapped -- inspects Cargo's package manifest without building or testing
+        shell: bash
+        run: |
+          cargo package --list --locked --offline > "$RUNNER_TEMP/stoop-package-files"
+          grep -Fx 'shims/protocol/emit.sh' "$RUNNER_TEMP/stoop-package-files"
+          grep -Fx 'shims/protocol/emit.py' "$RUNNER_TEMP/stoop-package-files"
+          grep -Fx 'shims/README.md' "$RUNNER_TEMP/stoop-package-files"
+          ! grep -E '^tests/fixtures/attest/test-rsa-.*\.pkcs8\.der$' "$RUNNER_TEMP/stoop-package-files"
+      - name: PATH shim execvp fidelity
+        shell: bash
+        run: |
+          set -o pipefail
+          target/debug/stoop run -- cargo test --features fault-injection --bin stoop shim::pathshim::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/path-shim-tests.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/path-shim-tests.log"
+      - name: Fake runtime and tracer boundary
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features fault-injection --test shim_core -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/shim-core-tests.log"
+          grep -Eq 'test result: ok\. (7|8|9|[1-9][0-9]+) passed; 0 failed; 0 ignored' "$RUNNER_TEMP/shim-core-tests.log"
+
+  macos:
+    name: Core recording (macOS DTrace)
+    runs-on: macos-latest
+    env:
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+      STOOP_REQUIRE_SHIM_FAKE: '1'
+      STOOP_REQUIRE_PATH_SHIM_SHELLS: sh,bash,zsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the tracer for the PATH tests
+        # stoop: unwrapped -- bootstraps the tracer used by the next step
+        run: cargo build --locked --bin stoop
+      - name: PATH shim execvp fidelity
+        shell: bash
+        run: |
+          set -o pipefail
+          target/debug/stoop run -- cargo test --features fault-injection --bin stoop shim::pathshim::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/path-shim-tests.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/path-shim-tests.log"
+      - name: Fake runtime and DTrace boundary
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features fault-injection --test shim_core -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/shim-core-tests.log"
+          grep -Eq 'test result: ok\. (7|8|9|[1-9][0-9]+) passed; 0 failed; 0 ignored' "$RUNNER_TEMP/shim-core-tests.log"
+
+  windows:
+    name: Fake diagnostic (Windows, untraced)
+    runs-on: windows-latest
+    env:
+      STOOP_REQUIRE_SHIM_FAKE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require fake diagnostic test
+        # stoop: unwrapped -- Windows has no recording tracer for a surrounding stoop run
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features fault-injection --test shim_core fake_windows_diagnostic_reports_names_and_never_records -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/shim-diagnostic.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/shim-diagnostic.log"
+
+  budget:
+    name: Core setup budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the tracer for the budget test
+        # stoop: unwrapped -- bootstraps the tracer used by the next step
+        run: cargo build --locked --bin stoop
+      - name: Measure setup against the 5 ms median budget
+        env:
+          STOOP_FULL: '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          target/debug/stoop run -- cargo test --release --bin stoop shim::session::tests::core_setup_budget -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/shim-budget.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/shim-budget.log"

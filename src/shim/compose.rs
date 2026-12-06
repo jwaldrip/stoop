@@ -132,6 +132,9 @@ pub(crate) fn apply(
             .unsound
             .push(reason("a command changed stoop's runtime hooks"));
     }
+    if evidence.hellos.is_empty() && trace.shim.is_none() {
+        return;
+    }
 
     let existing = trace.shim.get_or_insert_with(Default::default);
     for (name, why) in evidence.env {

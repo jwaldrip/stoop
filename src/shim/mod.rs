@@ -1,7 +1,13 @@
 //! Runtime hook evidence, combined with the tracer rather than used in its place.
 
+pub(crate) mod assets;
 pub(crate) mod compose;
+pub(crate) mod diagnostic;
+pub(crate) mod env;
 pub(crate) mod events;
+pub(crate) mod pathshim;
+pub(crate) mod runtimes;
+pub(crate) mod session;
 
 use std::collections::BTreeMap;
 
