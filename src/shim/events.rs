@@ -325,7 +325,8 @@ fn read_file(
                         FilePath::Utf8(path)
                     }
                     (None, Some(Value::String(hex)))
-                        if hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        if hex.len().is_multiple_of(2)
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
                     {
                         FilePath::Raw(hex.clone())
                     }
@@ -387,11 +388,13 @@ fn unsigned(event: &Value, key: &str) -> Result<u64, String> {
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
             Some((digit(pair[0])? << 4) | digit(pair[1])?)
