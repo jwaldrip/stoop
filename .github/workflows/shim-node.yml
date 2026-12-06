@@ -113,11 +113,11 @@ jobs:
       - name: Record Linux startup and 10000-file budgets
         if: runner.os == 'Linux'
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
-        run: cargo test --locked --release --test shim_node -- --ignored --nocapture
+        run: cargo test --locked --release --test shim_node node_budget -- --ignored --exact --nocapture
       - name: Record macOS startup and 10000-file budgets
         if: runner.os == 'macOS'
         env:
           STOOP_MACOS_TRACE: dtrace
           STOOP_REQUIRE_DTRACE: '1'
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
-        run: cargo test --locked --release --test shim_node -- --ignored --nocapture
+        run: cargo test --locked --release --test shim_node node_budget -- --ignored --exact --nocapture

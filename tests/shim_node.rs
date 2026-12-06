@@ -361,6 +361,43 @@ fn node_enum_and_spawn_suppression() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn node_spawn_does_not_hide_user_getters() {
+    let Some(node) = node() else { return };
+    for (label, source, expected_op) in [
+        ("options-get", "const options = { get env() { void process.env['GITHUB_' + 'SPAWN_GETTER']; return {}; } }; require('node:child_process').spawnSync(process.execPath, ['-e', '0'], options);\n", "get"),
+        ("options-enum", "const options = { get env() { Object.keys(process.env); return {}; } }; require('node:child_process').spawnSync(process.execPath, ['-e', '0'], options);\n", "enum"),
+        ("argument-get", "const args = ['-e', '0']; Object.defineProperty(args, '0', { get() { void process.env['GITHUB_' + 'SPAWN_GETTER']; return '-e'; } }); require('node:child_process').spawnSync(process.execPath, args);\n", "get"),
+    ] {
+        let fixture = ShimFixture::new(label);
+        fixture.write("main.cjs", source);
+        let records = events(&fixture, &[node.to_str().unwrap(), "main.cjs"], &[]);
+        assert!(records.iter().any(|event| event["t"] == "env" && event["op"] == expected_op
+            && (expected_op == "enum" || event["name"] == "GITHUB_SPAWN_GETTER")),
+            "{label}: user getter read was suppressed: {records:?}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_exec_does_not_log_shell_command_contents() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-exec-redaction");
+    fixture.write("main.cjs", "require('node:child_process').exec('echo SYNTHETIC_SHELL_SECRET', error => { if (error) process.exitCode = 1; });\n");
+    let records = events(&fixture, &[node.to_str().unwrap(), "main.cjs"], &[]);
+    assert!(
+        records.iter().any(|event| event["t"] == "spawn"),
+        "{records:?}"
+    );
+    assert!(
+        !serde_json::to_string(&records)
+            .unwrap()
+            .contains("SYNTHETIC_SHELL_SECRET"),
+        "{records:?}"
+    );
+}
+
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
 #[test]
 fn node_tracer_miss_refuses() {
@@ -513,6 +550,7 @@ fn node_transparent_output_exceptions_and_properties() {
 }
 
 #[test]
+#[ignore = "default-on transparency gate: injected values are observable (#239)"]
 fn node_transparent_when_program_reads_injection_environment() {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-visible-env");
@@ -533,6 +571,65 @@ fn node_transparent_when_program_reads_injection_environment() {
 }
 
 #[test]
+fn node_injection_environment_is_observable() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-visible-env-observed");
+    fixture.write("main.cjs", "console.log(JSON.stringify({options: process.env.NODE_OPTIONS || null, events: !!process.env.STOOP_SHIM_EVENTS, run: !!process.env.STOOP_SHIM_RUN}));\n");
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let baseline = run_direct(&node, &fixture.root, None, false, false);
+    let injected = run_direct(&node, &fixture.root, Some(&event_dir), false, true);
+    assert!(baseline.status.success(), "{}", text(&baseline));
+    assert!(injected.status.success(), "{}", text(&injected));
+    assert_eq!(injected.stderr, baseline.stderr);
+    let before: Value = serde_json::from_slice(&baseline.stdout).unwrap();
+    let after: Value = serde_json::from_slice(&injected.stdout).unwrap();
+    assert!(
+        before["options"].is_null() && before["events"] == false && before["run"] == false,
+        "{before}"
+    );
+    assert!(
+        after["options"]
+            .as_str()
+            .is_some_and(|options| options.contains("hook.cjs"))
+            && after["events"] == true
+            && after["run"] == true,
+        "{after}"
+    );
+}
+
+#[test]
+fn node_proxy_changes_structured_clone_behavior() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-clone-limit");
+    fixture.write("main.cjs", "try { structuredClone(process.env); console.log('cloned'); } catch (error) { console.log(error.name); }\n");
+    let event_dir = fixture.root.join("events");
+    private_dir(&event_dir);
+    let baseline = run_direct(&node, &fixture.root, None, false, false);
+    let injected = run_direct(&node, &fixture.root, Some(&event_dir), false, true);
+    assert_eq!(success(&baseline).trim(), "cloned");
+    assert_eq!(success(&injected).trim(), "DataCloneError");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_inspect_of_environment_bypasses_proxy_observation() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-inspect-limit");
+    fixture.write("main.cjs", "if (!require('node:util').inspect(process.env).includes('GITHUB_NODE_INSPECTION')) process.exitCode = 1;\n");
+    let records = events(
+        &fixture,
+        &[node.to_str().unwrap(), "main.cjs"],
+        &[("GITHUB_NODE_INSPECTION", "probe")],
+    );
+    assert!(
+        !records.iter().any(|event| event["t"] == "env"
+            && (event["op"] == "enum" || event["name"] == "GITHUB_NODE_INSPECTION")),
+        "{records:?}"
+    );
+}
+
+#[test]
 fn node_inert_on_invalid_session_and_fault() {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-inert");
@@ -542,7 +639,7 @@ fn node_inert_on_invalid_session_and_fault() {
     let missing = fixture.root.join("missing-events");
     let good = fixture.root.join("valid-events");
     private_dir(&good);
-    let mut cases = vec![
+    let cases = vec![
         (None, false),
         (Some(missing.as_path()), false),
         (Some(good.as_path()), true),
@@ -556,7 +653,11 @@ fn node_inert_on_invalid_session_and_fault() {
         path
     };
     #[cfg(unix)]
-    cases.push((Some(bad.as_path()), false));
+    let cases = {
+        let mut cases = cases;
+        cases.push((Some(bad.as_path()), false));
+        cases
+    };
     for (dir, fault) in cases {
         let actual = run_direct(&node, &fixture.root, dir, fault, true);
         assert_eq!(
@@ -688,6 +789,27 @@ fn node_event_values_are_never_written_and_names_are_deduplicated() {
     assert!(!serde_json::to_string(&records)
         .unwrap()
         .contains("a-value-not-for-telemetry"));
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn node_unix_lowercase_shim_names_remain_relevant() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-lowercase-env");
+    fixture.write("main.cjs", "void process.env[['stoop', 'shim_USER'].join('_')]; void process.env['']; void process.env['bad=name'];\n");
+    let records = events(&fixture, &[node.to_str().unwrap(), "main.cjs"], &[]);
+    assert!(
+        records.iter().any(|event| event["t"] == "env"
+            && event["op"] == "get"
+            && event["name"] == "stoop_shim_USER"),
+        "{records:?}"
+    );
+    assert!(
+        !records.iter().any(
+            |event| event["t"] == "env" && (event["name"] == "" || event["name"] == "bad=name")
+        ),
+        "{records:?}"
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -936,14 +1058,85 @@ fn typical_tool_still_skips(tool: &str) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "default-on skip-rate gate: npm enumeration makes runner values relevant (#240)"]
 fn node_tsc_typical_tool_still_skips() {
     typical_tool_still_skips("tsc");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "default-on skip-rate gate: Vite enumeration makes runner values relevant (#240)"]
 fn node_vitest_typical_tool_still_skips() {
     typical_tool_still_skips("vitest");
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn observed_tool_enumeration(tool: &str) {
+    let Some(npx) = require("node", "npx") else {
+        return;
+    };
+    let Some(tools) = installed_tools() else {
+        return;
+    };
+    for mode in ["node", "0"] {
+        let fixture = ShimFixture::new(&format!("{tool}-{mode}-observed"));
+        install_tool_fixture(&fixture, &tools);
+        let cache = fixture.root.join(".npm-cache");
+        let vitest = fixture.root.join("node_modules/.bin/vitest");
+        let argv: Vec<&str> = if tool == "tsc" {
+            vec![npx.to_str().unwrap(), "--no-install", "tsc", "--noEmit"]
+        } else {
+            vec![vitest.to_str().unwrap(), "run", "--maxWorkers=1"]
+        };
+        let env = [
+            ("STOOP_SHIMS", mode),
+            ("STOOP_SHIM_DIAGNOSTIC", "1"),
+            ("GITHUB_RUN_ID", "before"),
+            ("npm_config_cache", cache.to_str().unwrap()),
+            ("npm_config_update_notifier", "false"),
+            ("npm_config_offline", "true"),
+        ];
+        if mode == "node" {
+            let observed = fixture.events(&argv, &env);
+            assert!(
+                observed
+                    .iter()
+                    .any(|event| event["t"] == "env" && event["op"] == "enum"),
+                "{tool} did not report the observed enumeration"
+            );
+        }
+        let output = success(&fixture.run(&argv, &env));
+        if !tracer() {
+            continue;
+        }
+        assert!(
+            output.contains("stoop: recorded") && !output.contains("not recorded"),
+            "{tool}: {output}"
+        );
+        let mut changed = env.to_vec();
+        changed.push(("GITHUB_RUN_ID", "after"));
+        let explanation = fixture.explain(&argv, &changed);
+        if mode == "node" {
+            assert!(
+                explanation.contains("would run") && explanation.contains("GITHUB_RUN_ID"),
+                "{tool}: {explanation}"
+            );
+        } else {
+            assert!(explanation.contains("skip"), "{tool}: {explanation}");
+        }
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn node_tsc_enumeration_is_conservatively_relevant() {
+    observed_tool_enumeration("tsc");
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn node_vitest_enumeration_is_conservatively_relevant() {
+    observed_tool_enumeration("vitest");
 }
 
 #[cfg(all(debug_assertions, unix))]

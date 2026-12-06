@@ -29,7 +29,10 @@
     } catch (_) {
       // A partial record is itself an integrity failure. If no bytes could be
       // written, an unexpected entry makes a failed stream visible to the reader.
-      try { fs.openSync(fsPath.join(eventDir, process.pid + '-node-lost'), 'wx', 0o600); } catch (_) {}
+      try {
+        const marker = fs.openSync(fsPath.join(eventDir, process.pid + '-node-lost'), 'wx', 0o600);
+        fs.closeSync(marker);
+      } catch (_) {}
     }
     active = false;
   }
@@ -70,7 +73,13 @@
     fsPath = require('node:path');
     const { URL, fileURLToPath } = require('node:url');
     const { randomBytes } = require('node:crypto');
-    const { promisify } = require('node:util');
+    const { promisify, types: { isProxy } } = require('node:util');
+    const arrayIsArray = Array.isArray;
+    const arrayPrototype = Array.prototype;
+    const getPrototypeOf = Object.getPrototypeOf;
+    const getDescriptor = Object.getOwnPropertyDescriptor;
+    const ownKeys = Reflect.ownKeys;
+    const stringFromIndex = String;
     const metadata = fs.lstatSync(eventDir);
     if (!metadata.isDirectory()) return;
     if (process.platform !== 'win32' &&
@@ -96,11 +105,16 @@
     const spawns = new Set();
     let fileCapped = false;
     let spawnDepth = 0;
+    let shellDepth = 0;
 
     function envEvent(op, name) {
       if (spawnDepth || (name !== undefined && typeof name !== 'string')) return;
-      if (name !== undefined && /^STOOP_SHIM/i.test(name)) return;
       guarded(() => {
+        if (name !== undefined) {
+          if (!name || name.includes('\0') || name.includes('=')) return;
+          const reserved = process.platform === 'win32' ? name.toUpperCase() : name;
+          if (reserved.startsWith('STOOP_SHIM')) return;
+        }
         if (name !== undefined && !names.has(name)) {
           if (names.size >= 4096) {
             emit({ t: 'lost', why: 'too many environment names' });
@@ -174,7 +188,8 @@
 
     function isReadFlag(flag) {
       if (flag === undefined) return true;
-      if (typeof flag === 'string') return /^(r|rs|sr)\+?$/.test(flag);
+      if (typeof flag === 'string') return flag === 'r' || flag === 'r+' || flag === 'rs' ||
+        flag === 'rs+' || flag === 'sr' || flag === 'sr+';
       if (typeof flag === 'number') {
         const c = fs.constants;
         return !(flag & (c.O_CREAT | c.O_TRUNC | c.O_APPEND)) &&
@@ -293,17 +308,37 @@
     }
     if (typeof fs.createReadStream === 'function') patch(fs, 'createReadStream', wrapReadStream(fs.createReadStream));
 
+    // Only suppress runtime forwarding when no user-provided getter can run
+    // inside the synchronous spawn call. Complex arguments retain every read.
+    function plainInheritedSpawn(name, args) {
+      if ((name !== 'spawn' && name !== 'spawnSync') ||
+          typeof args[0] !== 'string' || args.length > 2) return false;
+      if (args.length === 1) return true;
+      const list = args[1];
+      if (!arrayIsArray(list) || isProxy(list) || getPrototypeOf(list) !== arrayPrototype) return false;
+      const length = getDescriptor(list, 'length').value;
+      if (length > 4096 || ownKeys(list).length !== length + 1) return false;
+      for (let i = 0; i < length; i++) {
+        const entry = getDescriptor(list, stringFromIndex(i));
+        if (!entry || !getDescriptor(entry, 'value') || typeof entry.value !== 'string') return false;
+      }
+      return true;
+    }
+
     const child = require('node:child_process');
     for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
       const original = child[name];
       if (typeof original !== 'function') continue;
       function wrapped(...args) {
-        const executable = name === 'exec' || name === 'execSync'
-          ? '<shell>' : (typeof args[0] === 'string' ? args[0] : '');
-        spawnDepth++;
+        const shell = name === 'exec' || name === 'execSync';
+        const executable = shell || shellDepth ? '<shell>' : (typeof args[0] === 'string' ? args[0] : '');
+        const suppress = plainInheritedSpawn(name, args);
+        if (suppress) spawnDepth++;
+        if (shell) shellDepth++;
         try { return Reflect.apply(original, this, args); }
         finally {
-          spawnDepth--;
+          if (suppress) spawnDepth--;
+          if (shell) shellDepth--;
           guarded(() => {
             if (!spawns.has(executable)) {
               spawns.add(executable);
