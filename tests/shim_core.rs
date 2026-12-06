@@ -124,12 +124,20 @@ fn enabling_a_hook_preserves_changed_input_witnesses() {
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
     let result = success(&fixture.run(&argv, &[]));
-    assert!(
-        result.contains("EXECUTED")
-            && result.contains("stoop: recorded")
-            && !result.contains("not recorded"),
-        "{result}"
-    );
+    assert!(result.contains("EXECUTED"), "{result}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            result.contains("stoop: recorded") && !result.contains("not recorded"),
+            "{result}"
+        );
+    } else {
+        // DTrace cannot establish a whole-file consumption witness.
+        assert!(
+            result.contains("not recorded")
+                && result.contains("kept its size and modification time"),
+            "{result}"
+        );
+    }
 }
 
 #[cfg(unix)]
