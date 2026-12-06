@@ -192,7 +192,7 @@ fn set_off() {
 #[cfg(unix)]
 fn update(contribution: measure::Counters) -> Result<(), &'static str> {
     let directory = job::Directory::open(true)?.ok_or("missing metrics directory")?;
-    let _lock = directory.lock()?;
+    let _lock = directory.update_lock()?;
     if directory.is_off()? {
         return Ok(());
     }
@@ -293,6 +293,7 @@ fn transmit(explicit: bool) {
                     || state.seq <= state.acked
                     || (!explicit
                         && state.attempts >= 10
+                        && state.failures > 0
                         && now.saturating_sub(state.last_attempt) < 30)
                 {
                     break;
