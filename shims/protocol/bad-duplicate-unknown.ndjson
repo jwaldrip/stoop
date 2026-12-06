@@ -1,0 +1,2 @@
+{"t":"hello","v":1,"run":"fixture","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}
+{"t":"bye","extension":1,"extension":2,"seq":1}

@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct Ignore {
     rules: Vec<Rule>,
     /// Folders excluded by their literal text (`exclude_folder`). Never stored with a proof.
@@ -19,6 +20,7 @@ pub struct Ignore {
     patterns: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Rule {
     pat: Vec<u8>,
     anchored: bool,

@@ -33,6 +33,7 @@ struct Frame<'a, 'b> {
     cx: &'a RunCx<'b>,
     hook: &'a Hook,
     ignore: &'a Ignore,
+    bound: &'a attribution::Bound,
     lookup: &'a Lookup,
     pending: &'a Pending,
     key: &'a str,
@@ -52,7 +53,7 @@ pub(crate) fn execute(
         return Attempt::Decided(engine::unrun());
     };
     let ignore = attribution::ignore_for(cx, store);
-    let guard = attribution::guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
+    let (guard, bound) = attribution::guard_of_with_proofs(cx, &ignore, pending, &lookup.proofs);
     let judged = Judged::new(cx, pending, &lookup.proofs, max_age).grouping(cx, store);
     match bundle::keep(store, pending, key, guard, |view| {
         engine::judge_units(&judged, view)
@@ -73,6 +74,7 @@ pub(crate) fn execute(
                 cx,
                 hook,
                 ignore: &ignore,
+                bound: &bound,
                 lookup,
                 pending,
                 key,
@@ -103,7 +105,7 @@ pub(crate) fn learn(
         return;
     }
     let ignore = attribution::ignore_for(cx, store);
-    let guard =
+    let (guard, bound) =
         attribution::guard_of_with_proofs(cx, &ignore, pending, std::slice::from_ref(proof));
     let judged = Judged::new(cx, pending, std::slice::from_ref(proof), max_age);
     let (mut pass, units) = match bundle::keep(store, pending, key, guard, |view| {
@@ -146,6 +148,7 @@ pub(crate) fn learn(
         cx,
         hook,
         &ignore,
+        &bound,
         &mut pass,
         &launches,
         &roster,
@@ -187,9 +190,10 @@ pub(crate) fn learn(
         disabled = true;
     }
     // `keep` pruned departed units, so both sequences are in roster order.
-    let complete = pass
-        .held_exact()
-        .eq(pending.units().iter().map(String::as_str));
+    let complete = !ran.hook_unbound
+        && pass
+            .held_exact()
+            .eq(pending.units().iter().map(String::as_str));
     drop(pass);
     // Every roster unit holds a proof, so the residue is measured exactly (spec 3.8, point iii). A busy lock, or a bundle
     // that no longer holds, leaves the residue in the state it had.
@@ -278,6 +282,7 @@ fn launch(frame: &Frame<'_, '_>, mut pass: Pass, plan: &Plan) -> Outcome {
         cx,
         frame.hook,
         frame.ignore,
+        frame.bound,
         &mut pass,
         &launches,
         &roster,

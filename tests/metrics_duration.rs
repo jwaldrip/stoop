@@ -163,7 +163,9 @@ fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
                 "reasons": {"PATH": "allowlisted"},
                 "ignored": [],
                 "complete": true,
-                "mention_hash": blake3::hash(b"false:sh -c exit 73 ").to_hex().to_string()
+                "mention_hash": blake3::hash(b"false:sh -c exit 73 ").to_hex().to_string(),
+                "hook_floor": [],
+                "hook_enumeration_floor": false
             },
             "inputs": [],
             "outputs": [],

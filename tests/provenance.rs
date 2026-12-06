@@ -54,7 +54,9 @@ impl Workspace {
                 "ignored": [],
                 "complete": true,
                 "mention_hash": blake3::hash(mention.as_bytes()).to_hex().to_string(),
-                "full_environment": false
+                "full_environment": false,
+                "hook_floor": [],
+                "hook_enumeration_floor": false
             });
             proof["env_learned"] = serde_json::json!([]);
             proof["provenance"] = provenance;

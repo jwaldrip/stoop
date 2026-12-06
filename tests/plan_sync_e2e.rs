@@ -81,6 +81,15 @@ fn sh_key(script: &str, job: &str) -> String {
     }
     format!("sh-{}", &h.finalize().to_hex()[..20])
 }
+
+fn fixture_proof_digest(ignore: &Value, allow_network: Option<bool>) -> String {
+    let version = tracer_version::TRACER_VERSION;
+    let option = serde_json::to_string(&allow_network).unwrap();
+    let bytes = format!(
+        r#"[[],[],[],{{}},{{}},[],{ignore},{option},[],[],"",null,{{"os":"linux","arch":"x86_64","tracer":"ptrace-seccomp","version":{version}}},{{"env_relevance":{{"reasons":{{}},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false}}}}]"#
+    );
+    format!("p-{}", &blake3::hash(bytes.as_bytes()).to_hex()[..32])
+}
 struct Fixture {
     base: PathBuf,
     source: PathBuf,
@@ -185,11 +194,7 @@ impl Fixture {
             "/etc/mtab",
             ".stoop"
         ]);
-        let digest_bytes = format!("[[],[],[],{{}},{{}},[],{ignore},false,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
-        let digest = format!(
-            "p-{}",
-            &blake3::hash(digest_bytes.as_bytes()).to_hex()[..32]
-        );
+        let digest = fixture_proof_digest(&ignore, Some(false));
         let mut selected = Vec::new();
         for j in plan["jobs"].as_array().unwrap() {
             let id = j["id"].as_str().unwrap();
@@ -198,7 +203,7 @@ impl Fixture {
             let mut steps = Vec::new();
             for n in 1..=2 {
                 let key = sh_key(&format!("echo {id}{n}"), id);
-                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
+                let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"env_relevance":{"reasons":{},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
                 put_ref(
                     &self.remote,
                     &key,
@@ -432,13 +437,8 @@ fn synced_pre_option_proof_is_cold() {
         .as_object_mut()
         .unwrap()
         .remove("allow_network");
-    let version = tracer_version::TRACER_VERSION;
     let ignore = &proof["proofs"][0]["ignore"];
-    let bytes = format!("[[],[],[],{{}},{{}},[],{ignore},null,[],[],\"\",null,{{\"os\":\"linux\",\"arch\":\"x86_64\",\"tracer\":\"ptrace-seccomp\",\"version\":{version}}}]");
-    job["records"][0]["steps"][0]["proof"] = json!(format!(
-        "p-{}",
-        &blake3::hash(bytes.as_bytes()).to_hex()[..32]
-    ));
+    job["records"][0]["steps"][0]["proof"] = json!(fixture_proof_digest(ignore, None));
     put_ref(&f.remote, &step_key, &proof);
     put_ref(&f.remote, job["key"].as_str().unwrap(), &job);
     let checkout = f.clone_at("legacy-option");

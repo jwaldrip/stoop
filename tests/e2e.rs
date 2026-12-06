@@ -1857,7 +1857,8 @@ fn a_new_format_proof_without_relevance_evidence_is_not_trusted() {
     fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
     let output = env_case(&w, "UNUSED_ENV", "one", &[], "explain");
     assert!(
-        output.contains("proof environment relevance missing or changed"),
+        !skipped(&output)
+            && output.contains("proof environment relevance runtime hook dependency missing"),
         "{output}"
     );
 }
