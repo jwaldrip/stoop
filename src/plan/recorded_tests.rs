@@ -141,6 +141,11 @@ impl Fixture {
             // v12 fixture itself remains unchanged and is tested separately as too old.
             proof.provenance.as_mut().unwrap().version =
                 crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
+            proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
+                hook_floor: Some(Default::default()),
+                hook_enumeration_floor: Some(false),
+                ..Default::default()
+            });
             store.save(proof_key, proof.clone()).unwrap();
         }
         // Preserve the recorded trace but give the current-format tests an explicit option.

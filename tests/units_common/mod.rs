@@ -924,6 +924,12 @@ struct ModelEnvRelevance {
     full_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_floor: Option<std::collections::BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_enumeration_floor: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hook_floor_legacy: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -957,7 +963,7 @@ struct ModelStoredProof {
     provenance: Option<ModelProvenance>,
 }
 
-fn model_proof_digest(value: &Value) -> String {
+pub(crate) fn model_proof_digest(value: &Value) -> String {
     let proof: ModelStoredProof =
         serde_json::from_value(value.clone()).expect("a stored proof must match the model");
     let mut bytes = serde_json::to_vec(&(

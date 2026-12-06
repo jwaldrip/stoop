@@ -833,7 +833,11 @@ mod tests {
             env_excluded: vec![],
             restore: None,
             env_learned: None,
-            env_relevance: None,
+            env_relevance: Some(crate::env_relevance::EnvRelevance {
+                hook_floor: Some(Default::default()),
+                hook_enumeration_floor: Some(false),
+                ..Default::default()
+            }),
         };
         let store = root.join(".stoop");
         proof::Store::new(store.clone())
