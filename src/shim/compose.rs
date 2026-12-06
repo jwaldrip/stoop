@@ -33,6 +33,12 @@ pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, Stri
     Ok(inodes)
 }
 
+pub(crate) struct InstallCheck<'a> {
+    pub path: Option<&'a Path>,
+    pub intact: bool,
+    pub inodes: Option<&'a HashSet<(u64, u64)>>,
+}
+
 #[cfg(test)]
 pub(crate) fn apply(
     trace: &mut Trace,
@@ -50,9 +56,11 @@ pub(crate) fn apply(
         ignore,
         root,
         real_root,
-        install,
-        install_intact,
-        inodes.as_ref(),
+        InstallCheck {
+            path: install,
+            intact: install_intact,
+            inodes: inodes.as_ref(),
+        },
     );
 }
 
@@ -63,10 +71,13 @@ pub(crate) fn apply_pinned(
     ignore: &Ignore,
     root: &Path,
     real_root: &Path,
-    install: Option<&Path>,
-    install_intact: bool,
-    install_inodes: Option<&HashSet<(u64, u64)>>,
+    install: InstallCheck<'_>,
 ) {
+    let InstallCheck {
+        path: install,
+        intact: install_intact,
+        inodes: install_inodes,
+    } = install;
     let Collected {
         evidence,
         files,

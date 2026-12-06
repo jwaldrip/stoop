@@ -485,9 +485,11 @@ impl LaunchShims {
             ignore,
             root,
             real_root,
-            Some(&self.install),
-            intact,
-            Some(&self.install_inodes),
+            super::compose::InstallCheck {
+                path: Some(&self.install),
+                intact,
+                inodes: Some(&self.install_inodes),
+            },
         );
     }
 }
