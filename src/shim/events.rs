@@ -520,6 +520,16 @@ fn is_shim_name(name: &str) -> bool {
             .is_some_and(|hex| hex.starts_with("53544f4f505f5348494d"))
 }
 
+pub(crate) fn refusal_for_display(reason: &str, redact_paths: bool) -> String {
+    // Hook reasons can contain paths in free-form fault text as well as file
+    // events, so do not try to extract a path from an untrusted string.
+    if redact_paths && reason.starts_with("runtime hook evidence:") {
+        "runtime hook evidence: [details redacted]".into()
+    } else {
+        crate::run::safe(reason)
+    }
+}
+
 #[cfg(test)]
 #[path = "events_tests.rs"]
 mod tests;

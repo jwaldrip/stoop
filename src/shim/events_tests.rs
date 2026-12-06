@@ -237,6 +237,72 @@ fn duplicate_instance_identities_refuse_even_with_distinct_filenames() {
     assert!(distinct.read().problems.is_empty());
 }
 
+fn event_refusal(event: Value) -> String {
+    let fixture = Fixture::new();
+    fixture.write(INSTANCE, format!("{HELLO}{event}\n"));
+    let mut trace = crate::trace::Trace::default();
+    let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+    crate::shim::compose::apply(
+        &mut trace,
+        fixture.read(),
+        &ignore,
+        &fixture.0,
+        &fixture.0,
+        None,
+        true,
+    );
+    trace.unsound.into_iter().next().expect("expected refusal")
+}
+
+#[test]
+fn refusal_display_escapes_hook_text_and_paths() {
+    let text = "/secret-refusal-path\n::error::forged\u{1b}[31m\u{202e}";
+    let events = [
+        serde_json::json!({"t":"lost", "why":text, "seq":1}),
+        serde_json::json!({"t":"fault", "why":text, "seq":1}),
+        serde_json::json!({"t":"file", "op":"open", "p":text, "ok":true, "seq":1}),
+    ];
+    let failures: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| {
+            let reason = event_refusal(event);
+            let shown = refusal_for_display(&reason, false);
+            (!(shown.contains("\\u{a}")
+                && shown.contains("\\u{1b}")
+                && shown.contains("\\u{202e}")
+                && shown.contains("%3A%3A")
+                && !shown.contains('\n')
+                && !shown.contains('\u{1b}')))
+            .then_some(shown)
+        })
+        .collect();
+    assert!(failures.is_empty(), "unsafe refusal output: {failures:?}");
+}
+
+#[test]
+fn refusal_display_redacts_hook_paths_and_freeform_details() {
+    let text = "/secret-refusal-path";
+    let events = [
+        serde_json::json!({"t":"lost", "why":text, "seq":1}),
+        serde_json::json!({"t":"fault", "why":text, "seq":1}),
+        serde_json::json!({"t":"file", "op":"open", "p":text, "ok":true, "seq":1}),
+    ];
+    let failures: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| {
+            let reason = event_refusal(event);
+            assert!(reason.contains("secret-refusal-path"), "{reason}");
+            let shown = refusal_for_display(&reason, true);
+            (shown.contains("secret-refusal-path") || !shown.contains("[details redacted]"))
+                .then_some(shown)
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "unredacted refusal output: {failures:?}"
+    );
+}
+
 #[test]
 fn framing_hello_sequence_and_record_validation_are_fail_closed() {
     let fixture = Fixture::new();
