@@ -7,9 +7,34 @@ use crate::trace::Trace;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Compose a completed collection. The caller verifies the install manifest after
-/// the launch and supplies its result; no file event becomes an input directly.
-pub(crate) fn apply(
+/// Capture the identities before launch, so a write through a hard link remains
+/// visible even if its name disappears before collection.
+pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, String> {
+    let mut inodes = HashSet::new();
+    let mut pending = vec![install.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("runtime hook install contains a symlink".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            inodes.insert((metadata.dev(), metadata.ino()));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
+                pending.push(entry.map_err(|error| error.to_string())?.path());
+            }
+        } else if !metadata.is_file() {
+            return Err("runtime hook install contains a special file".into());
+        }
+    }
+    Ok(inodes)
+}
+
+#[cfg(test)]
+fn apply(
     trace: &mut Trace,
     collection: Collected,
     ignore: &Ignore,
@@ -17,6 +42,30 @@ pub(crate) fn apply(
     real_root: &Path,
     install: Option<&Path>,
     install_intact: bool,
+) {
+    let inodes = install.and_then(|path| install_inodes(path).ok());
+    apply_pinned(
+        trace,
+        collection,
+        ignore,
+        root,
+        real_root,
+        install,
+        install_intact,
+        inodes.as_ref(),
+    );
+}
+
+/// Compose completed observations against install identities captured before launch.
+pub(crate) fn apply_pinned(
+    trace: &mut Trace,
+    collection: Collected,
+    ignore: &Ignore,
+    root: &Path,
+    real_root: &Path,
+    install: Option<&Path>,
+    install_intact: bool,
+    install_inodes: Option<&HashSet<(u64, u64)>>,
 ) {
     let Collected {
         evidence,
@@ -131,7 +180,12 @@ pub(crate) fn apply(
                         }))
             })
     });
-    if !install_intact || install_written {
+    let inode_written = install.is_some()
+        && (install_inodes.is_none_or(|inodes| !inodes.is_disjoint(&trace.footprint.inodes))
+            || trace.footprint.unknown
+            || (cfg!(not(target_os = "linux"))
+                && (!trace.written.is_empty() || !trace.file_command_writes.is_empty())));
+    if !install_intact || install_written || inode_written {
         trace
             .unsound
             .push(reason("a command changed stoop's runtime hooks"));

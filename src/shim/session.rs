@@ -25,6 +25,7 @@ pub(crate) struct Session {
 
 pub(crate) struct LaunchShims {
     install: PathBuf,
+    install_inodes: std::collections::HashSet<(u64, u64)>,
     run: PathBuf,
     events: PathBuf,
     token: String,
@@ -251,6 +252,7 @@ impl Session {
         ));
         Ok(Some(LaunchShims {
             install: self.install.clone(),
+            install_inodes: super::compose::install_inodes(&self.install)?,
             run: self.run.clone(),
             events,
             token: self.token.clone(),
@@ -320,7 +322,7 @@ impl LaunchShims {
     ) {
         let intact = super::assets::verify(&self.install).is_ok();
         let events = self.read();
-        super::compose::apply(
+        super::compose::apply_pinned(
             trace,
             events,
             ignore,
@@ -328,6 +330,7 @@ impl LaunchShims {
             real_root,
             Some(&self.install),
             intact,
+            Some(&self.install_inodes),
         );
     }
 }

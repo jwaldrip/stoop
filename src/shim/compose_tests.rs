@@ -328,3 +328,40 @@ fn ignored_spelling_does_not_exempt_an_outside_referent() {
     );
     assert_eq!(trace.unsound.len(), 2, "{:?}", trace.unsound);
 }
+
+#[cfg(unix)]
+#[test]
+fn removed_hard_link_write_to_install_inode_refuses_recording() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    let hook = fixture.file("ignored/install/hook");
+    let install = fixture.0.join("ignored/install");
+    let alias = fixture.0.join("hardlink");
+    fs::hard_link(&hook, &alias).unwrap();
+    let metadata = fs::metadata(&alias).unwrap();
+    let mut trace = Trace::default();
+    trace
+        .footprint
+        .inodes
+        .insert((metadata.dev(), metadata.ino()));
+    trace.written.insert(alias.clone());
+    fs::remove_file(alias).unwrap();
+    apply(
+        &mut trace,
+        Collected::default(),
+        &ignore(),
+        &fixture.0,
+        &fixture.0,
+        Some(&install),
+        true,
+    );
+    assert!(
+        trace
+            .unsound
+            .iter()
+            .any(|why| why.contains("changed stoop's runtime hooks")),
+        "{:?}",
+        trace.unsound
+    );
+}
