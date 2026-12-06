@@ -101,6 +101,7 @@ fn read_with_limits(
         }
     }
     paths.sort_unstable();
+    let mut identities = HashSet::new();
     let mut total = 0u64;
     for path in paths {
         let Some((pid, inst)) = event_name(&path) else {
@@ -109,6 +110,13 @@ fn read_with_limits(
                 .push("unexpected entry in events directory".into());
             break;
         };
+        let identity = (pid, inst.trim_start_matches('0').to_ascii_lowercase());
+        if !identities.insert(identity) {
+            result
+                .problems
+                .push("duplicate event instance identity".into());
+            break;
+        }
         let file = match open_file(&path) {
             Ok(file) => file,
             Err(error) => {

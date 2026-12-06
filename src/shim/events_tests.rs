@@ -191,6 +191,53 @@ fn lost_event_stops_later_records_and_files() {
 }
 
 #[test]
+fn duplicate_instance_identities_refuse_even_with_distinct_filenames() {
+    let mut accepted = Vec::new();
+    for (case, filename, contents) in [
+        (
+            "pid padding",
+            format!("01-{INSTANCE}.ndjson"),
+            HELLO.to_owned(),
+        ),
+        (
+            "hex case",
+            "01-0123456789ABCDEF.ndjson".to_owned(),
+            HELLO.replace(INSTANCE, "0123456789ABCDEF"),
+        ),
+        (
+            "hex padding",
+            "1-000123456789abcdef.ndjson".to_owned(),
+            HELLO.replace(INSTANCE, "000123456789abcdef"),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(INSTANCE, HELLO);
+        fs::write(fixture.0.join(filename), contents).unwrap();
+        let result = fixture.read();
+        if !result
+            .problems
+            .iter()
+            .any(|problem| problem.contains("duplicate event instance identity"))
+        {
+            accepted.push((case, result.problems));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "duplicate identities accepted: {accepted:?}"
+    );
+
+    let distinct = Fixture::new();
+    distinct.write(INSTANCE, HELLO);
+    fs::write(
+        distinct.0.join(format!("2-{INSTANCE}.ndjson")),
+        HELLO.replace("\"pid\":1", "\"pid\":2"),
+    )
+    .unwrap();
+    assert!(distinct.read().problems.is_empty());
+}
+
+#[test]
 fn framing_hello_sequence_and_record_validation_are_fail_closed() {
     let fixture = Fixture::new();
     let cases = [
