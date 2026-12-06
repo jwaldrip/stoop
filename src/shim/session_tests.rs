@@ -87,7 +87,7 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
     drop(first);
     fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(super::super::assets::verify(&original).is_err());
-    let second = Session::new_at(home, Vec::new()).unwrap();
+    let second = Session::new_at(home.clone(), Vec::new()).unwrap();
     assert_ne!(second.install(), original);
     assert!(super::super::assets::verify(second.install()).is_ok());
     assert_eq!(
@@ -98,6 +98,24 @@ fn unsealed_published_install_is_rebuilt_without_in_place_repair() {
         fs::metadata(&original).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    let third = Session::new_at(home, Vec::new()).unwrap();
+    assert_eq!(third.install(), second.install());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_base_symlink_does_not_block_installation() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    let base = session.install().to_path_buf();
+    drop(session);
+    super::super::assets::remove_install(&base).unwrap();
+    symlink(fixture.0.join("missing"), &base).unwrap();
+    let replacement = Session::new_at(home, Vec::new()).unwrap();
+    assert_ne!(replacement.install(), base);
+    assert!(fs::symlink_metadata(base).unwrap().file_type().is_symlink());
 }
 
 #[cfg(unix)]

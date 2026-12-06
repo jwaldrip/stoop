@@ -150,8 +150,26 @@ pub(crate) fn ensure(home: &Path) -> Result<PathBuf, String> {
     if verify_with(&base, &expected(&base, assets)?).is_ok() {
         return Ok(base);
     }
+    let prefix = format!("v1-{digest}-");
+    for entry in fs::read_dir(home).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let candidate = entry.path();
+        let (_, assets) = manifest()?;
+        if verify_with(&candidate, &expected(&candidate, assets)?).is_ok() {
+            return Ok(candidate);
+        }
+    }
     for attempt in 0..8 {
-        let destination = if attempt == 0 && !base.exists() {
+        let base_absent =
+            fs::symlink_metadata(&base).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        let destination = if attempt == 0 && base_absent {
             base.clone()
         } else {
             home.join(format!("v1-{digest}-{}", super::session::random_token()?))
