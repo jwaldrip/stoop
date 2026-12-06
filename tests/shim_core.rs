@@ -102,6 +102,37 @@ fn enabling_runtime_hooks_requires_a_hooked_proof() {
 
 #[cfg(unix)]
 #[test]
+fn enabling_a_hook_preserves_changed_input_witnesses() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("runtime-enable-stale-input");
+    fixture.write(
+        "driver.sh",
+        "cat watched >/dev/null\nprintf 'EXECUTED\\n'\n",
+    );
+    fixture.write("watched", "before");
+    let watched = fixture.root.join("watched");
+    let modified = std::fs::metadata(&watched).unwrap().modified().unwrap();
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let initial = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    assert!(initial.contains("stoop: recorded"), "{initial}");
+    fixture.write("watched", "after!");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&watched)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let result = success(&fixture.run(&argv, &[]));
+    assert!(
+        result.contains("EXECUTED")
+            && result.contains("stoop: recorded")
+            && !result.contains("not recorded"),
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
     let Some(shell) = shell() else { return };
     let emitter = emitter();

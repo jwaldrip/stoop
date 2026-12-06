@@ -1,0 +1,20 @@
+name: Runtime witness probe
+
+on:
+  push:
+    branches: [shim/proof-witness-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REQUIRE_SHIM_FAKE: '1'
+      STOOP_REPORT: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --features fault-injection --test shim_core enabling_a_hook_preserves_changed_input_witnesses -- --exact --nocapture
