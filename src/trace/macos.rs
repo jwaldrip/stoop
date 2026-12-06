@@ -72,6 +72,8 @@ const AFTER_EXIT: &str = "the tracer reported an event after its process had exi
 const PID_REUSED: &str = "a pid was reused before its exit was seen";
 const ROOT_EXIT_UNSEEN: &str = "the command's exit was not seen by the tracer";
 const TRACER_FAILED: &str = "the tracer exited with a failure status after it stopped";
+const NO_ROOT_EXEC: &str =
+    "no exec of the launched command was seen, so the tracer may not have observed its image";
 const NO_CLEAN_STOP: &str = "the tracer did not report a clean stop";
 const STILL_RUNNING: &str = "processes were still running when the tracer stopped";
 const INTERRUPTED: &str = "the tracer had to be interrupted to stop";
@@ -304,6 +306,7 @@ pub struct Observer {
     network: Vec<String>,
     canonical: HashMap<PathBuf, Option<PathBuf>>,
     saw_agg_end: bool,
+    saw_root_exec: bool,
     saw_root_exit: bool,
     saw_stop: bool,
 }
@@ -365,6 +368,7 @@ impl Observer {
             network: Vec::new(),
             canonical: HashMap::new(),
             saw_agg_end: false,
+            saw_root_exec: false,
             saw_root_exit: false,
             saw_stop: false,
         }
@@ -1071,6 +1075,9 @@ impl Observer {
                 self.read(resolved);
             }
             "exec" => {
+                if pid == self.root {
+                    self.saw_root_exec = true;
+                }
                 self.execs.push((pid, resolved.clone()));
                 self.content(resolved, false);
             }
@@ -1273,6 +1280,34 @@ impl Observer {
         }
         let socket_calls = self.net_census.values().any(|count| *count > 0);
         let mut reasons = Vec::new();
+        if self.recording && self.saw_agg_end {
+            // The calls the tree made bound the events the tracer may report: an event with no
+            // call behind it is a record that cannot be trusted. Failed calls are counted too,
+            // so only this direction can be checked exactly.
+            let calls = |names: &[&str]| -> u64 {
+                names
+                    .iter()
+                    .map(|name| self.census.get(*name).copied().unwrap_or(0))
+                    .sum()
+            };
+            let exec_calls = calls(&["execve", "__mac_execve", "posix_spawn"]);
+            let spawn_calls = calls(&["fork", "vfork", "posix_spawn"]);
+            if self.execs.len() as u64 > exec_calls {
+                reasons.push(format!(
+                    "the tracer reported {} exec(s) for {exec_calls} exec call(s)",
+                    self.execs.len()
+                ));
+            }
+            if self.spawns.len() as u64 > spawn_calls {
+                reasons.push(format!(
+                    "the tracer reported {} child process(es) for {spawn_calls} fork or spawn call(s)",
+                    self.spawns.len()
+                ));
+            }
+            if !self.saw_root_exec {
+                reasons.push(NO_ROOT_EXEC.to_owned());
+            }
+        }
         if !unmodelled.is_empty() {
             let named: Vec<&str> = unmodelled
                 .iter()
@@ -3632,14 +3667,28 @@ mod tests {
     // The recording observer and the descriptor, spawn and census rules.
 
     fn recorder() -> Observer {
-        Observer::recording(100, Path::new("/work"), false)
+        let mut observer = Observer::recording(100, Path::new("/work"), false);
+        observer.saw_root_exec = true;
+        observer
     }
 
     fn ret(pid: u32, ts: u64, entry: u64, fd: i32) -> String {
         format!("RET\t0.{ts}\t{pid}\t0.{entry}\t{fd}")
     }
 
+    /// The footer of a run whose calls account for every event it reported.
     fn end(observer: &mut Observer) {
+        observer.settle();
+        let census = [
+            format!(
+                "AGG\tfork\t{}",
+                observer.spawns.len() + observer.pending.len()
+            ),
+            format!("AGG\texecve\t{}", observer.execs.len()),
+        ];
+        for line in &census {
+            observer.feed(line);
+        }
         feed(observer, &["EXIT\t0.900\t100", "STOP", "AGGEND"]);
     }
 
@@ -4106,6 +4155,54 @@ mod tests {
     }
 
     #[test]
+    fn an_exec_or_child_with_no_call_behind_it_is_unsound() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                "SPAWN\t0.1\t100\t200",
+                &ev_at(2, 200, "exec", "-", "-", "/usr/bin/true"),
+                "EXIT\t0.3\t200",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        let text = reasons(&o.finish(0)).join(" | ");
+        assert!(text.contains("1 exec(s) for 0 exec call(s)"), "{text}");
+        assert!(text.contains("1 child process(es) for 0"), "{text}");
+    }
+
+    #[test]
+    fn a_run_whose_launched_command_was_never_seen_executing_is_unsound() {
+        let mut o = Observer::recording(100, Path::new("/work"), false);
+        feed(&mut o, &["EXIT\t0.900\t100", "STOP", "AGGEND"]);
+        let d = o.finish(0);
+        assert!(reasons(&d)
+            .iter()
+            .any(|r| r.contains("no exec of the launched")));
+    }
+
+    #[test]
+    fn calls_that_account_for_the_events_are_accepted() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                "AGG\tposix_spawn\t1",
+                "AGG\texecve\t1",
+                "SPAWN\t0.1\t100\t200",
+                &ev_at(2, 200, "exec", "-", "-", "/usr/bin/true"),
+                "EXIT\t0.3\t200",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        assert_eq!(reasons(&o.finish(0)), Vec::<&str>::new());
+    }
+
+    #[test]
     fn a_run_without_its_census_is_unsound() {
         let mut o = recorder();
         feed(&mut o, &["EXIT\t0.900\t100", "STOP"]);
@@ -4121,6 +4218,7 @@ mod tests {
             ("NETAGG\tsocket\t1", false),
         ] {
             let mut o = Observer::recording(100, Path::new("/work"), allow);
+            o.saw_root_exec = true;
             feed(&mut o, &[line, "NET\t0.5\t100\t2\t8765\t127.0.0.1"]);
             let d = finished(o);
             let text = reasons(&d).join(" | ");
@@ -4128,6 +4226,7 @@ mod tests {
             assert!(text.contains("127.0.0.1:8765"), "{line}: {text}");
         }
         let mut o = Observer::recording(100, Path::new("/work"), true);
+        o.saw_root_exec = true;
         feed(&mut o, &["AGG\tconnect\t1", "NETAGG\tsocket\t1"]);
         let d = finished(o);
         assert_eq!(reasons(&d), Vec::<&str>::new());
@@ -4206,7 +4305,11 @@ mod tests {
         }
 
         fn diagnostic(&self, started_after_ms: u64) -> Diagnostic {
-            let mut d = finished(Observer::recording(100, &self.root, false));
+            let mut d = finished({
+                let mut o = Observer::recording(100, &self.root, false);
+                o.saw_root_exec = true;
+                o
+            });
             std::thread::sleep(Duration::from_millis(started_after_ms));
             d.started = Some(std::time::SystemTime::now());
             d
