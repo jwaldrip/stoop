@@ -337,6 +337,16 @@ impl Directory {
         }
     }
 
+    /// Contributions must wait for the current writer instead of disappearing on contention.
+    pub fn update_lock(&self) -> Result<File> {
+        let file = self
+            .open_file(LOCK, libc::O_RDWR | libc::O_CREAT)?
+            .ok_or("missing metrics lock")?;
+        file.lock().map_err(|_| "metrics lock unavailable")?;
+        self.matches(LOCK, &file)?;
+        Ok(file)
+    }
+
     pub fn lock(&self) -> Result<File> {
         self.lock_named(LOCK)
     }
@@ -450,7 +460,11 @@ mod tests {
         const CHILD: &str = "STOOP_TEST_METRICS_LOCK_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "metrics::job::tests::update_waits_for_contended_job_state_lock", "--nocapture"])
+                .args([
+                    "--exact",
+                    "metrics::job::tests::update_waits_for_contended_job_state_lock",
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
@@ -471,7 +485,7 @@ mod tests {
         let update = std::thread::spawn(move || {
             let directory = Directory::open(true).unwrap().unwrap();
             ready.send(()).unwrap();
-            let _lock = directory.lock()?;
+            let _lock = directory.update_lock()?;
             let mut state = State::new(None)?;
             state.counters.checks = 1;
             state.seq = 1;
@@ -482,7 +496,10 @@ mod tests {
         // that interval after the writer announces it is ready to acquire it.
         std::thread::sleep(Duration::from_millis(200));
         drop(held);
-        assert!(update.join().unwrap().is_ok(), "the contended update was lost");
+        assert!(
+            update.join().unwrap().is_ok(),
+            "the contended update was lost"
+        );
         let state = directory.read().unwrap().unwrap();
         assert_eq!(state.counters.checks, 1);
         assert_eq!(state.seq, 1);
