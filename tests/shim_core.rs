@@ -373,6 +373,7 @@ print("RECEIVED_DESCRIPTOR")
 fn in_flight_writable_hook_descriptor_refuses_recording() {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
 
     let Some(python) = require("fake", "python3") else {
@@ -398,9 +399,6 @@ fn in_flight_writable_hook_descriptor_refuses_recording() {
     let (sender, receiver) = UnixStream::pair().unwrap();
     let sender_fd = sender.as_raw_fd();
     let receiver_fd = receiver.as_raw_fd();
-    // SAFETY: these descriptors belong to this fixture and are inherited only by its child.
-    assert_eq!(unsafe { libc::fcntl(sender_fd, libc::F_SETFD, 0) }, 0);
-    assert_eq!(unsafe { libc::fcntl(receiver_fd, libc::F_SETFD, 0) }, 0);
     let helper = r#"import array, os, socket, sys
 path, sock = sys.argv[1], socket.socket(fileno=int(sys.argv[2]))
 mode = os.stat(path).st_mode & 0o777
@@ -411,12 +409,22 @@ sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [f
 os.close(fd)
 sock.close()
 "#;
-    let helper = Command::new(&python)
+    let mut command = Command::new(&python);
+    command
         .args(["-c", helper])
         .arg(&hook)
-        .arg(sender_fd.to_string())
-        .output()
-        .unwrap();
+        .arg(sender_fd.to_string());
+    // SAFETY: the sender stays open until the helper has been spawned.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(sender_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(sender_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let helper = command.output().unwrap();
     assert!(helper.status.success(), "{}", output_text(&helper));
     drop(sender);
     fixture.write(
@@ -439,7 +447,7 @@ print("RESTORED_HOOK_BYTES")
     );
     let fd = receiver_fd.to_string();
     let argv = [python.to_str().unwrap(), "driver.py", fd.as_str()];
-    let text = success(&fixture.run(&argv, &[]));
+    let text = success(&fixture.run_with_fd(&argv, &[], receiver_fd));
     assert!(
         text.contains("RESTORED_HOOK_BYTES")
             && text.contains("not recorded")
