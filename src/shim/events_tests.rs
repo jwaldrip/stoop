@@ -144,6 +144,53 @@ fn duplicate_json_members_refuse_even_when_the_last_value_looks_valid() {
 }
 
 #[test]
+fn oversized_sequence_is_bounded_by_the_stream_and_stops_collection() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"bye\",\"seq\":{MAX_FILE_BYTES}}}\n\
+             {{\"t\":\"env\",\"op\":\"get\",\"name\":\"GITHUB_AFTER\",\"seq\":1}}\n"
+        ),
+    );
+    fixture.write(
+        "fedcba9876543210",
+        HELLO.replace(INSTANCE, "fedcba9876543210"),
+    );
+
+    let result = fixture.read();
+    assert_eq!(result.problems.len(), 1, "{:?}", result.problems);
+    assert!(
+        result.problems[0].contains("sequence exceeds"),
+        "{:?}",
+        result.problems
+    );
+    assert_eq!(result.evidence.hellos.get("fake"), Some(&1));
+    assert!(!result.evidence.env.contains_key("GITHUB_AFTER"));
+}
+
+#[test]
+fn lost_event_stops_later_records_and_files() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"lost\",\"why\":\"lost evidence\",\"seq\":1}}\n\
+             {{\"t\":\"env\",\"op\":\"get\",\"name\":\"GITHUB_AFTER\",\"seq\":2}}\n"
+        ),
+    );
+    fixture.write(
+        "fedcba9876543210",
+        HELLO.replace(INSTANCE, "fedcba9876543210"),
+    );
+
+    let result = fixture.read();
+    assert_eq!(result.problems, ["lost: lost evidence"]);
+    assert_eq!(result.evidence.hellos.get("fake"), Some(&1));
+    assert!(!result.evidence.env.contains_key("GITHUB_AFTER"));
+}
+
+#[test]
 fn framing_hello_sequence_and_record_validation_are_fail_closed() {
     let fixture = Fixture::new();
     let cases = [

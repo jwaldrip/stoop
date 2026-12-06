@@ -2,6 +2,7 @@
 
 use super::Evidence;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -106,7 +107,7 @@ fn read_with_limits(
             result
                 .problems
                 .push("unexpected entry in events directory".into());
-            continue;
+            break;
         };
         let file = match open_file(&path) {
             Ok(file) => file,
@@ -114,7 +115,7 @@ fn read_with_limits(
                 result
                     .problems
                     .push(format!("cannot open event file: {error}"));
-                continue;
+                break;
             }
         };
         let length = match file.metadata() {
@@ -123,18 +124,18 @@ fn read_with_limits(
                 result
                     .problems
                     .push("event entry is not a regular file".into());
-                continue;
+                break;
             }
             Err(error) => {
                 result
                     .problems
                     .push(format!("cannot inspect event file: {error}"));
-                continue;
+                break;
             }
         };
         if length > limits.file {
             result.problems.push("event file exceeds size limit".into());
-            continue;
+            break;
         }
         if total.saturating_add(length) > limits.total {
             result
@@ -149,11 +150,12 @@ fn read_with_limits(
             &runtime,
             &mut total,
             &mut result,
-            limits,
+            Limits {
+                file: length,
+                ..limits
+            },
         ) {
             result.problems.push(problem);
-        }
-        if total > limits.total {
             break;
         }
     }
@@ -210,8 +212,8 @@ fn read_file(
     let mut reader = BufReader::new(file);
     let mut file_bytes = 0u64;
     let mut line = Vec::new();
-    let mut seen = Vec::<bool>::new();
-    let mut count = 0usize;
+    let mut seen = HashSet::new();
+    let mut highest = 0u64;
     let mut instance = None;
     let mut sync = true;
     let mut bye = false;
@@ -247,19 +249,15 @@ fn read_file(
             .get("seq")
             .and_then(Value::as_u64)
             .ok_or_else(|| "event sequence is missing or invalid".to_string())?;
-        // More sequence numbers than bytes cannot form a contiguous sequence in
-        // a file within the protocol size limit. Bound allocation before indexing.
-        if seq > limits.file {
+        // A contiguous sequence ending at seq requires at least seq + 1
+        // records, and each record requires at least one byte of this file.
+        if seq >= limits.file {
             return Err("event sequence exceeds limit".into());
         }
-        let seq = seq as usize;
-        if seen.len() <= seq {
-            seen.resize(seq + 1, false);
-        }
-        if std::mem::replace(&mut seen[seq], true) {
+        if !seen.insert(seq) {
             return Err("event sequence is duplicated".into());
         }
-        count += 1;
+        highest = highest.max(seq);
         let kind = string(&event, "t")?;
         if instance.is_none() {
             if kind != "hello" || seq != 0 {
@@ -356,16 +354,16 @@ fn read_file(
             }
             "lost" | "fault" => {
                 let why = string(&event, "why")?;
-                result.problems.push(format!("{kind}: {why}"));
+                return Err(format!("{kind}: {why}"));
             }
             "bye" => bye = true,
             _ => return Err("unknown event type".into()),
         }
     }
-    if count == 0 {
+    if seen.is_empty() {
         return Ok(());
     }
-    if seen.len() != count || seen.iter().any(|found| !found) {
+    if highest != (seen.len() - 1) as u64 {
         return Err("event sequence has a gap".into());
     }
     if !sync && !bye {
