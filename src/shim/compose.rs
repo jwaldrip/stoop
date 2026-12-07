@@ -36,11 +36,27 @@ pub(crate) fn install_inodes(install: &Path) -> Result<HashSet<(u64, u64)>, Stri
     Ok(inodes)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Unleased {
+    Failed,
+    Unidentified,
+    Filesystem(String),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Leases {
+    Trusted,
+    Broken,
+    Unproven(Unleased),
+}
+
 pub(crate) struct InstallCheck<'a> {
     pub path: Option<&'a Path>,
     pub intact: bool,
     pub inodes: Option<&'a HashSet<(u64, u64)>>,
-    pub leases: Option<bool>,
+    pub leases: Leases,
 }
 
 #[cfg(test)]
@@ -64,7 +80,7 @@ pub(crate) fn apply(
             path: install,
             intact: install_intact,
             inodes: inodes.as_ref(),
-            leases: None,
+            leases: Leases::Unproven(Unleased::Failed),
         },
         None,
     );
@@ -215,15 +231,19 @@ pub(crate) fn apply_pinned(
         && (install_inodes.is_none_or(|inodes| !inodes.is_disjoint(&trace.footprint.inodes))
             || trace.footprint.unknown
             || uncertain_written);
-    if install.is_some() && trace.footprint.received_descriptors && leases.is_none() {
-        trace.unsound.push(reason(
-            "a command received file descriptors while stoop could not lease its runtime hook files",
-        ));
-    }
-    if install.is_some() && leases == Some(false) {
-        trace.unsound.push(reason(
+    match &leases {
+        Leases::Broken if install.is_some() => trace.unsound.push(reason(
             "a runtime hook file was opened for writing during the run",
-        ));
+        )),
+        Leases::Unproven(problem) if install.is_some() && trace.footprint.received_descriptors => {
+            let message = match problem {
+                Unleased::Failed => "a command may have received file descriptors while stoop could not lease its runtime hook files".to_owned(),
+                Unleased::Unidentified => "a command may have received file descriptors while stoop could not identify the filesystem holding its runtime hook files".to_owned(),
+                Unleased::Filesystem(kind) => format!("a command may have received file descriptors while stoop's runtime hook files were on {kind}, and stoop trusts read leases only on ext4"),
+            };
+            trace.unsound.push(reason(message));
+        }
+        _ => {}
     }
     if !install_intact || install_written || inode_written {
         trace

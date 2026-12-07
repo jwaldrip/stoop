@@ -48,6 +48,58 @@ impl ShimFixture {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn with_home_on_tmpfs(test: &str) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared = std::fs::File::open("/dev/shm").ok();
+        // SAFETY: statfs is written by fstatfs when the directory exists.
+        let mut metadata: libc::statfs = unsafe { std::mem::zeroed() };
+        // f_type is signed on glibc and unsigned on musl.
+        #[allow(clippy::unnecessary_cast)]
+        let tmpfs = shared.as_ref().is_some_and(|file| {
+            (unsafe { libc::fstatfs(file.as_raw_fd(), &mut metadata) }) == 0
+                && metadata.f_type as u64 == 0x01021994
+        });
+        if !tmpfs {
+            assert!(
+                std::env::var_os("STOOP_REQUIRE_SHIM_FAKE").is_none(),
+                "the required tmpfs fixture is unavailable"
+            );
+            eprintln!("tmpfs fixture unavailable");
+            return None;
+        }
+        let mut fixture = Self::new(test);
+        let home = PathBuf::from("/dev/shm").join(format!(
+            "stoop-shim-home-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&home).expect("create unique tmpfs shim home");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&fixture.home).unwrap();
+        fixture.home = home;
+        Some(fixture)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn ext4_home_or_skip(&self) -> bool {
+        let available = std::process::Command::new("findmnt")
+            .args(["-n", "-o", "FSTYPE", "--target"])
+            .arg(&self.home)
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"ext4");
+        if !available {
+            assert!(
+                std::env::var_os("STOOP_REQUIRE_SHIM_FAKE").is_none(),
+                "the required ext4 fixture is unavailable"
+            );
+            eprintln!("ext4 fixture unavailable");
+        }
+        available
+    }
+
     pub fn write(&self, rel: &str, body: &str) {
         let path = self.root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -224,6 +276,10 @@ impl Drop for ShimFixture {
         }
         make_removable(&self.base);
         let _ = fs::remove_dir_all(&self.base);
+        if !self.home.starts_with(&self.base) {
+            make_removable(&self.home);
+            let _ = fs::remove_dir_all(&self.home);
+        }
     }
 }
 

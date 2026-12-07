@@ -28,7 +28,7 @@ pub(crate) struct LaunchShims {
     install: PathBuf,
     install_inodes: std::collections::HashSet<(u64, u64)>,
     #[cfg(target_os = "linux")]
-    leases: Option<super::lease::InstallLeases>,
+    leases: Result<super::lease::InstallLeases, super::compose::Unleased>,
     exclusions: Vec<Exclusion>,
     run: PathBuf,
     events: PathBuf,
@@ -531,12 +531,12 @@ impl LaunchShims {
         trace.shim_runtimes = self.runtimes.iter().map(|runtime| runtime.id).collect();
         let intact = super::assets::verify(&self.install).is_ok();
         #[cfg(target_os = "linux")]
-        let leases = self
-            .leases
-            .as_ref()
-            .map(super::lease::InstallLeases::intact);
+        let leases = match &self.leases {
+            Ok(leases) => leases.state(),
+            Err(problem) => super::compose::Leases::Unproven(problem.clone()),
+        };
         #[cfg(not(target_os = "linux"))]
-        let leases = None;
+        let leases = super::compose::Leases::Unproven(super::compose::Unleased::Failed);
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]
         let mut scratch_verified = false;

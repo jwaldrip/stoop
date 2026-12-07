@@ -6,6 +6,8 @@ Linux x86-64 and arm64 use ptrace. macOS uses DTrace only with `STOOP_MACOS_TRAC
 
 No real runtime is enabled by default until its correctness, transparency and performance gates pass. On macOS, fail-closed handling of writes through aliases to the install folder is also a prerequisite for enabling any runtime by default. That work is tracked in [issue #227](https://github.com/jwaldrip/stoop/issues/227).
 
+On Linux, a traced `recvmsg` or `recvmmsg` may receive file descriptors. Stoop can keep a runtime-hook proof after such a call only when every file and directory in the install is on ext4 and every hook file has an intact read lease through post-run verification. The lease cannot be acquired while a writable descriptor exists; a later write-open or truncate breaks it. The check uses the filesystem type and magic of each pinned descriptor. Layered filesystems such as overlay and FUSE filesystems, including bindfs, are refused for this case; an unknown filesystem is refused too. Kernel bind mounts of ext4 remain ext4. A broken lease refuses the proof even when no descriptor was received. The separate ancestor-directory swap boundary is tracked in [issue #247](https://github.com/jwaldrip/stoop/issues/247).
+
 ## Controls
 
 - `STOOP_SHIMS` selects the default set when unset, `1`, `on` or `default`; `0`, `off`, `false` or `no` disables hooks. A comma-separated list selects runtime IDs, and `default` in a list expands to the default set. An invalid value disables hooks for the run and produces one warning.
