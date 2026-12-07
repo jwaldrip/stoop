@@ -21,7 +21,7 @@ The browser tests use Node's built-in WebSocket client, which needs Node 22. The
 
 ## The home page
 
-`{{version}}` in `pages/index.html` becomes the version in the root `Cargo.toml`, which the release workflow publishes as the tag `v<version>`. Action examples on the page are written with a real release tag (`jwaldrip/stoop@v0.5.1`) so the docs-ref check can verify the source, and the build moves each to `v<version>` and fails if any other ref is left. `{{docsearch}}` becomes the list the top bar's search filters, one entry per page in `DOCS`. `static/home.js` runs the tabs, the search and the narrow-screen menu.
+`{{version}}` in `pages/index.html` becomes the version in the root `Cargo.toml`, which the release workflow publishes as the tag `v<version>`. Action examples on the home page and in the docs are written with a real release tag (`jwaldrip/stoop@v0.5.1`) so the docs-ref check can verify the source. The build moves each to `v<version>` and fails if any other ref is left. `{{docsearch}}` becomes the list the top bar's search filters, one entry per page in `DOCS`. `static/home.js` runs the tabs, the search and the narrow-screen menu.
 
 `static/live.js` fills the totals section from the metrics collector. Public reads are switched off on the collector, so the published build names no collector: the page sends no request and says the totals are off. `STOOP_SITE_COLLECTOR=https://metrics.stoop.build node site/build.mjs` builds a page that reads `/v1/totals` once per load; turn that on in the Pages workflow only when the collector serves public reads. `test/live.browser.test.mjs` builds both ways and answers the collector from `test/fixtures/collector`, so the fixture numbers never reach the published page. The badges under the totals are labelled samples, drawn by `collector/badge` from made-up values.
 
@@ -32,6 +32,8 @@ Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and 
 The build also prepares markup for reading: each table cell gets a `data-label` with its column name, so a table stacked on a narrow screen keeps its headings, and short flags or bracketed options in inline code (`[--store DIR]`) are kept from breaking across lines.
 
 `.github/workflows/pages.yml` builds the site and runs the tests on pull requests that touch it, and deploys it to GitHub Pages from `main`.
+
+Each release version bump in `Cargo.toml` must add a matching `Released in <version>` section to `pages/docs/roadmap.html` in the same PR. The roadmap test checks the current package version.
 
 Every terminal transcript on the site is output captured from a real run. Keep it that way: when behavior changes, capture again rather than editing numbers by hand. Images are generated, then resized into `static/images/` as `NAME.webp` (1536 wide) and `NAME-800.webp`.
 
