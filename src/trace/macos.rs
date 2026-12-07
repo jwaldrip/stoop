@@ -5223,17 +5223,21 @@ mod tests {
     }
 
     #[test]
-    fn a_spawn_fileport_replaces_the_destination_not_the_port_number() {
+    fn a_spawn_fileport_invalidates_the_replaced_destination() {
         let size = 8 + script::ACTION_SIZE;
         let header = format!("SFAH\t0.14\t100\t7\t{size}\t1\t0\t0");
-
-        let replace_inherited = action(0, 4, 77, 3, "");
-        let d = spawn_with(&[&replace_inherited], &header);
+        let action = action(0, 4, 77, 3, "");
+        let d = spawn_with(&[&action], &header);
         assert!(reasons(&d).contains(&DESCRIPTOR_UNKNOWN));
         assert!(!d.trace.touched.contains_key(Path::new("/work/a/inherited")));
+    }
 
-        let preserve_inherited = action(0, 4, 3, 77, "");
-        let d = spawn_with(&[&preserve_inherited], &header);
+    #[test]
+    fn a_spawn_fileport_keeps_a_descriptor_equal_to_the_port_name() {
+        let size = 8 + script::ACTION_SIZE;
+        let header = format!("SFAH\t0.14\t100\t7\t{size}\t1\t0\t0");
+        let action = action(0, 4, 3, 77, "");
+        let d = spawn_with(&[&action], &header);
         assert_eq!(reasons(&d), Vec::<&str>::new());
         assert!(d.trace.touched.contains_key(Path::new("/work/a/inherited")));
     }
