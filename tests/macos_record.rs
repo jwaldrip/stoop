@@ -272,9 +272,10 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
             "--",
             "/bin/sh",
             "-c",
-            "cat in.txt > out.txt; : > ready; sleep 3",
+            ": < /dev/null; cat in.txt > out.txt; echo noise; : > ready; sleep 3",
         ])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -292,7 +293,11 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
     let out = run.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!recorded(&stderr), "{stderr}");
-    assert!(stderr.contains("changed while the command ran"), "{stderr}");
+    assert!(
+        stderr.contains("in.txt changed while the command ran"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("/dev/null"), "{stderr}");
 }
 
 #[test]
