@@ -427,6 +427,17 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     );
     assert_eq!(fixture.ledger()[3]["decision"], "ran");
 
+    // A stored unset sentinel cannot match a slot supplied by stoop either.
+    proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"] = json!("u");
+    fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let negative_unset = command("stale-second", "preserved", true);
+    success(&negative_unset);
+    assert!(
+        text(&negative_unset).contains("env `GIT_CONFIG_KEY_1` changed (removed)"),
+        "{}",
+        text(&negative_unset)
+    );
+
     let output = run(fixture
         .cmd()
         .arg("summary")
