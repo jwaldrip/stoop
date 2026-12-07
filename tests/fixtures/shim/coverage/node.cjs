@@ -26,6 +26,7 @@ read(`data/${role}.txt`, role);
 assert.equal(process.env['COVERAGE_' + 'PROBE'], 'present');
 
 if (role === 'root') {
+  assert.equal(addon.readPath('data/root.txt').toString(), 'root');
   assert.deepEqual(fs.readdirSync('data/listing'), ['member']);
   assert.throws(() => fs.statSync('data/missing.txt'), { code: 'ENOENT' });
   const fd = fs.openSync('data/map-api.txt', 'r');

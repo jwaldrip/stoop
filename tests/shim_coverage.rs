@@ -51,6 +51,7 @@ struct Conditional {
     name: String,
     arch: String,
     path_contains: String,
+    library_name: String,
     loader_token: String,
     rows_per_process: usize,
     reason: String,
@@ -378,7 +379,7 @@ mod classify {
             match self {
                 Class::Matched => "The hook recorded the same path with a compatible operation at or after its hook start. Covered.",
                 Class::Auxiliary => "Covered by a named auxiliary method with its own receipt. No C0a row takes this class.",
-                Class::HookOwned => "The hook's own I/O inside the shim home, which the product ignores. Listed, not a miss.",
+                Class::HookOwned => "Ignored shim-home I/O from an image with a verified hook start. Listed, not a miss.",
                 Class::PreHook => "Read by the runtime or loader before the image's first thread and its hook start, or in the root launch image. A miss.",
                 Class::Bypass => "A declared read the hook does not record (`hook: false`) in a hooked role. A miss.",
                 Class::Unhooked => "Read in an image with no proven hook of its own: a shell, a native child, a fork copy or an unproven image. A miss.",
@@ -427,7 +428,11 @@ mod classify {
 
     /// The class of one read. The first rule that holds wins.
     pub(super) fn classify(read: &Read) -> Class {
-        if read.ignored && read.in_shim_home {
+        if read.ignored
+            && read.in_shim_home
+            && read.proof == Proof::Hooked
+            && read.hook_start.is_some()
+        {
             Class::HookOwned
         } else if read.root_launch
             || (read.proof == Proof::Hooked
@@ -473,6 +478,16 @@ mod classify {
         }
     }
 
+    /// Claims one unused hook fact for one compatible tracer observation.
+    pub(super) fn claim_fact(used: &mut [bool], mut predicate: impl FnMut(usize) -> bool) -> bool {
+        if let Some(index) = (0..used.len()).find(|&index| !used[index] && predicate(index)) {
+            used[index] = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The tracer's operation for a manifest operation, when the tracer reports one.
     pub(super) fn trace_op_for(manifest_op: &str) -> Option<&'static str> {
         match manifest_op {
@@ -495,9 +510,9 @@ mod classify {
             .any(|(d_path, d_role, d_op)| *d_path == path && *d_role == role && *d_op == op)
     }
 
-    /// A read in an image with no exec or fork record, outside the root launch image.
-    pub(super) fn unattributed(root_launch: bool, has_record: bool) -> bool {
-        !root_launch && !has_record
+    /// Every read must belong to an image in the start, exec or fork census.
+    pub(super) fn unattributed(has_record: bool) -> bool {
+        !has_record
     }
 
     /// A read of the shim home or of a declared data path that the tap ignores.
@@ -581,31 +596,87 @@ mod classify {
         Ok(present)
     }
 
-    /// Table lines of the main launch against the undeclared launch. The
-    /// undeclared launch may add only the planted rows.
+    /// Compare class, role, operation and path as an exact structured tuple.
     pub(super) fn launch_differences(
         main: &[String],
         undeclared: &[String],
-        planted: &[&str],
+        planted: &[[&str; 4]],
     ) -> Vec<String> {
-        let mine: Vec<&str> = main.iter().map(String::as_str).collect();
-        let kept: Vec<&str> = undeclared
-            .iter()
-            .map(String::as_str)
-            .filter(|line| !planted.iter().any(|path| line.contains(*path)))
-            .collect();
+        fn fields(line: &str) -> Option<[&str; 4]> {
+            let mut values = line
+                .strip_prefix("| ")?
+                .strip_suffix(" |")?
+                .splitn(4, " | ");
+            Some([
+                values.next()?,
+                values.next()?,
+                values.next()?,
+                values.next()?,
+            ])
+        }
         let mut differences = Vec::new();
-        for line in &mine {
-            if !kept.contains(line) {
-                differences.push(format!("main only: {line}"));
+        let mut parse = |lines: &[String], label: &str| {
+            lines
+                .iter()
+                .filter_map(|line| {
+                    let row = fields(line);
+                    if row.is_none() {
+                        differences.push(format!("invalid {label} row: {line}"));
+                    }
+                    row.map(|row| row.map(str::to_owned))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let mine = parse(main, "main");
+        let other = parse(undeclared, "undeclared");
+        let expected: std::collections::BTreeSet<[String; 4]> =
+            planted.iter().map(|row| row.map(str::to_owned)).collect();
+        for row in &expected {
+            if mine.contains(row) {
+                differences.push(format!("planted row in main: {row:?}"));
+            }
+            if !other.contains(row) {
+                differences.push(format!("missing planted row: {row:?}"));
             }
         }
-        for line in &kept {
-            if !mine.contains(line) {
-                differences.push(format!("undeclared only: {line}"));
-            }
+        let kept: std::collections::BTreeSet<_> = other.difference(&expected).cloned().collect();
+        for row in mine.difference(&kept) {
+            differences.push(format!("main only: {row:?}"));
+        }
+        for row in kept.difference(&mine) {
+            differences.push(format!("undeclared only: {row:?}"));
         }
         differences
+    }
+
+    pub(super) fn fixture_succeeded(status_success: bool, text: &str) -> bool {
+        status_success
+            && [
+                "coverage root ok",
+                "coverage child ok",
+                "coverage grandchild ok",
+                "coverage native child ok",
+            ]
+            .iter()
+            .all(|marker| text.contains(marker))
+    }
+
+    pub(super) fn drop_refusal_ok(
+        success: bool,
+        text: &str,
+        runtime: &str,
+        path: &str,
+        trace_seen: bool,
+        hook_seen: bool,
+        no_proof: bool,
+    ) -> bool {
+        let reason = format!("the {runtime} hook saw open {path}, which the tracer did not see");
+        success
+            && text.contains("not recorded")
+            && text.contains(&reason)
+            && trace_seen
+            && hook_seen
+            && no_proof
     }
 
     /// The generated legend block. Every coverage job checks it against the table.
@@ -661,6 +732,33 @@ mod classify {
             classify(&outside),
             Class::HookOwned,
             "ignored read outside home"
+        );
+        let unhooked_home = Read {
+            proof: Proof::Unhooked,
+            ..home
+        };
+        assert_eq!(
+            classify(&unhooked_home),
+            Class::Unhooked,
+            "unhooked reader of shim home"
+        );
+        let unproven_home = Read {
+            proof: Proof::Unproven,
+            ..home
+        };
+        assert_eq!(
+            classify(&unproven_home),
+            Class::Unhooked,
+            "unproven reader of shim home"
+        );
+        let no_start_home = Read {
+            hook_start: None,
+            ..home
+        };
+        assert_eq!(
+            classify(&no_start_home),
+            Class::Unexplained,
+            "no hook start in shim home"
         );
         // pre-hook: before both the first thread and the hook start
         let early = Read {
@@ -744,6 +842,12 @@ mod classify {
             op_matches("open", "readdir", true),
             "directory open against readdir"
         );
+        let mut used = [false];
+        assert!(claim_fact(&mut used, |i| i == 0), "first open has a fact");
+        assert!(
+            !claim_fact(&mut used, |i| i == 0),
+            "second open cannot reuse the fact"
+        );
         let unproven = Read {
             proof: Proof::Unproven,
             recorded_after_start: true,
@@ -801,20 +905,84 @@ mod classify {
         assert_eq!(trace_op_for("readdir"), Some("list"));
         assert_eq!(trace_op_for("access"), Some("lookup"));
         assert_eq!(trace_op_for("get"), None);
-        // attribution: an unrecorded image is a fault except the root launch image
-        assert!(unattributed(false, false), "unrecorded image");
-        assert!(!unattributed(true, false), "root launch image");
-        assert!(!unattributed(false, true), "recorded image");
+        // Attribution requires an image record, including for the root launch.
+        assert!(
+            unattributed(false),
+            "unrecorded image, including a missing root launch"
+        );
+        assert!(!unattributed(true), "recorded image");
         // two launches: one differing line fails; planted rows may differ
         let main = vec!["| pre-hook | root | open | `<fixture>/data/a` |".to_owned()];
-        let planted = ["data/undeclared"];
+        let planted = [[
+            "unexplained",
+            "root",
+            "open",
+            "`<fixture>/root/data/undeclared.txt`",
+        ]];
         let mut with_planted = main.clone();
         with_planted.push(
             "| unexplained | root | open | `<fixture>/root/data/undeclared.txt` |".to_owned(),
         );
         assert!(launch_differences(&main, &with_planted, &planted).is_empty());
+        let mut extra = with_planted.clone();
+        extra.push(
+            "| unexplained | root | open | `<fixture>/root/data/undeclared-extra.txt` |".into(),
+        );
+        assert!(
+            !launch_differences(&main, &extra, &planted).is_empty(),
+            "undeclared extra row"
+        );
+        for wrong in [
+            "| unexplained | child | open | `<fixture>/root/data/undeclared.txt` |",
+            "| pre-hook | root | open | `<fixture>/root/data/undeclared.txt` |",
+            "| unexplained | root | lookup | `<fixture>/root/data/undeclared.txt` |",
+        ] {
+            let mut altered = main.clone();
+            altered.push(wrong.to_owned());
+            assert!(
+                !launch_differences(&main, &altered, &planted).is_empty(),
+                "{wrong}"
+            );
+        }
         let changed = vec!["| unhooked | root | open | `<fixture>/data/a` |".to_owned()];
         assert!(!launch_differences(&main, &changed, &planted).is_empty());
+        let markers =
+            "coverage root ok\ncoverage child ok\ncoverage grandchild ok\ncoverage native child ok";
+        assert!(fixture_succeeded(true, markers), "successful fixture");
+        assert!(
+            !fixture_succeeded(false, markers),
+            "failed fixture with all markers"
+        );
+        assert!(
+            !fixture_succeeded(true, "coverage root ok"),
+            "fixture missing markers"
+        );
+        let refusal = "stoop: not recorded\nthe node hook saw open /tmp/input.txt, which the tracer did not see";
+        assert!(drop_refusal_ok(
+            true,
+            refusal,
+            "node",
+            "/tmp/input.txt",
+            true,
+            true,
+            true
+        ));
+        assert!(
+            !drop_refusal_ok(true, refusal, "node", "/tmp/other.txt", true, true, true),
+            "wrong input"
+        );
+        assert!(
+            !drop_refusal_ok(true, refusal, "node", "/tmp/input.txt", false, true, true),
+            "tap missed input"
+        );
+        assert!(
+            !drop_refusal_ok(true, refusal, "node", "/tmp/input.txt", true, false, true),
+            "hook missed input"
+        );
+        assert!(
+            !drop_refusal_ok(true, refusal, "node", "/tmp/input.txt", true, true, false),
+            "proof was written"
+        );
         // location guard
         assert!(location_fault(true, true), "guarded read ignored");
         assert!(!location_fault(true, false), "guarded read recorded");
@@ -1036,7 +1204,34 @@ mod linux {
             .collect()
     }
 
-    /// The conditional group's rows per hooked process, and its state for one launch.
+    fn conditional_paths(process: &Process, group: &Conditional) -> Option<(PathBuf, PathBuf)> {
+        let executable = process.executable_hex.as_deref().and_then(path_from_hex)?;
+        let install = executable.parent()?.parent()?;
+        let directory = install
+            .join("lib")
+            .join(group.path_contains.trim_start_matches('/'));
+        let library = directory.join(&group.library_name);
+        Some((directory, library))
+    }
+
+    /// Only the two exact operation/path pairs belong to the conditional group.
+    fn conditional_identity(
+        process: &Process,
+        op: &str,
+        path: &Path,
+        group: &Conditional,
+    ) -> Option<usize> {
+        let (directory, library) = conditional_paths(process, group)?;
+        if op == "lookup" && path == directory {
+            Some(0)
+        } else if op == "open" && path == library {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Check both distinct identities exactly once per hooked image, or neither.
     fn group_state(
         analysis: &Analysis,
         group: &Conditional,
@@ -1044,38 +1239,138 @@ mod linux {
     ) -> (Vec<usize>, Result<bool, String>) {
         let mut observed = Vec::new();
         let mut detail = Vec::new();
+        let mut invalid = Vec::new();
         for process in analysis
             .processes
             .iter()
             .filter(|process| process.hook == "hooked")
         {
-            let rows: Vec<&Row> = analysis
-                .rows
-                .iter()
-                .filter(|row| {
-                    (row.instance, row.image) == (process.instance, process.image)
-                        && row.conditional.as_deref() == Some(group.name.as_str())
-                })
-                .collect();
-            observed.push(
-                rows.iter()
-                    .map(|row| row.observations as usize)
-                    .sum::<usize>(),
-            );
-            let listed: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    let path = path_from_hex(&row.path_hex).unwrap_or_default();
-                    format!("{} {} x{}", row.op, path.display(), row.observations)
-                })
-                .collect();
-            detail.push(format!("{}: [{}]", process.role, listed.join("; ")));
+            let mut counts = [0usize; 2];
+            for row in analysis.rows.iter().filter(|row| {
+                (row.instance, row.image) == (process.instance, process.image)
+                    && row.conditional.as_deref() == Some(group.name.as_str())
+            }) {
+                let identity = path_from_hex(&row.path_hex)
+                    .and_then(|path| conditional_identity(process, &row.op, &path, group));
+                if let Some(identity) = identity {
+                    counts[identity] += row.observations as usize;
+                } else {
+                    invalid.push(format!("{}: unexpected conditional row", process.role));
+                }
+            }
+            observed.push(counts.iter().sum());
+            let Some((directory, library)) = conditional_paths(process, group) else {
+                invalid.push(format!("{}: missing executable identity", process.role));
+                continue;
+            };
+            let mut missing = Vec::new();
+            if counts[0] == 0 {
+                missing.push(format!("lookup {}", directory.display()));
+            }
+            if counts[1] == 0 {
+                missing.push(format!("open {}", library.display()));
+            }
+            detail.push(format!(
+                "{}: lookup={}, open={}, missing [{}]",
+                process.role,
+                counts[0],
+                counts[1],
+                missing.join(", ")
+            ));
+            if counts[0] > 1 || counts[1] > 1 || (counts[0] == 0) != (counts[1] == 0) {
+                invalid.push(format!(
+                    "{}: partial or duplicate group, missing [{}]",
+                    process.role,
+                    missing.join(", ")
+                ));
+            }
         }
-        let state = classify::conditional_state(&observed, group.rows_per_process, listing)
-            .map_err(|message| {
-                format!("{message}; rows per hooked process: {}", detail.join(" | "))
-            });
+        let state = if group.rows_per_process != 2 {
+            Err("conditional group must define exactly two identities".into())
+        } else if !invalid.is_empty() {
+            Err(invalid.join("; "))
+        } else {
+            classify::conditional_state(&observed, group.rows_per_process, listing)
+                .map_err(|message| format!("{message}; {}", detail.join(" | ")))
+        };
         (observed, state)
+    }
+
+    #[test]
+    fn conditional_group_rejects_duplicate_without_other_identity() {
+        let group = manifest("python").conditional.remove(0);
+        let process = Process {
+            instance: 1,
+            image: 1,
+            pid: 1,
+            role: "root".into(),
+            hook: "hooked".into(),
+            executable_hex: Some(path_hex(Path::new("/runtime/bin/python3.14"))),
+        };
+        let row = Row {
+            instance: 1,
+            image: 1,
+            pid: 1,
+            tid: 1,
+            thread: 0,
+            role: "root".into(),
+            op: "lookup".into(),
+            path_hex: path_hex(Path::new("/runtime/lib/glibc-hwcaps/x86-64-v4")),
+            group: "pre-hook".into(),
+            product_ignored: false,
+            observations: 2,
+            index: 1,
+            before_hook_start: true,
+            single_threaded: true,
+            conditional: Some(group.name.clone()),
+        };
+        let mut analysis = Analysis {
+            facts: vec![],
+            processes: vec![process],
+            rows: vec![row],
+            classes: vec![],
+            events: PathBuf::from("/events"),
+            faults: vec![],
+        };
+        let (_, state) = group_state(&analysis, &group, classify::Listing::Searched);
+        let error = state.expect_err("two directory lookups do not prove a library open");
+        assert!(error.contains("missing"), "{error}");
+        let directory = Path::new("/runtime/lib/glibc-hwcaps/x86-64-v4");
+        let library = directory.join("libpython3.14.so.1.0");
+        let process = &analysis.processes[0];
+        assert_eq!(
+            conditional_identity(process, "lookup", directory, &group),
+            Some(0)
+        );
+        assert_eq!(
+            conditional_identity(process, "open", &library, &group),
+            Some(1)
+        );
+        assert_eq!(
+            conditional_identity(process, "open", directory, &group),
+            None
+        );
+        assert_eq!(
+            conditional_identity(process, "lookup", &library, &group),
+            None
+        );
+        assert_eq!(
+            conditional_identity(process, "open", &directory.join("other.so"), &group),
+            None
+        );
+        analysis.rows[0].observations = 1;
+        let mut library_row = analysis.rows[0].clone();
+        library_row.op = "open".into();
+        library_row.path_hex = path_hex(&library);
+        analysis.rows.push(library_row);
+        assert_eq!(
+            group_state(&analysis, &group, classify::Listing::Searched).1,
+            Ok(true)
+        );
+        analysis.rows[1].observations = 2;
+        assert!(group_state(&analysis, &group, classify::Listing::Searched)
+            .1
+            .is_err());
     }
 
     /// What the system loader prints about the glibc-hwcaps subdirectories it searches.
@@ -1349,6 +1644,48 @@ mod linux {
         errors
     }
 
+    fn image_census(trace: &[Value]) -> BTreeMap<Image, (u64, Option<String>, usize)> {
+        let mut images = BTreeMap::new();
+        for (index, event) in trace.iter().enumerate() {
+            if event["t"] == "start" {
+                images.insert(
+                    (field(event, "instance"), 0),
+                    (field(event, "pid"), None, index),
+                );
+            } else if event["t"] == "exec" {
+                images.insert(
+                    image(event),
+                    (
+                        field(event, "pid"),
+                        event["path_hex"].as_str().map(str::to_owned),
+                        index,
+                    ),
+                );
+            } else if event["t"] == "fork" && event["thread"] == false {
+                let key = (field(event, "child_instance"), field(event, "child_image"));
+                images
+                    .entry(key)
+                    .or_insert((field(event, "child_pid"), None, index));
+            }
+        }
+        images
+    }
+
+    #[test]
+    fn image_census_includes_root_launch() {
+        let trace = vec![
+            json!({"t":"start", "pid":42, "instance":1}),
+            json!({"t":"exec", "pid":42, "instance":1, "image":1}),
+        ];
+        let images = image_census(&trace);
+        assert_eq!(
+            images.get(&(1, 0)),
+            Some(&(42, None, 0)),
+            "root launch image"
+        );
+        assert!(images.contains_key(&(1, 1)), "exec image");
+    }
+
     fn analyze(
         capture: &ShimCapture,
         fixture: &ShimFixture,
@@ -1372,24 +1709,7 @@ mod linux {
                 }
             }
         }
-        let mut all_images: BTreeMap<Image, (u64, Option<String>, usize)> = BTreeMap::new();
-        for (index, event) in trace.iter().enumerate() {
-            if event["t"] == "exec" {
-                all_images.insert(
-                    image(event),
-                    (
-                        field(event, "pid"),
-                        event["path_hex"].as_str().map(str::to_owned),
-                        index,
-                    ),
-                );
-            } else if event["t"] == "fork" && event["thread"] == false {
-                let key = (field(event, "child_instance"), field(event, "child_image"));
-                all_images
-                    .entry(key)
-                    .or_insert((field(event, "child_pid"), None, index));
-            }
-        }
+        let all_images = image_census(trace);
         let native_path = fixture.root.join("data/raw-child.txt");
         let native_hex = path_hex(&native_path);
         let native = trace
@@ -1399,7 +1719,9 @@ mod linux {
         let mut images = Vec::new();
         let mut unknown = 0;
         for (key, (pid, executable_hex, _)) in &all_images {
-            let (role, hook) = if let Some((role, _, _)) = hooked.get(key) {
+            let (role, hook) = if *key == (1, 0) {
+                ("launch".into(), "unhooked")
+            } else if let Some((role, _, _)) = hooked.get(key) {
                 (
                     role.clone(),
                     if role == "unproven" {
@@ -1471,6 +1793,7 @@ mod linux {
             .find(|group| group.arch == std::env::consts::ARCH);
         let mut rows: BTreeMap<(u64, u64, String, String, String), Row> = BTreeMap::new();
         let mut classes = Vec::new();
+        let mut used_facts = vec![false; facts.len()];
         for (index, event) in trace
             .iter()
             .enumerate()
@@ -1516,12 +1839,16 @@ mod linux {
                 hook_start,
                 first_thread: thread_starts.get(&key).copied(),
                 recorded_after_start: hook_start.is_some_and(|start| {
-                    facts.iter().any(|fact| {
-                        fact.process == key
-                            && fact.at >= start
-                            && fact.path.as_ref() == Some(&path)
-                            && classify::op_matches(op, &fact.op, is_dir)
-                    })
+                    proof == classify::Proof::Hooked
+                        && index >= start
+                        && !(ignored && path.starts_with(&fixture.home))
+                        && classify::claim_fact(&mut used_facts, |index| {
+                            let fact = &facts[index];
+                            fact.process == key
+                                && fact.at >= start
+                                && fact.path.as_ref() == Some(&path)
+                                && classify::op_matches(op, &fact.op, is_dir)
+                        })
                 }),
                 declared_bypass: relative
                     .is_some_and(|rel| classify::declares_bypass(&bypasses, rel, role, op)),
@@ -1531,11 +1858,10 @@ mod linux {
             let conditional_name = conditional
                 .filter(|group| {
                     class == classify::Class::PreHook
-                        && process.is_some_and(|process| process.hook == "hooked")
-                        && matches!(op, "open" | "lookup")
-                        && path
-                            .to_string_lossy()
-                            .contains(group.path_contains.as_str())
+                        && process.is_some_and(|process| {
+                            process.hook == "hooked"
+                                && conditional_identity(process, op, &path, group).is_some()
+                        })
                 })
                 .map(|group| group.name.clone());
             let guarded = path == fixture.home || data_paths.contains(&path);
@@ -1545,9 +1871,9 @@ mod linux {
                     path.display()
                 ));
             }
-            if classify::unattributed(root_launch, process.is_some()) {
+            if classify::unattributed(process.is_some()) {
                 faults.push(format!(
-                    "read in an image with no exec or fork record: {}",
+                    "read in an image with no start, exec or fork record: {}",
                     path.display()
                 ));
             }
@@ -2001,6 +2327,9 @@ mod linux {
     }
 
     fn section_matches(original: &str, start: &str, end: &str, section: &str) -> bool {
+        if original.matches(start).count() != 1 || original.matches(end).count() != 1 {
+            return false;
+        }
         let actual = original.find(start).and_then(|first| {
             original[first..]
                 .find(end)
@@ -2022,6 +2351,24 @@ mod linux {
             &section
         ));
         assert!(!section_matches("", start, end, &section));
+        assert!(!section_matches(
+            &format!("{section}\n{section}"),
+            start,
+            end,
+            &section
+        ));
+        assert!(!section_matches(
+            &format!("{section}\n{start}"),
+            start,
+            end,
+            &section
+        ));
+        assert!(!section_matches(
+            &format!("{section}\n{end}"),
+            start,
+            end,
+            &section
+        ));
     }
 
     fn check_table(runtime: &str, arch: &str, section: &str) {
@@ -2148,6 +2495,26 @@ mod linux {
         let declared_faults = assert_declared_trace(&spec, &result, &fixture.root);
         result.faults.extend(declared_faults);
         let mut discrepancies = compare(&spec, &result.facts, &fixture.root);
+        if !result.processes.iter().any(|process| {
+            (process.instance, process.image) == (1, 0)
+                && process.role == "launch"
+                && process.hook == "unhooked"
+        }) {
+            discrepancies.push("root launch image missing from process receipt".into());
+        }
+        let same_path = path_hex(&fixture.root.join("data/root.txt"));
+        for expected_class in ["matched", "unexplained"] {
+            if !result.rows.iter().any(|row| {
+                row.role == "root"
+                    && row.path_hex == same_path
+                    && row.op == "open"
+                    && row.group == expected_class
+            }) {
+                discrepancies.push(format!(
+                    "hooked and native opens of data/root.txt must include {expected_class}"
+                ));
+            }
+        }
         discrepancies.extend(outcome_discrepancies(
             captured.trace.as_deref().unwrap_or(&[]),
             &result.facts,
@@ -2175,6 +2542,22 @@ mod linux {
         }
         let unknown = fixture.capture(&argv, &environment(runtime, userbase, "1"));
         let unknown_analysis = analyze(&unknown, &fixture, &spec, false);
+        let untraced = fixture.capture(
+            &["./coverage-native", "--untraced"],
+            &[("STOOP_SHIMS", "0")],
+        );
+        let untraced_ok = untraced.output.status.success()
+            && output_text(&untraced).contains("coverage untraced child ok")
+            && untraced
+                .trace
+                .as_ref()
+                .and_then(|trace| trace.last())
+                .is_some_and(|end| end["t"] == "end" && end["complete"] == false)
+            && untraced
+                .faults
+                .iter()
+                .any(|fault| fault == "tracer capture is incomplete")
+            && untraced.proof.is_none();
         let planted = ["data/undeclared.txt", "data/undeclared-early.txt"];
         if !planted.iter().all(|name| {
             let hex = path_hex(&fixture.root.join(name));
@@ -2263,21 +2646,29 @@ mod linux {
         let differences = classify::launch_differences(
             &table_rows(&main_table),
             &table_rows(&undeclared_table),
-            &["data/undeclared"],
+            &[
+                [
+                    "unexplained",
+                    "root",
+                    "open",
+                    "`<fixture>/root/data/undeclared.txt`",
+                ],
+                [
+                    "unexplained",
+                    "root",
+                    "open",
+                    "`<fixture>/root/data/undeclared-early.txt`",
+                ],
+            ],
         );
         if !differences.is_empty() {
             discrepancies.push(format!("two launches differ: {}", differences.join("; ")));
         }
         let all_output = output_text(&captured);
-        let text_ok = captured.output.status.success()
-            && [
-                "coverage root ok",
-                "coverage child ok",
-                "coverage grandchild ok",
-                "coverage native child ok",
-            ]
-            .iter()
-            .all(|marker| all_output.contains(marker));
+        let text_ok = classify::fixture_succeeded(captured.output.status.success(), &all_output);
+        let unknown_output = output_text(&unknown);
+        let unknown_ok =
+            classify::fixture_succeeded(unknown.output.status.success(), &unknown_output);
         let product_ok =
             all_output.contains("stoop: recorded") && proof_contains(&captured, "data/native.txt");
         let unchanged = fixture.explain_capture(&captured, &argv, &env);
@@ -2331,10 +2722,47 @@ mod linux {
                 ("STOOP_TEST_TRACE_DROP", off_path.to_str().unwrap()),
             ],
         );
-        let drop_ok = drop_capture.output.status.success()
-            && off.output.status.success()
-            && drop_text.contains("not recorded")
-            && drop_text.contains("hook saw")
+        let drop_input = Path::new(drop_path);
+        let trace_seen = drop_capture.trace.as_ref().is_some_and(|trace| {
+            trace.iter().any(|event| {
+                event["t"] == "read"
+                    && event["op"] == "open"
+                    && event["path_hex"]
+                        .as_str()
+                        .and_then(path_from_hex)
+                        .as_deref()
+                        == Some(drop_input)
+            })
+        });
+        let hook_seen = drop_analysis.facts.iter().any(|fact| {
+            fact.op == "open"
+                && fact.path.as_deref() == Some(drop_input)
+                && drop_capture.trace.as_ref().is_some_and(|trace| {
+                    trace.iter().any(|event| {
+                        event["t"] == "read"
+                            && event["op"] == "open"
+                            && image(event) == fact.process
+                            && event["path_hex"]
+                                .as_str()
+                                .and_then(path_from_hex)
+                                .as_deref()
+                                == Some(drop_input)
+                    })
+                })
+        });
+        let proofs_empty = match fs::read_dir(drop_fixture.store.join("proofs")) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        let drop_ok = classify::drop_refusal_ok(
+            drop_capture.output.status.success(),
+            &drop_text,
+            runtime,
+            drop_path,
+            trace_seen,
+            hook_seen,
+            drop_capture.proof.is_none() && proofs_empty,
+        ) && off.output.status.success()
             && off.streams.is_empty()
             && output_text(&off).contains("stoop: recorded");
         let missed = result.rows.iter().any(row_missed);
@@ -2363,9 +2791,11 @@ mod linux {
         let verdict = if complete
             && discrepancies.is_empty()
             && text_ok
+            && unknown_ok
             && product_ok
             && explain_ok
             && drop_ok
+            && untraced_ok
             && standalone == "yes"
         {
             "yes"
@@ -2399,7 +2829,8 @@ mod linux {
             "conditional": conditional_json,
             "manifest_discrepancies": discrepancies, "product_recorded_bypass": product_ok,
             "explain_checks_bypass": explain_ok,
-            "drop_refusal_and_fresh_hooks_off": drop_ok
+            "drop_refusal_and_fresh_hooks_off": drop_ok,
+            "untraced_child_control": {"failed_closed": untraced_ok, "trace": &untraced.trace, "faults": &untraced.faults}
         });
         fs::write(
             artifact.join(format!("{basename}.json")),
@@ -2492,6 +2923,13 @@ mod linux {
         });
         fs::write(artifact.join(format!("{basename}.md")), &section).unwrap();
         assert!(text_ok, "fixture failed: {all_output}");
+        assert!(unknown_ok, "undeclared fixture failed: {unknown_output}");
+        assert!(
+            untraced_ok,
+            "untraced-child capture did not fail closed: {:?}, {}",
+            untraced.faults,
+            output_text(&untraced)
+        );
         assert!(complete, "capture faults: {:?}", result.faults);
         assert!(
             discrepancies.is_empty(),
@@ -2560,6 +2998,31 @@ fn diagnostic(runtime: &str) {
         "{:?}",
         capture.faults
     );
+}
+
+#[test]
+fn coverage_workflows_track_shared_inputs() {
+    for (name, workflow) in [
+        ("node", include_str!("../.github/workflows/shim-node.yml")),
+        (
+            "python",
+            include_str!("../.github/workflows/shim-python.yml"),
+        ),
+    ] {
+        let pull_request_paths = workflow
+            .split("  push:")
+            .next()
+            .expect("pull request paths");
+        for input in ["src/pathutil.rs", "tests/support/**"] {
+            let expected = format!("- '{input}'");
+            assert!(
+                pull_request_paths
+                    .lines()
+                    .any(|line| line.trim() == expected),
+                "{name} workflow does not watch {input}"
+            );
+        }
+    }
 }
 
 #[test]

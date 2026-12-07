@@ -1,10 +1,13 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
+#include <sched.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 ssize_t coverage_read(const char *path, void *buffer, size_t size) {
@@ -34,6 +37,15 @@ ssize_t coverage_map_path(const char *path, void *buffer, size_t size) {
 
 #ifndef COVERAGE_SHARED
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--untraced")) {
+        long child = syscall(SYS_clone, (unsigned long)(SIGCHLD | CLONE_UNTRACED), 0, 0, 0, 0);
+        if (child < 0) return 5;
+        if (child == 0) _exit(0);
+        int status = 0;
+        if (waitpid((pid_t)child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 6;
+        puts("coverage untraced child ok");
+        return 0;
+    }
     if (argc != 2) return 2;
     int fd = (int)syscall(SYS_openat, AT_FDCWD, argv[1], O_RDONLY, 0);
     if (fd < 0) return 3;

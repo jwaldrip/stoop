@@ -7084,17 +7084,70 @@ mod coverage_tap {
         });
     }
 
-    pub(super) fn tracer_flag(reason: &str) {
-        if reason.starts_with("could not read a path")
-            || reason.starts_with("could not resolve a relative path")
-            || reason.starts_with("could not resolve a process path alias")
-            || reason.starts_with("it used openat2")
-            || reason.starts_with("openat2 path resolution")
-            || reason.starts_with("could not inspect the syscall")
-            || reason.starts_with("tracer wait ")
+    fn capture_loss(reason: &str) -> bool {
+        [
+            "could not read a path",
+            "could not resolve a relative path",
+            "could not resolve a process path alias",
+            "too many links while resolving a path",
+            "it executed an unkeyable file descriptor",
+            "it accessed an unkeyable descriptor alias",
+            "it accessed a deleted directory through a file descriptor",
+            "could not resolve a shebang interpreter",
+            "could not resolve an ELF interpreter",
+            "could not inspect an ELF interpreter",
+            "it opened a file by handle",
+            "it attempted to create an untraced child",
+            "it attempted to change namespaces",
+            "it attempted to change its filesystem root",
+            "it attempted to change mount topology",
+            "it traced another process",
+            "it wrote another process's memory",
+            "it opened a process memory file for writing",
+            "it opened /dev/userfaultfd",
+            "it used a userfaultfd ioctl",
+            "a seccomp notification listener could not be inspected",
+            "it installed a seccomp notification listener",
+            "it used openat2",
+            "openat2 path resolution",
+            "could not inspect the syscall",
+            "tracer wait ",
+        ]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
             || reason.contains("foreign syscall ABI")
-        {
+    }
+
+    pub(super) fn tracer_flag(reason: &str) {
+        if capture_loss(reason) {
             fault("tracer could not capture or attribute an observation");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn capture_loss_flags_reject() {
+            for reason in [
+                "it attempted to create an untraced child",
+                "it opened a file by handle, which the tracer cannot follow",
+                "too many links while resolving a path",
+                "it executed an unkeyable file descriptor",
+                "it accessed an unkeyable descriptor alias",
+                "it accessed a deleted directory through a file descriptor",
+                "could not resolve a shebang interpreter",
+                "could not resolve an ELF interpreter",
+                "could not inspect an ELF interpreter",
+                "could not inspect the syscall ABI and arguments",
+                "a seccomp notification listener could not be inspected",
+                "it installed a seccomp notification listener, which can run system calls the tracer never sees",
+                "it ran code under a foreign syscall ABI",
+            ] {
+                assert!(super::capture_loss(reason), "{reason}");
+            }
+            assert!(!super::capture_loss(
+                "it wrote a GitHub Actions file command"
+            ));
         }
     }
 }

@@ -31,6 +31,7 @@ read('data/' + role + '.txt', role.encode())
 assert os.environ['COVERAGE_' + 'PROBE'] == 'present'
 
 if role == 'root':
+    native_read(native.coverage_read, 'data/root.txt', b'root')
     assert os.listdir('data/listing') == ['member']
     try:
         os.stat('data/missing.txt')
