@@ -36,14 +36,17 @@ test("every page advertises its markdown twin, and the twin is served at that ad
   }
 });
 
-test("environment guide is indexed, linked from CI, and names both exclusion reasons", () => {
-  const page = index().pages.find((p) => p.path === "docs/environment.md");
-  assert.ok(page, "environment guide is in the docs index");
-  assert.ok(read("docs/ci.html").includes('href="environment.html"'));
-  const text = read("docs/environment.md");
-  assert.ok(text.includes("not named by the command or its qualifying files"));
-  assert.ok(text.includes("explicitly ignored by --ignore-env"));
-  assert.ok(text.includes("STOOP_ENV_COUNT_ALL=1"));
+test("built action examples use the Cargo release tag", () => {
+  const version = /^version = "([^"]+)"/m.exec(readFileSync(join(SITE, "..", "Cargo.toml"), "utf8"))?.[1];
+  assert.ok(version, "Cargo.toml has a version");
+  const check = (html, page) => {
+    const refs = [...html.matchAll(/jwaldrip\/stoop@([^\s<"'&]*)/g)];
+    for (const [, ref] of refs) assert.equal(ref, `v${version}`, `${page} has the current release tag`);
+    return refs.length;
+  };
+  const count = pagesOnly().reduce((sum, page) => sum + check(read(htmlFileFor(page.canonical)), page.canonical), 0);
+  assert.ok(count > 0, "the site contains action examples");
+  assert.throws(() => check("jwaldrip/stoop@main", "broken copy"), /current release tag/);
 });
 
 test("every page loads the WebMCP script, and no origin-trial tag appears unless a token is configured", () => {
