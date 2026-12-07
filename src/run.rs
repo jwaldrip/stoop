@@ -4827,7 +4827,11 @@ fn lookup_worker(
                 }
                 if let Some(env) = &environment {
                     for name in cx.env_now.keys() {
-                        if env_is_included(o, name) && !env.reasons.contains_key(name) {
+                        if env_is_included(o, name)
+                            && !env.reasons.contains_key(name)
+                            && !(name.starts_with("STOOP_")
+                                && crate::env_relevance::requires_mention(name))
+                        {
                             eprintln!(
                                 "  ignored env `{}`: not named by the command or its qualifying files",
                                 volatile::safe(name)
