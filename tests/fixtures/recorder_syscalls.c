@@ -79,6 +79,15 @@ int main(int argc, char **argv) {
         close(fd);
         return 0;
     }
+    if (!strcmp(op, "tmp-empty")) {
+        if (argc != 4) return 2;
+        int fd = open(argv[2], O_TMPFILE | O_WRONLY, 0600);
+        if (fd < 0) return 3;
+        if (write(fd, "x", 1) != 1) return 4;
+        if (linkat(fd, "", AT_FDCWD, argv[3], AT_EMPTY_PATH)) return 5;
+        close(fd);
+        return 0;
+    }
     if (!strcmp(op, "exchange") && argc == 4)
         return syscall(SYS_renameat2, AT_FDCWD, argv[2], AT_FDCWD, argv[3], 2) != 0;
     if (!strcmp(op, "rename") && argc == 4)
