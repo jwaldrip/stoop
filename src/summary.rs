@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use crate::ledger::{self, Row};
+use crate::ledger::{self, FlushRow, Row};
 #[cfg(unix)]
 use crate::run;
 #[cfg(unix)]
@@ -28,8 +28,12 @@ struct Totals {
     skipped: u64,
     would_skip: u64,
     skipped_shared: u64,
+    queued: u64,
     published: u64,
     publish_failed: u64,
+    queue_failed: u64,
+    unconfirmed: u64,
+    failure_reason: Option<crate::pass::FailureReason>,
     exited_early: u64,
     would_exit_early: u64,
     contested: u64,
@@ -81,8 +85,12 @@ impl Totals {
             skipped: 0,
             would_skip: 0,
             skipped_shared: 0,
+            queued: 0,
             published: 0,
             publish_failed: 0,
+            queue_failed: 0,
+            unconfirmed: 0,
+            failure_reason: None,
             exited_early: 0,
             would_exit_early: 0,
             contested: 0,
@@ -123,10 +131,9 @@ impl Totals {
         self.skipped_shared = self
             .skipped_shared
             .saturating_add(u64::from(row.decision == "skipped" && row.origin.is_some()));
-        self.published = self.published.saturating_add(u64::from(row.published));
-        self.publish_failed = self
-            .publish_failed
-            .saturating_add(u64::from(row.publish_failed));
+        self.queue_failed = self
+            .queue_failed
+            .saturating_add(u64::from(row.queue_failed));
         self.would_exit_early = self
             .would_exit_early
             .saturating_add(u64::from(row.would_exit_early));
@@ -138,6 +145,37 @@ impl Totals {
         self.lookup_ms = self.lookup_ms.saturating_add(row.lookup_ms);
         self.command_ms = self.command_ms.saturating_add(row.command_ms);
         self.saved_ms = self.saved_ms.saturating_add(row.saved_ms);
+    }
+
+    fn add_shared(&mut self, rows: &[Row], flushes: &BTreeMap<String, crate::pass::FlushSnapshot>) {
+        let mut instances = BTreeMap::<&str, (u64, u64, u64)>::new();
+        for row in rows {
+            if let Some(id) = row
+                .queued_instance
+                .as_deref()
+                .filter(|id| crate::pass::valid_instance(id))
+            {
+                let entry = instances.entry(id).or_default();
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+        for (id, snapshot) in flushes {
+            let entry = instances.entry(id).or_default();
+            entry.0 = entry.0.max(snapshot.publish_queued);
+            entry.1 = snapshot.published;
+            entry.2 = snapshot.publish_failed;
+            if self.failure_reason.is_none() {
+                self.failure_reason = snapshot.failure_reason;
+            }
+        }
+        for (queued, published, failed) in instances.into_values() {
+            self.queued = self.queued.saturating_add(queued);
+            self.published = self.published.saturating_add(published);
+            self.publish_failed = self.publish_failed.saturating_add(failed);
+            self.unconfirmed = self
+                .unconfirmed
+                .saturating_add(queued.saturating_sub(published.saturating_add(failed)));
+        }
     }
 }
 
@@ -178,10 +216,16 @@ fn report(rows: &[Row], totals: &Totals) -> String {
         totals.recorded, totals.unrecorded, totals.failed, totals.untraced, totals.plain, totals.off
     );
     text.push_str(&format!(
-        "Shared skips: {}. Published: {}. Publish failed: {}. Exited early: {}. Would exit early: {}. Contested: {}.\n\n",
-        totals.skipped_shared, totals.published, totals.publish_failed, totals.exited_early,
-        totals.would_exit_early, totals.contested
+        "Shared skips: {}. Queued: {}. Published: {}. Publish failed: {}. Queue failed: {}. Unconfirmed: {}. Exited early: {}. Would exit early: {}. Contested: {}.\n\n",
+        totals.skipped_shared, totals.queued, totals.published, totals.publish_failed,
+        totals.queue_failed, totals.unconfirmed, totals.exited_early, totals.would_exit_early, totals.contested
     ));
+    if let Some(reason) = totals.failure_reason {
+        text.push_str(&format!(
+            "Shared publication: {}.\n\n",
+            markdown(reason.message())
+        ));
+    }
     text.push_str(&format!(
         "Lookup: {} ms. Command: {} ms. Estimated saved: {} ms.\n\n",
         totals.lookup_ms, totals.command_ms, totals.saved_ms
@@ -234,52 +278,80 @@ fn report(rows: &[Row], totals: &Totals) -> String {
 }
 
 #[cfg(unix)]
-pub(crate) fn print() {
-    let rows = match ledger::with_reader(|file| {
-        let mut rows = Vec::new();
-        for line in BufReader::new(file).lines() {
-            match line
-                .ok()
-                .and_then(|line| serde_json::from_str::<Row>(&line).ok())
-            {
-                Some(row)
-                    if row.v == 1
-                        && matches!(
-                            row.decision.as_str(),
-                            "skipped"
-                                | "would-skip"
-                                | "exited-early"
-                                | "would-skip-failed"
-                                | "ran"
-                                | "recorded"
-                                | "unrecorded"
-                                | "failed"
-                                | "untraced"
-                                | "plain"
-                                | "off"
-                        ) =>
-                {
-                    rows.push(row)
-                }
-                _ => eprintln!("stoop: ledger: invalid row; continuing"),
+fn merge_flush(
+    flushes: &mut BTreeMap<String, crate::pass::FlushSnapshot>,
+    snapshot: crate::pass::FlushSnapshot,
+) {
+    flushes
+        .entry(snapshot.instance_id.clone())
+        .and_modify(|old| {
+            old.publish_queued = old.publish_queued.max(snapshot.publish_queued);
+            old.published = old.published.max(snapshot.published);
+            old.publish_failed = old.publish_failed.max(snapshot.publish_failed);
+            old.failed = old.failed.max(snapshot.failed);
+            if old.failure_reason.is_none() {
+                old.failure_reason = snapshot.failure_reason;
             }
+        })
+        .or_insert(snapshot);
+}
+
+#[cfg(unix)]
+pub(crate) fn print() {
+    let (rows, flushes) = match ledger::with_reader(|file| {
+        let mut rows = Vec::new();
+        let mut flushes = BTreeMap::<String, crate::pass::FlushSnapshot>::new();
+        for line in BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                eprintln!("stoop: ledger: invalid row; continuing");
+                continue;
+            };
+            if let Ok(row) = serde_json::from_str::<Row>(&line) {
+                if row.v == 1
+                    && matches!(
+                        row.decision.as_str(),
+                        "skipped"
+                            | "would-skip"
+                            | "exited-early"
+                            | "would-skip-failed"
+                            | "ran"
+                            | "recorded"
+                            | "unrecorded"
+                            | "failed"
+                            | "untraced"
+                            | "plain"
+                            | "off"
+                    )
+                {
+                    rows.push(row);
+                    continue;
+                }
+            }
+            if let Ok(flush) = serde_json::from_str::<FlushRow>(&line) {
+                if flush.v == 1 && flush.kind == "pass-flush" && flush.snapshot.valid() {
+                    merge_flush(&mut flushes, flush.snapshot);
+                    continue;
+                }
+            }
+            eprintln!("stoop: ledger: invalid row; continuing");
         }
-        rows
+        (rows, flushes)
     }) {
-        Ok(Some(rows)) => rows,
-        Ok(None) => Vec::new(),
+        Ok(Some(data)) => data,
+        Ok(None) => (Vec::new(), BTreeMap::new()),
         Err(error) => {
             eprintln!(
                 "stoop: ledger: {}; continuing",
                 crate::safe_workflow(&error.to_string())
             );
-            Vec::new()
+            (Vec::new(), BTreeMap::new())
         }
     };
     let mut totals = Totals::new();
     for row in &rows {
         totals.add(row);
     }
+    totals.add_shared(&rows, &flushes);
     println!(
         "stoop: totals {}",
         serde_json::to_string(&totals).expect("totals serialize")
@@ -299,3 +371,79 @@ pub(crate) fn print() {
 #[allow(dead_code)]
 #[cfg(windows)]
 pub(crate) fn print() {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::pass::{FailureReason, FlushSnapshot};
+
+    fn row(instance: Option<&str>, failed: bool) -> Row {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "decision": "recorded", "status": 0, "key": "k",
+            "record": true, "shadow": false, "full": false, "lookup_ms": 0,
+            "command_ms": 0, "dropped": 0, "reason": "", "dir": ".", "command": "test",
+            "queued_instance": instance, "queue_failed": failed
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn flush_snapshots_count_confirmed_passes_once_and_leave_pending_visible() {
+        let first = "1".repeat(32);
+        let second = "2".repeat(32);
+        let rows = vec![
+            row(Some(&first), false),
+            row(Some(&first), false),
+            row(Some(&second), false),
+            row(None, true),
+        ];
+        let mut flushes = BTreeMap::new();
+        let later = FlushSnapshot {
+            instance_id: first.clone(),
+            publish_queued: 2,
+            published: 1,
+            publish_failed: 0,
+            failed: 0,
+            pending: 1,
+            failure_reason: None,
+        };
+        assert!(later.valid());
+        merge_flush(&mut flushes, later.clone());
+        let earlier = FlushSnapshot {
+            publish_queued: 1,
+            published: 0,
+            pending: 1,
+            ..later
+        };
+        merge_flush(&mut flushes, earlier);
+        let failed = FlushSnapshot {
+            instance_id: second,
+            publish_queued: 2,
+            published: 1,
+            publish_failed: 1,
+            failed: 1,
+            pending: 0,
+            failure_reason: Some(FailureReason::Quota),
+        };
+        assert!(failed.valid());
+        merge_flush(&mut flushes, failed);
+        let mut totals = Totals::new();
+        for row in &rows {
+            totals.add(row);
+        }
+        totals.add_shared(&rows, &flushes);
+        assert_eq!(
+            (
+                totals.queued,
+                totals.published,
+                totals.publish_failed,
+                totals.unconfirmed,
+                totals.queue_failed
+            ),
+            (4, 2, 1, 1, 1)
+        );
+        let text = report(&rows, &totals);
+        assert!(text.contains("Unconfirmed: 1"));
+        assert!(text.contains(FailureReason::Quota.message()));
+    }
+}

@@ -2453,6 +2453,7 @@ mod tests {
             argv: vec![],
             cwd: Some(String::new()),
             scope: None,
+            shell_identity: None,
             provenance: Some(crate::trace::Provenance::current()),
             env: BTreeMap::new(),
             inputs: vec![],

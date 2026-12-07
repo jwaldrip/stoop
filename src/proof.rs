@@ -31,6 +31,9 @@ pub struct Proof {
     /// Repository identity when proofs can share a store across roots.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Verifiable identity of a shell step, without its transient script path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shell_identity: Option<crate::stepkey::ShellIdentity>,
     /// The operating system, architecture and tracer that made the observation.
     #[serde(default)]
     pub provenance: Option<Provenance>,
@@ -77,37 +80,56 @@ pub struct Proof {
 
 impl Proof {
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn shared_bytes(&self) -> Vec<u8> {
+    pub(crate) fn shared_bytes(&self, argv: &[std::ffi::OsString]) -> Vec<u8> {
         #[derive(Serialize)]
         struct SharedProof<'a> {
             v: u32,
             proof: &'a Proof,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            encoded_argv: Option<Vec<String>>,
         }
+        let encoded_argv = (self.shell_identity.is_none()
+            && argv.iter().any(|arg| arg.to_str().is_none()))
+        .then(|| {
+            argv.iter()
+                .map(|arg| crate::pass::encode_chunk(arg.as_encoded_bytes()))
+                .collect()
+        });
         serde_json::to_vec(&SharedProof {
             v: PROOF_VERSION,
             proof: self,
+            encoded_argv,
         })
         .expect("proof serializes")
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn from_shared(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn from_shared(bytes: &[u8]) -> Option<(Self, Option<Vec<String>>)> {
         #[derive(Deserialize)]
         struct SharedProof {
             v: u32,
             proof: Proof,
+            #[serde(default)]
+            encoded_argv: Option<Vec<String>>,
         }
         let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
-        (shared.v == PROOF_VERSION).then_some(shared.proof)
+        (shared.v == PROOF_VERSION).then_some((shared.proof, shared.encoded_argv))
     }
 
-    /// The signature indexes a pass; readers must still compare every candidate.
+    /// C1 signature: proof format version, key, and the recorded code path.
+    /// The index never replaces the full candidate comparison.
     pub(crate) fn signature(&self, key: &str) -> String {
+        self.signature_with_version(key, PROOF_VERSION)
+    }
+
+    fn signature_with_version(&self, key: &str, version: u32) -> String {
         let bytes = serde_json::to_vec(&(
+            version,
             key,
             &self.provenance,
             &self.cwd,
             &self.scope,
+            &self.shell_identity,
             &self.inputs,
             &self.priors,
             &self.env,
@@ -203,6 +225,13 @@ impl Proof {
             debug_assert_eq!(closing, Some(b']'));
             bytes.extend_from_slice(b",{\"env_learned\":");
             serde_json::to_writer(&mut bytes, learned).expect("learned names serialize");
+            bytes.extend_from_slice(b"}]");
+        }
+        if let Some(identity) = &self.shell_identity {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"shell_identity\":");
+            serde_json::to_writer(&mut bytes, identity).expect("shell identity serializes");
             bytes.extend_from_slice(b"}]");
         }
         if let Some(restore) = restore {
@@ -472,6 +501,7 @@ pub fn sanitize(key: &str) -> String {
 fn same_proof(a: &Proof, b: &Proof) -> bool {
     a.cwd == b.cwd
         && a.scope == b.scope
+        && a.shell_identity == b.shell_identity
         && a.provenance == b.provenance
         && a.inputs == b.inputs
         && a.outputs == b.outputs
@@ -1047,6 +1077,7 @@ mod tests {
             argv: vec!["x".into()],
             cwd: Some(String::new()),
             scope: None,
+            shell_identity: None,
             provenance: Some(Provenance::current()),
             env: BTreeMap::new(),
             inputs: vec![Input {
@@ -1117,11 +1148,24 @@ mod tests {
     #[test]
     fn shared_blob_requires_the_current_proof_version() {
         let original = proof("a");
-        let bytes = original.shared_bytes();
+        let bytes = original.shared_bytes(&[std::ffi::OsString::from("x")]);
         assert!(Proof::from_shared(&bytes).is_some());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         value["v"] = (PROOF_VERSION + 1).into();
         assert!(Proof::from_shared(&serde_json::to_vec(&value).unwrap()).is_none());
+    }
+
+    #[test]
+    fn shared_signatures_separate_proof_versions() {
+        let original = proof("a");
+        assert_ne!(
+            original.signature_with_version("key", 8),
+            original.signature_with_version("key", 9)
+        );
+        assert_eq!(
+            original.signature("key"),
+            original.signature_with_version("key", PROOF_VERSION)
+        );
     }
 
     fn proof_with_floor(name: &str) -> Proof {

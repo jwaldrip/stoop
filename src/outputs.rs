@@ -326,7 +326,7 @@ pub(crate) fn transfer_shared(
     client: &crate::pass::Client,
     upload: bool,
     deadline: Option<std::time::Instant>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     unix::transfer_shared(request, client, upload, deadline)
 }
 /// Counts refer to regular content-addressed files, not directories or temporary files.
@@ -2889,7 +2889,7 @@ mod unix {
         client: &crate::pass::Client,
         upload: bool,
         deadline: Option<std::time::Instant>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let RestoreRequest {
             root,
             proof_store,
@@ -2909,26 +2909,41 @@ mod unix {
         } else {
             Store::open(root, proof_store, outputs, explicit, None)?
         };
-        transfer_member(&store, client, hash, true, upload, deadline)?;
-        // This validates the manifest's hash, structure, paths, key and proof core
-        // before it can cause any object fetch.
+        if !upload {
+            transfer_member(&store, client, hash, true, false, deadline)?;
+        }
+        // Validate all output sizes before starting any upload.
         let manifest = load_manifest(&store, proof, key, &ParseBudget::default())?;
+        if manifest
+            .roots
+            .iter()
+            .flat_map(|root| &root.entries)
+            .any(|entry| {
+                entry
+                    .size
+                    .is_some_and(|size| size > crate::pass::MAX_BLOB_SIZE)
+            })
+        {
+            return Err("output object exceeds 64 MiB and is not shared yet".into());
+        }
+        let mut required = BTreeSet::new();
+        if upload {
+            required.insert(hash);
+            transfer_member(&store, client, hash, true, true, deadline)?;
+        }
         for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
             if let Some(hash) = entry
                 .id
                 .strip_prefix("f:")
                 .or_else(|| entry.id.strip_prefix("x:"))
             {
-                if entry
-                    .size
-                    .is_none_or(|size| size > crate::pass::MAX_BLOB_SIZE)
-                {
-                    return Err("output object exceeds the shared store limit".into());
+                if upload && !required.insert(hash) {
+                    continue;
                 }
                 transfer_member(&store, client, hash, false, upload, deadline)?;
             }
         }
-        Ok(())
+        Ok(required.into_iter().map(str::to_owned).collect())
     }
 
     fn transfer_member(

@@ -1271,13 +1271,25 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
             None
         }
     };
-    o.key = Some(stepkey::sh_key(
-        &body,
-        &std::env::var("GITHUB_WORKFLOW").unwrap_or_default(),
-        &std::env::var("GITHUB_JOB").unwrap_or_default(),
-        &pathutil::cwd_key(&root, &cwd),
+    let workflow = std::env::var("GITHUB_WORKFLOW").unwrap_or_default();
+    let job = std::env::var("GITHUB_JOB").unwrap_or_default();
+    let shell_cwd = pathutil::cwd_key(&root, &cwd);
+    let body_hash = blake3::hash(&body);
+    o.key = Some(stepkey::sh_key_from_hash(
+        &body_hash,
+        &workflow,
+        &job,
+        &shell_cwd,
         rest,
         matrix.as_deref(),
+    ));
+    o.shell_identity = Some(stepkey::ShellIdentity::new(
+        &body_hash,
+        workflow,
+        job,
+        shell_cwd,
+        rest,
+        matrix.clone(),
     ));
     o.shell_key = true;
     o.transient.push(script.to_string_lossy().into_owned());
@@ -1293,6 +1305,12 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     argv.push(script.to_os_string());
     argv.extend(rest.iter().cloned());
     o.argv = argv;
+    #[cfg(unix)]
+    if !script_unchanged(script, &body) {
+        eprintln!("stoop: shell script changed before launch; running without a proof");
+        set_panic_intent(PanicIntent::Run);
+        return run::plain(&o.argv, &o.pass_env);
+    }
     let remote = sync_for(o).ok();
     let publishing = run::env_switch("GITHUB_ACTIONS", true)
         && !o.no_record

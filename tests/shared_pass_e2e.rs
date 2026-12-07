@@ -12,7 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,10 +46,33 @@ struct Record {
 struct State {
     blobs: HashMap<String, Vec<u8>>,
     partial: HashMap<String, (u64, Vec<u8>)>,
+    publications: HashMap<String, (wire::Envelope, u32, Vec<String>)>,
     records: HashMap<String, Record>,
     unauthenticated: bool,
+    lie_index: bool,
     corrupt: Option<String>,
     publish_calls: usize,
+}
+
+#[derive(Default)]
+struct PreflightGate {
+    arrived: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl PreflightGate {
+    fn meet(&self) {
+        let mut arrived = self.arrived.lock().unwrap();
+        if *arrived >= 2 {
+            return;
+        }
+        *arrived += 1;
+        self.changed.notify_all();
+        let _ = self
+            .changed
+            .wait_timeout_while(arrived, Duration::from_secs(2), |count| *count < 2)
+            .unwrap();
+    }
 }
 struct Relay {
     path: PathBuf,
@@ -59,19 +82,38 @@ struct Relay {
 }
 impl Relay {
     fn new(path: PathBuf) -> Self {
+        Self::start(path, false)
+    }
+
+    fn concurrent(path: PathBuf) -> Self {
+        Self::start(path, true)
+    }
+
+    fn start(path: PathBuf, gate_enabled: bool) -> Self {
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (server_state, server_stop) = (Arc::clone(&state), Arc::clone(&stop));
+        let gate = gate_enabled.then(|| Arc::new(PreflightGate::default()));
         let handle = thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if let Ok(request) = wire::read_frame::<wire::Request>(&mut stream) {
-                            let response = serve(&server_state, request);
-                            let _ = wire::write_frame(&mut stream, &response);
-                        }
+                        let server_state = Arc::clone(&server_state);
+                        let gate = gate.clone();
+                        thread::spawn(move || {
+                            if let Ok(request) = wire::read_frame::<wire::Request>(&mut stream) {
+                                let preflight = matches!(&request, wire::Request::Pathsets { .. });
+                                let response = serve(&server_state, request);
+                                if preflight {
+                                    if let Some(gate) = gate {
+                                        gate.meet();
+                                    }
+                                }
+                                let _ = wire::write_frame(&mut stream, &response);
+                            }
+                        });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2))
@@ -99,7 +141,7 @@ impl Relay {
         }
         let _ = fs::remove_file(&self.path);
     }
-    fn alter_proof(&self, mutate: impl FnOnce(&mut serde_json::Value), resign: bool) {
+    fn alter_proof(&self, mutate: impl FnOnce(&mut serde_json::Value)) {
         let mut state = self.state.lock().unwrap();
         let (old_signature, record) = state
             .records
@@ -115,30 +157,6 @@ impl Relay {
         state.blobs.insert(hash.clone(), bytes);
         let mut record = state.records.remove(&old_signature).unwrap();
         record.envelope.proof_hash = hash;
-        if resign {
-            let p = &document["proof"];
-            let value = |name: &str| p.get(name).cloned().unwrap_or(serde_json::Value::Null);
-            let fields = serde_json::json!([
-                record.envelope.key,
-                value("provenance"),
-                value("cwd"),
-                value("scope"),
-                value("inputs"),
-                value("priors"),
-                value("env"),
-                value("env_relevance"),
-                value("env_excluded"),
-                value("env_learned"),
-                value("probes"),
-                value("ignore"),
-                value("allow_network"),
-                value("unplannable")
-            ]);
-            record.envelope.signature = format!(
-                "s-{}",
-                blake3::hash(&serde_json::to_vec(&fields).unwrap()).to_hex()
-            );
-        }
         state
             .records
             .insert(record.envelope.signature.clone(), record);
@@ -168,8 +186,8 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
         return error("unauthenticated");
     }
     match request {
-        wire::Request::Pathsets { key } => {
-            let mut sets = HashMap::new();
+        wire::Request::Pathsets { key, cursor } => {
+            let mut sets = std::collections::BTreeMap::new();
             for record in state
                 .records
                 .values()
@@ -180,8 +198,19 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                     record.envelope.pathset.clone(),
                 );
             }
+            let mut sets: Vec<_> = sets
+                .into_values()
+                .filter(|set| cursor.as_ref().is_none_or(|after| set.id > *after))
+                .collect();
+            let next_cursor = if sets.len() > wire::MAX_PATHSETS_PER_PAGE {
+                sets.truncate(wire::MAX_PATHSETS_PER_PAGE);
+                sets.last().map(|set| set.id.clone())
+            } else {
+                None
+            };
             wire::Response::Pathsets {
-                pathsets: sets.into_values().collect(),
+                pathsets: sets,
+                next_cursor,
             }
         }
         wire::Request::Find { key, probes } => wire::Response::Found {
@@ -190,10 +219,11 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 .values()
                 .filter(|record| {
                     record.envelope.key == key
-                        && probes.iter().any(|probe| {
-                            probe.pathset == record.envelope.pathset.id
-                                && probe.content == record.envelope.content
-                        })
+                        && (state.lie_index
+                            || probes.iter().any(|probe| {
+                                probe.pathset == record.envelope.pathset.id
+                                    && probe.content == record.envelope.content
+                            }))
                 })
                 .map(|record| wire::Pass {
                     signature: record.envelope.signature.clone(),
@@ -259,7 +289,36 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 data: wire::encode_chunk(&bytes),
             }
         }
-        wire::Request::Publish { envelope } => {
+        wire::Request::Publish {
+            publication_id,
+            envelope,
+            offset,
+            total,
+            required_blobs,
+        } => {
+            if total == 0
+                || total as usize > wire::MAX_PUBLISH_HASHES_PER_PAGE * wire::MAX_PUBLISH_PAGES
+                || required_blobs.is_empty()
+                || required_blobs.len() > wire::MAX_PUBLISH_HASHES_PER_PAGE
+            {
+                return error("invalid");
+            }
+            let entry = state
+                .publications
+                .entry(publication_id.clone())
+                .or_insert_with(|| (envelope.clone(), total, Vec::new()));
+            if entry.0 != envelope
+                || entry.1 != total
+                || entry.2.len() != offset as usize
+                || entry.2.len() + required_blobs.len() > total as usize
+            {
+                return error("invalid");
+            }
+            entry.2.extend(required_blobs);
+            if entry.2.len() < total as usize {
+                return wire::Response::Ok;
+            }
+            let (envelope, _, hashes) = state.publications.remove(&publication_id).unwrap();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -267,7 +326,11 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             if envelope.created > now + 600 {
                 return error("created_in_future");
             }
-            if !state.blobs.contains_key(&envelope.proof_hash) {
+            if hashes.windows(2).any(|pair| pair[0] >= pair[1])
+                || !hashes.contains(&envelope.proof_hash)
+                || !hashes.contains(&envelope.pathset.blob_hash)
+                || hashes.iter().any(|hash| !state.blobs.contains_key(hash))
+            {
                 return error("missing");
             }
             state.publish_calls += 1;
@@ -278,13 +341,17 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                     envelope,
                     contested: false,
                 });
-            wire::Response::Queued
+            wire::Response::Queued {
+                instance_id: "1".repeat(32),
+            }
         }
         wire::Request::Contradict { signature, .. } => {
             if let Some(record) = state.records.get_mut(&signature) {
                 record.contested = true;
             }
-            wire::Response::Queued
+            wire::Response::Queued {
+                instance_id: "1".repeat(32),
+            }
         }
         _ => wire::Response::Ok,
     }
@@ -319,6 +386,25 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         ])
         .args(opts)
         .args(["--", "sh", "-c", script]);
+    command
+}
+
+fn shell_command(root: &Path, relay: &Path, script: &Path, job: &str, matrix: &str) -> Command {
+    let mut command = support::stoop();
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .env("STOOP_REPORT", "off")
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .env("STOOP_PASS", relay)
+        .env("STOOP_PASS_MODE", "on")
+        .env("GITHUB_WORKFLOW", "workflow")
+        .env("GITHUB_JOB", job)
+        .env("STOOP_MATRIX", matrix)
+        .current_dir(root)
+        .arg("sh")
+        .arg(script);
     command
 }
 fn output(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Output {
@@ -359,13 +445,84 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shell_steps_share_only_the_same_body_job_and_matrix() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "shell-a");
+    let b = workspace(&temp.0, "shell-b");
+    let c = workspace(&temp.0, "shell-c");
+    let d = workspace(&temp.0, "shell-d");
+    let first = temp.0.join("step-a.sh");
+    let second = temp.0.join("step-b.sh");
+    fs::write(&first, "cat input >/dev/null; printf ran\n").unwrap();
+    fs::copy(&first, &second).unwrap();
+    let matrix = r#"{"os":"linux"}"#;
+    recorded(
+        &shell_command(&a, &relay.path, &first, "checks", matrix)
+            .output()
+            .unwrap(),
+    );
+    skipped(
+        &shell_command(&b, &relay.path, &second, "checks", matrix)
+            .output()
+            .unwrap(),
+    );
+    fs::write(&second, "cat input >/dev/null; printf ran # changed\n").unwrap();
+    recorded(
+        &shell_command(&b, &relay.path, &second, "checks", matrix)
+            .output()
+            .unwrap(),
+    );
+    recorded(
+        &shell_command(&c, &relay.path, &first, "other", matrix)
+            .output()
+            .unwrap(),
+    );
+    recorded(
+        &shell_command(&d, &relay.path, &first, "checks", r#"{"os":"macos"}"#)
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn modified_shell_script_is_neither_recorded_nor_shared() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let root = workspace(&temp.0, "script-change");
+    let script = temp.0.join("changing-step.sh");
+    fs::write(
+        &script,
+        "cat input >/dev/null; printf 'changed\\n' > \"$0\"; printf ran\n",
+    )
+    .unwrap();
+    let result = shell_command(&root, &relay.path, &script, "checks", r#"{"os":"linux"}"#)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran");
+    assert!(
+        stderr(&result).contains("shell script changed during the run"),
+        "{}",
+        stderr(&result)
+    );
+    let proofs = root.join(".stoop/proofs");
+    assert!(!proofs.exists() || fs::read_dir(proofs).unwrap().next().is_none());
+    let state = relay.state.lock().unwrap();
+    assert!(state.records.is_empty());
+    assert!(state.blobs.is_empty());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_rejects_wrong_argv() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
-    relay.alter_proof(|proof| proof["argv"][2] = "different command".into(), false);
+    relay.alter_proof(|proof| proof["argv"][2] = "different command".into());
     let result = output(&b, &relay.path, SCRIPT, &[]);
     assert!(result.status.success(), "{}", stderr(&result));
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
@@ -384,18 +541,8 @@ fn shared_rechecks_inputs_after_index_match() {
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
-    relay.alter_proof(
-        |proof| {
-            let input = proof["inputs"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|item| item["path"] == "input")
-                .unwrap();
-            input["id"] = format!("f:{}", "0".repeat(64)).into();
-        },
-        true,
-    );
+    fs::write(b.join("input"), b"changed bytes").unwrap();
+    relay.state.lock().unwrap().lie_index = true;
     let result = output(&b, &relay.path, SCRIPT, &[]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert!(
@@ -476,10 +623,7 @@ fn future_and_expired_proofs_run_instead() {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        relay.alter_proof(
-            |p| p["created"] = (if future { now + 3600 } else { 1 }).into(),
-            false,
-        );
+        relay.alter_proof(|p| p["created"] = (if future { now + 3600 } else { 1 }).into());
         let result = output(&b, &relay.path, SCRIPT, &[]);
         assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
         if !future {
@@ -504,9 +648,13 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
         wire::Response::Error { .. }
     ));
     let a = workspace(&temp.0, "a");
+    let restored = workspace(&temp.0, "restored");
     let b = workspace(&temp.0, "b");
     let script = "cat input >/dev/null; mkdir -p output; printf payload > output/file; printf ran";
     recorded(&output(&a, &relay.path, script, &["--restore", "output"]));
+    let good = output(&restored, &relay.path, script, &["--restore", "output"]);
+    skipped(&good);
+    assert_eq!(fs::read(restored.join("output/file")).unwrap(), b"payload");
     relay.state.lock().unwrap().corrupt = Some(blake3::hash(b"payload").to_hex().to_string());
     let result = output(&b, &relay.path, script, &["--restore", "output"]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
@@ -515,25 +663,83 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
-fn duplicate_publish_keeps_one_signature() {
+fn custom_key_stays_local_but_retains_local_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
-    let a = workspace(&temp.0, "a");
-    recorded(&output(&a, &relay.path, SCRIPT, &[]));
-    let envelope = relay
-        .state
-        .lock()
-        .unwrap()
-        .records
-        .values()
-        .next()
-        .unwrap()
-        .envelope
-        .clone();
-    assert!(matches!(
-        relay.request(wire::Request::Publish { envelope }),
-        wire::Response::Queued
+    let root = workspace(&temp.0, "custom-key");
+    let first = output(&root, &relay.path, SCRIPT, &["--key", "named"]);
+    recorded(&first);
+    assert!(
+        stderr(&first).contains("custom --key proofs are not shared yet"),
+        "{}",
+        stderr(&first)
+    );
+    assert!(relay.state.lock().unwrap().records.is_empty());
+    skipped(&output(&root, &relay.path, SCRIPT, &["--key", "named"]));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn socket_absence_stays_local_but_retains_local_skip() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let root = workspace(&temp.0, "socket-absence");
+    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (0, errno.ENOENT, errno.ECONNREFUSED); s.close()'; printf ran"#;
+    let first = output(&root, &relay.path, script, &[]);
+    recorded(&first);
+    assert!(
+        stderr(&first).contains("socket-absence facts are not shared yet"),
+        "{}",
+        stderr(&first)
+    );
+    assert!(relay.state.lock().unwrap().records.is_empty());
+    skipped(&output(&root, &relay.path, script, &[]));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn oversized_output_stays_local_but_retains_local_skip() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let root = workspace(&temp.0, "oversized");
+    let script = "mkdir -p output; truncate -s 67108865 output/file; printf ran";
+    let first = output(&root, &relay.path, script, &["--restore", "output"]);
+    recorded(&first);
+    assert!(
+        stderr(&first).contains("output object exceeds 64 MiB"),
+        "{}",
+        stderr(&first)
+    );
+    let state = relay.state.lock().unwrap();
+    assert!(state.records.is_empty());
+    assert!(state.blobs.is_empty());
+    drop(state);
+    skipped(&output(
+        &root,
+        &relay.path,
+        script,
+        &["--restore", "output"],
     ));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn concurrent_recorders_publish_one_signature() {
+    use std::process::Stdio;
+    let temp = Temp::new();
+    let relay = Relay::concurrent(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "race-a");
+    let b = workspace(&temp.0, "race-b");
+    let mut left = command(&a, &relay.path, SCRIPT, &[]);
+    let mut right = command(&b, &relay.path, SCRIPT, &[]);
+    left.stdout(Stdio::piped()).stderr(Stdio::piped());
+    right.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let left = left.spawn().unwrap();
+    let right = right.spawn().unwrap();
+    let first = left.wait_with_output().unwrap();
+    let second = right.wait_with_output().unwrap();
+    recorded(&first);
+    recorded(&second);
     let state = relay.state.lock().unwrap();
     assert_eq!(state.publish_calls, 2);
     assert_eq!(state.records.len(), 1);

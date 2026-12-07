@@ -56,7 +56,9 @@ pub(crate) struct Origin {
 #[cfg(unix)]
 impl Origin {
     fn valid(&self) -> bool {
-        self.run_id.parse::<u64>().is_ok_and(|id| id > 0) && self.run_attempt > 0
+        self.run_id.bytes().all(|byte| byte.is_ascii_digit())
+            && self.run_id.parse::<u64>().is_ok_and(|id| id > 0)
+            && self.run_attempt > 0
     }
 }
 
@@ -91,6 +93,26 @@ impl Pass {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailureReason {
+    Quota,
+    TooLarge,
+    Refused,
+    Unavailable,
+}
+
+impl FailureReason {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Quota => "pass service rate limit or pass store quota reached",
+            Self::TooLarge => "pass blob exceeds 64 MiB",
+            Self::Refused => "pass service refused publication",
+            Self::Unavailable => "pass service unavailable",
+        }
+    }
+}
+
 /// Cumulative delivery counts from one relay process.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct FlushSnapshot {
@@ -100,6 +122,8 @@ pub(crate) struct FlushSnapshot {
     pub publish_failed: u64,
     pub failed: u64,
     pub pending: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
 }
 
 impl FlushSnapshot {
@@ -108,7 +132,9 @@ impl FlushSnapshot {
             && self
                 .published
                 .checked_add(self.publish_failed)
-                .is_some_and(|done| done <= self.publish_queued)
+                .is_some_and(|done| {
+                    done <= self.publish_queued && self.publish_queued - done <= self.pending
+                })
             && self.publish_failed <= self.failed
     }
 }
@@ -390,16 +416,28 @@ impl Client {
         probes: Vec<Probe>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<Pass>, CallError> {
-        match self.call(
-            &Request::Find {
-                key: key.into(),
-                probes,
-            },
-            deadline,
-        )? {
-            Response::Found { passes } if passes.iter().all(Pass::valid) => Ok(passes),
-            _ => Err(invalid_response()),
+        #[derive(Serialize)]
+        struct FindPage<'a> {
+            op: &'static str,
+            key: &'a str,
+            probes: &'a [Probe],
         }
+        if probes.len() > MAX_PATHSETS_PER_PAGE * MAX_PATHSET_PAGES {
+            return Err(invalid_response());
+        }
+        let mut all = Vec::new();
+        for page in probes.chunks(MAX_PATHSETS_PER_PAGE) {
+            let request = FindPage {
+                op: "find",
+                key,
+                probes: page,
+            };
+            match self.call(&request, deadline)? {
+                Response::Found { passes } if passes.iter().all(Pass::valid) => all.extend(passes),
+                _ => return Err(invalid_response()),
+            }
+        }
+        Ok(all)
     }
 
     pub(crate) fn publish(
@@ -560,7 +598,7 @@ impl Client {
             });
         }
         let mut offset = 0u64;
-        let mut buffer = vec![0; MAX_BLOB_CHUNK];
+        let mut buffer = vec![0; size.min(MAX_BLOB_CHUNK as u64) as usize];
         loop {
             let count = (size - offset).min(MAX_BLOB_CHUNK as u64) as usize;
             input.read_exact(&mut buffer[..count])?;
@@ -926,5 +964,148 @@ mod tests {
         let error = read_frame::<Response>(&mut stream).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_splits_required_hashes_across_frames() {
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().join(format!("stoop-publish-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut first_id = String::new();
+            for page in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let Request::Publish {
+                    publication_id,
+                    offset,
+                    total,
+                    required_blobs,
+                    ..
+                } = read_frame::<Request>(&mut stream).unwrap()
+                else {
+                    panic!("expected publish page")
+                };
+                if page == 0 {
+                    first_id = publication_id.clone();
+                }
+                assert_eq!(publication_id, first_id);
+                assert_eq!(offset as usize, page * MAX_PUBLISH_HASHES_PER_PAGE);
+                assert_eq!(total as usize, MAX_PUBLISH_HASHES_PER_PAGE + 1);
+                assert_eq!(
+                    required_blobs.len(),
+                    if page == 0 {
+                        MAX_PUBLISH_HASHES_PER_PAGE
+                    } else {
+                        1
+                    }
+                );
+                let response = if page == 0 {
+                    Response::Ok
+                } else {
+                    Response::Queued {
+                        instance_id: "1".repeat(32),
+                    }
+                };
+                write_frame(&mut stream, &response).unwrap();
+            }
+        });
+        let client = Client { socket: path };
+        let hashes: Vec<String> = (0..=MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|n| format!("{n:064x}"))
+            .collect();
+        let path_hash = hashes[1].clone();
+        let envelope = Envelope {
+            key: "key".into(),
+            signature: format!("s-{}", hashes[0]),
+            pathset: PathsetRef {
+                id: format!("ps-{path_hash}"),
+                blob_hash: path_hash,
+            },
+            content: format!("c-{}", hashes[0]),
+            proof_hash: hashes[0].clone(),
+            created: 1,
+            duration_ms: None,
+        };
+        assert_eq!(client.publish(envelope, hashes).unwrap(), "1".repeat(32));
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pathset_blobs_on_both_sides_of_frame_limit_are_chunked() {
+        use std::os::unix::net::UnixListener;
+        fn pathset_bytes(target: usize) -> Vec<u8> {
+            let tail = "x".repeat(80);
+            let sample = PathEntry {
+                path: format!("src/{:06}/{tail}", 0),
+                listed: false,
+            };
+            let unit = serde_json::to_vec(&sample).unwrap().len() + 1;
+            let count = (target - 1) / unit;
+            let mut paths: Vec<_> = (0..count)
+                .map(|n| PathEntry {
+                    path: format!("src/{n:06}/{tail}"),
+                    listed: false,
+                })
+                .collect();
+            let remaining = target - (1 + count * unit);
+            paths
+                .last_mut()
+                .unwrap()
+                .path
+                .push_str(&"x".repeat(remaining));
+            let bytes = serde_json::to_vec(&paths).unwrap();
+            assert_eq!(bytes.len(), target);
+            bytes
+        }
+        let root = std::env::temp_dir().join(format!("stoop-pathset-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let sizes = [MAX_FRAME - 1, MAX_FRAME + 1];
+        let server = std::thread::spawn(move || {
+            for size in sizes {
+                let mut received = Vec::with_capacity(size);
+                let mut expected_hash = None;
+                while received.len() < size {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let Request::BlobPut {
+                        hash,
+                        offset,
+                        total,
+                        data,
+                    } = read_frame::<Request>(&mut stream).unwrap()
+                    else {
+                        panic!("expected blob chunk")
+                    };
+                    assert_eq!(offset as usize, received.len());
+                    assert_eq!(total as usize, size);
+                    if let Some(expected) = &expected_hash {
+                        assert_eq!(expected, &hash);
+                    }
+                    expected_hash = Some(hash);
+                    received.extend_from_slice(&decode_chunk(&data).unwrap());
+                    write_frame(&mut stream, &Response::Ok).unwrap();
+                }
+                assert_eq!(
+                    blake3::hash(&received).to_hex().as_str(),
+                    expected_hash.unwrap()
+                );
+            }
+        });
+        let client = Client { socket: path };
+        for size in sizes {
+            let bytes = pathset_bytes(size);
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            client
+                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
+                .unwrap();
+        }
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
