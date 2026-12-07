@@ -396,6 +396,9 @@ pub(super) fn raw_environment() -> io::Result<Vec<u8>> {
         }
         return Err(error);
     }
+    if pid > 0 {
+        crate::journal::RAW_ENV_CHILDREN.lock().unwrap().push(pid);
+    }
     if pid == 0 {
         unsafe {
             libc::close(pipe[0]);

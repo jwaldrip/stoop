@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+pub(crate) static RAW_ENV_CHILDREN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
 thread_local! {
     static JOURNAL_HELPERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -209,9 +211,10 @@ impl JobState {
                 self.ensure_entry_matches(b"journal.lock\0", &file)?;
                 return Ok(file);
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
                 return Err(if nonblocking {
-                    "cannot acquire journal lock immediately".into()
+                    format!("cannot acquire journal lock immediately: {error}").into()
                 } else {
                     "cannot acquire journal lock".into()
                 });
@@ -347,7 +350,11 @@ impl JobState {
             {
                 Ok(None)
             } else {
-                Err("cannot open job state file".into())
+                Err(format!(
+                    "cannot open job state file: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into())
             };
         }
         // SAFETY: fd was returned by openat and is now owned by this File.
@@ -1236,6 +1243,112 @@ mod security_tests {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
 
+    /// Temporary instrumentation for #185: names the lock holder when try_lock fails.
+    fn lock_holder_diagnostic(path: &Path, error: &str) {
+        extern "C" {
+            fn proc_listchildpids(pid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+            fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
+        }
+        let children = |pid: i32| -> Vec<i32> {
+            let mut buffer = [0i32; 1024];
+            // SAFETY: buffer is writable for the length passed.
+            unsafe {
+                proc_listchildpids(pid, buffer.as_mut_ptr().cast(), (buffer.len() * 4) as i32);
+            }
+            buffer.into_iter().filter(|pid| *pid > 0).collect()
+        };
+        let exe = |pid: i32| -> String {
+            let mut buffer = [0u8; 4096];
+            // SAFETY: buffer is writable for the length passed.
+            let length =
+                unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+            if length <= 0 {
+                return "(gone)".into();
+            }
+            String::from_utf8_lossy(&buffer[..length as usize]).into_owned()
+        };
+        let raw = super::RAW_ENV_CHILDREN.lock().unwrap().clone();
+        let me = std::process::id() as i32;
+        let mut frozen = Vec::new();
+        for child in children(me) {
+            eprintln!(
+                "JLOCK child={child} exe={} raw_environment={}",
+                exe(child),
+                raw.contains(&child)
+            );
+            frozen.push(child);
+            for grandchild in children(child) {
+                eprintln!(
+                    "JLOCK grandchild={grandchild} of={child} exe={} raw_environment={}",
+                    exe(grandchild),
+                    raw.contains(&grandchild)
+                );
+                frozen.push(grandchild);
+            }
+        }
+        for pid in &frozen {
+            // SAFETY: these are children or grandchildren of this test process.
+            unsafe { libc::kill(*pid, libc::SIGSTOP) };
+        }
+        let run = |program: &str, args: &[&str]| -> String {
+            match Command::new(program).args(args).output() {
+                Ok(output) => format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) => format!("{program}: {error}"),
+            }
+        };
+        let list = frozen
+            .iter()
+            .map(|pid| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let me_text = me.to_string();
+        eprintln!(
+            "JLOCK error={error} self={me} path={} frozen={list} raw_environment_children={raw:?}",
+            path.display()
+        );
+        if !list.is_empty() {
+            eprint!(
+                "{}",
+                run(
+                    "/bin/ps",
+                    &[
+                        "-o",
+                        "pid=,ppid=,stat=,etime=,comm=,args=",
+                        "-p",
+                        list.as_str()
+                    ]
+                )
+            );
+            for line in run("/usr/sbin/lsof", &["-nP", "-p", list.as_str()])
+                .lines()
+                .filter(|line| line.contains("journal.lock") || line.contains(" txt "))
+            {
+                eprintln!("JLOCK lsof child: {line}");
+            }
+        }
+        for line in run("/usr/sbin/lsof", &["-nP", "-p", me_text.as_str()])
+            .lines()
+            .filter(|line| line.contains("journal.lock"))
+        {
+            eprintln!("JLOCK lsof self: {line}");
+        }
+        eprintln!(
+            "JLOCK lsof path:\n{}",
+            run(
+                "/usr/sbin/lsof",
+                &["-nP", path.display().to_string().as_str()]
+            )
+        );
+        for pid in &frozen {
+            // SAFETY: resumes the processes stopped above.
+            unsafe { libc::kill(*pid, libc::SIGCONT) };
+        }
+    }
+
     #[test]
     fn open_regular_rejects_symlink_swapped_after_stat() {
         let fixture = Fixture::new();
@@ -1531,9 +1644,17 @@ mod security_tests {
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         drop(guard);
-        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let received = rx.recv_timeout(Duration::from_secs(3));
+        if received.is_err() {
+            lock_holder_diagnostic(&fixture.dir().join("journal.lock"), "waiter timed out");
+        }
+        received.unwrap();
         waiter.join().unwrap();
-        assert!(fixture.state.try_lock().is_ok());
+        let result = fixture.state.try_lock();
+        if let Err(error) = &result {
+            lock_holder_diagnostic(&fixture.dir().join("journal.lock"), error);
+        }
+        assert!(result.is_ok());
     }
 
     #[test]
