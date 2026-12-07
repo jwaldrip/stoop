@@ -1,26 +1,29 @@
-name: Environment ledger probe
+name: Python cache isolation probe
 on:
   push:
     branches: [probe/env-ledger-01]
 permissions:
   contents: read
 jobs:
-  ledger:
-    runs-on: ubuntu-24.04-arm
+  python-cache:
+    runs-on: ubuntu-24.04
     env:
       STOOP_REPORT: "off"
+      STOOP_REQUIRE_SHIM_PYTHON: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/stoop-python-probe-cache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test focused regressions
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install 'pytest<9'
+      - name: Verify cache isolation
         run: |
-          cargo test --locked --bin stoop run::env_diagnostics_tests::input_reason_does_not_change_the_conservative_environment_decision -- --exact
-          cargo test --locked --bin stoop run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses -- --exact
-          cargo test --locked --test stale_cache an_unchecked_changed_input_refuses_even_if_read_and_keeps_status -- --exact
-          cargo test --locked --test stale_cache an_unchecked_same_second_rewrite_refuses_until_its_mtime_changes -- --exact
-          cargo test --locked --test units_decide explain_before_any_unit_proof_prints_what_the_switch_off_prints -- --exact
-          cargo test --locked --test units_decide explain_of_a_disabled_suite_prints_what_the_switch_off_prints -- --exact
-          cargo test --locked --test e2e unnamed_ordinary_name_skips_and_a_repository_mention_runs -- --exact
-          cargo test --locked --test ledger_e2e a_changed_package_filename_produces_input_reason_code -- --exact
-          cargo test --locked --test ledger_e2e git_overrides_are_not_inputs_and_skips_report_saved_time -- --exact
+          python -c 'import importlib.util, os, sys; p = os.environ["PYTHONPYCACHEPREFIX"]; assert sys.dont_write_bytecode; assert sys.pycache_prefix == p; assert importlib.util.cache_from_source("/tmp/example.py").startswith(p + "/"); print("Python bytecode reads use the isolated prefix and writes are disabled")'
+      - name: Test affected pytest fixtures
+        run: |
+          cargo test --locked --features fault-injection --test shim_python python_pytest_records_and_ignores_new_runner_values -- --exact
+          cargo test --locked --features fault-injection --test shim_python python_pytest_tmpfile_diagnostic -- --exact
