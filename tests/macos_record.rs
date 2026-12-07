@@ -472,6 +472,186 @@ int main(void) {
 }
 
 #[test]
+fn never_touched_literal_paths_are_recorded_and_invalidate() {
+    if skip("never_touched_literal_paths_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-literal-paths");
+    w.write("sub/in.txt", "first\n");
+    w.write(
+        "cold-literals.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    int present = access("absent-literal.txt", F_OK) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (chdir("sub") != 0) _exit(3);
+    int fd = open("in.txt", O_RDONLY);
+    if (fd < 0) _exit(4);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(5);
+    char buffer[256];
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof(buffer))) > 0)
+      if (write(STDOUT_FILENO, buffer, (size_t)n) != n) _exit(6);
+    if (n < 0 || close(fd) != 0) _exit(7);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 8;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 9;
+}
+"#,
+    );
+    // Keep literals off the instruction page on both 4 KiB and 16 KiB hosts.
+    let cc = Command::new("cc")
+        .args([
+            "-Wl,-sectalign,__TEXT,__cstring,0x4000",
+            "-o",
+            "cold-literals",
+            "cold-literals.c",
+        ])
+        .current_dir(&w.dir)
+        .output()
+        .expect("C compiler is required for the DTrace fixture");
+    assert!(
+        cc.status.success(),
+        "compiling cold-literals.c failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let script = "./cold-literals > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    w.write("sub/in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nsecond\n"
+    );
+
+    w.write("absent-literal.txt", "now present\n");
+    let (code, appeared) = w.sh(script);
+    assert_eq!(code, 0, "{appeared}");
+    assert!(recorded(&appeared) && !skipped(&appeared), "{appeared}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "present\nsecond\n"
+    );
+}
+
+#[test]
+fn readlink_with_overlapping_path_and_output_tracks_the_link() {
+    if skip("readlink_with_overlapping_path_and_output_tracks_the_link") {
+        return;
+    }
+    let w = Work::new("readlink-overlap");
+    w.write("target-first", "first\n");
+    w.write("target-second", "second\n");
+    std::os::unix::fs::symlink("target-first", w.dir.join("lnk")).unwrap();
+    w.write(
+        "readlink-overlap.c",
+        r#"#include <unistd.h>
+
+int main(void) {
+  char buf[1024] = "lnk";
+  ssize_t n = readlink(buf, buf, sizeof(buf) - 1);
+  if (n < 0) return 1;
+  if (write(STDOUT_FILENO, buf, (size_t)n) != n) return 2;
+  return write(STDOUT_FILENO, "\n", 1) == 1 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("readlink-overlap");
+    let script = "./readlink-overlap > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "target-first\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    fs::remove_file(w.dir.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("target-second", w.dir.join("lnk")).unwrap();
+    let (code, retargeted) = w.sh(script);
+    assert_eq!(code, 0, "{retargeted}");
+    assert!(
+        recorded(&retargeted) && !skipped(&retargeted),
+        "{retargeted}"
+    );
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "target-second\n"
+    );
+}
+
+#[test]
+fn a_null_path_is_refused_by_the_call_accounting() {
+    if skip("a_null_path_is_refused_by_the_call_accounting") {
+        return;
+    }
+    let w = Work::new("null-path");
+    w.write(
+        "null-path.c",
+        r#"#include <errno.h>
+#include <stddef.h>
+#include <unistd.h>
+
+int main(void) {
+  errno = 0;
+  int result = access(NULL, F_OK);
+  if (result != -1 || errno != EFAULT) return 1;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 2;
+}
+"#,
+    );
+    w.compile_c("null-path");
+    let script = "./null-path > out.txt";
+    for _ in 0..2 {
+        let (code, stderr) = w.sh(script);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!recorded(&stderr) && !skipped(&stderr), "{stderr}");
+        assert!(
+            stderr.contains("it made 1 call(s) to access whose path the tracer did not report"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "EFAULT\n"
+        );
+        let explanation = w
+            .command(&[
+                "explain", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&explanation.stderr);
+        assert!(stderr.contains("no proof yet"), "{stderr}");
+    }
+}
+
+#[test]
 fn never_touched_spawn_actions_are_recorded_and_invalidate() {
     if skip("never_touched_spawn_actions_are_recorded_and_invalidate") {
         return;
