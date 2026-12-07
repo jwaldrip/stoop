@@ -210,13 +210,13 @@ A suite can set `unit_env` for unit launches while leaving the full command's en
 |---|---|
 | Files read, executed, looked up or listed | Traced; every byte hashed, inside the repository and out |
 | A file that was absent and appears | Recorded as absent inside the repository |
-| The environment | All names count except selected runner prefixes when absent from traced input bytes. `--env NAME` forces a name to count; `--ignore-env NAME` exempts it |
+| The environment | Names count when named by the command or a traced input, observed by a runtime hook, or on the implicit runtime list. Runner names use repository inputs for ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
 Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 
-Environment relevance is a heuristic, not observation of `getenv`. By default, `CI_`, `GITHUB_`, `ACTIONS_`, `RUNNER_`, `NSC_`, `NAMESPACE_`, `HOSTNAME`, `INVOCATION_ID` and `JOURNAL_STREAM` names may be excluded when absent from the command and traced input bytes. Set `STOOP_ENV_SCAN_ALL=1` to extend the heuristic to other names except implicit runtime inputs. Names assembled dynamically or stored encoded or compressed can be missed, including `NSC_VM_ID` without a provider marker. A skip can then leave stale output. Use `--env NAME` for any such dependency. Unreadable or changed inputs count every candidate. Recognized environment dumps count all names. Writes to inherited GitHub Actions file-command paths refuse recording.
+Environment relevance is a heuristic, not complete observation of `getenv`. Unnamed variables can be ignored, including runner variables named only by tools outside the repository. Dynamically assembled, encoded or compressed names can be missed, leaving stale output on a skip. Use `--env NAME` for such dependencies or `STOOP_ENV_COUNT_ALL=1` to restore the earlier default for unnamed non-runner names. `STOOP_ENV_SCAN_ALL` is accepted but does nothing. An incomplete applicable input scan counts conservatively. Recognized environment dumps keep their earlier full-environment handling. Writes to inherited GitHub Actions file-command paths refuse recording.
 
 Changed-unit hooks conservatively count their inherited environment, including runner variables. An explicit `--ignore-env` remains an exemption chosen by the caller.
 
