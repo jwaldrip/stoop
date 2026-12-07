@@ -4503,13 +4503,9 @@ impl Tracer<'_> {
             }
         }
         match flags.map(|i| args[i] as i32) {
-            // An O_TMPFILE open writes nothing; the later linkat names the file.
-            Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => {
-                if self.rec.is_some() {
-                    self.t.footprint.unknown = true;
-                }
-                self.touch(p, false, false);
-            }
+            // O_TMPFILE never creates a name, even on success. A later linkat records its
+            // destination; retain the directory lookup without claiming a write footprint.
+            Some(f) if f & libc::O_TMPFILE == libc::O_TMPFILE => self.touch(p, false, false),
             // creat truncates the named file.
             None => {
                 self.write_open(pid, args, dirfd, path, &p, true);
