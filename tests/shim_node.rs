@@ -1260,6 +1260,37 @@ fn node_env_limit_reports_lost_evidence() {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn node_event_lines_are_bounded_without_changing_program_output() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-event-line-limit");
+    fixture.write(
+        "main.cjs",
+        "void process.env['a'.repeat(65000)]; void process.env['b'.repeat(66000)]; console.log('program-continued');\n",
+    );
+    let argv = [node.to_str().unwrap(), "main.cjs"];
+    let records = events(&fixture, &argv, &[]);
+    assert!(
+        records.iter().any(|event| event["t"] == "env"
+            && event["name"]
+                .as_str()
+                .is_some_and(|name| name.len() == 65000)),
+        "bounded record missing"
+    );
+    assert!(
+        records.iter().any(|event| event["t"] == "fault"),
+        "oversized record did not fail closed"
+    );
+    let output = fixture.run(&argv, &NODE_ENV);
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("program-continued"),
+        "{}",
+        text(&output)
+    );
+}
+
 #[cfg(all(debug_assertions, unix))]
 #[test]
 fn node_non_utf8_buffer_path_is_reported_as_raw() {

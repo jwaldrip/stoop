@@ -84,7 +84,7 @@ fn planned_hooks_match_injected_hooks_without_requiring_events() {
     };
     let fixture = Fixture::new();
     let fake = super::super::runtimes::by_id("fake").unwrap();
-    let stub = super::super::runtimes::by_id("node").unwrap();
+    let stub = super::super::runtimes::by_id("bun").unwrap();
     let mut session = Session::new_at(fixture.0.join("home"), vec![stub, fake]).unwrap();
     let off = BTreeMap::from([("STOOP_TEST_PLAN_GATE".into(), "0".into())]);
     let on = BTreeMap::from([("STOOP_TEST_PLAN_GATE".into(), "1".into())]);
