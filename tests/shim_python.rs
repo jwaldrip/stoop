@@ -895,28 +895,82 @@ fn python_budget() {
     for i in 0..10_000 {
         std::fs::write(fixture.root.join("inputs").join(i.to_string()), b"x").unwrap();
     }
+    let script = if cfg!(target_os = "macos") {
+        "bench/benchmark.py"
+    } else {
+        "benchmark.py"
+    };
+    // Python's -c children can list their working directory while importing modules. On macOS
+    // start them beside the script, so the benchmark does not list the repository root.
+    let child_cwd = if cfg!(target_os = "macos") {
+        ", cwd='bench'"
+    } else {
+        ""
+    };
     fixture.write(
-        "benchmark.py",
-        r#"import statistics, subprocess, sys, time
+        script,
+        &format!(
+            r#"import statistics, subprocess, sys, time
 times = []
 for _ in range(50):
     start = time.perf_counter()
-    subprocess.run([sys.executable, '-c', 'pass'], check=True)
+    subprocess.run([sys.executable, '-c', 'pass'], check=True{child_cwd})
     times.append(time.perf_counter() - start)
 print('STARTUP_MS=%.6f' % (statistics.median(times) * 1000))
 start = time.perf_counter()
 for n in range(10000):
     with open('inputs/%d' % n, 'rb') as stream: stream.read()
 print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
-"#,
+"#
+        ),
     );
     let measure = |fixture: &ShimFixture, mode: &str| {
         let result = fixture.run(
-            &[python.to_str().unwrap(), "benchmark.py"],
+            &[python.to_str().unwrap(), script],
             &[("STOOP_SHIMS", mode)],
         );
         let text = success(&result);
-        assert!(text.contains("stoop: recorded"), "{text}");
+        assert!(
+            text.contains("stoop: recorded"),
+            "STOOP_SHIMS={mode}: {text}"
+        );
+        let proof: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.store.join("proofs/shim.json")).expect("recorded proof"),
+        )
+        .expect("valid recorded proof");
+        let proofs = proof["proofs"].as_array().expect("recorded proofs");
+        assert_eq!(proofs.len(), 1, "STOOP_SHIMS={mode}: {proof}");
+        let relevance = &proofs[0]["env_relevance"];
+        assert!(relevance.is_object(), "STOOP_SHIMS={mode}: {proof}");
+        let hooked = match mode {
+            "0" => {
+                assert!(
+                    relevance["runtime_hooks"].is_null(),
+                    "STOOP_SHIMS={mode}: {proof}"
+                );
+                assert!(
+                    relevance["active_runtime_hooks"].is_null(),
+                    "STOOP_SHIMS={mode}: {proof}"
+                );
+                0
+            }
+            "python" => {
+                let count = relevance["runtime_hooks"]["python"]
+                    .as_u64()
+                    .expect("Python runtime hook count");
+                assert!(
+                    count >= 51,
+                    "STOOP_SHIMS={mode}: expected the main interpreter and 50 children, got {count}: {proof}"
+                );
+                assert_eq!(
+                    relevance["active_runtime_hooks"],
+                    serde_json::json!(["python"]),
+                    "STOOP_SHIMS={mode}: {proof}"
+                );
+                count
+            }
+            _ => unreachable!("unexpected benchmark mode: {mode}"),
+        };
         let value = |prefix: &str| -> f64 {
             text.lines()
                 .find_map(|line| line.strip_prefix(prefix))
@@ -924,14 +978,14 @@ print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
                 .parse()
                 .unwrap()
         };
-        (value("STARTUP_MS="), value("THROUGHPUT_MS="))
+        (value("STARTUP_MS="), value("THROUGHPUT_MS="), hooked)
     };
-    let (off_start, off_io) = measure(&fixture, "0");
+    let (off_start, off_io, _) = measure(&fixture, "0");
     fixture.store = fixture.store.with_file_name("store-python");
-    let (on_start, on_io) = measure(&fixture, "python");
+    let (on_start, on_io, hooked) = measure(&fixture, "python");
     let startup = on_start - off_start;
     let ratio = on_io / off_io;
-    eprintln!("python budget: baseline startup {off_start:.3} ms, hooked startup {on_start:.3} ms, overhead {startup:.3} ms; baseline I/O {off_io:.3} ms, hooked I/O {on_io:.3} ms, ratio {ratio:.3}");
+    eprintln!("python budget: {hooked} hooked interpreters, baseline startup {off_start:.3} ms, hooked startup {on_start:.3} ms, overhead {startup:.3} ms; baseline I/O {off_io:.3} ms, hooked I/O {on_io:.3} ms, ratio {ratio:.3}");
     if startup > 20.0 || ratio > 1.15 {
         let doctor = Command::new(env!("CARGO_BIN_EXE_stoop"))
             .arg("doctor")
