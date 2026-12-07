@@ -2125,6 +2125,22 @@ fn anonymous_tmpfile_without_link_records_without_writing_directory() {
 }
 
 #[test]
+fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
+    let w = Ws::new("tmpfile-empty-linked");
+    w.syscall_probe();
+    fs::create_dir(w.root.join("tmpdir")).unwrap();
+    let p = recorded(&w, "./syscall-probe tmp-empty tmpdir tmpdir/output");
+    assert_eq!(fs::read(w.root.join("tmpdir/output")).unwrap(), b"x");
+    assert_eq!(prior(&p, "tmpdir/output"), Some("a".into()));
+    assert!(
+        pairs(&p, "outputs").contains(&("tmpdir/output".into(), format!("f:{}", hash(b"x")))),
+        "{}",
+        p["outputs"]
+    );
+    w.clean();
+}
+
+#[test]
 fn anonymous_tmpfile_linked_through_proc_fd_refuses_recording() {
     let w = Ws::new("tmpfile-linked");
     w.syscall_probe();

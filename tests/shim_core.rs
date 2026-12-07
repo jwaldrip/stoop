@@ -1434,3 +1434,420 @@ fn fake_prune_command_removes_an_unused_install() {
         "{text}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_anonymous_temporary_files_keep_a_hooked_recording() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("anonymous-temporary-files");
+    let temp = fixture.root.parent().unwrap().join("tmp");
+    std::fs::create_dir(&temp).unwrap();
+    fixture.write(
+        "driver.py",
+        r##"import os, re, stat, tempfile
+anonymous = re.compile(r"/#[0-9]+ \(deleted\)$")
+for directory in (tempfile.gettempdir(), os.getcwd()):
+    with tempfile.TemporaryFile(dir=directory) as handle:
+        target = os.readlink("/proc/self/fd/%d" % handle.fileno())
+        info = os.fstat(handle.fileno())
+        assert anonymous.search(target), target
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+        handle.write(b"captured")
+        handle.flush()
+        handle.truncate(0)
+print("ANONYMOUS_TMPFILES=2")
+"##,
+    );
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let env = [
+        ("TMPDIR", temp.to_str().unwrap()),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+    ];
+    let first = success(&fixture.run(&argv, &env));
+    assert!(
+        first.contains("ANONYMOUS_TMPFILES=2")
+            && first.contains("stoop: recorded")
+            && !first.contains("runtime hook evidence"),
+        "{first}"
+    );
+    let explanation = fixture.explain(&argv, &env);
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+    let repeated = success(&fixture.run(&argv, &env));
+    assert!(
+        repeated.contains("stoop: skip shim:") && !repeated.contains("ANONYMOUS_TMPFILES=2"),
+        "{repeated}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_pytest_fd_capture_keeps_a_hooked_recording() {
+    let Some(_python) = require("fake", "python3") else {
+        return;
+    };
+    let Some(pytest) = require("pytest", "pytest") else {
+        return;
+    };
+    let fixture = ShimFixture::new("pytest-anonymous-fd-capture");
+    let temp = fixture.root.parent().unwrap().join("tmp");
+    std::fs::create_dir(&temp).unwrap();
+    fixture.write(
+        "test_capture.py",
+        r##"import os, re, stat
+
+def test_stdout_is_captured_in_an_anonymous_file():
+    target = os.readlink("/proc/self/fd/1")
+    info = os.fstat(1)
+    assert re.search(r"/#[0-9]+ \(deleted\)$", target), target
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+    print("captured by pytest")
+"##,
+    );
+    let argv = [
+        pytest.to_str().unwrap(),
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "test_capture.py",
+    ];
+    let env = [
+        ("TMPDIR", temp.to_str().unwrap()),
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+        ("PYTEST_ADDOPTS", ""),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+    ];
+    let first = success(&fixture.run(&argv, &env));
+    assert!(
+        first.contains("1 passed")
+            && first.contains("stoop: recorded")
+            && !first.contains("runtime hook evidence"),
+        "{first}"
+    );
+    let explanation = fixture.explain(&argv, &env);
+    assert!(explanation.contains("stoop: skip shim:"), "{explanation}");
+    let repeated = success(&fixture.run(&argv, &env));
+    assert!(
+        repeated.contains("stoop: skip shim:") && !repeated.contains("1 passed"),
+        "{repeated}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_failed_tmpfile_opens_keep_a_hooked_recording() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("failed-anonymous-opens");
+    fixture.write(
+        "driver.py",
+        r#"import errno, os
+for name, path, flags, expected in (
+    ("missing", "missing-dir", os.O_TMPFILE | os.O_WRONLY, errno.ENOENT),
+    ("not-a-directory", "driver.py", os.O_TMPFILE | os.O_WRONLY, errno.ENOTDIR),
+    ("read-only", ".", os.O_TMPFILE | os.O_RDONLY, errno.EINVAL),
+):
+    try:
+        os.close(os.open(path, flags, 0o600))
+    except OSError as error:
+        if error.errno != expected:
+            raise
+        print("FAILED=" + name)
+    else:
+        raise SystemExit(name + " unexpectedly created an anonymous file")
+"#,
+    );
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let text = success(&fixture.run(&argv, &[("PYTHONDONTWRITEBYTECODE", "1")]));
+    for case in ["missing", "not-a-directory", "read-only"] {
+        assert!(text.contains(&format!("FAILED={case}")), "{text}");
+    }
+    assert!(
+        text.contains("stoop: recorded") && !text.contains("runtime hook evidence"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_anonymous_file_linked_into_the_hook_install_refuses_recording() {
+    use std::io::{self, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn rendezvous(socket: &mut UnixStream, install: &Path) -> io::Result<bool> {
+        let mut message = [0];
+        socket.read_exact(&mut message)?;
+        if message != *b"R" {
+            return Err(io::Error::other("expected driver readiness"));
+        }
+        std::fs::set_permissions(install, std::fs::Permissions::from_mode(0o700))?;
+        socket.write_all(b"G")?;
+        socket.read_exact(&mut message)?;
+        if message != *b"L" {
+            return Err(io::Error::other(
+                "expected completed anonymous-file operation",
+            ));
+        }
+        let planted = install.join("planted");
+        let existed = match std::fs::read(&planted) {
+            Ok(contents) if contents == b"planted by an anonymous file\n" => {
+                std::fs::remove_file(&planted)?;
+                true
+            }
+            Ok(_) => return Err(io::Error::other("linked file contained unexpected bytes")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        std::fs::set_permissions(install, std::fs::Permissions::from_mode(0o500))?;
+        socket.write_all(b"D")?;
+        Ok(existed)
+    }
+
+    fn restore_install(install: &Path) -> io::Result<()> {
+        let planted = install.join("planted");
+        let cleanup = match std::fs::symlink_metadata(&planted) {
+            Ok(_) => std::fs::set_permissions(install, std::fs::Permissions::from_mode(0o700))
+                .and_then(|()| std::fs::remove_file(&planted)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        let restored = std::fs::set_permissions(install, std::fs::Permissions::from_mode(0o500));
+        cleanup.and(restored)
+    }
+
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    for (variant, should_link) in [("tmpfile-only", false), ("link", true)] {
+        let fixture = ShimFixture::new(variant);
+        fixture.write("warm.py", "print('warm')\n");
+        let env = [("PYTHONDONTWRITEBYTECODE", "1")];
+        let warm = success(&fixture.run(&[python.to_str().unwrap(), "warm.py"], &env));
+        assert!(warm.contains("stoop: recorded"), "{warm}");
+        let installs: Vec<_> = std::fs::read_dir(&fixture.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("v1-")
+            })
+            .collect();
+        assert_eq!(installs.len(), 1, "unexpected installs: {installs:?}");
+        let install = &installs[0];
+        assert_eq!(
+            std::fs::metadata(install).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        fixture.write(
+            "driver.py",
+            r#"import ctypes, os, select, stat, sys
+variant, install, sock = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+def receive(expected):
+    poll = select.poll()
+    poll.register(sock, select.POLLIN)
+    if not poll.poll(60000) or os.read(sock, 1) != expected:
+        raise RuntimeError("timed out or received an invalid harness response")
+
+os.write(sock, b"R")
+receive(b"G")
+fd = os.open(install, os.O_TMPFILE | os.O_WRONLY, 0o600)
+info = os.fstat(fd)
+assert stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+os.write(fd, b"planted by an anonymous file\n")
+if variant == "link":
+    destination = os.path.join(install, "planted")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.linkat(fd, b"", -100, os.fsencode(destination), 0x1000) != 0:
+        raise OSError(ctypes.get_errno(), "linkat AT_EMPTY_PATH")
+    linked = os.stat(destination)
+    assert (linked.st_dev, linked.st_ino) == (info.st_dev, info.st_ino)
+    assert linked.st_nlink == 1
+os.close(fd)
+os.write(sock, b"L")
+receive(b"D")
+print("EXERCISED=" + variant)
+"#,
+        );
+        let (mut harness, child) = UnixStream::pair().unwrap();
+        harness
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        harness
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let child_fd = child.as_raw_fd();
+        let child_fd_text = child_fd.to_string();
+        let argv = [
+            python.to_str().unwrap(),
+            "driver.py",
+            variant,
+            install.to_str().unwrap(),
+            child_fd_text.as_str(),
+        ];
+        let (interaction, restoration, output) = std::thread::scope(|scope| {
+            let run = scope.spawn(|| fixture.run_with_fd(&argv, &env, child_fd));
+            let interaction = rendezvous(&mut harness, install);
+            let restoration = if interaction.is_err() {
+                let _ = harness.shutdown(Shutdown::Both);
+                restore_install(install)
+            } else {
+                Ok(())
+            };
+            let output = run.join().expect("fixture runner panicked");
+            (interaction, restoration, output)
+        });
+        restoration.expect("restore hook install after failed rendezvous");
+        let existed = interaction.unwrap_or_else(|error| {
+            panic!(
+                "{variant}: harness rendezvous failed: {error}; {}",
+                output_text(&output)
+            )
+        });
+        let text = success(&output);
+        assert_eq!(existed, should_link, "{variant}: {text}");
+        assert!(text.contains(&format!("EXERCISED={variant}")), "{text}");
+        if should_link {
+            assert!(
+                text.contains("not recorded")
+                    && text
+                        .contains("runtime hook evidence: a command changed stoop's runtime hooks"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("stoop: recorded") && !text.contains("runtime hook evidence"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(install).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert!(!install.join("planted").exists(), "{variant}: {text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_anonymous_file_linked_to_an_unresolvable_destination_refuses_recording() {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    struct DeepDirectories {
+        directories: Vec<File>,
+        component: CString,
+    }
+
+    impl Drop for DeepDirectories {
+        fn drop(&mut self) {
+            if let Some(last) = self.directories.last() {
+                // SAFETY: these descriptors and NUL-terminated names belong to this fixture.
+                unsafe {
+                    libc::unlinkat(last.as_raw_fd(), c"planted".as_ptr(), 0);
+                }
+            }
+            for pair in self.directories.windows(2).rev() {
+                // SAFETY: each parent descriptor remains open until the cleanup completes.
+                unsafe {
+                    libc::unlinkat(
+                        pair[0].as_raw_fd(),
+                        self.component.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
+            }
+        }
+    }
+
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("unresolvable-anonymous-link");
+    let outside = fixture.root.parent().unwrap().join("deep");
+    std::fs::create_dir(&outside).unwrap();
+    let mut deep = DeepDirectories {
+        directories: vec![File::open(&outside).unwrap()],
+        component: CString::new("d".repeat(200)).unwrap(),
+    };
+    let mut length = outside.as_os_str().as_encoded_bytes().len();
+    while length <= libc::PATH_MAX as usize + 256 {
+        let parent = deep.directories.last().unwrap().as_raw_fd();
+        // SAFETY: parent is an open fixture directory and component is NUL-terminated.
+        let result = unsafe { libc::mkdirat(parent, deep.component.as_ptr(), 0o700) };
+        assert_eq!(result, 0, "mkdirat: {}", std::io::Error::last_os_error());
+        // SAFETY: the newly created directory remains reachable through parent.
+        let fd = unsafe {
+            libc::openat(
+                parent,
+                deep.component.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: remove the directory whose open failed before unwinding.
+            unsafe { libc::unlinkat(parent, deep.component.as_ptr(), libc::AT_REMOVEDIR) };
+            panic!("openat: {error}");
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        deep.directories.push(unsafe { File::from_raw_fd(fd) });
+        length += 201;
+    }
+    let destination_fd = deep.directories.last().unwrap().as_raw_fd();
+    let error = std::fs::read_link(format!("/proc/self/fd/{destination_fd}")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG), "{error}");
+    fixture.write(
+        "driver.py",
+        r#"import ctypes, os, stat, sys
+fd = os.open(sys.argv[1], os.O_TMPFILE | os.O_WRONLY, 0o600)
+info = os.fstat(fd)
+assert stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+os.write(fd, b"x")
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.linkat(fd, b"", int(sys.argv[2]), b"planted", 0x1000) != 0:
+    raise OSError(ctypes.get_errno(), "linkat AT_EMPTY_PATH")
+os.close(fd)
+print("LINKED=unresolvable")
+"#,
+    );
+    let fd_text = destination_fd.to_string();
+    let argv = [
+        python.to_str().unwrap(),
+        "driver.py",
+        outside.to_str().unwrap(),
+        fd_text.as_str(),
+    ];
+    let text =
+        success(&fixture.run_with_fd(&argv, &[("PYTHONDONTWRITEBYTECODE", "1")], destination_fd));
+    assert!(
+        text.contains("LINKED=unresolvable")
+            && text.contains("not recorded")
+            && text.contains("could not resolve a relative path"),
+        "{text}"
+    );
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: metadata points to writable storage and the directory descriptor remains open.
+    let result = unsafe {
+        libc::fstatat(
+            destination_fd,
+            c"planted".as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0, "fstatat: {}", std::io::Error::last_os_error());
+    // SAFETY: a successful fstatat initialized the entire stat structure.
+    let metadata = unsafe { metadata.assume_init() };
+    assert_eq!(metadata.st_size, 1, "unexpected linked file size");
+}

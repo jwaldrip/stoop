@@ -815,6 +815,71 @@ fn path_args(path: &CString) -> [u64; 6] {
     args
 }
 
+/// Issue #255: an unnamed inode does not change a filesystem name, even on a failed open.
+#[test]
+fn anonymous_tmpfile_opens_add_nothing_to_the_write_footprint() {
+    let root = scratch("tmpfile-footprint");
+    let dir = root.join("dir");
+    let file = root.join("file");
+    let missing = root.join("missing");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&file, b"existing").unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let pid = std::process::id() as i32;
+
+    for (path, flags) in [
+        (
+            &dir,
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ),
+        (&dir, libc::O_TMPFILE | libc::O_WRONLY),
+        (&missing, libc::O_TMPFILE | libc::O_WRONLY),
+        (&file, libc::O_TMPFILE | libc::O_WRONLY),
+        (&dir, libc::O_TMPFILE | libc::O_RDONLY),
+    ] {
+        let mut tracer = tracer_for(rec_for(&root, &ignore));
+        let spelling = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut args = path_args(&spelling);
+        args[2] = flags as u64;
+        tracer.open(pid, &args, None, 1, Some(2));
+
+        let footprint = &tracer.t.footprint;
+        assert!(!footprint.unknown, "{path:?}, flags {flags:#x}");
+        assert!(footprint.entries.is_empty(), "{path:?}, flags {flags:#x}");
+        assert!(
+            footprint.parent_inodes.is_empty() && footprint.inodes.is_empty(),
+            "{path:?}, flags {flags:#x}"
+        );
+        assert!(
+            !footprint.access_changed
+                && !footprint.link_with_live_task
+                && !footprint.dir_swap_seen
+                && !footprint.received_descriptors,
+            "{path:?}, flags {flags:#x}"
+        );
+        assert!(tracer.t.written.is_empty(), "{path:?}, flags {flags:#x}");
+        assert!(
+            tracer.t.file_command_writes.is_empty() && tracer.t.unsound.is_empty(),
+            "{path:?}, flags {flags:#x}"
+        );
+        assert!(
+            tracer.t.touched.contains_key(path),
+            "directory lookup was lost for {path:?}, flags {flags:#x}"
+        );
+    }
+
+    let created = dir.join("created");
+    let spelling = CString::new(created.as_os_str().as_bytes()).unwrap();
+    let mut args = path_args(&spelling);
+    args[2] = (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64;
+    let mut tracer = tracer_for(rec_for(&root, &ignore));
+    tracer.open(pid, &args, None, 1, Some(2));
+    assert!(tracer.t.footprint.entries.contains(&created));
+    assert!(tracer.t.written.contains(&created));
+    assert!(tracer.t.file_command_writes.contains(&created));
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Finding P2-3: withdrawing the landings under `d` must reach `d/f` even when `d.old` sorts
 /// between `d` and `d/f`, and must keep `d.old`, `d0` and `e/f`, which are not descendants.
 #[test]
