@@ -3468,6 +3468,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // Hook workloads inherit these variables too, including runner variables.
     candidates.extend(o.env.iter().cloned());
+    if let Some(count) = maintenance {
+        candidates.extend(
+            maintenance_slot_names(count)
+                .into_iter()
+                .filter(|name| env_is_included(&o, name)),
+        );
+    }
     candidates.sort();
     candidates.dedup();
     let env_now = env_hashes(&candidates, salt.as_deref());
@@ -4979,11 +4986,13 @@ fn lookup_worker(
                     // Restore details are printed by the caller after it builds the plan.
                 }
                 if let Some(env) = &environment {
+                    let maintenance = maintenance_count();
                     for name in cx.env_now.keys() {
                         if env_is_included(o, name)
                             && !env.reasons.contains_key(name)
                             && !(name.starts_with("STOOP_")
                                 && crate::env_relevance::requires_mention(name))
+                            && !maintenance.is_some_and(|count| maintenance_override(name, count))
                         {
                             eprintln!(
                                 "  ignored env `{}`: not named by the command or its qualifying files",
@@ -7886,6 +7895,14 @@ mod lookup_seen_tests {
             .iter()
             .map(|name| (*name).to_string())
             .collect();
+        let slots: Vec<_> = maintenance_count()
+            .map(maintenance_slot_names)
+            .into_iter()
+            .flatten()
+            .collect();
+        let slot_env = env_hashes(&slots, None);
+        let mut relevance_names = names.clone();
+        relevance_names.extend(slots);
         let markers = BTreeSet::from(["NAMESPACE_GITHUB_RUNTIME".to_string()]);
         let empty = BTreeSet::new();
         let active = BTreeMap::new();
@@ -7895,6 +7912,11 @@ mod lookup_seen_tests {
                 .counted
                 .iter()
                 .map(|name| (name.clone(), env_hash(name, value, None)))
+                .chain(
+                    slot_env
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                )
                 .collect();
             let excluded = plan.excluded.into_iter().map(|(name, _)| name).collect();
             (env, excluded)
@@ -7920,7 +7942,7 @@ mod lookup_seen_tests {
             restore: None,
             env_learned: Some(Vec::new()),
             env_relevance: Some(crate::env_relevance::record_all(
-                &names,
+                &relevance_names,
                 &command_mentions(&Opts::default()),
             )),
         };
@@ -8000,6 +8022,12 @@ mod lookup_seen_tests {
             oid: None,
             oid_basis: None,
         };
+        let slots: Vec<_> = maintenance_count()
+            .map(maintenance_slot_names)
+            .into_iter()
+            .flatten()
+            .collect();
+        let env = env_hashes(&slots, None);
         let hit = Proof {
             created: now(),
             duration_ms: None,
@@ -8007,7 +8035,7 @@ mod lookup_seen_tests {
             cwd: Some(String::new()),
             scope: None,
             provenance: Some(trace::Provenance::current()),
-            env: BTreeMap::new(),
+            env: env.clone(),
             inputs: vec![a.clone(), b.clone()],
             outputs: vec![a.clone()],
             removed: vec![],
@@ -8020,7 +8048,7 @@ mod lookup_seen_tests {
             restore: None,
             env_learned: None,
             env_relevance: Some(crate::env_relevance::record_all(
-                &[],
+                &slots,
                 &command_mentions(&Opts::default()),
             )),
         };
@@ -8056,7 +8084,7 @@ mod lookup_seen_tests {
             bypass: false,
             explain: false,
             observe_runners: true,
-            env_now: BTreeMap::new(),
+            env_now: env,
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
             salt: &salt,
@@ -8332,15 +8360,22 @@ mod reason_override_tests {
             quiet: true,
             ..Opts::default()
         };
+        let slots: Vec<_> = maintenance_count()
+            .map(maintenance_slot_names)
+            .into_iter()
+            .flatten()
+            .collect();
+        let env = env_hashes(&slots, None);
         if !hooked_miss {
             let mut proof: Proof = serde_json::from_value(serde_json::json!({
                 "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
             }))
             .unwrap();
             proof.provenance = Some(trace::Provenance::current());
+            proof.env = env.clone();
             proof.allow_network = Some(false);
             proof.env_relevance = Some(crate::env_relevance::record_all(
-                &[],
+                &slots,
                 &command_mentions(&opts),
             ));
             proof.ignore = Some(
@@ -8378,7 +8413,7 @@ mod reason_override_tests {
             bypass: false,
             explain: false,
             observe_runners: false,
-            env_now: BTreeMap::new(),
+            env_now: env,
             env_excluded: vec![],
             env_learned: vec![],
             salt: &salt,
