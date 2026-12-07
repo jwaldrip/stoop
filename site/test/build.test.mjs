@@ -36,6 +36,19 @@ test("every page advertises its markdown twin, and the twin is served at that ad
   }
 });
 
+test("built action examples use the Cargo release tag", () => {
+  const version = /^version = "([^"]+)"/m.exec(readFileSync(join(SITE, "..", "Cargo.toml"), "utf8"))?.[1];
+  assert.ok(version, "Cargo.toml has a version");
+  const check = (html, page) => {
+    const refs = [...html.matchAll(/jwaldrip\/stoop@([^\s<"'&]*)/g)];
+    for (const [, ref] of refs) assert.equal(ref, `v${version}`, `${page} has the current release tag`);
+    return refs.length;
+  };
+  const count = pagesOnly().reduce((sum, page) => sum + check(read(htmlFileFor(page.canonical)), page.canonical), 0);
+  assert.ok(count > 0, "the site contains action examples");
+  assert.throws(() => check("jwaldrip/stoop@main", "broken copy"), /current release tag/);
+});
+
 test("every page loads the WebMCP script, and no origin-trial tag appears unless a token is configured", () => {
   const configured = existsSync(join(SITE, "webmcp-origin-trial.txt"));
   for (const page of pagesOnly()) {
