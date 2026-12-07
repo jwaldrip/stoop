@@ -1598,3 +1598,56 @@ fn python_reentrant_audit_reads_do_not_deadlock_or_disappear() {
     }
     no_faults(&streams);
 }
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn python_pytest_tmpfile_diagnostic() {
+    if !tracer() {
+        return;
+    }
+    let Some(python) = python() else { return };
+    let available = Command::new(&python)
+        .args(["-c", "import pytest"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if !available {
+        assert!(
+            std::env::var_os("STOOP_REQUIRE_SHIM_PYTHON").is_none(),
+            "pytest is required for the Python shim"
+        );
+        return;
+    }
+    let fixture = ShimFixture::new("python-pytest-tmpfile");
+    fixture.write("input.txt", "sample input\n");
+    fixture.write(
+        "test_sample.py",
+        include_str!("fixtures/shim/python/test_sample.py"),
+    );
+    fixture.write(
+        "audit/sitecustomize.py",
+        include_str!("fixtures/shim/python/pytest_tmpfile_probe.py"),
+    );
+    let audit = fixture.root.join("audit");
+    let probe = fixture.root.join("tmpfile-probe.log");
+    let argv = [python.to_str().unwrap(), "-m", "pytest", "-q"];
+    let result = success(&fixture.run(
+        &argv,
+        &[
+            ("STOOP_SHIMS", "python"),
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+            ("PYTEST_ADDOPTS", ""),
+            ("PYTHONPATH", audit.to_str().unwrap()),
+            ("STOOP_PYTEST_TMPFILE_PROBE", probe.to_str().unwrap()),
+        ],
+    ));
+    let flags = std::fs::read_to_string(&probe).expect("read tmpfile audit probe");
+    let attempts = flags.lines().filter(|line| *line == "O_TMPFILE").count();
+    println!("PYTEST_TMPFILE_ATTEMPTS={attempts}\n{result}");
+    assert!(attempts > 0, "pytest did not attempt O_TMPFILE");
+    assert!(
+        result.contains("stoop: recorded"),
+        "pytest attempted O_TMPFILE {attempts} times but recording failed:\n{result}"
+    );
+}
