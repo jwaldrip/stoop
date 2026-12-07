@@ -2788,6 +2788,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let full = env_switch("STOOP_FULL", true);
     let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
     let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
+    #[cfg(unix)]
+    let shareable_key = o.key.is_none() || o.shell_key;
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
     let measure_allowed = !env_switch("STOOP_OFF", true) && o.pass_env.is_empty();
     let caller_skips = o.caller_skips;
@@ -2816,6 +2818,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     #[cfg(unix)]
     if may_record
         && !runtime.pass_unauthenticated
+        && shareable_key
         && runtime.launched
         && (1..128).contains(&outcome.status)
     {
@@ -2992,16 +2995,14 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if !explain && !env_switch("STOOP_OFF", true) && o.pass_env.is_empty() {
         if let Some(client) = crate::pass::Client::configured() {
             let scope = shared_scope(&root, &store_path);
-            let preflight_key = o.key.as_deref().map_or_else(
-                || default_key(&o.argv, &rel_cwd, scope.as_deref()),
-                |key| {
-                    if o.shell_key {
-                        crate::stepkey::scoped(key, scope.as_deref())
-                    } else {
-                        sanitize(key)
-                    }
-                },
-            );
+            let preflight_key = if o.shell_key {
+                o.key
+                    .as_deref()
+                    .map(|key| crate::stepkey::scoped(key, scope.as_deref()))
+                    .unwrap_or_else(|| default_key(&o.argv, &rel_cwd, scope.as_deref()))
+            } else {
+                default_key(&o.argv, &rel_cwd, scope.as_deref())
+            };
             let preflight_started = Instant::now();
             let preflight = client
                 .pathsets(&preflight_key, probe_deadline())
@@ -3012,17 +3013,16 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                         .iter()
                         .any(|name| id_token_string(name).is_none());
                 if cannot_authenticate {
-                    RUNTIME.with(|runtime| runtime.borrow_mut().pass_unauthenticated = true);
+                    RUNTIME.with(|runtime| {
+                        let mut runtime = runtime.borrow_mut();
+                        runtime.pass_unauthenticated = true;
+                        runtime.report.record = false;
+                        runtime.report.reason = "pass store unavailable or unauthenticated".into();
+                        runtime.report.reason_code = "pass-store-unavailable";
+                    });
                     if !o.quiet {
                         eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
                     }
-                    return Outcome {
-                        status: plain(&o.argv, &[]),
-                        key: preflight_key,
-                        measure: Default::default(),
-                        report: Report::default(),
-                        how: How::Unrecorded("pass store unauthenticated".into()),
-                    };
                 }
             }
             RUNTIME.with(|runtime| {
@@ -3181,6 +3181,60 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let intact = hook.is_some();
     if let Some(h) = &hook {
         o.argv.clone_from(&h.argv);
+    }
+    if RUNTIME.with(|runtime| runtime.borrow().pass_unauthenticated) {
+        if let Some(error) = restore_usage_error {
+            eprintln!("stoop: {}", safe(&error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+        if !literal {
+            clear_hook_env(hook.is_some(), !intact);
+        }
+        let key = hook
+            .as_ref()
+            .map(|h| {
+                hook_key_with_config(
+                    h,
+                    o.key.as_deref(),
+                    &rel_cwd,
+                    scope.as_deref(),
+                    config.key_source(),
+                    config_invalid,
+                )
+            })
+            .unwrap_or_else(|| {
+                o.key
+                    .as_deref()
+                    .map(|key| {
+                        if o.shell_key {
+                            crate::stepkey::scoped(key, scope.as_deref())
+                        } else {
+                            sanitize(key)
+                        }
+                    })
+                    .unwrap_or_else(|| default_key(&o.argv, &rel_cwd, scope.as_deref()))
+            });
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.key.clone_from(&key);
+            runtime.plain_argv.clone_from(&o.argv);
+        });
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: o.argv.clone(),
+        });
+        return Outcome {
+            status: plain(&o.argv, &[]),
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
     }
     let max_age = hook_max_age(&o);
     // An erased hook runs its recorded full form and never skips. Configured conflicting
@@ -3655,12 +3709,18 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         };
     };
     if RUNTIME.with(|runtime| runtime.borrow().pass_unauthenticated) {
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.report.record = false;
+            runtime.report.reason = "pass store unavailable or unauthenticated".into();
+            runtime.report.reason_code = "pass-store-unavailable";
+        });
         return Outcome {
             status: plain(&o.argv, &[]),
             key,
             measure: Default::default(),
             report: Report::default(),
-            how: How::Unrecorded("pass store unauthenticated".into()),
+            how: How::Untraced,
         };
     }
     if let Some(reason) = lookup.ignore_error.take() {
@@ -4785,6 +4845,9 @@ fn shared_key_matches(key: &str, proof: &Proof, argv: &[OsString]) -> bool {
     let Some(cwd) = proof.cwd.as_deref() else {
         return false;
     };
+    if argv.iter().any(|word| word.as_encoded_bytes().contains(&0)) {
+        return false;
+    }
     if argv.is_empty()
         || argv.len() != proof.argv.len()
         || !argv
@@ -4804,7 +4867,7 @@ fn shared_key_matches(key: &str, proof: &Proof, argv: &[OsString]) -> bool {
 #[cfg(unix)]
 fn decode_shared_argv(proof: &Proof, encoded: Option<Vec<String>>) -> Option<Vec<OsString>> {
     use std::os::unix::ffi::OsStringExt;
-    match encoded {
+    let argv: Vec<OsString> = match encoded {
         Some(words) if proof.shell_identity.is_none() => words
             .into_iter()
             .map(|word| {
@@ -4812,10 +4875,50 @@ fn decode_shared_argv(proof: &Proof, encoded: Option<Vec<String>>) -> Option<Vec
                     .ok()
                     .map(OsString::from_vec)
             })
-            .collect(),
-        Some(_) => None,
-        None => Some(proof.argv.iter().map(OsString::from).collect()),
+            .collect::<Option<_>>()?,
+        Some(_) => return None,
+        None => proof.argv.iter().map(OsString::from).collect(),
+    };
+    (!argv.iter().any(|word| word.as_encoded_bytes().contains(&0))).then_some(argv)
+}
+
+#[cfg(unix)]
+fn shared_invocation_matches(o: &Opts, key: &str, proof: &Proof, argv: &[OsString]) -> bool {
+    if !shared_key_matches(key, proof, argv) {
+        return false;
     }
+    match (&proof.shell_identity, &o.shell_identity) {
+        (None, None) => argv == o.argv,
+        (Some(saved), Some(current)) => o.shell_key && saved == current,
+        _ => false,
+    }
+}
+
+fn removed_path_absent(root: &Path, name: &str) -> bool {
+    use std::path::Component;
+
+    let path = Path::new(name);
+    if name.is_empty()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return false;
+    }
+    let mut current = root.to_path_buf();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -4920,6 +5023,7 @@ struct SharedCandidates {
 fn shared_candidates(
     client: &crate::pass::Client,
     key: &str,
+    o: &Opts,
     root: &Path,
     pathsets: Vec<crate::pass::PathsetRef>,
     existing: &BTreeSet<String>,
@@ -4955,7 +5059,7 @@ fn shared_candidates(
         origins: HashMap::new(),
         contested: HashMap::new(),
     };
-    for pass in client.find(key, probes, deadline)? {
+    for pass in client.find(key, probes.clone(), deadline)? {
         if let Some(origin) = pass.contested_by {
             shared.contested.insert(pass.signature, origin);
             continue;
@@ -4974,7 +5078,15 @@ fn shared_candidates(
         let Some(argv) = decode_shared_argv(&proof, encoded_argv) else {
             continue;
         };
-        if !shared_key_matches(key, &proof, &argv) || proof.signature(key) != pass.signature {
+        let indexed = proof.shared_index().is_some_and(|(pathset, content)| {
+            probes
+                .iter()
+                .any(|probe| probe.pathset == pathset.id && probe.content == content)
+        });
+        if !indexed
+            || !shared_invocation_matches(o, key, &proof, &argv)
+            || proof.signature(key) != pass.signature
+        {
             continue;
         }
         shared.origins.insert(pass.signature, pass.origin);
@@ -5013,33 +5125,34 @@ fn lookup_worker(
     #[allow(unused_mut)]
     let mut unavailable = false;
     #[cfg(unix)]
-    let mut shared_state = if !cx.explain && cx.hook.is_none() && !cx.bypass {
-        crate::pass::Client::configured().and_then(|client| {
-            let pathsets = control
-                .preflight
-                .clone()
-                .filter(|(preflight_key, _)| preflight_key == key)
-                .map(|(_, result)| result)
-                .unwrap_or_else(|| {
-                    client
-                        .pathsets(key, deadline)
-                        .map_err(|error| (error.code, error.message))
-                });
-            match pathsets {
-                Ok(pathsets) => Some((client, pathsets)),
-                Err((code, message)) => {
-                    unauthenticated = code == "unauthenticated";
-                    unavailable = !unauthenticated;
-                    if unavailable && !o.quiet {
-                        eprintln!("stoop: pass store unavailable: {}", safe(&message));
+    let mut shared_state =
+        if !cx.explain && cx.hook.is_none() && !cx.bypass && (o.key.is_none() || o.shell_key) {
+            crate::pass::Client::configured().and_then(|client| {
+                let pathsets = control
+                    .preflight
+                    .clone()
+                    .filter(|(preflight_key, _)| preflight_key == key)
+                    .map(|(_, result)| result)
+                    .unwrap_or_else(|| {
+                        client
+                            .pathsets(key, deadline)
+                            .map_err(|error| (error.code, error.message))
+                    });
+                match pathsets {
+                    Ok(pathsets) => Some((client, pathsets)),
+                    Err((code, message)) => {
+                        unauthenticated = code == "unauthenticated";
+                        unavailable = !unauthenticated;
+                        if unavailable && !o.quiet {
+                            eprintln!("stoop: pass store unavailable: {}", safe(&message));
+                        }
+                        None
                     }
-                    None
                 }
-            }
-        })
-    } else {
-        None
-    };
+            })
+        } else {
+            None
+        };
     let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
     let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
@@ -5203,6 +5316,21 @@ fn lookup_worker(
             }) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
+            } else if shared_origins.contains_key(&p.signature(key))
+                && !o.restore.is_empty()
+                && p.restore
+                    .as_ref()
+                    .is_none_or(|restore| restore.roots != o.restore)
+            {
+                candidate_reason = "output";
+                vec![("restore roots".to_string(), "missing or changed")]
+            } else if shared_origins.contains_key(&p.signature(key))
+                && p.removed
+                    .iter()
+                    .any(|path| !removed_path_absent(root, path))
+            {
+                candidate_reason = "output";
+                vec![("removed output".to_string(), "present or unreadable")]
             } else if p.allow_network != Some(o.allow_network)
                 || p.ignore
                     .as_ref()
@@ -5461,7 +5589,7 @@ fn lookup_worker(
         if !bypass {
             if let Some((client, pathsets)) = shared_state.take() {
                 let existing = proofs.iter().map(|proof| proof.signature(key)).collect();
-                match shared_candidates(&client, key, root, pathsets, &existing, deadline) {
+                match shared_candidates(&client, key, o, root, pathsets, &existing, deadline) {
                     Ok(shared) => {
                         if let Some(origin) = shared.contested.values().next() {
                             contested_by = Some(origin.clone());
@@ -5611,6 +5739,39 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let salt = cx.salt;
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
+    #[cfg(unix)]
+    if hit.is_some() && !explain {
+        if let Some(identity) = &o.shell_identity {
+            let unchanged = o.argv.get(6).is_some_and(|script| {
+                let path = absolutize(cwd, Path::new(script));
+                crate::input::identify(&path, true, false)
+                    .as_deref()
+                    .and_then(file_hash)
+                    == Some(identity.body_hash.as_str())
+            });
+            if !unchanged {
+                *hit_idx = None;
+                *restore = None;
+                RUNTIME.with(|runtime| {
+                    let mut runtime = runtime.borrow_mut();
+                    runtime.store = None;
+                    runtime.matched_signature = None;
+                    runtime.report.origin = None;
+                    runtime.report.record = false;
+                    runtime.report.reason = "shell script changed during lookup".into();
+                    runtime.report.reason_code = "other";
+                });
+                eprintln!("stoop: shell script changed during lookup; running without a proof");
+                return Outcome {
+                    status: plain(&o.argv, &[]),
+                    key,
+                    measure: Default::default(),
+                    report: Report::default(),
+                    how: How::Untraced,
+                };
+            }
+        }
+    }
     if let Some(p) = hit {
         if full_reason.is_some() && !explain {
             RUNTIME.with(|runtime| {
@@ -7338,7 +7499,87 @@ mod tests {
         let recovered = decode_shared_argv(&decoded, encoded).unwrap();
         assert_eq!(recovered, argv);
         assert!(shared_key_matches(&key, &decoded, &recovered));
+        let mut opts = Opts {
+            argv: argv.clone(),
+            ..Opts::default()
+        };
+        assert!(shared_invocation_matches(&opts, &key, &decoded, &recovered));
+        opts.argv[0] = OsString::from_vec(b"cmd\xfe".to_vec());
+        assert!(!shared_invocation_matches(
+            &opts, &key, &decoded, &recovered
+        ));
         assert!(!shared_key_matches("wrong", &decoded, &recovered));
+    }
+
+    #[test]
+    fn shared_argv_rejects_nuls_even_when_keys_collide() {
+        let valid = vec!["echo".into(), "one".into(), "two".into()];
+        let forged = vec!["echo".into(), OsString::from_vec(b"one\0two".to_vec())];
+        let key = default_key(&valid, "", None);
+        assert_eq!(key, default_key(&forged, "", None));
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": ["echo", "one\u{0}two"], "cwd":"", "env": {}, "inputs":[]
+        }))
+        .unwrap();
+        assert!(decode_shared_argv(&proof, None).is_none());
+        let encoded = forged
+            .iter()
+            .map(|word| crate::pass::encode_chunk(word.as_encoded_bytes()))
+            .collect();
+        assert!(decode_shared_argv(&proof, Some(encoded)).is_none());
+        assert!(!shared_key_matches(&key, &proof, &forged));
+    }
+
+    #[test]
+    fn shared_shell_admission_uses_the_current_identity_not_script_filename() {
+        let args = vec![OsString::from("argument")];
+        let identity = crate::stepkey::ShellIdentity::new(
+            &blake3::hash(b"echo hello"),
+            "workflow".into(),
+            "job".into(),
+            "".into(),
+            &args,
+            None,
+        );
+        let key = identity.key(None).unwrap();
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": ["bash","--noprofile","--norc","-eo","pipefail","--","/tmp/one","argument"],
+            "cwd":"", "env": {}, "inputs":[]
+        }))
+        .unwrap();
+        proof.shell_identity = Some(identity.clone());
+        let saved: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
+        let mut actual = saved.clone();
+        actual[6] = "/tmp/two".into();
+        let mut opts = Opts {
+            argv: actual,
+            shell_identity: Some(identity),
+            shell_key: true,
+            ..Opts::default()
+        };
+        assert!(shared_invocation_matches(&opts, &key, &proof, &saved));
+        opts.shell_identity.as_mut().unwrap().job = "other".into();
+        assert!(!shared_invocation_matches(&opts, &key, &proof, &saved));
+        opts.shell_identity = None;
+        assert!(!shared_invocation_matches(&opts, &key, &proof, &saved));
+    }
+
+    #[test]
+    fn shared_removed_paths_must_be_safely_absent() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("stoop-removed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("present"), b"data").unwrap();
+        symlink("missing", root.join("link")).unwrap();
+        assert!(removed_path_absent(&root, "absent"));
+        assert!(removed_path_absent(&root, "absent/child"));
+        assert!(!removed_path_absent(&root, "present"));
+        assert!(!removed_path_absent(&root, "link"));
+        assert!(!removed_path_absent(&root, "link/child"));
+        assert!(!removed_path_absent(&root, "absent/../../outside"));
+        assert!(!removed_path_absent(&root, "/outside"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -7356,6 +7597,12 @@ mod tests {
             let path_bytes = serde_json::to_vec(&pathset.paths).unwrap();
             let path_hash = blake3::hash(&path_bytes).to_hex().to_string();
             let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
+            let opts = Opts {
+                argv: argv.clone(),
+                shell_identity: proof.shell_identity.clone(),
+                shell_key: proof.shell_identity.is_some(),
+                ..Opts::default()
+            };
             let proof_bytes = proof.shared_bytes(&argv);
             let proof_hash = blake3::hash(&proof_bytes).to_hex().to_string();
             let pass = crate::pass::Pass {
@@ -7444,9 +7691,16 @@ mod tests {
                 }
             });
             let client = crate::pass::Client::for_test(socket);
-            let result =
-                shared_candidates(&client, key, &root, vec![reference], &BTreeSet::new(), None)
-                    .unwrap();
+            let result = shared_candidates(
+                &client,
+                key,
+                &opts,
+                &root,
+                vec![reference],
+                &BTreeSet::new(),
+                None,
+            )
+            .unwrap();
             server.join().unwrap();
             std::fs::remove_dir_all(root).unwrap();
             (result.proofs.len(), result.contested.len())

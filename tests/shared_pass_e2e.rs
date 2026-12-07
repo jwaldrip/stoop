@@ -52,6 +52,8 @@ struct State {
     lie_index: bool,
     corrupt: Option<String>,
     publish_calls: usize,
+    pathset_keys: Vec<String>,
+    rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -186,6 +188,14 @@ fn error(code: &str) -> wire::Response {
 }
 fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
+    if let wire::Request::Pathsets { key, .. } = &request {
+        state.pathset_keys.push(key.clone());
+    }
+    if matches!(&request, wire::Request::Find { .. }) {
+        if let Some((path, body)) = state.rewrite_during_find.take() {
+            fs::write(path, body).unwrap();
+        }
+    }
     if state.unauthenticated {
         return error("unauthenticated");
     }
@@ -520,6 +530,35 @@ fn modified_shell_script_is_neither_recorded_nor_shared() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shell_rewrite_during_lookup_runs_the_new_script_without_recording() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "shell-original");
+    let b = workspace(&temp.0, "shell-reader");
+    let first = temp.0.join("first.sh");
+    let second = temp.0.join("second.sh");
+    fs::write(&first, "cat input >/dev/null; printf ran\n").unwrap();
+    fs::copy(&first, &second).unwrap();
+    recorded(
+        &shell_command(&a, &relay.path, &first, "checks", "{}")
+            .output()
+            .unwrap(),
+    );
+    relay.state.lock().unwrap().rewrite_during_find =
+        Some((second.clone(), b"printf changed\n".to_vec()));
+    let result = shell_command(&b, &relay.path, &second, "checks", "{}")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"changed");
+    assert!(stderr(&result).contains("shell script changed during lookup"));
+    assert!(!stderr(&result).contains("stoop: skip"));
+    let proofs = b.join(".stoop/proofs");
+    assert!(!proofs.exists() || fs::read_dir(proofs).unwrap().next().is_none());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_rejects_wrong_argv() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -554,6 +593,170 @@ fn shared_rechecks_inputs_after_index_match() {
         "{}",
         stderr(&result)
     );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn misindexed_proof_with_different_write_prior_cannot_skip() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "prior-a");
+    let b = workspace(&temp.0, "prior-b");
+    let script = "cat input >/dev/null; printf saved > result; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    fs::write(b.join("result"), b"saved").unwrap();
+    relay.state.lock().unwrap().lie_index = true;
+    let result = output(&b, &relay.path, script, &[]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shared_proof_cannot_skip_a_recorded_deletion() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "removed-a");
+    let b = workspace(&temp.0, "removed-b");
+    fs::write(a.join("victim"), b"delete me").unwrap();
+    fs::write(b.join("victim"), b"delete me").unwrap();
+    let script = "rm victim; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    let result = output(&b, &relay.path, script, &[]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(!b.join("victim").exists());
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shared_proof_without_manifest_cannot_satisfy_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "manifest-a");
+    let b = workspace(&temp.0, "manifest-b");
+    for root in [&a, &b] {
+        fs::write(root.join(".stoopignore"), "output\n").unwrap();
+    }
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    let result = output(&b, &relay.path, script, &["--restore", "output"]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn explicit_key_cannot_discover_a_matching_automatic_pass() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "key-a");
+    let b = workspace(&temp.0, "key-b");
+    recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    let key = relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .envelope
+        .key
+        .clone();
+    let result = output(&b, &relay.path, SCRIPT, &["--key", &key]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    relay.state.lock().unwrap().pathset_keys.clear();
+    let other = workspace(&temp.0, "key-c");
+    let named = output(&other, &relay.path, SCRIPT, &["--key", "unique-custom-key"]);
+    assert_eq!(named.stdout, b"ran", "{}", stderr(&named));
+    let state = relay.state.lock().unwrap();
+    assert!(!state.pathset_keys.is_empty());
+    assert!(state
+        .pathset_keys
+        .iter()
+        .all(|key| key != "unique-custom-key"));
+}
+
+#[test]
+fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
+    for responsive in [true, false] {
+        let temp = Temp::new();
+        let mut relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "denied");
+        let hooks = root.join(".stoop/hooks-v1.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        fs::write(&hooks, b"unreadable hook records").unwrap();
+        if responsive {
+            relay.state.lock().unwrap().unauthenticated = true;
+        } else {
+            relay.shutdown();
+        }
+        let status = root.join("status.jsonl");
+        let result = support::command("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_PASS", &relay.path)
+            .env("STOOP_PASS_MODE", "on")
+            .current_dir(&root)
+            .args(["-c", "exec 3>\"$1\"; shift; exec \"$@\"", "sh"])
+            .arg(&status)
+            .arg(env!("CARGO_BIN_EXE_stoop"))
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--status-fd",
+                "3",
+                "--",
+                "sh",
+                "-c",
+                "printf 'args=%s\\n' \"$#\"",
+                "sh",
+                "--files",
+                "{changed}",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert_eq!(result.stdout, b"args=0\n", "{}", stderr(&result));
+        assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");
+        let text = fs::read_to_string(status).unwrap();
+        let decision: serde_json::Value =
+            serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(decision["started"], true, "{text}");
+        assert_eq!(decision["traced"], false, "{text}");
+        assert_eq!(decision["how"], "untraced", "{text}");
+        let invalid = output(
+            &root,
+            &relay.path,
+            "printf should-not-run",
+            &["--restore", "../escape"],
+        );
+        assert_eq!(invalid.status.code(), Some(2), "{}", stderr(&invalid));
+        assert!(invalid.stdout.is_empty());
+        assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");
+    }
 }
 
 #[test]

@@ -1668,7 +1668,12 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
             return 2;
         }
     }
-    if let Some(error) = run::hook_refusal(&o) {
+    // With a relay configured, run_core checks admission before reading hook records.
+    #[cfg(unix)]
+    let precheck_hook = crate::pass::Client::configured().is_none();
+    #[cfg(not(unix))]
+    let precheck_hook = true;
+    if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
