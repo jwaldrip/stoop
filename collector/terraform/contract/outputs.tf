@@ -83,7 +83,7 @@ output "report_audience" {
 }
 
 output "report_repository_ids" {
-  value = ["*"]
+  value = ["1461965814"]
 }
 
 output "registry_keep_count" {

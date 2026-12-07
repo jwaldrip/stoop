@@ -286,3 +286,48 @@ func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
 		t.Fatalf("second repository=%d", got)
 	}
 }
+
+func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
+	h := fixture()
+	db := &countingAuthStore{Store: memory.New()}
+	h.Ingest = ingest.New(db, make([]byte, 32), nil)
+	h.ReportRepositories = map[string]struct{}{"1296269": {}}
+	h.ReportPolicy = &ReportPolicy{OwnerID: "42", CIWorkflow: "ci", CollectorWorkflow: "collector", ProofWorkflow: "proof"}
+	good := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", Ref: "refs/heads/main", EventName: "push"}
+	cases := []struct {
+		name string
+		edit func(*oidc.Identity)
+	}{
+		{"other repository", func(s *oidc.Identity) { s.RepositoryID = "1234" }},
+		{"other owner", func(s *oidc.Identity) { s.OwnerID = "43" }},
+		{"wrong event", func(s *oidc.Identity) { s.EventName = "pull_request" }},
+		{"wrong ref", func(s *oidc.Identity) { s.Ref = "refs/pull/1/merge" }},
+		{"other workflow", func(s *oidc.Identity) { s.WorkflowRef = "other" }},
+		{"collector without proof", func(s *oidc.Identity) { s.WorkflowRef = "collector" }},
+		{"other reusable workflow", func(s *oidc.Identity) { s.WorkflowRef = "collector"; s.JobWorkflowRef = "other" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			subject := good
+			tc.edit(&subject)
+			h.ReportVerifier = reportVerifier{subject: subject}
+			for range 301 {
+				if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 410 {
+					t.Fatalf("unapproved identity status=%d", got)
+				}
+			}
+		})
+	}
+	if len(h.repoLimits) != 0 || db.calls != 0 {
+		t.Fatal("refused identities spent quota or reached storage")
+	}
+	for _, subject := range []oidc.Identity{
+		good,
+		{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "124", WorkflowRef: "collector", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push"},
+	} {
+		h.ReportVerifier = reportVerifier{subject: subject}
+		if got := request(h, []byte("{}"), "application/json").Code; got != 400 {
+			t.Fatalf("approved identity status=%d", got)
+		}
+	}
+}

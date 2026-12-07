@@ -31,6 +31,7 @@ type Handler struct {
 	DeleteVerifier           TokenVerifier
 	ReportVerifier           TokenVerifier
 	ReportRepositories       map[string]struct{}
+	ReportPolicy             *ReportPolicy
 	Store                    store.Store
 	Key                      []byte
 	ReadsAccepted            bool
@@ -45,6 +46,17 @@ type Handler struct {
 type repoWindow struct {
 	start time.Time
 	count int
+}
+type ReportPolicy struct {
+	OwnerID, CIWorkflow, CollectorWorkflow, ProofWorkflow string
+}
+
+func (p *ReportPolicy) allows(subject oidc.Identity) bool {
+	if subject.OwnerID != p.OwnerID || subject.EventName != "push" || subject.Ref != "refs/heads/main" {
+		return false
+	}
+	return (subject.WorkflowRef == p.CIWorkflow && subject.JobWorkflowRef == "") ||
+		(subject.WorkflowRef == p.CollectorWorkflow && subject.JobWorkflowRef == p.ProofWorkflow)
 }
 
 func (h *Handler) reportRepositoryLimit(id string) bool {
@@ -154,6 +166,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusGone)
 			return
 		}
+	}
+	if h.ReportPolicy != nil && !h.ReportPolicy.allows(subject) {
+		h.Logs.Inc(logx.Refused)
+		w.WriteHeader(http.StatusGone)
+		return
 	}
 	if !h.reportRepositoryLimit(subject.RepositoryID) {
 		h.Logs.Inc(logx.Limited)

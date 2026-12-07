@@ -35,7 +35,7 @@ variable "reports_accepted" {
   description = "Accept ordinary reports; set false to return 410."
   type        = bool
   nullable    = false
-  default     = false
+  default     = true
 }
 
 variable "developer_reports_accepted" {

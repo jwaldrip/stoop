@@ -99,6 +99,7 @@ func integerClaim(fields map[string]json.RawMessage, name string) (int64, error)
 
 type Identity struct {
 	Repository, RepositoryID, OwnerID, CheckRunID string
+	WorkflowRef, JobWorkflowRef, Ref, EventName   string
 }
 
 func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
@@ -202,7 +203,20 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
 		return zero, ErrInvalid
 	}
-	return Identity{Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID}, nil
+	var workflowRef, jobWorkflowRef, ref, eventName string
+	for name, value := range map[string]*string{
+		"workflow_ref": &workflowRef, "job_workflow_ref": &jobWorkflowRef,
+		"ref": &ref, "event_name": &eventName,
+	} {
+		if _, exists := fields[name]; exists {
+			*value, err = stringClaim(fields, name)
+			if err != nil {
+				return zero, ErrInvalid
+			}
+		}
+	}
+	return Identity{Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID,
+		WorkflowRef: workflowRef, JobWorkflowRef: jobWorkflowRef, Ref: ref, EventName: eventName}, nil
 }
 
 type jwk struct {
