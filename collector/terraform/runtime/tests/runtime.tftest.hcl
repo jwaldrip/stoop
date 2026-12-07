@@ -131,3 +131,27 @@ run "passes_on_with_repository_quotas" {
     error_message = "Repository-specific quotas must reach the passes runtime."
   }
 }
+
+run "reject_invalid_repository_id" {
+  command = plan
+  variables {
+    passes_repositories = { "0123" = {} }
+  }
+  expect_failures = [var.passes_repositories]
+}
+
+run "reject_nonpositive_repository_quota" {
+  command = plan
+  variables {
+    passes_repositories = { "123" = { quota_bytes = 0 } }
+  }
+  expect_failures = [var.passes_repositories]
+}
+
+run "reject_fractional_repository_quota" {
+  command = plan
+  variables {
+    passes_repositories = { "123" = { quota_bytes = 1.5 } }
+  }
+  expect_failures = [var.passes_repositories]
+}
