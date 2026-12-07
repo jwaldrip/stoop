@@ -10,16 +10,21 @@
   let seq = 0;
   let active = false;
   let inside = 0;
-  const patches = [];
+  const stringify = JSON.stringify;
+  const byteLength = Buffer.byteLength;
 
-  function emit(record) {
-    record.seq = seq;
-    const line = JSON.stringify(record) + '\n';
-    const bytes = Buffer.byteLength(line);
+  function writeLine(line) {
+    const bytes = byteLength(line);
     if (bytes > 65536) throw new Error('runtime hook event exceeds the line limit');
     const written = write(fd, line);
     if (written !== bytes) throw new Error('runtime hook event write was incomplete');
     seq++;
+  }
+  const patches = [];
+
+  function emit(record) {
+    record.seq = seq;
+    writeLine(stringify(record) + '\n');
   }
 
   function fail() {
@@ -205,8 +210,9 @@
     }
 
     function fileEvent(op, path, ok) {
-      if (!path || fileCapped) return;
-      guarded(() => {
+      if (!active || inside || !path || fileCapped) return;
+      inside++;
+      try {
         const key = op + '\0' + (path.p === undefined ? 'x' + path.px : path.p);
         const previous = fileEvents.get(key);
         // A later success must upgrade a failed lookup, especially outside root.
@@ -217,8 +223,15 @@
           return;
         }
         fileEvents.set(key, ok);
-        emit({ t: 'file', op, ...path, ok: Boolean(ok) });
-      });
+        const keyName = path.p === undefined ? 'px' : 'p';
+        const value = path.p === undefined ? path.px : path.p;
+        writeLine('{"t":"file","op":"' + op + '","' + keyName + '":' +
+          stringify(value) + ',"ok":' + (ok ? 'true' : 'false') + ',"seq":' + seq + '}\n');
+      } catch (_) {
+        fail();
+      } finally {
+        inside--;
+      }
     }
 
     function isReadFlag(flag) {

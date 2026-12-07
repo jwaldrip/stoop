@@ -958,6 +958,28 @@ fn node_fs_edge_uint8_path() {
     );
 }
 
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn node_fs_edge_escaped_unicode_path() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-escaped-path");
+    let name = "quoted\"\n雪.txt";
+    fixture.write(name, "content");
+    fixture.write(
+        "main.cjs",
+        "require('node:fs').readFileSync('quoted\"\\n雪.txt');\n",
+    );
+    let records = events(&fixture, &[node.to_str().unwrap(), "main.cjs"], &[]);
+    let input = fixture.root.join(name);
+    assert!(
+        records.iter().any(|event| event["t"] == "file"
+            && event["op"] == "open"
+            && event_path_matches(event, &input)
+            && event["ok"] == true),
+        "{records:?}"
+    );
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn node_fs_edge_readfile_keeps_user_open_observations() {
