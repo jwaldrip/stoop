@@ -205,3 +205,361 @@ pub(crate) fn decode_chunk(text: &str) -> io::Result<Vec<u8>> {
     }
     Ok(result)
 }
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct Client {
+    socket: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct CallError {
+    pub code: String,
+    pub message: String,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+#[cfg(unix)]
+impl From<io::Error> for CallError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            code: "unavailable".into(),
+            message: error.to_string(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Client {
+    pub(crate) fn configured() -> Option<Self> {
+        if std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on") {
+            return None;
+        }
+        std::env::var_os("STOOP_PASS")
+            .filter(|path| !path.is_empty())
+            .map(|socket| Self {
+                socket: socket.into(),
+            })
+    }
+
+    fn call(
+        &self,
+        request: &Request,
+        overall: Option<std::time::Instant>,
+    ) -> Result<Response, CallError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = overall.map_or(deadline, |end| end.min(deadline));
+        let response = exchange(&self.socket, request, deadline)?;
+        match response {
+            Response::Error { code, message } => Err(CallError { code, message }),
+            other => Ok(other),
+        }
+    }
+
+    pub(crate) fn pathsets(
+        &self,
+        key: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<Pathset>, CallError> {
+        match self.call(&Request::Pathsets { key: key.into() }, deadline)? {
+            Response::Pathsets { pathsets } if pathsets.len() <= 16 => Ok(pathsets),
+            _ => Err(invalid_response()),
+        }
+    }
+
+    pub(crate) fn find(
+        &self,
+        key: &str,
+        probes: Vec<Probe>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<Pass>, CallError> {
+        match self.call(
+            &Request::Find {
+                key: key.into(),
+                probes,
+            },
+            deadline,
+        )? {
+            Response::Found { passes } => Ok(passes),
+            _ => Err(invalid_response()),
+        }
+    }
+
+    pub(crate) fn publish(&self, envelope: Envelope) -> Result<(), CallError> {
+        match self.call(&Request::Publish { envelope }, None)? {
+            Response::Queued => Ok(()),
+            _ => Err(invalid_response()),
+        }
+    }
+
+    pub(crate) fn contradict(&self, key: &str, signature: &str) -> Result<(), CallError> {
+        match self.call(
+            &Request::Contradict {
+                key: key.into(),
+                signature: signature.into(),
+            },
+            None,
+        )? {
+            Response::Queued => Ok(()),
+            _ => Err(invalid_response()),
+        }
+    }
+
+    /// Transfer and validate an entire object without trusting the relay's bytes.
+    pub(crate) fn get_blob(
+        &self,
+        hash: &str,
+        out: &mut impl Write,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), CallError> {
+        if !valid_hash(hash) {
+            return Err(invalid_response());
+        }
+        let mut offset = 0u64;
+        let mut expected_total = None;
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            let response = self.call(
+                &Request::BlobGet {
+                    hash: hash.into(),
+                    offset,
+                    length: MAX_BLOB_CHUNK as u32,
+                },
+                deadline,
+            )?;
+            let Response::Blob {
+                hash: got,
+                offset: start,
+                total,
+                data,
+            } = response
+            else {
+                return Err(invalid_response());
+            };
+            if got != hash
+                || start != offset
+                || total > MAX_BLOB_SIZE
+                || expected_total.is_some_and(|old| old != total)
+            {
+                return Err(invalid_response());
+            }
+            expected_total = Some(total);
+            let bytes = decode_chunk(&data)?;
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(invalid_response)?;
+            if end > total || (bytes.is_empty() && end != total) {
+                return Err(invalid_response());
+            }
+            hasher.update(&bytes);
+            out.write_all(&bytes)?;
+            offset = end;
+            if offset == total {
+                if hasher.finalize().to_hex().as_str() != hash {
+                    return Err(CallError {
+                        code: "damaged".into(),
+                        message: "blob hash mismatch".into(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// The relay verifies the hash before it publishes the completed object.
+    pub(crate) fn put_blob(
+        &self,
+        hash: &str,
+        size: u64,
+        input: &mut impl Read,
+    ) -> Result<(), CallError> {
+        if !valid_hash(hash) || size > MAX_BLOB_SIZE {
+            return Err(CallError {
+                code: "too_large".into(),
+                message: "invalid or oversized blob".into(),
+            });
+        }
+        let mut offset = 0u64;
+        let mut buffer = vec![0; MAX_BLOB_CHUNK];
+        loop {
+            let count = (size - offset).min(MAX_BLOB_CHUNK as u64) as usize;
+            input.read_exact(&mut buffer[..count])?;
+            let request = Request::BlobPut {
+                hash: hash.into(),
+                offset,
+                total: size,
+                data: encode_chunk(&buffer[..count]),
+            };
+            if !matches!(self.call(&request, None)?, Response::Ok) {
+                return Err(invalid_response());
+            }
+            offset += count as u64;
+            if offset == size {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[cfg(unix)]
+fn invalid_response() -> CallError {
+    CallError {
+        code: "invalid".into(),
+        message: "invalid relay response".into(),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn exchange(
+    socket: &std::path::Path,
+    request: &Request,
+    deadline: std::time::Instant,
+) -> io::Result<Response> {
+    let stream = connect(socket, deadline)?;
+    let mut stream = DeadlineStream { stream, deadline };
+    write_frame(&mut stream, request)?;
+    read_frame(&mut stream)
+}
+
+#[cfg(unix)]
+struct DeadlineStream {
+    stream: std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<std::time::Duration> {
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "relay deadline elapsed"))
+    }
+}
+
+#[cfg(unix)]
+impl Read for DeadlineStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(unix)]
+fn connect(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zero is a valid initial representation of sockaddr_un.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid relay socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as _;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        addr.sun_len = length as _;
+    }
+    // SAFETY: socket returns a fresh descriptor or an error.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is fresh and now owned by the UnixStream.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: fcntl only changes descriptor flags on this owned descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stream.set_nonblocking(true)?;
+    // SAFETY: addr is initialized, length describes it, and fd is an open Unix socket.
+    let result =
+        unsafe { libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), length as _) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "relay deadline elapsed"))?;
+            let millis = remaining
+                .as_millis()
+                .saturating_add(1)
+                .min(i32::MAX as u128) as i32;
+            // SAFETY: pollfd points to a valid single-element pollfd array.
+            let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if ready == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay deadline elapsed",
+                ));
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if let Some(error) = stream.take_error()? {
+                return Err(error);
+            }
+            break;
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
