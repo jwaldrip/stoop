@@ -1609,7 +1609,7 @@ impl Observer {
                 3 => {}
                 // PSFA_FILEPORT_DUP2: a descriptor made from a Mach port is unknown.
                 4 => {
-                    fds.remove(&action.fd);
+                    fds.remove(&action.x);
                 }
                 // PSFA_CHDIR
                 5 => {
@@ -5220,6 +5220,22 @@ mod tests {
         // the lookup relative to it cannot be placed.
         assert!(d.trace.touched.contains_key(Path::new("/work/dir")));
         assert!(reasons(&d).iter().any(|r| r.contains("did not see opened")));
+    }
+
+    #[test]
+    fn a_spawn_fileport_replaces_the_destination_not_the_port_number() {
+        let size = 8 + script::ACTION_SIZE;
+        let header = format!("SFAH\t0.14\t100\t7\t{size}\t1\t0\t0");
+
+        let replace_inherited = action(0, 4, 77, 3, "");
+        let d = spawn_with(&[&replace_inherited], &header);
+        assert!(reasons(&d).contains(&DESCRIPTOR_UNKNOWN));
+        assert!(!d.trace.touched.contains_key(Path::new("/work/a/inherited")));
+
+        let preserve_inherited = action(0, 4, 3, 77, "");
+        let d = spawn_with(&[&preserve_inherited], &header);
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+        assert!(d.trace.touched.contains_key(Path::new("/work/a/inherited")));
     }
 
     #[test]
