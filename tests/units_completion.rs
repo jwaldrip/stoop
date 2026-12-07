@@ -466,6 +466,20 @@ fn c14_changed_git_slot_value_misses_the_whole_guard() {
     let after_guard = model_current_guard(&s, &bundle, &after).expect("changed guard");
     assert_ne!(before_guard, after_guard);
     s.write("tests/c.t", "src/c.src\n\n");
+    let unchanged = explain(&s, &before);
+    let unchanged_text = stderr(&unchanged);
+    assert!(
+        unchanged_text.contains("(1 of 3 units affected, one launch each)"),
+        "{unchanged_text}"
+    );
+    assert!(
+        unchanged_text.contains("argv ./t tests/c.t"),
+        "{unchanged_text}"
+    );
+    assert!(
+        !unchanged_text.contains("stoop: would run full "),
+        "{unchanged_text}"
+    );
     let explained = explain(&s, &after);
     assert!(
         stderr(&explained).contains("env `GIT_CONFIG_VALUE_0` changed"),
