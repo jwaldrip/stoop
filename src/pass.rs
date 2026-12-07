@@ -647,7 +647,7 @@ pub(crate) fn exchange<T: Serialize>(
     request: &T,
     deadline: std::time::Instant,
 ) -> io::Result<Response> {
-    let mut stream = connect(socket, deadline)?;
+    let mut stream = connect_until(socket, deadline)?;
     write_frame_until(&mut stream, request, deadline)?;
     read_frame_until(&mut stream, deadline)
 }
@@ -761,7 +761,102 @@ impl Write for DeadlineStream<'_> {
 }
 
 #[cfg(unix)]
-fn connect(
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerCredentials {
+    pub same_uid: bool,
+    #[allow(dead_code)] // The relay uses this as staging metadata, never for authorization.
+    pub pid: Option<i32>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_credentials(
+    stream: &std::os::unix::net::UnixStream,
+) -> io::Result<PeerCredentials> {
+    use std::os::fd::AsRawFd;
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the descriptor, output storage and length are valid for getsockopt.
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid relay peer credentials",
+        ));
+    }
+    // SAFETY: getsockopt initialized the full credential structure.
+    let credentials = unsafe { credentials.assume_init() };
+    Ok(PeerCredentials {
+        // SAFETY: geteuid reads the current process identity.
+        same_uid: credentials.uid == unsafe { libc::geteuid() },
+        pid: (credentials.pid > 0).then_some(credentials.pid),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_credentials(
+    stream: &std::os::unix::net::UnixStream,
+) -> io::Result<PeerCredentials> {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the descriptor and output pointers are valid for getpeereid.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the descriptor, PID storage and length are valid for getsockopt.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    };
+    Ok(PeerCredentials {
+        // SAFETY: geteuid reads the current process identity.
+        same_uid: uid == unsafe { libc::geteuid() },
+        pid: (result == 0 && length as usize == std::mem::size_of::<libc::pid_t>() && pid > 0)
+            .then_some(pid),
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn peer_credentials(
+    _stream: &std::os::unix::net::UnixStream,
+) -> io::Result<PeerCredentials> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "relay peer credentials are unavailable",
+    ))
+}
+
+#[cfg(unix)]
+fn require_same_uid(peer: PeerCredentials) -> io::Result<()> {
+    if peer.same_uid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "relay peer belongs to another user",
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_until(
     path: &std::path::Path,
     deadline: std::time::Instant,
 ) -> io::Result<std::os::unix::net::UnixStream> {
@@ -979,7 +1074,7 @@ mod tests {
             send.send(()).unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut socket = connect(&path, deadline).unwrap();
+        let mut socket = connect_until(&path, deadline).unwrap();
         receive.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut stream = DeadlineStream {
             stream: &mut socket,
