@@ -318,6 +318,17 @@ pub fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> 
         Err("restoring outputs is unavailable on this platform".into())
     }
 }
+
+/// Transfer the manifest and its objects through the authenticated relay.
+#[cfg(unix)]
+pub(crate) fn transfer_shared(
+    request: RestoreRequest<'_>,
+    client: &crate::pass::Client,
+    upload: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    unix::transfer_shared(request, client, upload, deadline)
+}
 /// Counts refer to regular content-addressed files, not directories or temporary files.
 #[derive(Default)]
 pub struct StoreCounts {
@@ -2870,6 +2881,85 @@ mod unix {
                 Path::new(path).starts_with(&root.root)
                     || root.ancestors.iter().any(|ancestor| ancestor == path)
             })
+        }
+    }
+
+    pub(super) fn transfer_shared(
+        request: RestoreRequest<'_>,
+        client: &crate::pass::Client,
+        upload: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        let RestoreRequest {
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            key,
+            proof,
+        } = request;
+        let restore = proof.restore.as_ref().ok_or("no restore manifest")?;
+        let hash = restore
+            .manifest
+            .strip_prefix("m-")
+            .filter(|hash| hash_text(hash))
+            .ok_or("invalid restore manifest hash")?;
+        let store = if upload {
+            Store::open_existing(root, proof_store, outputs, explicit)?
+        } else {
+            Store::open(root, proof_store, outputs, explicit, None)?
+        };
+        transfer_member(&store, client, hash, true, upload, deadline)?;
+        // This validates the manifest's hash, structure, paths, key and proof core
+        // before it can cause any object fetch.
+        let manifest = load_manifest(&store, proof, key, &ParseBudget::default())?;
+        for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
+            if let Some(hash) = entry
+                .id
+                .strip_prefix("f:")
+                .or_else(|| entry.id.strip_prefix("x:"))
+            {
+                if entry
+                    .size
+                    .is_none_or(|size| size > crate::pass::MAX_BLOB_SIZE)
+                {
+                    return Err("output object exceeds the shared store limit".into());
+                }
+                transfer_member(&store, client, hash, false, upload, deadline)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer_member(
+        store: &Store,
+        client: &crate::pass::Client,
+        hash: &str,
+        manifest: bool,
+        upload: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        let parent = if manifest {
+            &store.manifests
+        } else {
+            &store.objects
+        };
+        match store_member(parent, hash, manifest) {
+            Ok(mut file) if upload => {
+                let size = file.metadata().map_err(store_error)?.len();
+                client
+                    .put_blob(hash, size, &mut file)
+                    .map_err(|error| error.to_string())
+            }
+            Ok(_) => Ok(()),
+            Err(error) if !upload && error.kind() == io::ErrorKind::NotFound => {
+                let mut staging = temp(&store.tmp).map_err(store_error)?;
+                client
+                    .get_blob(hash, &mut staging.file, deadline)
+                    .map_err(|error| error.to_string())?;
+                store.install(staging, hash, manifest)
+            }
+            Err(error) => Err(store_error(error)),
         }
     }
 

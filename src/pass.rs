@@ -450,21 +450,74 @@ impl DeadlineStream {
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "relay deadline elapsed"))
     }
+
+    fn wait(&self, events: libc::c_short) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        loop {
+            let millis = self
+                .remaining()?
+                .as_millis()
+                .saturating_add(1)
+                .min(i32::MAX as u128) as i32;
+            // SAFETY: fd points to one initialized poll descriptor.
+            let ready = unsafe { libc::poll(&mut fd, 1, millis) };
+            if ready > 0 {
+                return Ok(());
+            }
+            if ready == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay deadline elapsed",
+                ));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
 impl Read for DeadlineStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(bytes)
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            self.remaining()?;
+            match self.stream.read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(libc::POLLIN)?
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 impl Write for DeadlineStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(bytes)
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            self.remaining()?;
+            match self.stream.write(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(libc::POLLOUT)?
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -560,6 +613,117 @@ fn connect(
             break;
         }
     }
-    stream.set_nonblocking(false)?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_round_trip_and_reject_noncanonical_input() {
+        for bytes in [b"".as_slice(), b"f", b"fo", b"foo", b"\0\xff\x80"] {
+            assert_eq!(decode_chunk(&encode_chunk(bytes)).unwrap(), bytes);
+        }
+        for invalid in ["A", "Zg=", "Zh", "Zg==", "+/8"] {
+            assert!(decode_chunk(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn framed_messages_reject_invalid_lengths_and_json() {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &Request::Pathsets { key: "k".into() }).unwrap();
+        assert!(
+            matches!(read_frame::<Request>(&mut frame.as_slice()).unwrap(), Request::Pathsets { key } if key == "k")
+        );
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 1, b'{'].as_slice()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exchange_round_trips_over_unix_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("stoop-relay-e2e-{}-0", std::process::id()));
+        let dir = root.join("stoop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(client) => break client,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("relay accept: {error}"),
+                }
+            };
+            assert!(matches!(
+                read_frame::<Request>(&mut stream).unwrap(),
+                Request::Stop
+            ));
+            write_frame(&mut stream, &Response::Ok).unwrap();
+        });
+        let response = exchange(
+            &path,
+            &Request::Stop,
+            Instant::now() + Duration::from_secs(5),
+        );
+        server.join().unwrap();
+        assert!(matches!(response, Ok(Response::Ok)), "{response:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_buffered_reply_after_peer_has_closed() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("stoop-closed-peer-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (send, receive) = mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            write_frame(&mut peer, &Response::Ok).unwrap();
+            drop(peer);
+            send.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = connect(&path, deadline).unwrap();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut stream = DeadlineStream { stream, deadline };
+        let reply = read_frame::<Response>(&mut stream);
+        server.join().unwrap();
+        assert!(matches!(reply, Ok(Response::Ok)), "{reply:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_read_stops_at_absolute_deadline() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+        let (client, _peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut stream = DeadlineStream {
+            stream: client,
+            deadline: start + Duration::from_millis(30),
+        };
+        let error = read_frame::<Response>(&mut stream).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

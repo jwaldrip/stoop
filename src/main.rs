@@ -22,8 +22,7 @@ mod mcp;
 mod metrics;
 mod oid_attrs;
 mod outputs;
-// The client is wired by S1.1; the relay already uses the shared frames.
-#[allow(dead_code)]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod pass;
 mod pathutil;
 #[allow(dead_code)]

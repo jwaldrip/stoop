@@ -1803,6 +1803,7 @@ pub(crate) enum Decision {
     Failed,
     Untraced,
     Plain,
+    ExitedEarly,
     Off,
 }
 
@@ -1818,6 +1819,10 @@ pub(crate) struct Report {
     pub(crate) dropped: usize,
     pub(crate) reason: String,
     pub(crate) reason_code: &'static str,
+    pub(crate) origin: Option<crate::pass::Origin>,
+    pub(crate) published: bool,
+    pub(crate) publish_failed: bool,
+    pub(crate) contested: bool,
 }
 
 #[allow(dead_code)]
@@ -1828,6 +1833,8 @@ pub(crate) enum LaunchState {
     Running { key: String, traced: bool },
     Finished { status: i32 },
 }
+
+type PassPreflight = Option<(String, Result<Vec<crate::pass::Pathset>, (String, String)>)>;
 
 #[derive(Default)]
 struct Runtime {
@@ -1841,6 +1848,10 @@ struct Runtime {
     lookup_timed_out: bool,
     matched_proof: bool,
     matched: Option<u64>,
+    matched_signature: Option<String>,
+    pass_unauthenticated: bool,
+    pass_preflight: PassPreflight,
+    pass_preflight_elapsed: Duration,
     compared: bool,
     command_duration_ms: Option<u64>,
     shims: Option<crate::shim::session::Session>,
@@ -2462,8 +2473,27 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             eprintln!("::warning title=stoop would-skip-failed::{message}");
         }
     }
+    #[cfg(unix)]
+    if may_record
+        && !runtime.pass_unauthenticated
+        && runtime.launched
+        && (1..128).contains(&outcome.status)
+    {
+        if let (Some(client), Some(signature)) = (
+            crate::pass::Client::configured(),
+            runtime.matched_signature.as_deref(),
+        ) {
+            if let Err(error) = client.contradict(&outcome.key, signature) {
+                eprintln!(
+                    "stoop: could not publish contradiction: {}; continuing",
+                    safe(&error.to_string())
+                );
+            }
+        }
+    }
     let matched_failure = runtime.matched_proof && (full || shadow);
     if may_record
+        && !runtime.pass_unauthenticated
         && runtime.launched
         && !runtime.diagnostic
         && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
@@ -2618,6 +2648,50 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let root = root_for(&o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
     let mut store_path = store_for(&o, &cwd, &root);
+    #[cfg(unix)]
+    if !explain && !env_switch("STOOP_OFF", true) && o.pass_env.is_empty() {
+        if let Some(client) = crate::pass::Client::configured() {
+            let scope = shared_scope(&root, &store_path);
+            let preflight_key = o.key.as_deref().map_or_else(
+                || default_key(&o.argv, &rel_cwd, scope.as_deref()),
+                |key| {
+                    if o.shell_key {
+                        crate::stepkey::scoped(key, scope.as_deref())
+                    } else {
+                        sanitize(key)
+                    }
+                },
+            );
+            let preflight_started = Instant::now();
+            let preflight = client
+                .pathsets(&preflight_key, probe_deadline())
+                .map_err(|error| (error.code, error.message));
+            if let Err((code, message)) = &preflight {
+                let cannot_authenticate = code == "unauthenticated"
+                    || ID_TOKEN_VARS
+                        .iter()
+                        .any(|name| id_token_string(name).is_none());
+                if cannot_authenticate {
+                    RUNTIME.with(|runtime| runtime.borrow_mut().pass_unauthenticated = true);
+                    if !o.quiet {
+                        eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
+                    }
+                    return Outcome {
+                        status: plain(&o.argv, &[]),
+                        key: preflight_key,
+                        measure: Default::default(),
+                        report: Report::default(),
+                        how: How::Unrecorded("pass store unauthenticated".into()),
+                    };
+                }
+            }
+            RUNTIME.with(|runtime| {
+                let mut runtime = runtime.borrow_mut();
+                runtime.pass_preflight_elapsed = preflight_started.elapsed();
+                runtime.pass_preflight = Some((preflight_key, preflight));
+            });
+        }
+    }
     let env_restore = std::env::var_os("STOOP_RESTORE");
     if !o.restore.is_empty() || env_restore.is_some() {
         let lexical_store = lexical_store_for(&o, &cwd, &root);
@@ -3233,6 +3307,15 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Untraced,
         };
     };
+    if RUNTIME.with(|runtime| runtime.borrow().pass_unauthenticated) {
+        return Outcome {
+            status: plain(&o.argv, &[]),
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Unrecorded("pass store unauthenticated".into()),
+        };
+    }
     if let Some(reason) = lookup.ignore_error.take() {
         let reason = safe(&reason);
         RUNTIME.with(|runtime| {
@@ -3991,6 +4074,7 @@ fn verify_outside_restore(
 struct LookupControl {
     abandoned: AtomicBool,
     probe: Mutex<Option<u32>>,
+    preflight: PassPreflight,
 }
 
 impl LookupControl {
@@ -4009,6 +4093,9 @@ struct LookupResult {
     lookup: Lookup,
     pending_restore: Option<Proof>,
     remote_import: Option<Vec<u8>>,
+    shared_origins: HashMap<String, crate::pass::Origin>,
+    contested: bool,
+    unauthenticated: bool,
 }
 
 fn restore_candidate(
@@ -4048,12 +4135,26 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option<Lookup> {
     let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
-    let mut remaining = (seconds != 0).then(|| Duration::from_secs(seconds));
+    let (preflight, preflight_elapsed) = RUNTIME.with(|runtime| {
+        let runtime = runtime.borrow();
+        (
+            runtime.pass_preflight.clone(),
+            runtime.pass_preflight_elapsed,
+        )
+    });
+    let mut remaining =
+        (seconds != 0).then(|| Duration::from_secs(seconds).saturating_sub(preflight_elapsed));
+    if remaining.is_some_and(|duration| duration.is_zero()) {
+        return None;
+    }
     let mut rejected = HashMap::new();
     loop {
         let started = Instant::now();
         let deadline = remaining.and_then(|duration| started.checked_add(duration));
-        let control = Arc::new(LookupControl::default());
+        let control = Arc::new(LookupControl {
+            preflight: preflight.clone(),
+            ..LookupControl::default()
+        });
         let worker_control = Arc::clone(&control);
         let (send, receive) = mpsc::sync_channel(1);
         let o = cx.o.clone();
@@ -4132,7 +4233,38 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             return None;
         };
         if let Some(proof) = result.pending_restore.take() {
-            match restore_candidate(cx, key, &proof) {
+            let plan = restore_candidate(cx, key, &proof);
+            #[cfg(unix)]
+            let plan = if plan.is_err() && result.shared_origins.contains_key(&proof.signature(key))
+            {
+                let fetched = crate::pass::Client::configured()
+                    .ok_or_else(|| "pass store unavailable".to_owned())
+                    .and_then(|client| {
+                        let output_store =
+                            cx.o.resolved_outputs
+                                .as_ref()
+                                .expect("restore paths selected");
+                        let deadline =
+                            remaining.and_then(|duration| Instant::now().checked_add(duration));
+                        crate::outputs::transfer_shared(
+                            crate::outputs::RestoreRequest {
+                                root: cx.root,
+                                proof_store: cx.store.path(),
+                                outputs: &output_store.read_path,
+                                explicit: output_store.explicit,
+                                key,
+                                proof: &proof,
+                            },
+                            &client,
+                            false,
+                            deadline,
+                        )
+                    });
+                fetched.and_then(|()| restore_candidate(cx, key, &proof))
+            } else {
+                plan
+            };
+            match plan {
                 Ok(plan) => {
                     if cx.explain && !cx.o.quiet && plan.needs_restore() {
                         for (root, entries) in plan.roots() {
@@ -4159,13 +4291,23 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 result.lookup.reason_code = "other";
             }
         }
-        if cx.store.is_refused(key).unwrap_or(true) {
+        if !result.unauthenticated && cx.store.is_refused(key).unwrap_or(true) {
             result.lookup.proofs.clear();
             result.lookup.hit_idx = None;
             result.lookup.restore = None;
             result.lookup.why = "proof refused after failed command".into();
             result.lookup.reason_code = "other";
         }
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.pass_unauthenticated |= result.unauthenticated;
+            runtime.report.contested |= result.contested;
+            if let Some(index) = result.lookup.hit_idx {
+                let signature = result.lookup.proofs[index].signature(key);
+                runtime.report.origin = result.shared_origins.get(&signature).cloned();
+                runtime.matched_signature = Some(signature);
+            }
+        });
         return Some(result.lookup);
     }
 }
@@ -4186,6 +4328,125 @@ fn import_selected(store: &Store, key: &str, bytes: &[u8], selected: Option<&str
             false
         }
     }
+}
+
+#[cfg(unix)]
+fn publish_shared(
+    client: &crate::pass::Client,
+    cx: &RunCx<'_>,
+    key: &str,
+    proof: &Proof,
+) -> Result<(), String> {
+    let cwd = proof
+        .cwd
+        .as_deref()
+        .ok_or("proof has no working directory")?;
+    if proof.argv.is_empty() {
+        return Err("proof has no command".into());
+    }
+    let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
+    if default_key(&argv, cwd, proof.scope.as_deref()) != key {
+        return Err("command does not match its shared key".into());
+    }
+    let (pathset, content) = proof
+        .shared_index()
+        .ok_or("proof has an unshareable pathset")?;
+    if proof.restore.is_some() {
+        let output_store =
+            cx.o.resolved_outputs
+                .as_ref()
+                .ok_or("missing outputs store")?;
+        crate::outputs::transfer_shared(
+            crate::outputs::RestoreRequest {
+                root: cx.root,
+                proof_store: cx.store.path(),
+                outputs: &output_store.path,
+                explicit: output_store.explicit,
+                key,
+                proof,
+            },
+            client,
+            true,
+            None,
+        )?;
+    }
+    let bytes = proof.shared_bytes();
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    client
+        .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
+        .map_err(|error| error.to_string())?;
+    client
+        .publish(crate::pass::Envelope {
+            key: key.to_owned(),
+            signature: proof.signature(key),
+            pathset,
+            content,
+            proof_hash: hash,
+            created: proof.created,
+            duration_ms: proof.duration_ms,
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+struct SharedCandidates {
+    proofs: Vec<Proof>,
+    origins: HashMap<String, crate::pass::Origin>,
+    contested: HashMap<String, crate::pass::Origin>,
+}
+
+#[cfg(unix)]
+fn shared_candidates(
+    client: &crate::pass::Client,
+    key: &str,
+    root: &Path,
+    pathsets: Vec<crate::pass::Pathset>,
+    existing: &BTreeSet<String>,
+    deadline: Option<Instant>,
+) -> Result<SharedCandidates, crate::pass::CallError> {
+    let probes = pathsets
+        .iter()
+        .filter_map(|pathset| {
+            crate::proof::pathset_content(root, pathset).map(|content| crate::pass::Probe {
+                pathset: pathset.id.clone(),
+                content,
+            })
+        })
+        .collect();
+    let mut shared = SharedCandidates {
+        proofs: Vec::new(),
+        origins: HashMap::new(),
+        contested: HashMap::new(),
+    };
+    for pass in client.find(key, probes, deadline)? {
+        if let Some(origin) = pass.contested_by {
+            shared.contested.insert(pass.signature, origin);
+            continue;
+        }
+        if existing.contains(&pass.signature) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        client.get_blob(&pass.proof_hash, &mut bytes, deadline)?;
+        let Some(proof) = Proof::from_shared(&bytes) else {
+            continue;
+        };
+        let Some(cwd) = proof.cwd.as_deref() else {
+            continue;
+        };
+        if proof.argv.is_empty() || proof.created > now().saturating_add(600) {
+            continue;
+        }
+        let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
+        if default_key(&argv, cwd, proof.scope.as_deref()) != key
+            || proof.signature(key) != pass.signature
+        {
+            continue;
+        }
+        shared.origins.insert(pass.signature, pass.origin);
+        shared.proofs.push(proof);
+    }
+    Ok(shared)
 }
 
 fn lookup_worker(
@@ -4213,8 +4474,40 @@ fn lookup_worker(
     let scope = cx.scope;
     let store = cx.store;
     let max_age = cx.max_age;
-    let refused = store.is_refused(key).unwrap_or(true);
-    let bypass = cx.bypass || refused;
+    #[allow(unused_mut)]
+    let mut unauthenticated = false;
+    #[allow(unused_mut)]
+    let mut unavailable = false;
+    #[cfg(unix)]
+    let mut shared_state = if !cx.explain && cx.hook.is_none() && !cx.bypass {
+        crate::pass::Client::configured().and_then(|client| {
+            let pathsets = control
+                .preflight
+                .clone()
+                .filter(|(preflight_key, _)| preflight_key == key)
+                .map(|(_, result)| result)
+                .unwrap_or_else(|| {
+                    client
+                        .pathsets(key, deadline)
+                        .map_err(|error| (error.code, error.message))
+                });
+            match pathsets {
+                Ok(pathsets) => Some((client, pathsets)),
+                Err((code, message)) => {
+                    unauthenticated = code == "unauthenticated";
+                    unavailable = !unauthenticated;
+                    if unavailable && !o.quiet {
+                        eprintln!("stoop: pass store unavailable: {}", safe(&message));
+                    }
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
+    let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
     let no_record = o.no_record;
     let remote = &cx.remote;
@@ -4238,6 +4531,9 @@ fn lookup_worker(
                 },
                 pending_restore: None,
                 remote_import: None,
+                shared_origins: HashMap::new(),
+                contested: false,
+                unauthenticated,
             }
         }
     };
@@ -4264,6 +4560,9 @@ fn lookup_worker(
                     },
                     pending_restore: None,
                     remote_import: None,
+                    shared_origins: HashMap::new(),
+                    contested: false,
+                    unauthenticated,
                 };
             }
         }
@@ -4274,8 +4573,10 @@ fn lookup_worker(
     let mut reason_code;
     let mut first_changed_input;
     let mut hit_idx: Option<usize>;
-    let mut pending_restore = None;
+    let mut pending_restore;
     let mut remote_import = None;
+    let mut shared_origins = HashMap::new();
+    let mut contested_by: Option<crate::pass::Origin> = None;
     let mut seen = Seen::default();
     loop {
         why = if refused {
@@ -4286,6 +4587,7 @@ fn lookup_worker(
         reason_code = if refused { "other" } else { "no-proof" };
         first_changed_input = None;
         hit_idx = None;
+        pending_restore = None;
         let floor = crate::proof::environment_floor(&proofs);
         let enumeration_floor = crate::proof::hook_enumeration_floor(&proofs);
         for (i, p) in proofs.iter().enumerate() {
@@ -4586,10 +4888,52 @@ fn lookup_worker(
                 );
             }
         }
+        #[cfg(unix)]
+        if !bypass {
+            if let Some((client, pathsets)) = shared_state.take() {
+                let existing = proofs.iter().map(|proof| proof.signature(key)).collect();
+                match shared_candidates(&client, key, root, pathsets, &existing, deadline) {
+                    Ok(shared) => {
+                        if let Some(origin) = shared.contested.values().next() {
+                            contested_by = Some(origin.clone());
+                        }
+                        proofs
+                            .retain(|proof| !shared.contested.contains_key(&proof.signature(key)));
+                        proofs.extend(shared.proofs);
+                        shared_origins = shared.origins;
+                        continue;
+                    }
+                    Err(error) => {
+                        unauthenticated = error.code == "unauthenticated";
+                        unavailable = !unauthenticated;
+                        if unavailable && !o.quiet {
+                            eprintln!(
+                                "stoop: pass store unavailable: {}",
+                                safe(&error.to_string())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if unavailable || unauthenticated {
+            hit_idx = None;
+            pending_restore = None;
+            why = "pass store unavailable".into();
+            reason_code = "pass-store-unavailable";
+            break;
+        }
+        if hit_idx.is_none() {
+            if let Some(origin) = &contested_by {
+                why = format!("pass contested by run {}", safe(&origin.run_id));
+                reason_code = "pass-contested";
+            }
+        }
         if hit_idx.is_some()
             || pulled
             || remote.is_none()
             || bypass
+            || contested_by.is_some()
             || explain
             || control.abandoned.load(Ordering::SeqCst)
             || deadline.is_some_and(|end| Instant::now() >= end)
@@ -4649,6 +4993,9 @@ fn lookup_worker(
         },
         pending_restore,
         remote_import,
+        shared_origins,
+        contested: contested_by.is_some(),
+        unauthenticated,
     }
 }
 
@@ -4697,7 +5044,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
     if let Some(p) = hit {
         if full_reason.is_some() && !explain {
-            RUNTIME.with(|runtime| runtime.borrow_mut().matched_proof = true);
+            RUNTIME.with(|runtime| {
+                let mut runtime = runtime.borrow_mut();
+                runtime.matched_proof = true;
+                if env_switch("STOOP_FULL", true) {
+                    runtime.matched = Some(p.created);
+                }
+            });
         }
         if env_switch("STOOP_SHADOW", true) && !explain {
             if !o.quiet {
@@ -4747,6 +5100,15 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     if let Some(duration_ms) = p.duration_ms {
                         suffix.push_str("; the recorded run took ");
                         suffix.push_str(&crate::metrics::format::fmt_duration(duration_ms));
+                    }
+                    if let Some(origin) =
+                        RUNTIME.with(|runtime| runtime.borrow().report.origin.clone())
+                    {
+                        suffix.push_str(&format!(
+                            "; pass from run {} attempt {}",
+                            safe(&origin.run_id),
+                            origin.run_attempt
+                        ));
                     }
                     eprintln!(
                         "stoop: skip {key}: {} inputs unchanged since {} ({}ms){suffix}",
@@ -5195,6 +5557,12 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 }
             }
             let digest = proof.digest();
+            #[cfg(unix)]
+            let shared_proof = if hook.is_none() && !explain {
+                crate::pass::Client::configured().map(|client| (client, proof.clone()))
+            } else {
+                None
+            };
             if let Some(r) = remote.as_ref().filter(|r| r.write) {
                 // Fold in anything other runs published since we looked, so a push never
                 // drops their proofs.
@@ -5353,6 +5721,23 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 }
             };
             drop(guard);
+            #[cfg(unix)]
+            if saved && !store.is_refused(&key).unwrap_or(true) {
+                if let Some((client, proof)) = shared_proof {
+                    let result = publish_shared(&client, cx, &key, &proof);
+                    RUNTIME.with(|runtime| {
+                        let mut runtime = runtime.borrow_mut();
+                        runtime.report.published = result.is_ok();
+                        runtime.report.publish_failed = result.is_err();
+                    });
+                    if let Err(error) = result {
+                        eprintln!(
+                            "stoop: could not publish pass: {}; continuing",
+                            safe(&error)
+                        );
+                    }
+                }
+            }
             if let Some(r) = remote
                 .as_ref()
                 .filter(|r| saved && r.write && !o.defer_push)
