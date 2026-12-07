@@ -184,7 +184,9 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let response =
         pass::read_frame_until(&mut stream, deadline).map_err(|_| "relay unavailable")?;
     match (request, response) {
-        (Request::Stop, Response::Ok) => Ok(()),
+        (Request::Stop, Response::Ok) => {
+            wait_socket_removed(&directory, socket_identity(&stat), deadline)
+        }
         (Request::Flush { .. }, Response::Flushed { snapshot }) if snapshot.valid() => {
             crate::ledger::append_relay_flush(&snapshot);
             println!(
@@ -221,6 +223,25 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
             Err(format!("relay operation failed ({code})"))
         }
         _ => Err("invalid relay response".into()),
+    }
+}
+
+fn wait_socket_removed(
+    directory: &File,
+    expected: (u64, u64),
+    deadline: Instant,
+) -> Result<(), String> {
+    loop {
+        match socket_stat(directory).map_err(|_| "cannot verify relay stop")? {
+            None => return Ok(()),
+            Some(stat) if socket_identity(&stat) == expected && is_owned_socket(&stat) => {}
+            Some(_) => return Err("relay socket changed during stop".into()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("relay did not stop before the deadline".into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 

@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct FakeService {
     origin: String,
     stop: Arc<AtomicBool>,
+    corrupt: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -30,6 +31,8 @@ impl FakeService {
         let address = origin.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
+        let corrupt = Arc::new(Mutex::new(None::<String>));
+        let server_corrupt = Arc::clone(&corrupt);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -155,7 +158,15 @@ impl FakeService {
                     ("GET", path) if path.starts_with("/object/") => {
                         let hash = path.trim_start_matches("/object/");
                         match blobs.get(hash) {
-                            Some(bytes) => (200, bytes.clone()),
+                            Some(bytes) => {
+                                let mut bytes = bytes.clone();
+                                if server_corrupt.lock().unwrap().as_deref() == Some(hash)
+                                    && !bytes.is_empty()
+                                {
+                                    bytes[0] ^= 1;
+                                }
+                                (200, bytes)
+                            }
                             None => (404, Vec::new()),
                         }
                     }
@@ -167,6 +178,7 @@ impl FakeService {
         Self {
             origin,
             stop,
+            corrupt,
             thread: Some(thread),
         }
     }
@@ -250,10 +262,18 @@ impl Fixture {
             socket: root.join("stoop/relay.sock"),
             root,
         };
-        let output = fixture
+        fixture.launch(origin);
+        fixture
+    }
+
+    fn launch(&self, origin: &str) {
+        let output = self
             .cli()
             .args(["relay", "start", "--url", origin])
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+            )
             .env(
                 "ACTIONS_ID_TOKEN_REQUEST_URL",
                 "https://example.actions.githubusercontent.com/token",
@@ -266,7 +286,16 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        fixture
+    }
+
+    fn restart(&self, origin: &str) {
+        let output = self.cli().args(["relay", "stop"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.launch(origin);
     }
 
     fn cli(&self) -> Command {
@@ -367,6 +396,7 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
         "{}",
         String::from_utf8_lossy(&flushed.stderr)
     );
+    fixture.restart(&service.origin);
     let indexed = fixture.request(json!({"op":"pathsets","key":"key","cursor":null}));
     assert_eq!(indexed["pathsets"][0]["blob_hash"], pathset_hash);
     let found = fixture.request(json!({
@@ -375,6 +405,12 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     }));
     assert_eq!(found["type"], "found");
     assert_eq!(found["passes"][0]["proof_hash"], proof_hash);
+    *service.corrupt.lock().unwrap() = Some(proof_hash.clone());
+    let damaged =
+        fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
+    assert_eq!(damaged["type"], "error");
+    assert_eq!(damaged["message"], "blob hash mismatch");
+    *service.corrupt.lock().unwrap() = None;
     let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
     assert_eq!(blob["type"], "blob");
     assert_eq!(blob["data"], "cHJvb2Y");
@@ -410,6 +446,7 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&flushed.stderr)
     );
     assert!(String::from_utf8_lossy(&flushed.stdout).contains("published 1"));
+    fixture.restart(&service.origin);
     let second = fixture.run(&b);
     assert!(
         second.status.success(),
