@@ -28,6 +28,13 @@ use std::path::Path;
 /// The output the pass names when it disables a suite for an over-budget set of proofs (spec 3.6).
 pub(super) const OVER_BUDGET: &str = "unit proofs exceed 8 MiB";
 
+fn unrecorded_message(name: &str, why: &str, redact_paths: bool) -> String {
+    format!(
+        "stoop: not recorded for {name}: {}",
+        crate::shim::events::refusal_for_display(why, redact_paths)
+    )
+}
+
 fn admission_proofs(store: &crate::proof::Store, key: &str) -> Vec<crate::proof::Proof> {
     store.load_checked(key).unwrap_or_default()
 }
@@ -543,10 +550,11 @@ pub(super) fn launch_each(
                         }
                     }
                     Verdict::Failed => {}
-                    Verdict::Unrecorded(why) => say(
-                        quiet,
-                        format!("stoop: not recorded for {name}: {}", safe(&why)),
-                    ),
+                    Verdict::Unrecorded(why) => {
+                        let redact_paths = std::env::var_os("STOOP_REDACT_PATHS")
+                            .is_some_and(|value| value == "1");
+                        say(quiet, unrecorded_message(&name, &why, redact_paths));
+                    }
                     Verdict::Coupled(violation) => {
                         if let Violation::NeverRan { unit } = &violation {
                             say(
@@ -1590,7 +1598,7 @@ mod tests {
     use super::super::launch::{self, Observed, Verdict};
     use super::{
         budget_refused, disabling, exit_status, grouped_trace_failure, no_verdict, not_launched,
-        record_untraced, unverified_member, Disabling, Ran,
+        record_untraced, unrecorded_message, unverified_member, Disabling, Ran,
     };
     use crate::ignore::Ignore;
     use crate::trace::{Touch, Trace};
@@ -2359,6 +2367,19 @@ mod tests {
         budget_refused(&mut ran, false);
         assert_eq!(ran.over_budget, 1);
         assert!(!no_verdict(&ran, false));
+    }
+
+    #[test]
+    fn split_launch_hook_refusals_obey_path_redaction() {
+        let why = "runtime hook evidence: the fake hook reported lost evidence (customer-secret)";
+        let visible = unrecorded_message("unit", why, false);
+        assert!(visible.contains("customer-secret"), "{visible}");
+        let hidden = unrecorded_message("unit", why, true);
+        assert_eq!(
+            hidden,
+            "stoop: not recorded for unit: runtime hook evidence: [details redacted]"
+        );
+        assert!(!hidden.contains("customer-secret"));
     }
 
     #[test]
