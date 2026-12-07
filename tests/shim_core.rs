@@ -113,7 +113,12 @@ fn enabling_a_hook_preserves_changed_input_witnesses() {
     let watched = fixture.root.join("watched");
     let modified = std::fs::metadata(&watched).unwrap().modified().unwrap();
     let argv = [shell.to_str().unwrap(), "driver.sh"];
-    let initial = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    let disabled = [
+        ("STOOP_SHIMS", "0"),
+        ("GITHUB_TEST_NOISE", "fixture"),
+        ("NSC_VM_ID", "fixture"),
+    ];
+    let initial = success(&fixture.run_isolated(&argv, &disabled));
     assert!(initial.contains("stoop: recorded"), "{initial}");
 
     fixture.write("watched", "after!");
@@ -123,7 +128,8 @@ fn enabling_a_hook_preserves_changed_input_witnesses() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    let result = success(&fixture.run(&argv, &[]));
+    let enabled = [("GITHUB_TEST_NOISE", "fixture"), ("NSC_VM_ID", "fixture")];
+    let result = success(&fixture.run_isolated(&argv, &enabled));
     assert!(result.contains("EXECUTED"), "{result}");
     if cfg!(target_os = "linux") {
         assert!(

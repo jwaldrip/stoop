@@ -1543,7 +1543,10 @@ mod shim_boundary_tests {
             ..EnvRelevance::default()
         });
         let comparison = crate::run::relevant_environment(&cx, &proof).unwrap();
-        assert!(comparison.current.is_empty());
+        assert_eq!(
+            comparison.current,
+            BTreeMap::from([("GITHUB_UNSET".to_owned(), crate::run::ENV_UNSET.to_owned())])
+        );
         assert!(comparison.reasons.contains_key("GITHUB_UNSET"));
         let bound = super::bound_names(&cx, std::slice::from_ref(&proof));
         assert!(matches!(&bound, Bound::Named(names) if names.contains("GITHUB_UNSET")));

@@ -905,6 +905,110 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn excluded_full_environment_names_do_not_gain_unset_sentinels() {
+        let root = std::env::temp_dir().join(format!("stoop-full-env-{}", std::process::id()));
+        let store = Store::new(root.join("store"));
+        let opts = Opts::default();
+        let names: Vec<String> = ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let relevance = crate::env_relevance::record_all(&names, &command_mentions(&opts));
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "env": {}, "inputs": [],
+            "env_excluded": names, "env_relevance": relevance
+        }))
+        .unwrap();
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let mut cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: names.clone(),
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let matching = relevant_environment(&cx, &proof).unwrap();
+        assert!(matching.saved.is_empty() && matching.current.is_empty());
+        cx.env_excluded.clear();
+        cx.env_now = names
+            .into_iter()
+            .map(|name| (name, "new-value-hash".into()))
+            .collect();
+        let changed = relevant_environment(&cx, &proof).unwrap();
+        assert_ne!(changed.saved, changed.current);
+    }
+
+    #[test]
+    fn changed_input_keeps_its_witness_without_inferred_environment_noise() {
+        let mut comparison = EnvComparison {
+            saved: env(&[("NODE_ENV", "old")]),
+            current: env(&[("GITHUB_NOISE", "opaque"), ("NODE_ENV", "old")]),
+            reasons: env(&[
+                (
+                    "GITHUB_NOISE",
+                    "input scan incomplete; counted conservatively",
+                ),
+                ("NODE_ENV", "allowlisted"),
+            ]),
+            excluded: vec![],
+            learned: vec![],
+        };
+        let mismatch = || {
+            vec![crate::input::Mismatch {
+                path: "watched".into(),
+                why: "changed",
+            }]
+        };
+        let (diffs, first, env_changed) = environment_input_differences(&comparison, mismatch());
+        assert_eq!(first.as_deref(), Some("watched"));
+        assert!(!env_changed);
+        assert_eq!(diffs, vec![("input watched".to_owned(), "changed")]);
+        comparison.current.insert("NODE_ENV".into(), "new".into());
+        let (diffs, first, env_changed) = environment_input_differences(&comparison, mismatch());
+        assert_eq!(first.as_deref(), Some("watched"));
+        assert!(env_changed);
+        assert!(diffs.iter().any(|(name, _)| name == "env `NODE_ENV`"));
+        assert!(diffs.iter().all(|(name, _)| !name.contains("GITHUB_NOISE")));
+    }
+
+    #[test]
+    fn unchanged_inputs_with_incomplete_scan_remain_an_environment_miss() {
+        let comparison = EnvComparison {
+            saved: BTreeMap::new(),
+            current: env(&[("GITHUB_NOISE", "opaque")]),
+            reasons: env(&[(
+                "GITHUB_NOISE",
+                "input scan incomplete; counted conservatively",
+            )]),
+            excluded: vec![],
+            learned: vec![],
+        };
+        let (diffs, first, env_changed) = environment_input_differences(&comparison, vec![]);
+        assert!(env_changed);
+        assert!(first.is_none());
+        assert_eq!(
+            diffs,
+            vec![("env `GITHUB_NOISE`".to_owned(), "changed (added)")]
+        );
+    }
+
+    #[test]
     fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
         let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3862,6 +3966,35 @@ pub(crate) struct EnvComparison {
     pub(crate) excluded: Vec<String>,
     pub(crate) learned: Vec<String>,
 }
+fn environment_input_differences(
+    env: &EnvComparison,
+    input_diffs: Vec<crate::input::Mismatch>,
+) -> (Vec<(String, &'static str)>, Option<String>, bool) {
+    let first_changed = input_diffs
+        .first()
+        .filter(|mismatch| mismatch.why == "changed")
+        .map(|mismatch| mismatch.path.clone());
+    let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
+    if !input_diffs.is_empty() {
+        let inferred: HashSet<String> = env
+            .reasons
+            .iter()
+            .filter(|(name, reason)| {
+                reason.as_str() == "input scan incomplete; counted conservatively"
+                    && !env.saved.contains_key(*name)
+            })
+            .map(|(name, _)| environment_label(name))
+            .collect();
+        diffs.retain(|(label, _)| !inferred.contains(label));
+    }
+    let environment_changed = !diffs.is_empty();
+    diffs.extend(
+        input_diffs
+            .into_iter()
+            .map(|m| (format!("input {}", m.path), m.why)),
+    );
+    (diffs, first_changed, environment_changed)
+}
 
 struct EnvPolicy {
     reasons: BTreeMap<String, String>,
@@ -3998,8 +4131,11 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
                 .or_insert_with(|| ENV_UNSET.to_owned());
         }
     }
-    for name in policy.reasons.keys() {
-        if !saved.contains_key(name) && !current.contains_key(name) {
+    for (name, reason) in &policy.reasons {
+        let excluded_full_environment = relevance.full_environment
+            && policy.excluded.contains(name)
+            && reason == "environment dump or changed-unit hook counts the full environment";
+        if !excluded_full_environment && !saved.contains_key(name) && !current.contains_key(name) {
             current.insert(name.clone(), ENV_UNSET.to_owned());
         }
     }
@@ -4417,23 +4553,27 @@ fn lookup_worker(
                 )]
             } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
-                let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
                 let input_diffs = if record {
                     verify_seen(root, &p.inputs, true, &mut seen)
                 } else {
                     verify(root, &p.inputs, true)
                 };
-                diffs.extend(
-                    input_diffs
-                        .into_iter()
-                        .map(|m| (format!("input {}", m.path), m.why)),
-                );
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
-                    )
-                }));
+                let (mut diffs, first, environment_changed) =
+                    environment_input_differences(env, input_diffs);
+                if i == 0 {
+                    first_changed_input = first;
+                }
+                if !environment_changed {
+                    candidate_reason = "input";
+                }
+                if candidate_reason != "input" {
+                    diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }));
+                }
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -7314,7 +7454,133 @@ mod lookup_seen_tests {
     use super::*;
 
     #[test]
+    fn changed_input_preserves_witness_but_incomplete_scan_alone_still_misses() {
+        const CHILD: &str = "STOOP_TEST_ENV_LOOKUP_ISOLATED";
+        if std::env::var_os(CHILD).is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", std::env::temp_dir())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("stoop-env-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("watched");
+        std::fs::write(&path, b"before").unwrap();
+        let input = Input {
+            path: "watched".into(),
+            id: format!("f:{}", blake3::hash(b"before").to_hex()),
+            oid: None,
+            oid_basis: None,
+        };
+        let opts = Opts::default();
+        let mention = command_mentions(&opts);
+        let relevance = crate::env_relevance::record(
+            &dir,
+            std::slice::from_ref(&input),
+            &["GITHUB_NOISE".into()],
+            &mention,
+            &[],
+            &BTreeMap::new(),
+        );
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "env": {}, "inputs": [input.clone()],
+            "env_relevance": relevance
+        }))
+        .unwrap();
+        proof.cwd = Some(String::new());
+        proof.provenance = Some(trace::Provenance::current());
+        proof.allow_network = Some(false);
+        proof.ignore = Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns());
+        let store = Store::new(dir.join("store"));
+        store.save("changed", proof.clone()).unwrap();
+        std::fs::write(&path, b"after!").unwrap();
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let mut cx = RunCx {
+            o: &opts,
+            cwd: &dir,
+            root: &dir,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let changed = legacy_lookup(&cx, "changed", false);
+        assert!(changed.hit_idx.is_none());
+        assert_eq!(changed.first_changed_input.as_deref(), Some("watched"));
+        assert!(changed.why.contains("watched changed"), "{}", changed.why);
+        assert!(!changed.why.contains("GITHUB_NOISE"), "{}", changed.why);
+
+        std::fs::write(&path, b"before").unwrap();
+        let mut relevance =
+            crate::env_relevance::record(&dir, &[input], &[], &mention, &[], &BTreeMap::new());
+        relevance.complete = false;
+        proof.env_relevance = Some(relevance);
+        store.save("incomplete", proof).unwrap();
+        cx.env_now = BTreeMap::from([("ORDINARY_NEW".into(), "value".into())]);
+        let incomplete = legacy_lookup(&cx, "incomplete", false);
+        assert!(incomplete.hit_idx.is_none());
+        assert!(incomplete.first_changed_input.is_none());
+        assert!(
+            incomplete.why.contains("ORDINARY_NEW"),
+            "{}",
+            incomplete.why
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn namespace_instance_changes_preserve_proof_only_with_marker() {
+        const CHILD: &str = "STOOP_TEST_NAMESPACE_ISOLATED";
+        if std::env::var_os(CHILD).is_none() {
+            for with_runner_names in [false, true] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", "run::lookup_seen_tests::namespace_instance_changes_preserve_proof_only_with_marker"])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", std::env::temp_dir())
+                    .env(CHILD, "1");
+                if with_runner_names {
+                    child
+                        .env("NSC_INSTANCE_ID", "instance-123")
+                        .env("NSC_INSTANCE_URL", "https://runner.example")
+                        .env("NSC_VM_ID", "vm-123");
+                }
+                let result = child.output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "stdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        }
         let dir =
             std::env::temp_dir().join(format!("stoop-namespace-proof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
