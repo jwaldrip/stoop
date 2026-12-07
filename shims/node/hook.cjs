@@ -137,8 +137,6 @@
     let fileCapped = false;
     let spawnDepth = 0;
     let shellDepth = 0;
-    let nestedReadOpen = 0;
-    let installedOpenSync;
 
     function envEvent(op, name) {
       if (spawnDepth || (name !== undefined && typeof name !== 'string')) return;
@@ -282,23 +280,15 @@
 
     function wrapSync(original, op, flags, exists) {
       function wrapped(...args) {
-        const skipNested = flags === 'open' && nestedReadOpen > 0;
-        const path = skipNested ? null : trackedPath(args, flags);
-        const plainRead = flags === 'options' && typeof args[0] === 'string' &&
-          (args[1] === undefined || typeof args[1] === 'string') &&
-          getDescriptor(fs, 'openSync')?.value === installedOpenSync;
-        if (plainRead) nestedReadOpen++;
-        let result;
+        const path = trackedPath(args, flags);
         try {
-          result = apply(original, this, args);
+          const result = apply(original, this, args);
+          fileEvent(op, path, exists ? Boolean(result) : !((op === 'stat' || op === 'lstat') && result === undefined));
+          return result;
         } catch (error) {
           failedFileEvent(op, path, error);
           throw error;
-        } finally {
-          if (plainRead) nestedReadOpen--;
         }
-        fileEvent(op, path, exists ? Boolean(result) : !((op === 'stat' || op === 'lstat') && result === undefined));
-        return result;
       }
       const custom = {};
       if (typeof original.native === 'function') custom.native = wrapSync(original.native, op, flags, exists);
@@ -363,11 +353,7 @@
     for (const [name, op, flags, exists] of operations) {
       if (typeof fs[name] === 'function') patch(fs, name, wrapCallback(fs[name], op, flags, exists));
       const syncName = name + 'Sync';
-      if (typeof fs[syncName] === 'function') {
-        const wrapped = wrapSync(fs[syncName], op, flags, exists);
-        patch(fs, syncName, wrapped);
-        if (syncName === 'openSync') installedOpenSync = wrapped;
-      }
+      if (typeof fs[syncName] === 'function') patch(fs, syncName, wrapSync(fs[syncName], op, flags, exists));
       if (typeof fs.promises[name] === 'function') patch(fs.promises, name, wrapPromise(fs.promises[name], op, flags));
     }
 
