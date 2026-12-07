@@ -6,6 +6,7 @@
   "abi": "cpython-ctypes",
   "roles": ["root", "child", "grandchild", "shell", "native"],
   "forced": [],
+  "conditional": [{"name":"glibc-hwcaps x86-64-v4 probe","arch":"x86_64","path_contains":"/glibc-hwcaps/x86-64-v4","loader_token":"x86-64-v4","rows_per_process":2,"reason":"The glibc loader's search for libpython through the RPATH of the CPython binary. The probe must agree with the glibc-hwcaps list that the loader prints for the same CPU, and the coverage artifact records that list."}],
   "observations": [
     {"role":"root","op":"open","path":"data/active-root.txt","outcome":"success","hook":true},
     {"role":"root","op":"open","path":"data/root.txt","outcome":"success","hook":true},

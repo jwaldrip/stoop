@@ -33,6 +33,8 @@ struct Manifest {
     observations: Vec<Expected>,
     #[serde(default)]
     forced: Vec<Forced>,
+    #[serde(default)]
+    conditional: Vec<Conditional>,
 }
 
 #[cfg(target_os = "linux")]
@@ -40,6 +42,17 @@ struct Manifest {
 struct Forced {
     call: String,
     arch: String,
+    reason: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize)]
+struct Conditional {
+    name: String,
+    arch: String,
+    path_contains: String,
+    loader_token: String,
+    rows_per_process: usize,
     reason: String,
 }
 
@@ -273,6 +286,7 @@ fn comparator_rejects_wrong_operation_and_omitted_path() {
         roles: vec!["root".into()],
         observations: vec![expected],
         forced: Vec::new(),
+        conditional: Vec::new(),
     };
     let facts = vec![Fact {
         role: "root".into(),
@@ -489,6 +503,31 @@ mod classify {
     /// A read of the shim home or of a declared data path that the tap ignores.
     pub(super) fn location_fault(guarded: bool, ignored: bool) -> bool {
         guarded && ignored
+    }
+
+    /// The conditional group's state for one launch: present in every hooked process or absent
+    /// from every one. A loader that lists its search directory must agree with the rows.
+    pub(super) fn conditional_state(
+        per_process: &[usize],
+        rows_per_process: usize,
+        loader_lists: Option<bool>,
+    ) -> Result<bool, String> {
+        if per_process.is_empty() {
+            return Err("no hooked process to measure the group in".into());
+        }
+        let present = per_process.iter().all(|count| *count == rows_per_process);
+        let absent = per_process.iter().all(|count| *count == 0);
+        if !present && !absent {
+            return Err(format!(
+                "partial group: {per_process:?} reads per hooked process, expected {rows_per_process} in each or none"
+            ));
+        }
+        if let Some(lists) = loader_lists.filter(|lists| *lists != present) {
+            return Err(format!(
+                "the loader lists its search directory: {lists}, but the group is present: {present}"
+            ));
+        }
+        Ok(present)
     }
 
     /// Table lines of the main launch against the undeclared launch. The
@@ -717,10 +756,11 @@ mod classify {
         assert!(!unattributed(false, true), "recorded image");
         // two launches: one differing line fails; planted rows may differ
         let main = vec!["| pre-hook | root | open | `<fixture>/data/a` |".to_owned()];
-        let planted = ["<fixture>/data/undeclared"];
+        let planted = ["data/undeclared"];
         let mut with_planted = main.clone();
-        with_planted
-            .push("| unexplained | root | open | `<fixture>/data/undeclared.txt` |".to_owned());
+        with_planted.push(
+            "| unexplained | root | open | `<fixture>/root/data/undeclared.txt` |".to_owned(),
+        );
         assert!(launch_differences(&main, &with_planted, &planted).is_empty());
         let changed = vec!["| unhooked | root | open | `<fixture>/data/a` |".to_owned()];
         assert!(!launch_differences(&main, &changed, &planted).is_empty());
@@ -749,6 +789,38 @@ mod classify {
         for class in Class::ALL {
             assert!(text.contains(class.name()), "legend names {}", class.name());
         }
+        // conditional group: present or absent in every hooked process, and the loader must agree
+        assert_eq!(
+            conditional_state(&[2, 2, 2], 2, Some(true)),
+            Ok(true),
+            "present, loader lists it"
+        );
+        assert_eq!(
+            conditional_state(&[0, 0, 0], 2, Some(false)),
+            Ok(false),
+            "absent, loader does not list it"
+        );
+        assert_eq!(
+            conditional_state(&[2, 2, 2], 2, None),
+            Ok(true),
+            "present, no loader statement"
+        );
+        assert!(
+            conditional_state(&[2, 0, 2], 2, None).is_err(),
+            "partial group"
+        );
+        assert!(
+            conditional_state(&[2, 2, 2], 2, Some(false)).is_err(),
+            "present, loader does not list it"
+        );
+        assert!(
+            conditional_state(&[0, 0, 0], 2, Some(true)).is_err(),
+            "absent, loader lists it"
+        );
+        assert!(
+            conditional_state(&[], 2, None).is_err(),
+            "no hooked process"
+        );
     }
 }
 
@@ -787,6 +859,7 @@ mod linux {
         index: usize,
         before_hook_start: bool,
         single_threaded: bool,
+        conditional: Option<String>,
     }
 
     struct Analysis {
@@ -840,6 +913,155 @@ mod linux {
             .filter(|line| line.starts_with("| ") && !line.starts_with("| Group"))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// The conditional group's rows per hooked process, and its state for one launch.
+    fn group_state(
+        analysis: &Analysis,
+        group: &Conditional,
+        lists: Option<bool>,
+    ) -> (Vec<usize>, Result<bool, String>) {
+        let mut observed = Vec::new();
+        let mut detail = Vec::new();
+        for process in analysis
+            .processes
+            .iter()
+            .filter(|process| process.hook == "hooked")
+        {
+            let rows: Vec<&Row> = analysis
+                .rows
+                .iter()
+                .filter(|row| {
+                    (row.instance, row.image) == (process.instance, process.image)
+                        && row.conditional.as_deref() == Some(group.name.as_str())
+                })
+                .collect();
+            observed.push(
+                rows.iter()
+                    .map(|row| row.observations as usize)
+                    .sum::<usize>(),
+            );
+            let listed: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    let path = path_from_hex(&row.path_hex).unwrap_or_default();
+                    format!("{} {} x{}", row.op, path.display(), row.observations)
+                })
+                .collect();
+            detail.push(format!("{}: [{}]", process.role, listed.join("; ")));
+        }
+        let state = classify::conditional_state(&observed, group.rows_per_process, lists).map_err(
+            |message| format!("{message}; rows per hooked process: {}", detail.join(" | ")),
+        );
+        (observed, state)
+    }
+
+    /// What the system loader prints about the glibc-hwcaps subdirectories it searches.
+    struct Loader {
+        interpreter: String,
+        section: bool,
+        block: Vec<String>,
+        note: String,
+    }
+
+    impl Loader {
+        fn text(&self) -> String {
+            format!(
+                "interpreter: {}\nglibc-hwcaps section: {}\nnote: {}\n{}\n",
+                self.interpreter,
+                self.section,
+                self.note,
+                self.block.join("\n")
+            )
+        }
+    }
+
+    /// The path the executable names in its PT_INTERP program header.
+    fn elf_interpreter(path: &Path) -> Result<PathBuf, String> {
+        let bytes = fs::read(path).map_err(|error| error.to_string())?;
+        if bytes.len() < 64 || bytes[..4] != *b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+            return Err("not a little-endian ELF64 file".into());
+        }
+        let word16 = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let word32 = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let word64 = |at: usize| {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[at..at + 8]);
+            u64::from_le_bytes(raw) as usize
+        };
+        let phoff = word64(0x20);
+        for index in 0..word16(0x38) {
+            let header = phoff + index * word16(0x36);
+            if header + 56 > bytes.len() {
+                return Err("truncated program header table".into());
+            }
+            if word32(header) == 3 {
+                let offset = word64(header + 8);
+                let size = word64(header + 32);
+                let raw = bytes
+                    .get(offset..offset + size)
+                    .ok_or_else(|| "PT_INTERP lies outside the file".to_owned())?;
+                let text = String::from_utf8_lossy(raw);
+                return Ok(PathBuf::from(text.trim_end_matches('\0')));
+            }
+        }
+        Err("no PT_INTERP program header".into())
+    }
+
+    /// Asks the loader the executable names in PT_INTERP for its glibc-hwcaps section, keeping
+    /// its lines verbatim. When the section is absent, the rows alone decide.
+    fn loader_report(executable: &Path) -> Loader {
+        let mut report = Loader {
+            interpreter: String::new(),
+            section: false,
+            block: Vec::new(),
+            note: String::new(),
+        };
+        let interpreter = match elf_interpreter(executable) {
+            Ok(path) => path,
+            Err(error) => {
+                report.note = format!("PT_INTERP not read ({error}); the rows alone decide");
+                return report;
+            }
+        };
+        report.interpreter = interpreter.display().to_string();
+        let output = match Command::new(&interpreter).arg("--help").output() {
+            Ok(output) => output,
+            Err(error) => {
+                report.note = format!("loader --help did not run ({error}); the rows alone decide");
+                return report;
+            }
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        match lines
+            .iter()
+            .position(|line| line.contains("glibc-hwcaps") && line.trim_end().ends_with(':'))
+        {
+            None => {
+                report.note =
+                    "loader --help printed no glibc-hwcaps section; the rows alone decide".into();
+            }
+            Some(start) => {
+                report.section = true;
+                report.block.push(lines[start].to_owned());
+                for line in &lines[start + 1..] {
+                    if !(line.starts_with(' ') || line.starts_with('\t')) || line.trim().is_empty()
+                    {
+                        break;
+                    }
+                    report.block.push((*line).to_owned());
+                }
+                report.note = "loader --help printed its glibc-hwcaps section".into();
+            }
+        }
+        report
     }
 
     fn stream_facts(
@@ -1121,6 +1343,10 @@ mod linux {
             .filter(|path| path.starts_with("data/"))
             .map(|path| fixture.root.join(path))
             .collect();
+        let conditional = spec
+            .conditional
+            .iter()
+            .find(|group| group.arch == std::env::consts::ARCH);
         let mut rows: BTreeMap<(u64, u64, String, String, String), Row> = BTreeMap::new();
         let mut classes = Vec::new();
         for (index, event) in trace
@@ -1180,6 +1406,16 @@ mod linux {
             };
             let class = classify::classify(&read);
             classes.push(class);
+            let conditional_name = conditional
+                .filter(|group| {
+                    class == classify::Class::PreHook
+                        && process.is_some_and(|process| process.hook == "hooked")
+                        && matches!(op, "open" | "lookup")
+                        && path
+                            .to_string_lossy()
+                            .contains(group.path_contains.as_str())
+                })
+                .map(|group| group.name.clone());
             let guarded = path == fixture.home || data_paths.contains(&path);
             if classify::location_fault(guarded, ignored) {
                 faults.push(format!(
@@ -1218,6 +1454,7 @@ mod linux {
                     index,
                     before_hook_start: read.before_hook_start(),
                     single_threaded: read.before_first_thread(),
+                    conditional: conditional_name,
                 });
         }
         Analysis {
@@ -1517,6 +1754,7 @@ mod linux {
         executable: &Path,
         verdict: &str,
         forced: &str,
+        conditional: Option<&Conditional>,
     ) -> Result<String, String> {
         let root = fixture.base();
         let real = fs::canonicalize(executable).map_err(|error| error.to_string())?;
@@ -1529,8 +1767,14 @@ mod linux {
             (runtime_dir, "<runtime-install>"),
             (root, "<fixture>"),
         ];
+        // The conditional group's rows print once, as one line below, so the table is the same on every runner.
+        let plain: Vec<&Row> = analysis
+            .rows
+            .iter()
+            .filter(|row| row.conditional.is_none())
+            .collect();
         let mut labelled = Vec::new();
-        for row in &analysis.rows {
+        for row in &plain {
             let path = path_from_hex(&row.path_hex).expect("valid path");
             let text = proc_normalized(&path, &analysis.processes)
                 .unwrap_or_else(|| normalized(&path, &prefixes));
@@ -1538,17 +1782,25 @@ mod linux {
         }
         let paths = unique_rendering(labelled)?;
         let mut groups = BTreeMap::<&str, usize>::new();
-        for row in &analysis.rows {
+        for row in &plain {
             *groups.entry(row.group.as_str()).or_default() += 1;
         }
-        let missed_rows = analysis.rows.iter().filter(|row| row_missed(row)).count();
+        let hooked = analysis
+            .processes
+            .iter()
+            .filter(|process| process.hook == "hooked")
+            .count();
+        let group_size = conditional.map_or(0, |group| group.rows_per_process * hooked);
+        let plus = conditional.map_or(String::new(), |_| {
+            format!(" plus the conditional group of {group_size}")
+        });
+        let missed_rows = plain.iter().filter(|row| row_missed(row)).count();
         let unhooked = analysis
             .processes
             .iter()
             .filter(|process| process.hook != "hooked")
             .count();
-        let pre_hook_in_hooked = analysis
-            .rows
+        let pre_hook_in_hooked = plain
             .iter()
             .filter(|row| {
                 row.group == "pre-hook"
@@ -1561,24 +1813,45 @@ mod linux {
             .count();
         let unexplained = groups.get("unexplained").copied().unwrap_or(0);
         let mut text = format!(
-            "<!-- coverage:{runtime}:{arch}:start -->\n### {runtime} {version} on {arch}\n\nSource fingerprint: `{}`. Standalone: **{verdict}**. Basis: {missed_rows} missed rows, {unhooked} unhooked or unproven images, {} faults. Pre-hook rows in hooked images: {pre_hook_in_hooked}. Unexplained rows: {unexplained}.\nArtifact: `coverage-{runtime}-{arch}`. Forced: {forced}.\n\n",
+            "<!-- coverage:{runtime}:{arch}:start -->\n### {runtime} {version} on {arch}\n\nSource fingerprint: `{}`. Standalone: **{verdict}**. Basis: {missed_rows} missed rows{plus}, {unhooked} unhooked or unproven images, {} faults. Pre-hook rows in hooked images: {pre_hook_in_hooked}{plus}. Unexplained rows: {unexplained}.\nArtifact: `coverage-{runtime}-{arch}`. Forced: {forced}.\n\n",
             fingerprint(runtime),
             analysis.faults.len()
         );
         for class in classify::Class::ALL {
+            let extra = if class == classify::Class::PreHook {
+                plus.as_str()
+            } else {
+                ""
+            };
             text.push_str(&format!(
-                "{}: {}. ",
+                "{}: {}{extra}. ",
                 class.name(),
                 groups.get(class.name()).copied().unwrap_or(0)
             ));
         }
         text.push_str("\n\n| Group | Process | Operation | Path |\n|---|---|---|---|\n");
         let mut lines = BTreeSet::new();
-        for (row, path) in analysis.rows.iter().zip(paths) {
+        for (row, path) in plain.iter().zip(paths) {
             let path = path.replace('|', "\\|").replace('`', "\\`");
             lines.insert(format!(
                 "| {} | {} | {} | `{}` |\n",
                 row.group, row.role, row.op, path
+            ));
+        }
+        if let Some(group) = conditional {
+            let roles: Vec<&str> = analysis
+                .processes
+                .iter()
+                .filter(|process| process.hook == "hooked")
+                .map(|process| process.role.as_str())
+                .collect();
+            lines.insert(format!(
+                "| pre-hook, conditional: {} | {} | open, lookup | paths containing `{}`: {} reads, present only where the loader lists {} |\n",
+                group.name,
+                roles.join(", "),
+                group.path_contains,
+                group_size,
+                group.loader_token
             ));
         }
         for line in lines {
@@ -1790,6 +2063,56 @@ mod linux {
         }) {
             discrepancies.push("undeclared planted reads were not unexplained".into());
         }
+        let loader = loader_report(&executable);
+        fs::write(
+            artifact.join(format!("{basename}-loader.txt")),
+            loader.text(),
+        )
+        .unwrap();
+        let applicable: Vec<&Conditional> = spec
+            .conditional
+            .iter()
+            .filter(|group| group.arch == arch)
+            .collect();
+        assert!(
+            applicable.len() <= 1,
+            "one conditional group per architecture"
+        );
+        let conditional = applicable.first().copied();
+        let lists = conditional.and_then(|group| {
+            loader.section.then(|| {
+                loader
+                    .block
+                    .iter()
+                    .any(|line| line.trim() == group.loader_token)
+            })
+        });
+        let mut conditional_json = Value::Null;
+        if let Some(group) = conditional {
+            let (observed, state) = group_state(&result, group, lists);
+            let (observed_undeclared, state_undeclared) =
+                group_state(&unknown_analysis, group, lists);
+            if let Err(message) = &state {
+                discrepancies.push(format!("{}: {message}", group.name));
+            }
+            if let Err(message) = &state_undeclared {
+                discrepancies.push(format!("{} (undeclared launch): {message}", group.name));
+            }
+            if state.as_ref().ok() != state_undeclared.as_ref().ok() {
+                discrepancies.push(format!("{}: the two launches disagree", group.name));
+            }
+            conditional_json = json!({
+                "name": group.name,
+                "reason": group.reason,
+                "rows_per_process": group.rows_per_process,
+                "loader_token": group.loader_token,
+                "loader_lists_token": lists,
+                "loader_note": loader.note,
+                "observed_per_hooked_process": observed,
+                "observed_per_hooked_process_undeclared": observed_undeclared,
+                "present": state.as_ref().ok(),
+            });
+        }
         let forced = forced_line(&spec, arch);
         let main_table = table(
             runtime,
@@ -1800,6 +2123,7 @@ mod linux {
             &executable,
             "pending",
             &forced,
+            conditional,
         )
         .expect("main coverage table");
         let undeclared_table = table(
@@ -1811,6 +2135,7 @@ mod linux {
             &executable,
             "no",
             &forced,
+            conditional,
         )
         .expect("undeclared coverage table");
         fs::write(
@@ -1821,7 +2146,7 @@ mod linux {
         let differences = classify::launch_differences(
             &table_rows(&main_table),
             &table_rows(&undeclared_table),
-            &["<fixture>/data/undeclared"],
+            &["data/undeclared"],
         );
         if !differences.is_empty() {
             discrepancies.push(format!("two launches differ: {}", differences.join("; ")));
@@ -1954,6 +2279,7 @@ mod linux {
             "observations": result.rows, "hook_facts": extra_facts, "trace": captured.trace,
             "baseline_trace": baseline.trace, "baseline_faults": baseline_analysis.faults,
             "control_trace_phase": "before STOOP_TEST_TRACE_DROP",
+            "conditional": conditional_json,
             "manifest_discrepancies": discrepancies, "product_recorded_bypass": product_ok,
             "explain_checks_bypass": explain_ok,
             "drop_refusal_and_fresh_hooks_off": drop_ok
@@ -2041,6 +2367,7 @@ mod linux {
             &executable,
             verdict,
             &forced,
+            conditional,
         )
         .unwrap_or_else(|error| {
             fs::write(artifact.join(format!("{basename}.error")), &error).unwrap();
@@ -2066,8 +2393,8 @@ mod linux {
             unhooked && missed && verdict == "no",
             "negative process and bypass controls must reject standalone"
         );
-        check_table(runtime, arch, &section);
         fs::write(artifact.join("coverage-legend.md"), classify::legend()).unwrap();
+        check_table(runtime, arch, &section);
         check_block(
             "<!-- coverage:legend:start -->",
             "<!-- coverage:legend:end -->",
