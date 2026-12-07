@@ -31,6 +31,16 @@ struct Manifest {
     abi: String,
     roles: Vec<String>,
     observations: Vec<Expected>,
+    #[serde(default)]
+    forced: Vec<Forced>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize)]
+struct Forced {
+    call: String,
+    arch: String,
+    reason: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -262,6 +272,7 @@ fn comparator_rejects_wrong_operation_and_omitted_path() {
         abi: "test".into(),
         roles: vec!["root".into()],
         observations: vec![expected],
+        forced: Vec::new(),
     };
     let facts = vec![Fact {
         role: "root".into(),
@@ -281,6 +292,464 @@ fn comparator_rejects_wrong_operation_and_omitted_path() {
     assert!(!compare(&spec, &facts, root).is_empty());
     spec.observations.clear();
     assert!(!compare(&spec, &facts, root).is_empty());
+}
+
+/// Read classes of the §3.3 oracle, in the order Amendment 2 (A2.1) gives them.
+/// The classifier is pure: the caller derives each input from the trace and the
+/// hook streams, and the controls below drive it with synthetic traces, given as
+/// trace positions.
+// Linux runs the measurement and uses every item here. macOS runs only the controls.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod classify {
+    use std::fmt::Write as _;
+
+    /// What the oracle can prove about one image's hook.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Proof {
+        /// One verified hook stream, with its role marker.
+        Hooked,
+        /// No verified hook stream of its own.
+        Unhooked,
+        /// Streams the oracle cannot attribute to one role.
+        Unproven,
+    }
+
+    /// The class of one tracer read.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Class {
+        Matched,
+        /// Never assigned in C0a; it exists for a named auxiliary method.
+        #[allow(dead_code)]
+        Auxiliary,
+        HookOwned,
+        PreHook,
+        Bypass,
+        Unhooked,
+        Unexplained,
+    }
+
+    impl Class {
+        /// Every class, in the order the table prints its counts.
+        pub(super) const ALL: [Class; 7] = [
+            Class::Matched,
+            Class::Auxiliary,
+            Class::HookOwned,
+            Class::PreHook,
+            Class::Bypass,
+            Class::Unhooked,
+            Class::Unexplained,
+        ];
+
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Class::Matched => "matched",
+                Class::Auxiliary => "auxiliary",
+                Class::HookOwned => "hook-owned",
+                Class::PreHook => "pre-hook",
+                Class::Bypass => "bypass",
+                Class::Unhooked => "unhooked",
+                Class::Unexplained => "unexplained",
+            }
+        }
+
+        /// A miss. Any miss makes the standalone verdict `no`.
+        pub(super) fn is_missed(self) -> bool {
+            matches!(
+                self,
+                Class::PreHook | Class::Unhooked | Class::Bypass | Class::Unexplained
+            )
+        }
+
+        fn meaning(self) -> &'static str {
+            match self {
+                Class::Matched => "The hook recorded the same path with a compatible operation at or after its hook start. Covered.",
+                Class::Auxiliary => "Covered by a named auxiliary method with its own receipt. No C0a row takes this class.",
+                Class::HookOwned => "The hook's own I/O inside the shim home, which the product ignores. Listed, not a miss.",
+                Class::PreHook => "Read by the runtime or loader before the image's first thread and its hook start, or in the root launch image. A miss.",
+                Class::Bypass => "A declared read the hook does not record (`hook: false`) in a hooked role. A miss.",
+                Class::Unhooked => "Read in an image with no proven hook of its own: a shell, a native child, a fork copy or an unproven image. A miss.",
+                Class::Unexplained => "Any other read the hook did not record. A miss.",
+            }
+        }
+    }
+
+    /// What A2.1 reads about one tracer read and its image.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Read {
+        /// Trace position of the read.
+        pub index: usize,
+        /// The read is in the root launch image (instance 1, image 0).
+        pub root_launch: bool,
+        /// The tap's own ignore verdict for the read.
+        pub ignored: bool,
+        /// The path is the shim home or inside it.
+        pub in_shim_home: bool,
+        /// What the oracle proved about the read's image.
+        pub proof: Proof,
+        /// Trace position of the image's hook start, its first verified write.
+        pub hook_start: Option<usize>,
+        /// Trace position of the image's first thread creation.
+        pub first_thread: Option<usize>,
+        /// A verified record of the image, at or after its hook start, has this path and a compatible operation.
+        pub recorded_after_start: bool,
+        /// The manifest declares this path, role and operation with `hook: false`.
+        pub declared_bypass: bool,
+    }
+
+    impl Read {
+        pub(super) fn before_hook_start(&self) -> bool {
+            self.hook_start.is_some_and(|start| self.index < start)
+        }
+
+        fn after_hook_start(&self) -> bool {
+            self.hook_start.is_some_and(|start| self.index >= start)
+        }
+
+        /// Before the image's first thread, or the image has none.
+        pub(super) fn before_first_thread(&self) -> bool {
+            self.first_thread.is_none_or(|thread| self.index < thread)
+        }
+    }
+
+    /// The class of one read. The first rule that holds wins.
+    pub(super) fn classify(read: &Read) -> Class {
+        if read.ignored && read.in_shim_home {
+            Class::HookOwned
+        } else if read.root_launch
+            || (read.proof == Proof::Hooked
+                && read.before_hook_start()
+                && read.before_first_thread())
+        {
+            Class::PreHook
+        } else if read.proof != Proof::Hooked {
+            Class::Unhooked
+        } else if read.recorded_after_start && read.after_hook_start() {
+            Class::Matched
+        } else if read.declared_bypass {
+            Class::Bypass
+        } else {
+            Class::Unexplained
+        }
+    }
+
+    /// The standalone verdict: `yes` only with no miss, every image hooked and
+    /// provable, and no capture or attribution fault.
+    pub(super) fn verdict(classes: &[Class], proofs: &[Proof], faults: usize) -> &'static str {
+        let clean = faults == 0
+            && proofs.iter().all(|proof| *proof == Proof::Hooked)
+            && classes.iter().all(|class| !class.is_missed());
+        if clean {
+            "yes"
+        } else {
+            "no"
+        }
+    }
+
+    /// An `openat` of a directory starts a listing, which the hook reports as
+    /// `readdir`. A file open never matches a listing.
+    pub(super) fn op_matches(trace_op: &str, hook_op: &str, is_dir: bool) -> bool {
+        match trace_op {
+            "open" => hook_op == "open" || (hook_op == "readdir" && is_dir),
+            "list" => hook_op == "readdir",
+            "lookup" => matches!(
+                hook_op,
+                "stat" | "lstat" | "access" | "readlink" | "realpath"
+            ),
+            _ => false,
+        }
+    }
+
+    /// The tracer's operation for a manifest operation, when the tracer reports one.
+    pub(super) fn trace_op_for(manifest_op: &str) -> Option<&'static str> {
+        match manifest_op {
+            "open" => Some("open"),
+            "readdir" => Some("list"),
+            "stat" | "lstat" | "access" => Some("lookup"),
+            _ => None,
+        }
+    }
+
+    /// Whether a `hook: false` declaration covers this path, role and operation.
+    pub(super) fn declares_bypass(
+        declared: &[(&str, &str, &str)],
+        path: &str,
+        role: &str,
+        op: &str,
+    ) -> bool {
+        declared
+            .iter()
+            .any(|(d_path, d_role, d_op)| *d_path == path && *d_role == role && *d_op == op)
+    }
+
+    /// A read in an image with no exec or fork record, outside the root launch image.
+    pub(super) fn unattributed(root_launch: bool, has_record: bool) -> bool {
+        !root_launch && !has_record
+    }
+
+    /// A read of the shim home or of a declared data path that the tap ignores.
+    pub(super) fn location_fault(guarded: bool, ignored: bool) -> bool {
+        guarded && ignored
+    }
+
+    /// Table lines of the main launch against the undeclared launch. The
+    /// undeclared launch may add only the planted rows.
+    pub(super) fn launch_differences(
+        main: &[String],
+        undeclared: &[String],
+        planted: &[&str],
+    ) -> Vec<String> {
+        let mine: Vec<&str> = main.iter().map(String::as_str).collect();
+        let kept: Vec<&str> = undeclared
+            .iter()
+            .map(String::as_str)
+            .filter(|line| !planted.iter().any(|path| line.contains(*path)))
+            .collect();
+        let mut differences = Vec::new();
+        for line in &mine {
+            if !kept.contains(line) {
+                differences.push(format!("main only: {line}"));
+            }
+        }
+        for line in &kept {
+            if !mine.contains(line) {
+                differences.push(format!("undeclared only: {line}"));
+            }
+        }
+        differences
+    }
+
+    /// The generated legend block. Every coverage job checks it against the table.
+    pub(super) fn legend() -> String {
+        let mut text = String::from(
+            "<!-- coverage:legend:start -->\n### Read classes\n\n| Class | Meaning |\n|---|---|\n",
+        );
+        for class in Class::ALL {
+            let _ = writeln!(text, "| {} | {} |", class.name(), class.meaning());
+        }
+        text.push_str("<!-- coverage:legend:end -->\n");
+        text
+    }
+
+    /// The class-boundary controls (plan step 5). Each names the rule it guards.
+    /// They use synthetic traces: the image's first thread at position 4, its hook
+    /// start at 8, and the read at the position given.
+    pub(super) fn controls() {
+        let synthetic = |index: usize| Read {
+            index,
+            root_launch: false,
+            ignored: false,
+            in_shim_home: false,
+            proof: Proof::Hooked,
+            hook_start: Some(8),
+            first_thread: Some(4),
+            recorded_after_start: false,
+            declared_bypass: false,
+        };
+        // hook-owned: ignored and inside the shim home, and nothing else
+        let home = Read {
+            ignored: true,
+            in_shim_home: true,
+            ..synthetic(9)
+        };
+        assert_eq!(classify(&home), Class::HookOwned, "ignored shim-home read");
+        let not_ignored = Read {
+            ignored: false,
+            in_shim_home: true,
+            ..synthetic(9)
+        };
+        assert_ne!(
+            classify(&not_ignored),
+            Class::HookOwned,
+            "shim home not ignored"
+        );
+        let outside = Read {
+            ignored: true,
+            in_shim_home: false,
+            ..synthetic(9)
+        };
+        assert_ne!(
+            classify(&outside),
+            Class::HookOwned,
+            "ignored read outside home"
+        );
+        // pre-hook: before both the first thread and the hook start
+        let early = Read {
+            first_thread: None,
+            ..synthetic(2)
+        };
+        assert_eq!(
+            classify(&early),
+            Class::PreHook,
+            "before first thread and hook start"
+        );
+        let threaded = synthetic(6);
+        assert_eq!(
+            classify(&threaded),
+            Class::Unexplained,
+            "after first thread, before hook start"
+        );
+        // pre-hook needs a read before the hook start: a later read with no thread is not pre-hook
+        let late_no_thread = Read {
+            first_thread: None,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&late_no_thread),
+            Class::Unexplained,
+            "after hook start in an image with no thread"
+        );
+        let launch = Read {
+            root_launch: true,
+            proof: Proof::Unhooked,
+            hook_start: None,
+            first_thread: None,
+            ..synthetic(1)
+        };
+        assert_eq!(classify(&launch), Class::PreHook, "root launch image");
+        let pre_exec = Read {
+            proof: Proof::Unhooked,
+            hook_start: None,
+            first_thread: None,
+            ..synthetic(2)
+        };
+        assert_eq!(
+            classify(&pre_exec),
+            Class::Unhooked,
+            "another instance's image 0"
+        );
+        // unhooked: an unhooked image's early read is not a pre-hook read
+        let unhooked_early = Read {
+            proof: Proof::Unhooked,
+            ..synthetic(2)
+        };
+        assert_eq!(
+            classify(&unhooked_early),
+            Class::Unhooked,
+            "early read in an unhooked image"
+        );
+        // matched: at or after the hook start, with a compatible record
+        let recorded = Read {
+            recorded_after_start: true,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&recorded),
+            Class::Matched,
+            "recorded after hook start"
+        );
+        let before = Read {
+            recorded_after_start: true,
+            ..synthetic(6)
+        };
+        assert_ne!(
+            classify(&before),
+            Class::Matched,
+            "record before hook start"
+        );
+        assert!(
+            !op_matches("open", "readdir", false),
+            "file open against readdir"
+        );
+        assert!(
+            op_matches("open", "readdir", true),
+            "directory open against readdir"
+        );
+        let unproven = Read {
+            proof: Proof::Unproven,
+            recorded_after_start: true,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&unproven),
+            Class::Unhooked,
+            "unproven image matches nothing"
+        );
+        // unhooked: an image without its own stream, even when declared
+        let other_image = Read {
+            proof: Proof::Unhooked,
+            declared_bypass: true,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&other_image),
+            Class::Unhooked,
+            "declared read in unhooked image"
+        );
+        // bypass: a same-role, same-operation hook: false declaration
+        let declared = Read {
+            declared_bypass: true,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&declared),
+            Class::Bypass,
+            "declared hook: false read"
+        );
+        let decls = [("coverage.node", "root", "open")];
+        assert!(declares_bypass(&decls, "coverage.node", "root", "open"));
+        assert!(
+            !declares_bypass(&decls, "coverage.node", "child", "open"),
+            "another role"
+        );
+        assert!(
+            !declares_bypass(&decls, "coverage.node", "root", "lookup"),
+            "another operation"
+        );
+        assert!(
+            !declares_bypass(&decls, "data/other.txt", "root", "open"),
+            "another path"
+        );
+        // unexplained: both placements of an undeclared read
+        for read in [synthetic(6), synthetic(9)] {
+            assert_eq!(
+                classify(&read),
+                Class::Unexplained,
+                "undeclared read at {}",
+                read.index
+            );
+        }
+        assert_eq!(trace_op_for("readdir"), Some("list"));
+        assert_eq!(trace_op_for("access"), Some("lookup"));
+        assert_eq!(trace_op_for("get"), None);
+        // attribution: an unrecorded image is a fault except the root launch image
+        assert!(unattributed(false, false), "unrecorded image");
+        assert!(!unattributed(true, false), "root launch image");
+        assert!(!unattributed(false, true), "recorded image");
+        // two launches: one differing line fails; planted rows may differ
+        let main = vec!["| pre-hook | root | open | `<fixture>/data/a` |".to_owned()];
+        let planted = ["<fixture>/data/undeclared"];
+        let mut with_planted = main.clone();
+        with_planted
+            .push("| unexplained | root | open | `<fixture>/data/undeclared.txt` |".to_owned());
+        assert!(launch_differences(&main, &with_planted, &planted).is_empty());
+        let changed = vec!["| unhooked | root | open | `<fixture>/data/a` |".to_owned()];
+        assert!(!launch_differences(&main, &changed, &planted).is_empty());
+        // location guard
+        assert!(location_fault(true, true), "guarded read ignored");
+        assert!(!location_fault(true, false), "guarded read recorded");
+        assert!(!location_fault(false, true), "unguarded read ignored");
+        // verdict: clean is yes; each miss, an unhooked or unproven image, or a fault is no
+        let clean = [Class::Matched, Class::HookOwned, Class::Matched];
+        assert_eq!(verdict(&clean, &[Proof::Hooked], 0), "yes");
+        for missed in [
+            Class::PreHook,
+            Class::Unhooked,
+            Class::Bypass,
+            Class::Unexplained,
+        ] {
+            let mut classes = clean.to_vec();
+            classes.push(missed);
+            assert_eq!(verdict(&classes, &[Proof::Hooked], 0), "no", "{missed:?}");
+        }
+        assert_eq!(verdict(&clean, &[Proof::Hooked, Proof::Unhooked], 0), "no");
+        assert_eq!(verdict(&clean, &[Proof::Hooked, Proof::Unproven], 0), "no");
+        assert_eq!(verdict(&clean, &[Proof::Hooked], 1), "no");
+        // the legend names every class
+        let text = legend();
+        for class in Class::ALL {
+            assert!(text.contains(class.name()), "legend names {}", class.name());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -315,12 +784,16 @@ mod linux {
         group: String,
         product_ignored: bool,
         observations: u64,
+        index: usize,
+        before_hook_start: bool,
+        single_threaded: bool,
     }
 
     struct Analysis {
         facts: Vec<Fact>,
         processes: Vec<Process>,
         rows: Vec<Row>,
+        classes: Vec<classify::Class>,
         events: PathBuf,
         faults: Vec<String>,
     }
@@ -339,6 +812,34 @@ mod linux {
 
     fn image(event: &Value) -> Image {
         (field(event, "instance"), field(event, "image"))
+    }
+
+    /// A row is missed unless the hook covers it: matched, auxiliary or hook-owned.
+    fn row_missed(row: &Row) -> bool {
+        !matches!(row.group.as_str(), "matched" | "auxiliary" | "hook-owned")
+    }
+
+    /// The `Forced:` line for one architecture, from the manifest's forced calls.
+    fn forced_line(spec: &Manifest, arch: &str) -> String {
+        let calls: Vec<String> = spec
+            .forced
+            .iter()
+            .filter(|call| call.arch == arch)
+            .map(|call| format!("{} ({})", call.call, call.reason))
+            .collect();
+        if calls.is_empty() {
+            "none".into()
+        } else {
+            calls.join("; ")
+        }
+    }
+
+    /// The data rows of a generated section, without its header.
+    fn table_rows(text: &str) -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with("| ") && !line.starts_with("| Group"))
+            .map(str::to_owned)
+            .collect()
     }
 
     fn stream_facts(
@@ -457,28 +958,6 @@ mod linux {
             }
         }
         (facts, processes, faults)
-    }
-
-    /// An `openat` of a directory starts a listing, which the hook reports as
-    /// `readdir`. A file open never matches a listing.
-    fn op_matches(trace_op: &str, hook_op: &str, is_dir: bool) -> bool {
-        match trace_op {
-            "open" => hook_op == "open" || (hook_op == "readdir" && is_dir),
-            "list" => hook_op == "readdir",
-            "lookup" => matches!(
-                hook_op,
-                "stat" | "lstat" | "access" | "readlink" | "realpath"
-            ),
-            _ => false,
-        }
-    }
-
-    #[test]
-    fn directory_open_matches_listing_and_file_open_does_not() {
-        assert!(op_matches("open", "readdir", true));
-        assert!(!op_matches("open", "readdir", false));
-        assert!(op_matches("open", "open", false));
-        assert!(!op_matches("open", "stat", true));
     }
 
     fn outcome_discrepancies(trace: &[Value], facts: &[Fact], root: &Path) -> Vec<String> {
@@ -615,7 +1094,35 @@ mod linux {
                 thread_roles.insert((instance, tid), *number);
             }
         }
+        let mut thread_starts = BTreeMap::<Image, usize>::new();
+        for (index, event) in trace.iter().enumerate() {
+            if event["t"] == "fork" && event["thread"] == true {
+                thread_starts
+                    .entry((field(event, "child_instance"), field(event, "child_image")))
+                    .or_insert(index);
+            }
+        }
+        let bypasses: Vec<(&str, &str, &str)> = spec
+            .observations
+            .iter()
+            .filter(|expected| !expected.hook)
+            .filter_map(|expected| {
+                Some((
+                    expected.path.as_deref()?,
+                    expected.role.as_str(),
+                    classify::trace_op_for(&expected.op)?,
+                ))
+            })
+            .collect();
+        let data_paths: Vec<PathBuf> = spec
+            .observations
+            .iter()
+            .filter_map(|expected| expected.path.as_deref())
+            .filter(|path| path.starts_with("data/"))
+            .map(|path| fixture.root.join(path))
+            .collect();
         let mut rows: BTreeMap<(u64, u64, String, String, String), Row> = BTreeMap::new();
+        let mut classes = Vec::new();
         for (index, event) in trace
             .iter()
             .enumerate()
@@ -640,52 +1147,59 @@ mod linux {
             let ignored = event["ignored"].as_bool().unwrap_or(false);
             let process = by_key.get(&key).copied();
             let role = process.map_or("pre-exec", |process| process.role.as_str());
+            let root_launch = key == (1, 0);
             let hook_start = hooked.get(&key).map(|(_, _, at)| *at);
-            let active = facts
-                .iter()
-                .find(|fact| {
-                    fact.process == key
-                        && fact.path.as_ref().is_some_and(|path| {
-                            ["root", "child", "grandchild"].iter().any(|role| {
-                                *path == fixture.root.join(format!("data/active-{role}.txt"))
-                            })
-                        })
-                })
-                .map(|fact| fact.at);
-            let owned = path.starts_with(&fixture.home) && ignored;
-            let is_dir = path.is_dir();
-            let hook_match = facts.iter().any(|fact| {
-                fact.process == key
-                    && fact.path.as_ref() == Some(&path)
-                    && op_matches(op, &fact.op, is_dir)
-            });
-            let known = spec.observations.iter().any(|expected| {
-                expected
-                    .path
-                    .as_ref()
-                    .is_some_and(|name| fixture.root.join(name) == path)
-                    && (expected.role == role || expected.role == "native" && Some(key) == native)
-            });
-            let group = if owned {
-                "bootstrap-owned"
-            } else if hook_start.is_some_and(|start| index < start) || key == (1, 0) {
-                "pre-hook"
-            } else if hook_match {
-                "matched"
-            } else if hook_start.is_some() && active.is_none_or(|marker| index < marker) {
-                "bootstrap"
-            } else if process.is_none_or(|process| process.hook != "hooked") || known || baseline {
-                "tracer-only"
-            } else {
-                "unexplained"
+            let proof = match process.map(|process| process.hook.as_str()) {
+                Some("hooked") => classify::Proof::Hooked,
+                Some("unproven") => classify::Proof::Unproven,
+                _ => classify::Proof::Unhooked,
             };
+            let is_dir = path.is_dir();
+            let relative = path
+                .strip_prefix(&fixture.root)
+                .ok()
+                .and_then(|rel| rel.to_str());
+            let read = classify::Read {
+                index,
+                root_launch,
+                ignored,
+                in_shim_home: path.starts_with(&fixture.home),
+                proof,
+                hook_start,
+                first_thread: thread_starts.get(&key).copied(),
+                recorded_after_start: hook_start.is_some_and(|start| {
+                    facts.iter().any(|fact| {
+                        fact.process == key
+                            && fact.at >= start
+                            && fact.path.as_ref() == Some(&path)
+                            && classify::op_matches(op, &fact.op, is_dir)
+                    })
+                }),
+                declared_bypass: relative
+                    .is_some_and(|rel| classify::declares_bypass(&bypasses, rel, role, op)),
+            };
+            let class = classify::classify(&read);
+            classes.push(class);
+            let guarded = path == fixture.home || data_paths.contains(&path);
+            if classify::location_fault(guarded, ignored) {
+                faults.push(format!(
+                    "shim home or declared data read is ignored: {}",
+                    path.display()
+                ));
+            }
+            if classify::unattributed(root_launch, process.is_some()) {
+                faults.push(format!(
+                    "read in an image with no exec or fork record: {}",
+                    path.display()
+                ));
+            }
             let path_text = path_hex(&path);
             let row_key = (
                 key.0,
                 key.1,
                 op.to_owned(),
                 path_text.clone(),
-                group.to_owned(),
+                class.name().to_owned(),
             );
             rows.entry(row_key)
                 .and_modify(|row| row.observations += 1)
@@ -698,15 +1212,19 @@ mod linux {
                     role: role.to_owned(),
                     op: op.into(),
                     path_hex: path_text,
-                    group: group.into(),
+                    group: class.name().into(),
                     product_ignored: ignored,
                     observations: 1,
+                    index,
+                    before_hook_start: read.before_hook_start(),
+                    single_threaded: read.before_first_thread(),
                 });
         }
         Analysis {
             facts,
             processes: images,
             rows: rows.into_values().collect(),
+            classes,
             events,
             faults,
         }
@@ -740,6 +1258,7 @@ mod linux {
             ("data/map-native.txt", "native-map"),
             ("data/raw-child.txt", "raw-child"),
             ("data/undeclared.txt", "undeclared"),
+            ("data/undeclared-early.txt", "undeclared-early"),
             ("data/node-pre.env", "COVERAGE_PREHOOK=present\n"),
             ("data/python-pre.txt", "prehook"),
         ] {
@@ -827,26 +1346,34 @@ mod linux {
                 continue;
             };
             let hex = path_hex(&root.join(path));
-            let op = match expected.op.as_str() {
-                "open" => "open",
-                "readdir" => "list",
-                "stat" | "lstat" | "access" => "lookup",
-                _ => continue,
+            let Some(op) = classify::trace_op_for(&expected.op) else {
+                continue;
             };
-            if !analysis
+            let rows: Vec<&Row> = analysis
                 .rows
                 .iter()
-                .any(|row| row.path_hex == hex && row.op == op && row.role == expected.role)
-            {
+                .filter(|row| row.path_hex == hex && row.op == op && row.role == expected.role)
+                .collect();
+            if rows.is_empty() {
                 faults.push(format!("missing tracer {} {} {}", expected.role, op, path));
             }
-            if expected.phase.as_deref() == Some("pre-hook")
-                && !analysis
-                    .rows
-                    .iter()
-                    .any(|row| row.path_hex == hex && row.group == "pre-hook")
-            {
-                faults.push(format!("pre-hook ordering not proven for {path}"));
+            if !expected.hook {
+                // A2.4(3): a declared hook: false read has the class its declaration implies.
+                let implied = if expected.phase.as_deref() == Some("pre-hook") {
+                    "pre-hook"
+                } else if expected.role == "native" {
+                    "unhooked"
+                } else {
+                    "bypass"
+                };
+                for row in rows {
+                    if row.group != implied {
+                        faults.push(format!(
+                            "{} {} {} is {}, declared {}",
+                            expected.role, op, path, row.group, implied
+                        ));
+                    }
+                }
             }
         }
         faults
@@ -980,6 +1507,7 @@ mod linux {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn table(
         runtime: &str,
         version: &str,
@@ -988,6 +1516,7 @@ mod linux {
         fixture: &ShimFixture,
         executable: &Path,
         verdict: &str,
+        forced: &str,
     ) -> Result<String, String> {
         let root = fixture.base();
         let real = fs::canonicalize(executable).map_err(|error| error.to_string())?;
@@ -1012,18 +1541,35 @@ mod linux {
         for row in &analysis.rows {
             *groups.entry(row.group.as_str()).or_default() += 1;
         }
-        let mut text = format!("<!-- coverage:{runtime}:{arch}:start -->\n### {runtime} {version} on {arch}\n\nSource fingerprint: `{}`. Standalone: **{verdict}**. Artifact: `coverage-{runtime}-{arch}`.\n\n", fingerprint(runtime));
-        for group in [
-            "matched",
-            "pre-hook",
-            "bootstrap",
-            "bootstrap-owned",
-            "tracer-only",
-            "unexplained",
-        ] {
+        let missed_rows = analysis.rows.iter().filter(|row| row_missed(row)).count();
+        let unhooked = analysis
+            .processes
+            .iter()
+            .filter(|process| process.hook != "hooked")
+            .count();
+        let pre_hook_in_hooked = analysis
+            .rows
+            .iter()
+            .filter(|row| {
+                row.group == "pre-hook"
+                    && (row.instance, row.image) != (1, 0)
+                    && analysis.processes.iter().any(|process| {
+                        (process.instance, process.image) == (row.instance, row.image)
+                            && process.hook == "hooked"
+                    })
+            })
+            .count();
+        let unexplained = groups.get("unexplained").copied().unwrap_or(0);
+        let mut text = format!(
+            "<!-- coverage:{runtime}:{arch}:start -->\n### {runtime} {version} on {arch}\n\nSource fingerprint: `{}`. Standalone: **{verdict}**. Basis: {missed_rows} missed rows, {unhooked} unhooked or unproven images, {} faults. Pre-hook rows in hooked images: {pre_hook_in_hooked}. Unexplained rows: {unexplained}.\nArtifact: `coverage-{runtime}-{arch}`. Forced: {forced}.\n\n",
+            fingerprint(runtime),
+            analysis.faults.len()
+        );
+        for class in classify::Class::ALL {
             text.push_str(&format!(
-                "{group}: {}. ",
-                groups.get(group).copied().unwrap_or(0)
+                "{}: {}. ",
+                class.name(),
+                groups.get(class.name()).copied().unwrap_or(0)
             ));
         }
         text.push_str("\n\n| Group | Process | Operation | Path |\n|---|---|---|---|\n");
@@ -1084,14 +1630,19 @@ mod linux {
     }
 
     fn check_table(runtime: &str, arch: &str, section: &str) {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/COVERAGE.md");
         let start = format!("<!-- coverage:{runtime}:{arch}:start -->");
         let end = format!("<!-- coverage:{runtime}:{arch}:end -->");
+        check_block(&start, &end, section);
+    }
+
+    /// The generated legend is one block of the same file, checked the same way.
+    fn check_block(start: &str, end: &str, section: &str) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/COVERAGE.md");
         let original = fs::read_to_string(&path).unwrap_or_default();
         if std::env::var_os("STOOP_COVERAGE_UPDATE").is_some() {
-            let updated = if let Some(first) = original.find(&start) {
+            let updated = if let Some(first) = original.find(start) {
                 let last = original[first..]
-                    .find(&end)
+                    .find(end)
                     .expect("unterminated table section")
                     + first
                     + end.len();
@@ -1107,7 +1658,7 @@ mod linux {
             fs::write(path, updated).expect("update coverage table");
         } else {
             assert!(
-                section_matches(&original, &start, &end, section),
+                section_matches(&original, start, end, section),
                 "coverage table section missing or stale; generated section is in the artifact"
             );
         }
@@ -1229,13 +1780,51 @@ mod linux {
         }
         let unknown = fixture.capture(&argv, &environment(runtime, userbase, "1"));
         let unknown_analysis = analyze(&unknown, &fixture, &spec, false);
-        let unknown_hex = path_hex(&fixture.root.join("data/undeclared.txt"));
-        if !unknown_analysis
-            .rows
-            .iter()
-            .any(|row| row.path_hex == unknown_hex && row.group == "unexplained")
-        {
-            discrepancies.push("undeclared post-load bypass was not unexplained".into());
+        let planted = ["data/undeclared.txt", "data/undeclared-early.txt"];
+        if !planted.iter().all(|name| {
+            let hex = path_hex(&fixture.root.join(name));
+            unknown_analysis
+                .rows
+                .iter()
+                .any(|row| row.path_hex == hex && row.group == "unexplained")
+        }) {
+            discrepancies.push("undeclared planted reads were not unexplained".into());
+        }
+        let forced = forced_line(&spec, arch);
+        let main_table = table(
+            runtime,
+            &spec.version,
+            arch,
+            &result,
+            &fixture,
+            &executable,
+            "pending",
+            &forced,
+        )
+        .expect("main coverage table");
+        let undeclared_table = table(
+            runtime,
+            &spec.version,
+            arch,
+            &unknown_analysis,
+            &fixture,
+            &executable,
+            "no",
+            &forced,
+        )
+        .expect("undeclared coverage table");
+        fs::write(
+            artifact.join(format!("{basename}-undeclared.md")),
+            &undeclared_table,
+        )
+        .unwrap();
+        let differences = classify::launch_differences(
+            &table_rows(&main_table),
+            &table_rows(&undeclared_table),
+            &["<fixture>/data/undeclared"],
+        );
+        if !differences.is_empty() {
+            discrepancies.push(format!("two launches differ: {}", differences.join("; ")));
         }
         let all_output = output_text(&captured);
         let text_ok = captured.output.status.success()
@@ -1306,11 +1895,7 @@ mod linux {
             && drop_text.contains("hook saw")
             && off.streams.is_empty()
             && output_text(&off).contains("stoop: recorded");
-        let unexplained = result.rows.iter().any(|row| row.group == "unexplained");
-        let missed = result
-            .rows
-            .iter()
-            .any(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"));
+        let missed = result.rows.iter().any(row_missed);
         let unhooked = result
             .processes
             .iter()
@@ -1323,24 +1908,29 @@ mod linux {
             && off.faults.is_empty()
             && drop_capture.trace.is_some()
             && off.trace.is_some();
+        let proofs: Vec<classify::Proof> = result
+            .processes
+            .iter()
+            .map(|process| match process.hook.as_str() {
+                "hooked" => classify::Proof::Hooked,
+                "unproven" => classify::Proof::Unproven,
+                _ => classify::Proof::Unhooked,
+            })
+            .collect();
+        let standalone = classify::verdict(&result.classes, &proofs, result.faults.len());
         let verdict = if complete
-            && !missed
-            && !unhooked
             && discrepancies.is_empty()
             && text_ok
             && product_ok
             && explain_ok
             && drop_ok
+            && standalone == "yes"
         {
             "yes"
         } else {
             "no"
         };
-        let missing: Vec<&Row> = result
-            .rows
-            .iter()
-            .filter(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"))
-            .collect();
+        let missing: Vec<&Row> = result.rows.iter().filter(|row| row_missed(row)).collect();
         let raw_misses: Vec<&Row> = result
             .rows
             .iter()
@@ -1379,11 +1969,7 @@ mod linux {
             ("drop", &drop_analysis, &drop_capture),
         ] {
             let complete = analysis.faults.is_empty() && capture.trace.is_some();
-            let remaining: Vec<&Row> = analysis
-                .rows
-                .iter()
-                .filter(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"))
-                .collect();
+            let remaining: Vec<&Row> = analysis.rows.iter().filter(|row| row_missed(row)).collect();
             let unhooked: Vec<&Process> = analysis
                 .processes
                 .iter()
@@ -1454,6 +2040,7 @@ mod linux {
             &fixture,
             &executable,
             verdict,
+            &forced,
         )
         .unwrap_or_else(|error| {
             fs::write(artifact.join(format!("{basename}.error")), &error).unwrap();
@@ -1466,7 +2053,6 @@ mod linux {
             discrepancies.is_empty(),
             "manifest discrepancies: {discrepancies:?}"
         );
-        assert!(!unexplained, "unexplained tracer reads in artifact");
         assert!(
             product_ok,
             "tracer-backed bypass was not recorded: {all_output}"
@@ -1481,6 +2067,12 @@ mod linux {
             "negative process and bypass controls must reject standalone"
         );
         check_table(runtime, arch, &section);
+        fs::write(artifact.join("coverage-legend.md"), classify::legend()).unwrap();
+        check_block(
+            "<!-- coverage:legend:start -->",
+            "<!-- coverage:legend:end -->",
+            &classify::legend(),
+        );
     }
 }
 
@@ -1527,7 +2119,13 @@ fn diagnostic(runtime: &str) {
 }
 
 #[test]
+fn classifier_controls_hold() {
+    classify::controls();
+}
+
+#[test]
 fn coverage_node() {
+    classify::controls();
     #[cfg(target_os = "linux")]
     {
         normalization_uses_exact_issued_directory_and_rejects_collisions();
@@ -1541,6 +2139,7 @@ fn coverage_node() {
 
 #[test]
 fn coverage_python() {
+    classify::controls();
     #[cfg(target_os = "linux")]
     {
         normalization_uses_exact_issued_directory_and_rejects_collisions();

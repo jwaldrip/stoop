@@ -5,6 +5,7 @@
   "version": "26.7.0",
   "abi": "node-api",
   "roles": ["root", "child", "grandchild", "shell", "native"],
+  "forced": [{"call":"absl::base_internal::NominalCPUFrequency","arch":"x86_64","reason":"V8 reads tsc_freq_khz once, on whichever thread first needs it, so an ordinary x86-64 run makes this read in some processes and not others. The fixture calls the pinned initializer in each process before its first marker and checks the return value. Arm64 ordinary runs make no such read, so it is not forced there."}],
   "observations": [
     {"role":"root","op":"open","path":"data/active-root.txt","outcome":"success","hook":true},
     {"role":"root","op":"open","path":"data/root.txt","outcome":"success","hook":true},
@@ -21,6 +22,9 @@
     {"role":"grandchild","op":"open","path":"data/active-grandchild.txt","outcome":"success","hook":true},
     {"role":"grandchild","op":"open","path":"data/grandchild.txt","outcome":"success","hook":true},
     {"role":"grandchild","op":"get","env":"COVERAGE_PROBE","outcome":"success","hook":true},
-    {"role":"native","op":"open","path":"data/raw-child.txt","outcome":"success","hook":false}
+    {"role":"native","op":"open","path":"data/raw-child.txt","outcome":"success","hook":false},
+    {"role":"root","op":"open","path":"coverage.node","outcome":"success","hook":false},
+    {"role":"child","op":"open","path":"coverage.node","outcome":"success","hook":false},
+    {"role":"grandchild","op":"open","path":"coverage.node","outcome":"success","hook":false}
   ]
 }

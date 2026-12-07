@@ -23,6 +23,9 @@ def native_read(function, path, expected):
     assert length >= 0 and buf.raw[:length] == expected
 
 
+if role == 'root' and os.environ.get('COVERAGE_UNDECLARED') == '1':
+    native_read(native.coverage_read, 'data/undeclared-early.txt', b'undeclared-early')
+
 read('data/active-%s.txt' % role, ('active-' + role).encode())
 read('data/' + role + '.txt', role.encode())
 assert os.environ['COVERAGE_' + 'PROBE'] == 'present'

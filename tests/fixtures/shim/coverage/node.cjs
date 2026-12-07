@@ -5,6 +5,9 @@ const fs = require('node:fs');
 const childProcess = require('node:child_process');
 const addon = require('./coverage.node');
 const role = process.argv[2] || 'root';
+if (role === 'root' && process.env.COVERAGE_UNDECLARED === '1') {
+  assert.equal(addon.readPath('data/undeclared-early.txt').toString(), 'undeclared-early');
+}
 
 function read(path, expected) {
   assert.equal(fs.readFileSync(path, 'utf8'), expected);
@@ -13,7 +16,9 @@ function run(command, args) {
   const result = childProcess.spawnSync(command, args, { stdio: 'inherit' });
   assert.equal(result.status, 0, `child exited ${result.status}`);
 }
-assert.ok(addon.initializeCpu() > 0);
+if (process.arch === 'x64') {
+  assert.ok(addon.initializeCpu() > 0);
+}
 
 
 read(`data/active-${role}.txt`, `active-${role}`);

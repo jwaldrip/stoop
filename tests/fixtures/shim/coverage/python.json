@@ -5,6 +5,7 @@
   "version": "3.14.6",
   "abi": "cpython-ctypes",
   "roles": ["root", "child", "grandchild", "shell", "native"],
+  "forced": [],
   "observations": [
     {"role":"root","op":"open","path":"data/active-root.txt","outcome":"success","hook":true},
     {"role":"root","op":"open","path":"data/root.txt","outcome":"success","hook":true},
@@ -21,6 +22,9 @@
     {"role":"grandchild","op":"open","path":"data/active-grandchild.txt","outcome":"success","hook":true},
     {"role":"grandchild","op":"open","path":"data/grandchild.txt","outcome":"success","hook":true},
     {"role":"grandchild","op":"get","env":"COVERAGE_PROBE","outcome":"success","hook":true},
-    {"role":"native","op":"open","path":"data/raw-child.txt","outcome":"success","hook":false}
+    {"role":"native","op":"open","path":"data/raw-child.txt","outcome":"success","hook":false},
+    {"role":"root","op":"open","path":"coverage-native.so","outcome":"success","hook":false},
+    {"role":"child","op":"open","path":"coverage-native.so","outcome":"success","hook":false},
+    {"role":"grandchild","op":"open","path":"coverage-native.so","outcome":"success","hook":false}
   ]
 }
