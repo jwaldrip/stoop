@@ -83,6 +83,26 @@ impl Work {
         )
     }
 
+    /// Report every DTrace reason, including the probe behind an unreadable argument.
+    fn diagnose(&self, script: &str) -> String {
+        let out = self
+            .command(&[
+                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .env("STOOP_DTRACE_DIAGNOSTIC", "1")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn assert_recorded(&self, script: &str, stderr: &str) {
+        assert!(
+            recorded(stderr) && !skipped(stderr),
+            "{stderr}\n--- DTrace diagnostic ---\n{}",
+            self.diagnose(script)
+        );
+    }
+
     fn write(&self, name: &str, body: &str) {
         let path = self.dir.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -402,7 +422,6 @@ fn never_touched_paths_are_recorded_and_invalidate() {
         "cold-paths.c",
         r#"#include <errno.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -414,8 +433,7 @@ int main(void) {
   pid_t child = fork();
   if (child < 0) return 1;
   if (child == 0) {
-    struct stat st;
-    int present = stat(absent, &st) == 0;
+    int present = access(absent, F_OK) == 0;
     if (!present && errno != ENOENT) _exit(2);
     if (chdir(sub) != 0) _exit(3);
     int fd = open(input, O_RDONLY);
@@ -438,7 +456,7 @@ int main(void) {
     let script = "./cold-paths > out.txt";
     let (code, first) = w.sh(script);
     assert_eq!(code, 0, "{first}");
-    assert!(recorded(&first) && !skipped(&first), "{first}");
+    w.assert_recorded(script, &first);
     assert_eq!(
         fs::read_to_string(w.dir.join("out.txt")).unwrap(),
         "missing\nfirst\n"
@@ -455,7 +473,7 @@ int main(void) {
     w.write("sub/in.txt", "second\n");
     let (code, changed) = w.sh(script);
     assert_eq!(code, 0, "{changed}");
-    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    w.assert_recorded(script, &changed);
     assert_eq!(
         fs::read_to_string(w.dir.join("out.txt")).unwrap(),
         "missing\nsecond\n"
@@ -464,11 +482,89 @@ int main(void) {
     w.write("absent.txt", "now present\n");
     let (code, appeared) = w.sh(script);
     assert_eq!(code, 0, "{appeared}");
-    assert!(recorded(&appeared) && !skipped(&appeared), "{appeared}");
+    w.assert_recorded(script, &appeared);
     assert_eq!(
         fs::read_to_string(w.dir.join("out.txt")).unwrap(),
         "present\nsecond\n"
     );
+}
+
+#[test]
+fn a_never_touched_stat_path_is_recorded_or_refused_without_a_proof() {
+    if skip("a_never_touched_stat_path_is_recorded_or_refused_without_a_proof") {
+        return;
+    }
+    let w = Work::new("cold-stat");
+    w.write(
+        "cold-stat.c",
+        r#"#include <errno.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char absent[16384] __attribute__((aligned(16384))) = "absent.txt";
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    struct stat st;
+    int present = stat(absent, &st) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(3);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 4;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
+}
+"#,
+    );
+    w.compile_c("cold-stat");
+    let script = "./cold-stat > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(!skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\n"
+    );
+
+    if recorded(&first) {
+        eprintln!("cold stat path on {}: recorded", std::env::consts::ARCH);
+        let (code, second) = w.sh(script);
+        assert_eq!(code, 0, "{second}");
+        assert!(skipped(&second), "{second}");
+        w.write("absent.txt", "now present\n");
+        let (code, changed) = w.sh(script);
+        assert_eq!(code, 0, "{changed}");
+        w.assert_recorded(script, &changed);
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "present\n"
+        );
+    } else {
+        assert!(
+            first.contains("the tracer could not read a syscall argument from user memory"),
+            "{first}"
+        );
+        let (code, second) = w.sh(script);
+        assert_eq!(code, 0, "{second}");
+        assert!(!skipped(&second), "{second}");
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "missing\n"
+        );
+        let diagnostic = w.diagnose(script);
+        eprintln!(
+            "cold stat path on {}: refused\n{diagnostic}",
+            std::env::consts::ARCH
+        );
+        assert!(
+            diagnostic.contains("stat64:entry") && diagnostic.contains("invalid address"),
+            "{diagnostic}"
+        );
+    }
 }
 
 #[test]

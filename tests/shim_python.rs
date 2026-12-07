@@ -900,20 +900,29 @@ fn python_budget() {
     } else {
         "benchmark.py"
     };
+    // Python's -c children can list their working directory while importing modules. On macOS
+    // start them beside the script, so the benchmark does not list the repository root.
+    let child_cwd = if cfg!(target_os = "macos") {
+        ", cwd='bench'"
+    } else {
+        ""
+    };
     fixture.write(
         script,
-        r#"import statistics, subprocess, sys, time
+        &format!(
+            r#"import statistics, subprocess, sys, time
 times = []
 for _ in range(50):
     start = time.perf_counter()
-    subprocess.run([sys.executable, '-c', 'pass'], check=True)
+    subprocess.run([sys.executable, '-c', 'pass'], check=True{child_cwd})
     times.append(time.perf_counter() - start)
 print('STARTUP_MS=%.6f' % (statistics.median(times) * 1000))
 start = time.perf_counter()
 for n in range(10000):
     with open('inputs/%d' % n, 'rb') as stream: stream.read()
 print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
-"#,
+"#
+        ),
     );
     let measure = |fixture: &ShimFixture, mode: &str| {
         let result = fixture.run(
@@ -921,7 +930,10 @@ print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
             &[("STOOP_SHIMS", mode)],
         );
         let text = success(&result);
-        assert!(text.contains("stoop: recorded"), "{text}");
+        assert!(
+            text.contains("stoop: recorded"),
+            "STOOP_SHIMS={mode}: {text}"
+        );
         let value = |prefix: &str| -> f64 {
             text.lines()
                 .find_map(|line| line.strip_prefix(prefix))

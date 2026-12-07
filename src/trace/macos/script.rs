@@ -1139,8 +1139,7 @@ mod tests {
                     .and_then(|rest| rest.strip_suffix(":entry"));
                 if let Some(name) = name {
                     assert!(
-                        name == "posix_spawn"
-                            || output.iter().any(|output_name| *output_name == name),
+                        name == "posix_spawn" || output.contains(&name),
                         "{probe} copies at entry:\n{clause}"
                     );
                 }
@@ -1180,7 +1179,7 @@ mod tests {
                 let read = clauses
                     .iter()
                     .position(|clause| {
-                        fires_on(*clause, name, "return")
+                        fires_on(clause, name, "return")
                             && clause.contains("EV\\t")
                             && clause.contains("copyinstr(self->ep")
                     })
@@ -1188,7 +1187,7 @@ mod tests {
                 let fail = clauses
                     .iter()
                     .position(|clause| {
-                        fires_on(*clause, name, "return") && clause.contains("FAIL\\t")
+                        fires_on(clause, name, "return") && clause.contains("FAIL\\t")
                     })
                     .unwrap_or_else(|| panic!("{name} has no FAIL clause"));
                 assert!(
@@ -1199,7 +1198,7 @@ mod tests {
                     let ret = clauses
                         .iter()
                         .position(|clause| {
-                            fires_on(*clause, name, "return") && clause.contains("RET\\t")
+                            fires_on(clause, name, "return") && clause.contains("RET\\t")
                         })
                         .unwrap_or_else(|| panic!("{name} has no RET clause"));
                     assert!(ret < read, "{name}: its path is read before its RET clause");
