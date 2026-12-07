@@ -2185,6 +2185,24 @@ pub fn record(
 /// timestamps are read from the clock at the change, and the clock is read again at the release.
 const CHANGE_MARGIN_NS: i128 = 20_000_000;
 
+/// Ignore an actual character device only when its ignored route has no ignored symlink.
+fn ignored_character_device(scope: &Scope<'_>, path: &Path, md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let ignored = |path: &Path| {
+        path.strip_prefix(scope.root)
+            .unwrap_or(path)
+            .to_str()
+            .is_some_and(|key| scope.ignore.is_ignored(key))
+    };
+    md.file_type().is_char_device()
+        && ignored(path)
+        && path.ancestors().skip(1).all(|ancestor| {
+            !ignored(ancestor)
+                || std::fs::symlink_metadata(ancestor)
+                    .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        })
+}
+
 /// What the recorder needs that the observer cannot know without the file system: the keys of
 /// what the run wrote, the files it ran through `#!`, and a check that nothing it read changed
 /// while it ran.
@@ -2358,6 +2376,7 @@ fn finalize(d: &mut Diagnostic, scope: &Scope<'_>) {
                 }
                 let shown = || shown_text(&path.to_string_lossy());
                 match std::fs::symlink_metadata(path) {
+                    Ok(md) if ignored_character_device(scope, path, &md) => {}
                     Ok(md) => {
                         // A directory used only to look things up, or listed by the command's own
                         // writes, changes without the command having depended on it; one a
@@ -4316,7 +4335,12 @@ mod tests {
         }
 
         fn finalize(&self, d: &mut Diagnostic) {
-            let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+            self.finalize_ignoring(d, &[]);
+        }
+
+        fn finalize_ignoring(&self, d: &mut Diagnostic, patterns: &[&str]) {
+            let patterns = patterns.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            let ignore = crate::ignore::Ignore::new(&patterns, None, &[]);
             let scope = Scope {
                 root: &self.root,
                 real_root: self.root.clone(),
@@ -4496,6 +4520,155 @@ mod tests {
         let text = d.trace.unsound.join(" | ");
         assert!(text.contains("other changed"), "{text}");
         assert!(!text.contains("dir changed"), "{text}");
+    }
+
+    #[test]
+    fn an_ignored_device_change_does_not_hide_a_changed_input() {
+        let tree = Tree::new("ignore-device");
+        let moving = tree.root.join("moving.txt");
+        std::fs::write(&moving, "a").unwrap();
+        let mut d = tree.diagnostic(80);
+        std::fs::write("/dev/null", "noise").unwrap();
+        std::fs::write(&moving, "b").unwrap();
+        for path in [PathBuf::from("/dev/null"), moving] {
+            let touch = d.trace.touched.entry(path).or_default();
+            touch.read = true;
+            touch.content = true;
+        }
+        tree.finalize(&mut d);
+        let text = d.trace.unsound.join(" | ");
+        assert!(
+            text.contains("moving.txt changed while the command ran"),
+            "{text}"
+        );
+        assert!(!text.contains("/dev/null"), "{text}");
+    }
+
+    #[test]
+    fn an_ignored_regular_file_that_changes_is_still_judged() {
+        let tree = Tree::new("ignored-file");
+        std::fs::create_dir(tree.root.join("scratch")).unwrap();
+        let path = tree.root.join("scratch/input");
+        std::fs::write(&path, "a").unwrap();
+        let mut d = tree.diagnostic(80);
+        std::fs::write(&path, "b").unwrap();
+        let touch = d.trace.touched.entry(path).or_default();
+        touch.read = true;
+        touch.content = true;
+        tree.finalize_ignoring(&mut d, &["scratch"]);
+        assert!(
+            d.trace
+                .unsound
+                .iter()
+                .any(|r| r.contains("scratch/input changed")),
+            "{:?}",
+            d.trace.unsound
+        );
+    }
+
+    #[test]
+    fn an_ignored_non_device_under_dev_is_still_judged() {
+        let tree = Tree::new("ignored-dev-directory");
+        let mut d = tree.diagnostic(0);
+        d.started = Some(std::time::UNIX_EPOCH);
+        let touch = d.trace.touched.entry(PathBuf::from("/dev")).or_default();
+        touch.read = true;
+        touch.listed = true;
+        tree.finalize(&mut d);
+        assert!(
+            d.trace.unsound.iter().any(|r| r.contains("/dev changed")),
+            "{:?}",
+            d.trace.unsound
+        );
+    }
+
+    #[test]
+    fn a_nonignored_device_is_still_judged() {
+        let tree = Tree::new("nonignored-device");
+        std::os::unix::fs::symlink("/dev", tree.root.join("device")).unwrap();
+        let path = tree.root.join("device/null");
+        let mut d = tree.diagnostic(80);
+        std::fs::write("/dev/null", "noise").unwrap();
+        let touch = d.trace.touched.entry(path).or_default();
+        touch.read = true;
+        touch.content = true;
+        tree.finalize(&mut d);
+        assert!(
+            d.trace
+                .unsound
+                .iter()
+                .any(|r| r.contains("device/null changed")),
+            "{:?}",
+            d.trace.unsound
+        );
+    }
+
+    #[test]
+    fn a_device_reached_through_an_ignored_symlink_is_still_judged() {
+        let tree = Tree::new("ignored-device-alias");
+        std::fs::create_dir(tree.root.join("scratch")).unwrap();
+        std::os::unix::fs::symlink("/dev", tree.root.join("scratch/link")).unwrap();
+        let path = tree.root.join("scratch/link/null");
+        let mut d = tree.diagnostic(80);
+        std::fs::write("/dev/null", "noise").unwrap();
+        let touch = d.trace.touched.entry(path).or_default();
+        touch.read = true;
+        touch.content = true;
+        tree.finalize_ignoring(&mut d, &["scratch"]);
+        assert!(
+            d.trace
+                .unsound
+                .iter()
+                .any(|r| r.contains("scratch/link/null changed")),
+            "{:?}",
+            d.trace.unsound
+        );
+    }
+
+    #[test]
+    fn an_ignored_symlink_to_a_device_is_still_judged() {
+        let tree = Tree::new("ignored-link-to-device");
+        std::fs::create_dir(tree.root.join("scratch")).unwrap();
+        let path = tree.root.join("scratch/link");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let mut d = tree.diagnostic(80);
+        std::fs::write("/dev/null", "noise").unwrap();
+        let touch = d.trace.touched.entry(path).or_default();
+        touch.read = true;
+        touch.content = true;
+        tree.finalize_ignoring(&mut d, &["scratch"]);
+        assert!(
+            d.trace
+                .unsound
+                .iter()
+                .any(|r| r.contains("scratch/link changed")),
+            "{:?}",
+            d.trace.unsound
+        );
+    }
+
+    #[test]
+    fn a_replaced_ignored_symlink_is_still_judged() {
+        let tree = Tree::new("replaced-ignored-link");
+        std::fs::create_dir(tree.root.join("scratch")).unwrap();
+        std::fs::write(tree.root.join("input.txt"), "original").unwrap();
+        let alias = tree.root.join("scratch/link");
+        std::os::unix::fs::symlink("../input.txt", &alias).unwrap();
+        let mut d = tree.diagnostic(80);
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::write(&alias, "replacement").unwrap();
+        let touch = d.trace.touched.entry(alias).or_default();
+        touch.read = true;
+        touch.content = true;
+        tree.finalize_ignoring(&mut d, &["scratch"]);
+        assert!(
+            d.trace
+                .unsound
+                .iter()
+                .any(|r| r.contains("scratch/link changed")),
+            "{:?}",
+            d.trace.unsound
+        );
     }
 
     #[test]
