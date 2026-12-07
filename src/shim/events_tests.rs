@@ -318,7 +318,7 @@ fn framing_hello_sequence_and_record_validation_are_fail_closed() {
         ("not json\n".to_owned(), "not a JSON object"),
         ("[]\n".to_owned(), "not a JSON object"),
         ("{\"t\":\"env\",\"op\":\"enum\",\"seq\":0}\n".to_owned(), "first event"),
-        (HELLO.replace("\"v\":1", "\"v\":2"), "unsupported"),
+        (HELLO.replace("\"v\":1", "\"v\":3"), "unsupported"),
         (HELLO.replace("fixture", "another"), "run token"),
         (HELLO.replace("\"fake\"", "\"unknown\""), "unknown event runtime"),
         (HELLO.replace("0123456789abcdef", "fedcba9876543210"), "filename"),
@@ -344,12 +344,52 @@ fn framing_hello_sequence_and_record_validation_are_fail_closed() {
 }
 
 #[test]
-fn empty_and_synchronous_files_need_no_bye() {
+fn empty_stream_refuses_but_synchronous_hello_needs_no_bye() {
     let fixture = Fixture::new();
-    fixture.write(INSTANCE, "");
-    assert!(fixture.read().problems.is_empty());
+    fixture.write(
+        INSTANCE,
+        include_bytes!("../../shims/protocol/bad-empty.ndjson"),
+    );
+    assert_eq!(
+        fixture.read().problems,
+        ["the event stream of process 1 has no opening record"]
+    );
     fixture.write(INSTANCE, HELLO);
     assert!(fixture.read().problems.is_empty());
+    fixture.write(INSTANCE, HELLO.replace("\"v\":1", "\"v\":2"));
+    assert!(fixture.read().problems.is_empty());
+}
+
+#[test]
+fn post_bye_and_out_of_order_v2_records_refuse() {
+    let fixture = Fixture::new();
+    fixture.write(
+        INSTANCE,
+        include_bytes!("../../shims/protocol/bad-after-bye.ndjson"),
+    );
+    assert_eq!(
+        fixture.read().problems,
+        ["the event stream of process 1 continues after bye"]
+    );
+    let v2_hello = HELLO.replace("\"v\":1", "\"v\":2");
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{v2_hello}{{\"t\":\"env\",\"op\":\"enum\",\"seq\":2}}\n{{\"t\":\"bye\",\"seq\":1}}\n"
+        ),
+    );
+    assert!(fixture
+        .read()
+        .problems
+        .iter()
+        .any(|problem| problem.contains("order")));
+    fixture.write(
+        INSTANCE,
+        format!(
+            "{HELLO}{{\"t\":\"env\",\"op\":\"enum\",\"seq\":2}}\n{{\"t\":\"bye\",\"seq\":1}}\n"
+        ),
+    );
+    assert!(fixture.read().problems.is_empty(), "v1 remains readable");
 }
 
 #[test]
