@@ -460,6 +460,7 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
 #[derive(Clone, Copy)]
 enum SlotCase {
     Forced,
+    ForcedIgnored,
     Command,
     File,
     ForcedDynamic,
@@ -481,7 +482,9 @@ fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
         fs::write(root.join("read.sh"), named_script).unwrap();
     }
     let script = match case {
-        SlotCase::Forced | SlotCase::Command | SlotCase::IgnoredNamed => named_script,
+        SlotCase::Forced | SlotCase::ForcedIgnored | SlotCase::Command | SlotCase::IgnoredNamed => {
+            named_script
+        }
         SlotCase::File => "sh read.sh",
         SlotCase::ForcedDynamic => {
             r#"cat input >/dev/null; prefix=GIT_CONFIG_KEY_; slot=1; eval "printf '%s\n' \"\${$prefix$slot}\"""#
@@ -513,10 +516,13 @@ fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
                 "--ignore-env",
                 "GIT_CONFIG_VALUE_0",
             ]);
-        if matches!(case, SlotCase::Forced | SlotCase::ForcedDynamic) {
+        if matches!(
+            case,
+            SlotCase::Forced | SlotCase::ForcedIgnored | SlotCase::ForcedDynamic
+        ) {
             cmd.args(["--env", "GIT_CONFIG_KEY_1"]);
         }
-        if matches!(case, SlotCase::IgnoredNamed) {
+        if matches!(case, SlotCase::ForcedIgnored | SlotCase::IgnoredNamed) {
             cmd.args(["--ignore-env", "GIT_CONFIG_KEY_1"]);
         }
         if with_count {
@@ -605,6 +611,12 @@ fn file_named_appended_git_slot_tracks_the_supplied_value() {
 #[test]
 fn forced_dynamic_appended_git_slot_tracks_the_supplied_value() {
     appended_git_slot_tracks_supplied_value(SlotCase::ForcedDynamic);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_appended_git_slot_overrides_explicit_ignore() {
+    appended_git_slot_tracks_supplied_value(SlotCase::ForcedIgnored);
 }
 
 #[cfg(target_os = "linux")]
