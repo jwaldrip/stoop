@@ -1011,7 +1011,11 @@ mod env_diagnostics_tests {
             remote: None,
         };
         let matching = relevant_environment(&cx, &proof).unwrap();
-        assert!(matching.saved.is_empty() && matching.current.is_empty());
+        // Appended Git slots may be counted by a full environment; the excluded names stay out.
+        assert!(matching.saved.is_empty());
+        assert!(names
+            .iter()
+            .all(|name| !matching.current.contains_key(name)));
         cx.env_excluded.clear();
         cx.env_now = names
             .into_iter()
@@ -1282,9 +1286,14 @@ mod env_diagnostics_tests {
             remote: None,
         };
         let old_env = relevant_environment(&cx, &older).unwrap();
-        assert_eq!(
-            old_env.saved, old_env.current,
-            "main's no-hook decision changes"
+        // The appended Git slots are part of a full-environment comparison now. A proof
+        // recorded before they were bound cannot vouch for them, so only those may differ.
+        let slots = maintenance_slot_names(maintenance_count().unwrap());
+        assert!(old_env.saved.is_empty(), "{:?}", old_env.saved);
+        assert!(
+            !old_env.current.is_empty() && old_env.current.keys().all(|name| slots.contains(name)),
+            "{:?}",
+            old_env.current
         );
         let enum_env = relevant_environment(&cx, &enumerated).unwrap();
         assert!(enum_env.current.contains_key("GITHUB_NEW"));
@@ -9093,12 +9102,14 @@ mod maintenance_guard_tests {
             oid: None,
             oid_basis: None,
         };
-        let mut opts = Opts::default();
-        opts.ignore_env = vec![
-            "GIT_CONFIG_COUNT".into(),
-            "GIT_CONFIG_KEY_0".into(),
-            "GIT_CONFIG_VALUE_0".into(),
-        ];
+        let opts = Opts {
+            ignore_env: vec![
+                "GIT_CONFIG_COUNT".into(),
+                "GIT_CONFIG_KEY_0".into(),
+                "GIT_CONFIG_VALUE_0".into(),
+            ],
+            ..Opts::default()
+        };
         let mention = command_mentions(&opts);
         let names: Vec<_> = maintenance_slot_names(0)
             .into_iter()
