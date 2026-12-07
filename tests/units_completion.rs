@@ -472,9 +472,14 @@ fn c14_changed_git_slot_value_misses_the_whole_guard() {
         "{}",
         stderr(&explained)
     );
+    // The roster already has unit proofs, so explain names that before the environment.
     assert!(
+        stderr(&explained).contains("stoop: would run full "),
+        "{}",
         stderr(&explained)
-            .contains("no attribution pass: the environment changed since the last full run"),
+    );
+    assert!(
+        !stderr(&explained).contains("would run an attribution pass"),
         "{}",
         stderr(&explained)
     );
