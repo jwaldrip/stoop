@@ -175,10 +175,6 @@ fn node_read_esm_events() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_read_recorded_and_esm_exports() {
     check_node_read_recorded_and_esm_exports(true);
 }
@@ -241,20 +237,12 @@ fn node_dynamic_env_events() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_dynamic_env_diagnostic_and_recording() {
     check_node_dynamic_env_diagnostic_and_recording(true);
 }
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
     let Some(node) = node() else { return };
     if !tracer() {
@@ -292,10 +280,6 @@ fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_spec_end_to_end_steps_one_to_three() {
     let Some(node) = node() else { return };
     let argv = [node.to_str().unwrap(), "read.mjs"];
@@ -410,10 +394,6 @@ fn node_enum_and_spawn_events() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_enum_and_spawn_suppression() {
     check_node_enum_and_spawn_suppression(true);
 }
@@ -457,10 +437,6 @@ fn node_exec_does_not_log_shell_command_contents() {
 
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_tracer_miss_refuses() {
     let Some(node) = node() else { return };
     if !tracer() {
@@ -881,10 +857,6 @@ fn node_inert_on_invalid_session_and_fault() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_injected_fault_refuses_recording() {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-injected-fault");
@@ -1735,24 +1707,13 @@ fn node_yarn_pnp_preload_events() {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
 fn node_yarn_pnp_preload_order() {
     check_node_yarn_pnp_preload_order(true);
 }
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
-)]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "measures 50 traced child startups and 10,000 distinct file reads"
-)]
+#[ignore = "measures 50 traced child startups and 10,000 distinct file reads"]
 fn node_budget() {
     let Some(node) = node() else { return };
     if !tracer() {
