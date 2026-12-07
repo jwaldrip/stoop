@@ -636,40 +636,40 @@ fn missing_written_event_stream_refuses_recording() {
 
 #[cfg(unix)]
 #[test]
-fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
+fn pinned_reader_refuses_empty_and_accepts_synchronous_stream_without_bye() {
     let fixture = Fixture::new();
     let fake = super::super::runtimes::by_id("fake").unwrap();
     let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
     let launch = session.launch().unwrap().unwrap();
-    fs::write(launch.events().join("1-0123456789abcdef.ndjson"), b"").unwrap();
+    let empty = launch.events().join("1-0123456789abcdef.ndjson");
+    fs::write(&empty, b"").unwrap();
+    assert_eq!(
+        launch.read().problems,
+        ["the event stream of process 1 has no opening record"]
+    );
+    fs::remove_file(empty).unwrap();
+    let name = "2-0123456789abcdef.ndjson";
     let hello = format!(
         "{{\"t\":\"hello\",\"v\":1,\"run\":\"{}\",\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":2,\"ppid\":0,\"inst\":\"0123456789abcdef\",\"sync\":true,\"seq\":0}}\n",
         launch.token
     );
-    fs::write(launch.events().join("2-0123456789abcdef.ndjson"), hello).unwrap();
+    fs::write(launch.events().join(name), hello).unwrap();
     let result = launch.read();
     assert!(result.problems.is_empty(), "{:?}", result.problems);
     assert_eq!(result.evidence.hellos["fake"], 1);
     let mut trace = crate::trace::Trace::default();
     let mut activity = crate::trace::ShimActivity::default();
-    for name in ["1-0123456789abcdef.ndjson", "2-0123456789abcdef.ndjson"] {
-        let identities = activity.event_writes.entry(name.into()).or_default();
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = fs::metadata(launch.events().join(name)).unwrap();
-            identities.insert((metadata.dev(), metadata.ino()));
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = identities;
+    let identities = activity.event_writes.entry(name.into()).or_default();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(launch.events().join(name)).unwrap();
+        identities.insert((metadata.dev(), metadata.ino()));
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = identities;
     trace.shim_activity = Some(activity);
-    trace
-        .file_command_writes
-        .insert(launch.events().join("1-0123456789abcdef.ndjson"));
-    trace
-        .file_command_writes
-        .insert(launch.events().join("2-0123456789abcdef.ndjson"));
+    trace.file_command_writes.insert(launch.events().join(name));
     launch.collect(
         &mut trace,
         &Ignore::new(&[], None, &[]),
@@ -677,6 +677,15 @@ fn pinned_reader_accepts_empty_and_synchronous_streams_without_bye() {
         &fixture.0,
     );
     assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
+#[cfg(unix)]
+fn write_hello_stream(launch: &LaunchShims, stream: &Path) {
+    let hello = format!(
+        "{{\"t\":\"hello\",\"v\":1,\"run\":\"{}\",\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":1,\"ppid\":0,\"inst\":\"0123456789abcdef\",\"sync\":true,\"seq\":0}}\n",
+        launch.token
+    );
+    fs::write(stream, hello).unwrap();
 }
 
 #[cfg(unix)]
@@ -715,7 +724,7 @@ fn collected_event_stream_requires_a_matching_traced_identity() {
         let launch = session.launch().unwrap().unwrap();
         let name = "1-0123456789abcdef.ndjson";
         let stream = launch.events().join(name);
-        fs::write(&stream, b"").unwrap();
+        write_hello_stream(&launch, &stream);
         let metadata = fs::metadata(&stream).unwrap();
         let mut activity = crate::trace::ShimActivity::default();
         match case {
@@ -775,7 +784,7 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
         let launch = session.launch().unwrap().unwrap();
         let name = "1-0123456789abcdef.ndjson";
         let stream = launch.events().join(name);
-        fs::write(&stream, b"").unwrap();
+        write_hello_stream(&launch, &stream);
         let metadata = fs::metadata(&stream).unwrap();
         let mut activity = crate::trace::ShimActivity::default();
         match case {
@@ -797,6 +806,13 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             "uncertain" => activity.uncertain = true,
             _ => unreachable!(),
         }
+        if case != "write-identity" {
+            activity
+                .event_writes
+                .entry(name.into())
+                .or_default()
+                .insert((metadata.dev(), metadata.ino()));
+        }
         let mut trace = crate::trace::Trace {
             shim_activity: Some(activity),
             ..Default::default()
@@ -808,7 +824,17 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             &fixture.0,
             &fixture.0,
         );
-        assert!(!trace.unsound.is_empty(), "{case}: {:?}", trace.unsound);
+        let expected = match case {
+            "path" | "inode" => "destructively changed runtime hook scratch",
+            "write-identity" => "identity did not reconcile",
+            "uncertain" => "scratch activity could not be inspected",
+            _ => unreachable!(),
+        };
+        assert!(
+            trace.unsound.iter().any(|reason| reason.contains(expected)),
+            "{case}: {:?}",
+            trace.unsound
+        );
         assert!(trace.shim_verified_root.is_none(), "{case}");
     }
 }
@@ -824,7 +850,7 @@ fn reconciled_scratch_root_requires_linux_evidence() {
     let launch = session.launch().unwrap().unwrap();
     let name = "1-0123456789abcdef.ndjson";
     let stream = launch.events().join(name);
-    fs::write(&stream, b"").unwrap();
+    write_hello_stream(&launch, &stream);
     let metadata = fs::metadata(&stream).unwrap();
     let mut activity = crate::trace::ShimActivity::default();
     activity

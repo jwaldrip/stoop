@@ -1,20 +1,26 @@
 #!/bin/sh
-# Emit one protocol v1 event for the debug-only fake runtime.
+# Emit one protocol v2 event for the debug-only fake runtime.
 set -f
 umask 077
 LC_ALL=C
 export LC_ALL
 
+beacon() {
+  dir=${0%/*}
+  [ -e "$dir/.stoop-hook-beacon-fake-$1" ] || :
+}
+
 folder=${STOOP_SHIM_EVENTS-}
 token=${STOOP_SHIM_RUN-}
-[ -n "$folder" ] && [ -n "$token" ] && [ -d "$folder" ] && [ ! -L "$folder" ] || exit 0
+[ -n "$folder" ] && [ -n "$token" ] || { beacon controls; exit 0; }
+[ -d "$folder" ] && [ ! -L "$folder" ] || { beacon start; exit 0; }
 uid=$(id -u 2>/dev/null; :)
 metadata=$(stat -c '%u:%a' "$folder" 2>/dev/null; :)
 case $metadata in
   *:*) ;;
   *) metadata=$(stat -f '%u:%Lp' "$folder" 2>/dev/null; :) ;;
 esac
-[ "$metadata" = "$uid:700" ] || exit 0
+[ "$metadata" = "$uid:700" ] || { beacon start; exit 0; }
 
 # ASCII names and paths need no escaping. The slower path handles arbitrary UTF-8
 # and control bytes without writing values or asking another runtime to load.
@@ -82,17 +88,24 @@ fi
 raw=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null; :)
 instance=
 for byte in $raw; do instance=$instance$byte; done
-[ "${#instance}" -eq 16 ] || exit 0
+[ "${#instance}" -eq 16 ] || { beacon start; exit 0; }
 pid=$$
 case ${PPID-0} in *[!0-9]*|'') ppid=0 ;; *) ppid=${PPID-0} ;; esac
 file=$folder/$pid-$instance.ndjson
-( set -C; : > "$file" ) 2>/dev/null || exit 0
+( set -C; : > "$file" ) 2>/dev/null || { beacon start; exit 0; }
 run=$(quote "$token")
-hello="{\"t\":\"hello\",\"v\":1,\"run\":$run,\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":$pid,\"ppid\":$ppid,\"inst\":\"$instance\",\"sync\":true,\"seq\":0}"
+hello="{\"t\":\"hello\",\"v\":2,\"run\":$run,\"rt\":\"fake\",\"rtv\":\"1\",\"pid\":$pid,\"ppid\":$ppid,\"inst\":\"$instance\",\"sync\":true,\"seq\":0}"
 # Keep each record below the pipe atomic-write minimum used by supported hosts.
 if [ "${#event}" -ge 4000 ]; then
   event='"t":"fault","why":"reference event is too long"'
 fi
-printf '%s\n' "$hello" >> "$file" || exit 0
-printf '{%s,"seq":1}\n' "$event" >> "$file" || exit 0
-printf '%s\n' '{"t":"bye","seq":2}' >> "$file" || exit 0
+printf '%s\n' "$hello" 2>/dev/null >> "$file" || { beacon start; exit 0; }
+if [ "${STOOP_SHIM_FAULT-}" = fake-beacon ]; then
+  beacon lost
+  exit 0
+fi
+printf '{%s,"seq":1}\n' "$event" 2>/dev/null >> "$file" || { beacon lost; exit 0; }
+printf '%s\n' '{"t":"bye","seq":2}' 2>/dev/null >> "$file" || { beacon lost; exit 0; }
+if [ "${STOOP_SHIM_FAULT-}" = fake-after-bye ]; then
+  printf '%s\n' '{"t":"env","op":"get","name":"GITHUB_LATE","seq":3}' 2>/dev/null >> "$file" || beacon lost
+fi

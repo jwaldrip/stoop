@@ -653,6 +653,15 @@ impl LaunchShims {
                     .push("a traced event file cannot be reconciled on this platform".into());
             }
         }
+        let redact_paths = std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|value| value == "1");
+        let beacons = beacon_problems(trace, redact_paths);
+        trace.unsound.splice(0..0, beacons);
+        #[cfg(unix)]
+        if !streams.is_empty() || !events.problems.is_empty() {
+            if let Some(problem) = events_filesystem_problem(&self.events_directory) {
+                events.problems.push(problem);
+            }
+        }
         super::compose::apply_pinned(
             trace,
             events,
@@ -667,6 +676,204 @@ impl LaunchShims {
             },
             scratch_verified.then_some(self.run.as_path()),
         );
+    }
+}
+
+fn beacon_problems(trace: &crate::trace::Trace, redact_paths: bool) -> Vec<String> {
+    let mut names = trace
+        .touched
+        .keys()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy();
+            name.strip_prefix(".stoop-hook-beacon-").map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .map(|name| {
+            let known = super::runtimes::all()
+                .iter()
+                .filter_map(|runtime| {
+                    name.strip_prefix(runtime.id)
+                        .and_then(|suffix| suffix.strip_prefix('-'))
+                        .map(|kind| (runtime.id, kind))
+                })
+                .max_by_key(|(runtime, _)| runtime.len());
+            let (runtime, kind) =
+                known.unwrap_or_else(|| name.split_once('-').unwrap_or(("unknown", &name)));
+            let runtime = if runtime.is_empty() {
+                "unknown"
+            } else {
+                runtime
+            };
+            let problem = match kind {
+                "controls" => format!("the {runtime} hook started without its run controls"),
+                "declined" => format!("the {runtime} hook declined this runtime"),
+                "start" => format!("the {runtime} hook could not start its event stream"),
+                "lost" => format!("the {runtime} hook reported lost evidence"),
+                _ => format!("the {runtime} hook reported lost evidence ({kind})"),
+            };
+            super::events::refusal_for_display(
+                &format!("runtime hook evidence: {problem}"),
+                redact_paths,
+            )
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn supported_events_filesystem(name: &str) -> bool {
+    matches!(
+        name,
+        "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "tmpfs" | "overlayfs" | "f2fs"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn supported_events_filesystem(name: &str) -> bool {
+    matches!(name, "apfs" | "hfs")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_events_filesystem(magic: u64) -> std::borrow::Cow<'static, str> {
+    match magic {
+        0xef53 => "ext4".into(),
+        0x5846_5342 => "xfs".into(),
+        0x9123_683e => "btrfs".into(),
+        0x0102_1994 => "tmpfs".into(),
+        0x794c_7630 => "overlayfs".into(),
+        0xf2f5_2010 => "f2fs".into(),
+        _ => format!("0x{magic:x}").into(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn events_filesystem_problem(directory: &File) -> Option<String> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: directory owns an open descriptor and statfs points to writable storage.
+    let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut statfs) } != 0 {
+        return Some(format!(
+            "runtime hook events filesystem could not be inspected: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unnecessary_cast)]
+    let filesystem = linux_events_filesystem(statfs.f_type as u64);
+    #[cfg(target_os = "macos")]
+    let filesystem = {
+        // SAFETY: fstatfs returns a NUL-terminated filesystem name in this field.
+        let name = unsafe { std::ffi::CStr::from_ptr(statfs.f_fstypename.as_ptr()) };
+        name.to_string_lossy()
+    };
+    (!supported_events_filesystem(&filesystem)).then(|| {
+        format!(
+            "runtime hook events are on {filesystem}, where a completed write can still be lost"
+        )
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn events_filesystem_problem(_directory: &File) -> Option<String> {
+    Some("runtime hook events filesystem could not be identified".into())
+}
+
+#[cfg(test)]
+mod collection_contract_tests {
+    use super::*;
+
+    #[test]
+    fn beacons_refuse_by_basename_and_preserve_runtime_names() {
+        let mut trace = crate::trace::Trace::default();
+        for path in [
+            "/private/tmp/hooks/.stoop-hook-beacon-node-controls",
+            "/tmp/hooks/.stoop-hook-beacon-python-declined",
+            "/tmp/hooks/.stoop-hook-beacon-fake-start",
+            "/tmp/hooks/.stoop-hook-beacon-jvm-env-lost",
+            "/tmp/hooks/.stoop-hook-beacon-fake-unrecognized",
+            "/tmp/hooks/.stoop-hook-beacon-node-write-lost",
+            "/tmp/hooks/.stoop-hook-beacon-jvm-env-unknown-kind",
+            "/tmp/hooks/.stoop-hook-beacon-malformed",
+            "/tmp/.stoop-hook-beacon-fake-lost/not-a-beacon",
+        ] {
+            trace.touched.insert(path.into(), Default::default());
+        }
+        let problems = beacon_problems(&trace, false);
+        assert_eq!(problems.len(), 8);
+        for expected in [
+            "the node hook started without its run controls",
+            "the python hook declined this runtime",
+            "the fake hook could not start its event stream",
+            "the jvm-env hook reported lost evidence",
+            "the fake hook reported lost evidence (unrecognized)",
+            "the node hook reported lost evidence (write-lost)",
+            "the jvm-env hook reported lost evidence (unknown-kind)",
+            "the unknown hook reported lost evidence (malformed)",
+        ] {
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem == &format!("runtime hook evidence: {expected}")),
+                "{problems:?}"
+            );
+        }
+        let redacted = beacon_problems(&trace, true);
+        assert!(redacted
+            .iter()
+            .all(|problem| problem == "runtime hook evidence: [details redacted]"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn events_filesystem_allowlist_fails_closed() {
+        #[cfg(target_os = "linux")]
+        let supported = [
+            "ext2",
+            "ext3",
+            "ext4",
+            "xfs",
+            "btrfs",
+            "tmpfs",
+            "overlayfs",
+            "f2fs",
+        ]
+        .as_slice();
+        #[cfg(target_os = "macos")]
+        let supported = ["apfs", "hfs"].as_slice();
+        for name in supported {
+            assert!(supported_events_filesystem(name), "{name}");
+        }
+        for name in ["nfs", "fuse", "smbfs", "0x0", "", "APFS"] {
+            assert!(!supported_events_filesystem(name), "{name}");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(!supported_events_filesystem("apfs"));
+        #[cfg(target_os = "macos")]
+        assert!(!supported_events_filesystem("tmpfs"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_events_filesystem_magic_maps_supported_types() {
+        for magic in [
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0x0102_1994,
+            0x794c_7630,
+            0xf2f5_2010,
+        ] {
+            assert!(
+                supported_events_filesystem(&linux_events_filesystem(magic)),
+                "{magic:x}"
+            );
+        }
+        assert!(!supported_events_filesystem(&linux_events_filesystem(
+            0x6969
+        )));
     }
 }
 
