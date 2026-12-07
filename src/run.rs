@@ -6835,6 +6835,157 @@ mod tests {
     }
 
     #[test]
+    fn shared_candidate_import_rejects_forged_and_contested_passes() {
+        use std::os::unix::net::UnixListener;
+
+        fn accepted(proof: Proof, key: &str, label: &str, contested: bool) -> (usize, usize) {
+            let root = std::env::temp_dir()
+                .join(format!("stoop-pass-import-{}-{label}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let socket = root.join("relay.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (pathset, _) = proof.shared_index().unwrap();
+            let path_bytes = serde_json::to_vec(&pathset.paths).unwrap();
+            let path_hash = blake3::hash(&path_bytes).to_hex().to_string();
+            let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
+            let proof_bytes = proof.shared_bytes(&argv);
+            let proof_hash = blake3::hash(&proof_bytes).to_hex().to_string();
+            let pass = crate::pass::Pass {
+                signature: proof.signature(key),
+                proof_hash: proof_hash.clone(),
+                origin: crate::pass::Origin {
+                    run_id: "42".into(),
+                    run_attempt: 1,
+                },
+                contested_by: contested.then(|| crate::pass::Origin {
+                    run_id: "43".into(),
+                    run_attempt: 1,
+                }),
+            };
+            let expected_key = key.to_owned();
+            let reference = crate::pass::PathsetRef {
+                id: pathset.id,
+                blob_hash: path_hash.clone(),
+            };
+            let server = std::thread::spawn(move || {
+                for phase in 0..3 {
+                    let timeout = if contested && phase == 2 {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    let deadline = Instant::now() + timeout;
+                    let (mut stream, _) = loop {
+                        match listener.accept() {
+                            Ok(connection) => break connection,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && contested
+                                    && phase == 2 =>
+                            {
+                                return;
+                            }
+                            Err(error) => panic!("fake relay accept: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let request =
+                        crate::pass::read_frame::<crate::pass::Request>(&mut stream).unwrap();
+                    let response = match (phase, request) {
+                        (
+                            0,
+                            crate::pass::Request::BlobGet {
+                                hash, offset: 0, ..
+                            },
+                        ) if hash == path_hash => crate::pass::Response::Blob {
+                            hash,
+                            offset: 0,
+                            total: path_bytes.len() as u64,
+                            data: crate::pass::encode_chunk(&path_bytes),
+                        },
+                        (1, crate::pass::Request::Find { key, probes })
+                            if key == expected_key && probes.len() == 1 =>
+                        {
+                            crate::pass::Response::Found {
+                                passes: vec![pass.clone()],
+                            }
+                        }
+                        (
+                            2,
+                            crate::pass::Request::BlobGet {
+                                hash, offset: 0, ..
+                            },
+                        ) if hash == proof_hash => crate::pass::Response::Blob {
+                            hash,
+                            offset: 0,
+                            total: proof_bytes.len() as u64,
+                            data: crate::pass::encode_chunk(&proof_bytes),
+                        },
+                        _ => panic!("unexpected fake relay request"),
+                    };
+                    crate::pass::write_frame(&mut stream, &response).unwrap();
+                }
+            });
+            let client = crate::pass::Client::for_test(socket);
+            let result =
+                shared_candidates(&client, key, &root, vec![reference], &BTreeSet::new(), None)
+                    .unwrap();
+            server.join().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            (result.proofs.len(), result.contested.len())
+        }
+
+        let plain_argv = vec![OsString::from("echo"), OsString::from("ok")];
+        let plain_key = default_key(&plain_argv, "", None);
+        let mut plain: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": ["echo", "ok"], "cwd":"", "env": {}, "inputs":[]
+        }))
+        .unwrap();
+        assert_eq!(
+            accepted(plain.clone(), &plain_key, "plain-good", false),
+            (1, 0)
+        );
+        assert_eq!(
+            accepted(plain.clone(), &plain_key, "contested", true),
+            (0, 1)
+        );
+        plain.argv[1] = "forged".into();
+        assert_eq!(accepted(plain, &plain_key, "plain-bad", false), (0, 0));
+
+        let args = vec![OsString::from("argument")];
+        let identity = crate::stepkey::ShellIdentity::new(
+            &blake3::hash(b"echo ok"),
+            "workflow".into(),
+            "job".into(),
+            "".into(),
+            &args,
+            None,
+        );
+        let shell_key = identity.key(None).unwrap();
+        let mut shell: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": ["bash","--noprofile","--norc","-eo","pipefail","--","/tmp/step","argument"],
+            "cwd":"", "env": {}, "inputs":[]
+        })).unwrap();
+        shell.shell_identity = Some(identity);
+        assert_eq!(
+            accepted(shell.clone(), &shell_key, "shell-good", false),
+            (1, 0)
+        );
+        shell.shell_identity.as_mut().unwrap().job = "forged".into();
+        assert_eq!(accepted(shell, &shell_key, "shell-bad", false), (0, 0));
+    }
+
+    #[test]
     fn pass_env_requires_exact_names_and_explicit_flag() {
         assert!(parse_pass_env(None, false).unwrap().is_empty());
         assert!(parse_pass_env(Some(OsStr::new(" ,  ")), false)
