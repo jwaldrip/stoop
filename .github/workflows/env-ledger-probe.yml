@@ -1,11 +1,11 @@
-name: Git slot negative control
+name: Relevance correction probe
 on:
   push:
     branches: [probe/env-ledger-01]
 permissions:
   contents: read
 jobs:
-  negative-control:
+  relevance:
     runs-on: ubuntu-24.04-arm
     env:
       STOOP_REPORT: "off"
@@ -13,17 +13,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Reproduce false hits
-        # stoop: unwrapped -- the regression starts its own tracer
+      - name: Exercise relevance and cache regressions
+        # stoop: unwrapped -- these targeted regressions start their own tracer
         run: |
-          set +e
-          for test in forced_appended_git_slot_tracks_the_supplied_value named_appended_git_slot_tracks_the_supplied_value; do
-            cargo test --locked --test ledger_e2e "$test" -- --exact --nocapture > "$RUNNER_TEMP/$test.log" 2>&1
-            status=$?
-            cat "$RUNNER_TEMP/$test.log"
-            if [ "$status" -eq 0 ] || ! grep -Fq 'stoop: skip' "$RUNNER_TEMP/$test.log"; then
-              echo "The expected false skip did not reproduce for $test"
-              exit 1
-            fi
-          done
-          echo 'Both false skips reproduced'
+          cargo test --locked --bin stoop run::maintenance_guard_tests::generated_git_
+          cargo test --locked --bin stoop run::env_diagnostics_tests::inferred_non_utf8_name_does_not_hide_a_distinct_changed_key -- --exact
+          cargo test --locked --bin stoop run::env_diagnostics_tests::newly_counted_unset_name_is_reported_as_unset -- --exact
+          cargo test --locked --bin stoop run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses -- --exact
+          cargo test --locked --test ledger_e2e git_overrides_are_not_inputs_and_skips_report_saved_time -- --exact
+          cargo test --locked --test ledger_e2e appended_git_slot
+          cargo test --locked --test ledger_e2e environment_dump_binds_generated_git_slots -- --exact
+          cargo test --locked --test ledger_e2e unmentioned_generated_git_slots_remain_skippable -- --exact
+          cargo test --locked --test ledger_e2e explicitly_ignored_generated_git_slot_remains_exempt -- --exact
+          STOOP_REQUIRE_SHIM_FAKE=1 cargo test --locked --test shim_core hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it -- --exact
+          cargo test --locked --test stale_cache an_unchecked_changed_input_refuses_even_if_read_and_keeps_status -- --exact
+          cargo test --locked --test units_decide explain_before_any_unit_proof_prints_what_the_switch_off_prints -- --exact
+          cargo test --locked --test units_decide explain_of_a_disabled_suite_prints_what_the_switch_off_prints -- --exact
