@@ -770,13 +770,19 @@ struct PublicationStage {
     lease: DependencyLease,
 }
 
+struct CachedPathsets {
+    expires: Instant,
+    values: Vec<PathsetRef>,
+    next_cursor: Option<String>,
+}
+
 struct Server {
     instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
     progress: Arc<Progress>,
     directory: File,
-    pathsets: Mutex<HashMap<(String, Option<String>), (Instant, Vec<PathsetRef>, Option<String>)>>,
+    pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
     uploads: Mutex<HashMap<(i32, String), Upload>>,
     publications: Mutex<HashMap<String, PublicationStage>>,
     dependency_slots: Arc<AtomicUsize>,
@@ -1080,7 +1086,7 @@ fn flush(server: &Server, ms: u64) -> Response {
             publish_failed: counts.publish_failed,
             failed: counts.failed,
             pending: counts.queued - counts.done,
-            failure_reason: counts.failure_reason.clone(),
+            failure_reason: counts.failure_reason,
         },
     }
 }
@@ -1192,11 +1198,11 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
     }
     let cache_key = (key.clone(), cursor.clone());
     if let Ok(cache) = server.pathsets.lock() {
-        if let Some((expires, pathsets, next_cursor)) = cache.get(&cache_key) {
-            if *expires > Instant::now() {
+        if let Some(page) = cache.get(&cache_key) {
+            if page.expires > Instant::now() {
                 return Response::Pathsets {
-                    pathsets: pathsets.clone(),
-                    next_cursor: next_cursor.clone(),
+                    pathsets: page.values.clone(),
+                    next_cursor: page.next_cursor.clone(),
                 };
             }
         }
@@ -1240,11 +1246,11 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
                 }
                 cache.insert(
                     cache_key,
-                    (
-                        Instant::now() + Duration::from_secs(1),
-                        pathsets.clone(),
-                        next_cursor.clone(),
-                    ),
+                    CachedPathsets {
+                        expires: Instant::now() + Duration::from_secs(1),
+                        values: pathsets.clone(),
+                        next_cursor: next_cursor.clone(),
+                    },
                 );
             }
             Response::Pathsets {

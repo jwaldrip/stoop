@@ -52,12 +52,19 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
         command
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env("HOME", &self.root)
+            .env("TMPDIR", &self.root)
+            .env("STOOP_STORE", self.root.join("store"))
+            .env("STOOP_REPORT", "off")
             .current_dir(&self.root)
             .env("RUNNER_TEMP", &self.root)
             .env("STOOP_PASS", &self.socket)
-            .env("STOOP_PASS_MODE", "on")
-            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
-            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+            .env("STOOP_PASS_MODE", "on");
         command
     }
 
