@@ -5186,6 +5186,20 @@ mod tests {
     }
 
     #[test]
+    fn a_truncation_through_a_live_alias_destroys_the_stream() {
+        let (tree, mut observer, events) = shim_observer("shim-live-alias");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let event = alias.join("1-0123456789abcdef.ndjson");
+        std::fs::write(events.join("1-0123456789abcdef.ndjson"), b"{}\n").unwrap();
+        observer.shim_open(&event, O_WRONLY | O_APPEND | O_CREAT);
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_TRUNC);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.destructive_paths.contains(&event));
+        assert!(!activity.uncertain);
+    }
+
+    #[test]
     fn a_directory_reached_through_a_symbolic_link_is_placed_by_identity() {
         let (tree, observer, events) = shim_observer("shim-identity");
         let alias = tree.root.join("alias");

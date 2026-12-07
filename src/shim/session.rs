@@ -540,6 +540,8 @@ impl LaunchShims {
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]
         let mut scratch_verified = false;
+        #[allow(unused_mut)]
+        let mut destructive_found = false;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -590,12 +592,7 @@ impl LaunchShims {
                         .collect::<std::collections::HashSet<_>>();
                     destructive || !activity.destructive_inodes.is_disjoint(&known_inodes)
                 };
-                if destructive {
-                    events.problems.insert(
-                        0,
-                        "a command destructively changed runtime hook scratch".into(),
-                    );
-                }
+                destructive_found = destructive;
                 if activity.uncertain {
                     events
                         .problems
@@ -617,7 +614,7 @@ impl LaunchShims {
                                 .push("a traced event file identity did not reconcile".into());
                         }
                     }
-                    scratch_verified = events.problems.is_empty();
+                    scratch_verified = events.problems.is_empty() && !destructive_found;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -654,10 +651,17 @@ impl LaunchShims {
             }
         }
         let redact_paths = std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|value| value == "1");
-        let beacons = beacon_problems(trace, redact_paths);
-        trace.unsound.splice(0..0, beacons);
+        let mut leading = beacon_problems(trace, redact_paths);
+        if destructive_found {
+            // The destructive act leads the refusal; the tracer's path reasons follow it.
+            leading.push(super::events::refusal_for_display(
+                "runtime hook evidence: a command destructively changed runtime hook scratch",
+                redact_paths,
+            ));
+        }
+        trace.unsound.splice(0..0, leading);
         #[cfg(unix)]
-        if !streams.is_empty() || !events.problems.is_empty() {
+        if !streams.is_empty() || !events.problems.is_empty() || destructive_found {
             if let Some(problem) = events_filesystem_problem(&self.events_directory) {
                 events.problems.push(problem);
             }

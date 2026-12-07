@@ -113,10 +113,11 @@ fn planned_hooks_match_injected_hooks_without_requiring_events() {
     assert!(!events.exists());
 
     let launch = session.launch().unwrap().unwrap();
-    let mut trace = crate::trace::Trace {
-        shim_activity: Some(Default::default()),
-        ..Default::default()
-    };
+    let mut trace = crate::trace::Trace::default();
+    #[cfg(unix)]
+    {
+        trace.shim_activity = Some(Default::default());
+    }
     launch.collect(
         &mut trace,
         &Ignore::new(&[], None, &[]),
@@ -818,6 +819,10 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             ..Default::default()
         };
         trace.file_command_writes.insert(stream);
+        // The tracer already holds a path reason. The hook's finding still leads.
+        trace
+            .unsound
+            .push("a path changed while the command ran".into());
         launch.collect(
             &mut trace,
             &Ignore::new(&[], None, &[]),
@@ -835,6 +840,13 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             "{case}: {:?}",
             trace.unsound
         );
+        if matches!(case, "path" | "inode") {
+            assert!(
+                trace.unsound[0].contains(expected),
+                "{case}: {:?}",
+                trace.unsound
+            );
+        }
         assert!(trace.shim_verified_root.is_none(), "{case}");
     }
 }
