@@ -3,6 +3,7 @@
 #[cfg(debug_assertions)]
 mod fake;
 mod node;
+mod python;
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -73,7 +74,7 @@ static RUNTIMES: &[Runtime] = &[
     node::RUNTIME,
     stub!("bun", true),
     stub!("deno", false),
-    stub!("python", true),
+    python::RUNTIME,
     stub!("ruby", true),
     stub!("perl", true),
     stub!("php", true),
@@ -185,8 +186,8 @@ mod tests {
     #[test]
     fn registry_has_every_stub_with_no_default_runtime() {
         for id in [
-            "bun", "deno", "python", "ruby", "perl", "php", "jvm", "jvm-env", "dotnet", "beam",
-            "lua", "r", "julia", "native",
+            "bun", "deno", "ruby", "perl", "php", "jvm", "jvm-env", "dotnet", "beam", "lua", "r",
+            "julia", "native",
         ] {
             let runtime = by_id(id).expect("registered runtime");
             assert!(!runtime.default_on);
@@ -205,17 +206,15 @@ mod tests {
 
     #[test]
     fn explicit_stubs_do_not_claim_to_be_installed() {
-        for id in ["python", "ruby"] {
-            let selected = select(Some(OsStr::new(id)), true).unwrap();
-            assert_eq!(selected.len(), 1);
-            let ctx = PlanCtx {
-                install: Path::new("."),
-                events: Path::new("."),
-                token: "run",
-                get: &|_| None,
-            };
-            assert!(matches!((selected[0].plan)(&ctx), Err(Skip(_))));
-        }
+        let selected = select(Some(OsStr::new("ruby")), true).unwrap();
+        assert_eq!(selected.len(), 1);
+        let ctx = PlanCtx {
+            install: Path::new("."),
+            events: Path::new("."),
+            token: "run",
+            get: &|_| None,
+        };
+        assert!(matches!((selected[0].plan)(&ctx), Err(Skip(_))));
     }
 
     #[cfg(debug_assertions)]
