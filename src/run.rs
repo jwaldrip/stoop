@@ -5099,7 +5099,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.report.reason.clone_from(why);
-        runtime.report.reason_code = reported_reason_code(*reason_code, why);
+        runtime.report.reason_code = reported_reason_code(reason_code, why);
     });
     if o.no_record {
         return Outcome {
