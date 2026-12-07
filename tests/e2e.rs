@@ -2219,7 +2219,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
     let (_, run_output) = environment_diagnostic(&capped, "run", &vars);
     for name in &names {
         assert!(
-            run_output.contains(&format!("env `{name}` changed (added)")),
+            !run_output.contains(&format!("env `{name}` changed")),
             "{run_output}"
         );
     }
