@@ -1,0 +1,29 @@
+name: PR262 Node descriptor guard probe
+on:
+  push:
+    branches: [probe/pr262-node-guard]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: macOS Node descriptor guard
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install locked tool fixtures
+        run: |
+          npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+          cd tests/fixtures/shim/node/pnp
+          node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
+      - name: Exercise Yarn preload recording
+        # stoop: unwrapped -- this test starts the tracer being diagnosed
+        run: cargo test --locked --features fault-injection --test shim_node node_yarn_pnp_preload_order -- --exact --nocapture --test-threads=1
