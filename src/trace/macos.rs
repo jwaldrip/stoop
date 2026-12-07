@@ -686,21 +686,28 @@ impl Observer {
     /// is a message from DTrace or sudo about a loss or an error, so it is never a clean run.
     pub fn tracer_stderr(&mut self, lines: usize, first: &str) {
         self.losses += lines.max(1);
-        if first.contains("dtrace: error")
+        let unreadable = first.contains("dtrace: error")
             && first.contains("syscall::")
-            && first.contains("invalid address")
-        {
-            self.flag(USER_BUFFER_UNREADABLE);
+            && first.contains("invalid address");
+        let mut reason =
+            String::with_capacity(USER_BUFFER_UNREADABLE.len() + first.len().min(600) + 41);
+        if unreadable {
+            reason.push_str(USER_BUFFER_UNREADABLE);
+            reason.push_str(": ");
         }
-        self.flag(format!(
-            "the tracer wrote to its error stream: {}",
-            first
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .take(600)
-                .collect::<String>()
-                .replace('\n', " / ")
-        ));
+        reason.push_str("the tracer wrote to its error stream: ");
+        for ch in first
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(600)
+        {
+            if ch == '\n' {
+                reason.push_str(" / ");
+            } else {
+                reason.push(ch);
+            }
+        }
+        self.flag(reason);
     }
 
     fn queue(&mut self, ts: u64, pid: u32, record: Record) {
@@ -3377,10 +3384,9 @@ mod tests {
         );
         let d = finished(o);
         assert_eq!(d.losses, 1);
-        assert_eq!(reasons(&d).first(), Some(&USER_BUFFER_UNREADABLE));
-        assert!(reasons(&d)
-            .iter()
-            .any(|reason| reason.contains("error stream")));
+        let first = reasons(&d)[0];
+        assert!(first.starts_with(USER_BUFFER_UNREADABLE));
+        assert!(first.contains("error stream") && first.contains("syscall::open:return"));
     }
 
     #[test]
