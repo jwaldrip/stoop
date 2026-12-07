@@ -1,0 +1,74 @@
+name: Environment slot regression probe
+on:
+  push:
+    branches: [probe/env-slot-03]
+permissions:
+  contents: read
+jobs:
+  fixed:
+    name: fixed code
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install shells
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Check affected lookup and trace paths
+        run: |
+          cargo test --locked --bin stoop run::lookup_seen_tests::namespace_instance_changes_preserve_proof_only_with_marker -- --exact
+          cargo test --locked --bin stoop run::lookup_seen_tests::lookup_reuses_only_missed_inputs_and_leaves_hits_and_outputs_unrecorded -- --exact
+          cargo test --locked --bin stoop run::reason_override_tests::forced_hit_updates_the_runtime_reason_and_code -- --exact
+          cargo test --locked --test ledger_e2e appended_git_slot
+          cargo test --locked --test shim_core hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it -- --exact
+          cargo test --locked --test shim_core fake_unit_only_unset_name_refuses_the_unit_proof -- --exact
+          cargo test --locked --test units_unit_env uenv_u3_a_subset_launch_reads_its_test_under_unit_env -- --exact
+          cargo test --locked --test units_evidence a_tracer_start_failure_restores_unit_env_after_each_launch_attempt -- --exact
+          cargo test --locked --test units_floor a_grouped_launch_reading_a_members_output_is_not_a_breach -- --exact
+          cargo test --locked --test units_decide t13_explain_and_the_run_agree_in_every_state -- --exact
+          cargo test --locked --test units_completion c12_explain_with_a_bundle_and_no_unit_proof_names_the_full_form -- --exact
+          cargo test --locked --test e2e unnamed_ordinary_name_skips_and_a_repository_mention_runs -- --exact
+  baseline:
+    name: baseline source with fixed-code regression tests
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Restore baseline source only
+        run: |
+          git checkout dd1506ee34ca441a2092dd5fb6d0ebcaebe23176 -- src
+          git diff --quiet HEAD -- tests
+      - name: Prove the baseline false skips
+        run: |
+          for test in forced_appended_git_slot_tracks_the_supplied_value named_appended_git_slot_tracks_the_supplied_value; do
+            set +e
+            cargo test --locked --test ledger_e2e "$test" -- --exact --nocapture > "$RUNNER_TEMP/$test.log" 2>&1
+            status=$?
+            set -e
+            cat "$RUNNER_TEMP/$test.log"
+            if [ "$status" -ne 101 ] || ! grep -Fq "test $test ... FAILED" "$RUNNER_TEMP/$test.log" || ! grep -Fq 'stoop: skip' "$RUNNER_TEMP/$test.log"; then
+              echo "BASELINE FALSE SKIP NOT REPRODUCED: $test (exit $status)"
+              exit 1
+            fi
+          done
+          echo 'BASELINE FALSE SKIPS REPRODUCED'
+      - name: Prove the baseline unset hook slot
+        run: |
+          test=hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it
+          set +e
+          cargo test --locked --test shim_core "$test" -- --exact --nocapture > "$RUNNER_TEMP/$test.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/$test.log"
+          if [ "$status" -ne 101 ] || ! grep -Fq "test $test ... FAILED" "$RUNNER_TEMP/$test.log" || ! grep -Fq 'left: String("u")' "$RUNNER_TEMP/$test.log"; then
+            echo "BASELINE UNSET HOOK SLOT NOT REPRODUCED (exit $status)"
+            exit 1
+          fi
+          echo 'BASELINE UNSET HOOK SLOT REPRODUCED'
