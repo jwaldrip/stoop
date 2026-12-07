@@ -1125,6 +1125,15 @@ fn concurrent_proof_race(proof_only: bool) {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oid_basis: Option<RecordedOidBasis>,
     }
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct RecordedShellIdentity {
+        body_hash: String,
+        workflow: String,
+        job: String,
+        cwd: String,
+        args: Vec<String>,
+        matrix: Option<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Proof {
         inputs: Vec<Input>,
@@ -1145,6 +1154,7 @@ fn concurrent_proof_race(proof_only: bool) {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        shell_identity: Option<RecordedShellIdentity>,
     }
     let script = "cat in.txt > /dev/null\n";
     let old = Ws::new(
@@ -1230,6 +1240,12 @@ fn concurrent_proof_race(proof_only: bool) {
             assert_eq!(bytes.pop(), Some(b']'));
             bytes.extend_from_slice(b",{\"env_learned\":");
             serde_json::to_writer(&mut bytes, learned).unwrap();
+            bytes.extend_from_slice(b"}]");
+        }
+        if let Some(identity) = &p.shell_identity {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.extend_from_slice(b",{\"shell_identity\":");
+            serde_json::to_writer(&mut bytes, identity).unwrap();
             bytes.extend_from_slice(b"}]");
         }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
