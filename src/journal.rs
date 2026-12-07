@@ -1243,110 +1243,253 @@ mod security_tests {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
 
-    /// Temporary instrumentation for #185: names the lock holder when try_lock fails.
-    fn lock_holder_diagnostic(path: &Path, error: &str) {
-        extern "C" {
-            fn proc_listchildpids(pid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
-            fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
-        }
-        let children = |pid: i32| -> Vec<i32> {
-            let mut buffer = [0i32; 1024];
-            // SAFETY: buffer is writable for the length passed.
-            unsafe {
-                proc_listchildpids(pid, buffer.as_mut_ptr().cast(), (buffer.len() * 4) as i32);
-            }
-            buffer.into_iter().filter(|pid| *pid > 0).collect()
+    /// Temporary instrumentation for #185. Writes straight to fd 2 so the line reaches the log
+    /// even when libtest captures output.
+    fn raw_log(line: &str) {
+        let bytes = line.as_bytes();
+        // SAFETY: bytes is readable for its full length.
+        unsafe { libc::write(2, bytes.as_ptr().cast(), bytes.len()) };
+    }
+
+    /// Monotonic nanoseconds: the clock the fork child handler reads too.
+    fn mono_ns() -> u128 {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
         };
-        let exe = |pid: i32| -> String {
-            let mut buffer = [0u8; 4096];
-            // SAFETY: buffer is writable for the length passed.
-            let length =
-                unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-            if length <= 0 {
-                return "(gone)".into();
-            }
-            String::from_utf8_lossy(&buffer[..length as usize]).into_owned()
-        };
-        let raw = super::RAW_ENV_CHILDREN.lock().unwrap().clone();
-        let me = std::process::id() as i32;
-        let mut frozen = Vec::new();
-        for child in children(me) {
-            eprintln!(
-                "JLOCK child={child} exe={} raw_environment={}",
-                exe(child),
-                raw.contains(&child)
-            );
-            frozen.push(child);
-            for grandchild in children(child) {
-                eprintln!(
-                    "JLOCK grandchild={grandchild} of={child} exe={} raw_environment={}",
-                    exe(grandchild),
-                    raw.contains(&grandchild)
-                );
-                frozen.push(grandchild);
+        // SAFETY: time is writable for the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        time.tv_sec as u128 * 1_000_000_000 + time.tv_nsec as u128
+    }
+
+    fn log_event(event: &str) {
+        let thread = std::thread::current();
+        raw_log(&format!(
+            "LOCKT {event} t={} thread={}\n",
+            mono_ns(),
+            thread.name().unwrap_or("?")
+        ));
+    }
+
+    extern "C" {
+        fn proc_listchildpids(pid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
+    }
+
+    /// Executable path of a process, or None once it has exited.
+    fn pid_image(pid: i32) -> Option<String> {
+        let mut buffer = [0u8; 4096];
+        // SAFETY: buffer is writable for the length passed.
+        let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        (length > 0).then(|| String::from_utf8_lossy(&buffer[..length as usize]).into_owned())
+    }
+
+    fn children_of(pid: i32) -> Vec<i32> {
+        let mut buffer = [0i32; 1024];
+        // SAFETY: buffer is writable for the length passed.
+        unsafe { proc_listchildpids(pid, buffer.as_mut_ptr().cast(), (buffer.len() * 4) as i32) };
+        buffer.into_iter().filter(|pid| *pid > 0).collect()
+    }
+
+    thread_local! {
+        static FORK_THREAD: std::cell::Cell<[u8; 96]> = const { std::cell::Cell::new([0; 96]) };
+    }
+
+    fn push_bytes(line: &mut [u8], used: &mut usize, bytes: &[u8]) {
+        for byte in bytes {
+            if *used < line.len() {
+                line[*used] = *byte;
+                *used += 1;
             }
         }
-        for pid in &frozen {
-            // SAFETY: these are children or grandchildren of this test process.
-            unsafe { libc::kill(*pid, libc::SIGSTOP) };
-        }
-        let run = |program: &str, args: &[&str]| -> String {
-            match Command::new(program).args(args).output() {
-                Ok(output) => format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                Err(error) => format!("{program}: {error}"),
+    }
+
+    fn push_number(line: &mut [u8], used: &mut usize, value: u128) {
+        let mut digits = [0u8; 40];
+        let mut count = 0;
+        let mut rest = value;
+        loop {
+            digits[count] = b'0' + (rest % 10) as u8;
+            count += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
             }
-        };
-        let list = frozen
+        }
+        while count > 0 {
+            count -= 1;
+            push_bytes(line, used, &digits[count..count + 1]);
+        }
+    }
+
+    /// Runs in the forking thread before fork, in normal context: records that thread's name.
+    extern "C" fn atfork_prepare() {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("?").as_bytes();
+        let mut buffer = [0u8; 96];
+        let length = name.len().min(buffer.len());
+        buffer[..length].copy_from_slice(&name[..length]);
+        FORK_THREAD.with(|cell| cell.set(buffer));
+    }
+
+    /// Runs in the child right after fork. No allocation, no locks: it formats into a stack buffer
+    /// and writes once to fd 2.
+    extern "C" fn atfork_child() {
+        let name = FORK_THREAD.with(|cell| cell.get());
+        let length = name
             .iter()
-            .map(|pid| pid.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let me_text = me.to_string();
-        eprintln!(
-            "JLOCK error={error} self={me} path={} frozen={list} raw_environment_children={raw:?}",
-            path.display()
-        );
-        if !list.is_empty() {
-            eprint!(
-                "{}",
-                run(
-                    "/bin/ps",
-                    &[
-                        "-o",
-                        "pid=,ppid=,stat=,etime=,comm=,args=",
-                        "-p",
-                        list.as_str()
-                    ]
-                )
-            );
-            for line in run("/usr/sbin/lsof", &["-nP", "-p", list.as_str()])
-                .lines()
-                .filter(|line| line.contains("journal.lock") || line.contains(" txt "))
-            {
-                eprintln!("JLOCK lsof child: {line}");
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable for the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        let nanos = time.tv_sec as u128 * 1_000_000_000 + time.tv_nsec as u128;
+        // SAFETY: getpid and getppid take no arguments.
+        let (pid, parent) = unsafe { (libc::getpid(), libc::getppid()) };
+        let mut line = [0u8; 256];
+        let mut used = 0;
+        push_bytes(&mut line, &mut used, b"FORK child=");
+        push_number(&mut line, &mut used, pid as u128);
+        push_bytes(&mut line, &mut used, b" parent=");
+        push_number(&mut line, &mut used, parent as u128);
+        push_bytes(&mut line, &mut used, b" t=");
+        push_number(&mut line, &mut used, nanos);
+        push_bytes(&mut line, &mut used, b" thread=");
+        push_bytes(&mut line, &mut used, &name[..length]);
+        push_bytes(&mut line, &mut used, b"\n");
+        // SAFETY: line holds `used` initialized bytes.
+        unsafe { libc::write(2, line.as_ptr().cast(), used) };
+    }
+
+    fn register_atfork() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: the handlers are plain functions that live for the whole process.
+            unsafe { libc::pthread_atfork(Some(atfork_prepare), None, Some(atfork_child)) };
+        });
+    }
+
+    /// Logs each child of this process when it appears, when its image changes (exec), and when
+    /// it goes away (exit or reap), with monotonic timestamps, until told to stop.
+    fn watch_children(stop: &std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::Ordering;
+        let me = std::process::id() as i32;
+        // pid -> (last image, already logged as gone)
+        let mut seen: std::collections::HashMap<i32, (Option<String>, bool)> = Default::default();
+        while !stop.load(Ordering::SeqCst) {
+            let now = mono_ns();
+            let listed = children_of(me);
+            for pid in &listed {
+                let image = pid_image(*pid);
+                match seen.get_mut(pid) {
+                    None => {
+                        raw_log(&format!(
+                            "MON born child={pid} t={now} image={}\n",
+                            image.as_deref().unwrap_or("-")
+                        ));
+                        let gone = image.is_none();
+                        if gone {
+                            raw_log(&format!(
+                                "MON gone child={pid} t={now} reason=exited-before-first-look\n"
+                            ));
+                        }
+                        seen.insert(*pid, (image, gone));
+                    }
+                    Some((last, gone)) => {
+                        if *gone {
+                            continue;
+                        }
+                        match &image {
+                            None => {
+                                raw_log(&format!("MON gone child={pid} t={now}\n"));
+                                *gone = true;
+                            }
+                            Some(path) if last.as_deref() != Some(path.as_str()) => {
+                                raw_log(&format!("MON exec child={pid} t={now} image={path}\n"));
+                                *last = image.clone();
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            for (pid, (_, gone)) in seen.iter_mut() {
+                if !*gone && !listed.contains(pid) {
+                    raw_log(&format!("MON reaped child={pid} t={now}\n"));
+                    *gone = true;
+                }
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Runs `watch_children` for the lifetime of the guard.
+    struct ChildMonitor {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChildMonitor {
+        fn start() -> Self {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || watch_children(&flag));
+            Self {
+                stop,
+                handle: Some(handle),
             }
         }
-        for line in run("/usr/sbin/lsof", &["-nP", "-p", me_text.as_str()])
-            .lines()
-            .filter(|line| line.contains("journal.lock"))
-        {
-            eprintln!("JLOCK lsof self: {line}");
+    }
+
+    impl Drop for ChildMonitor {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
-        eprintln!(
-            "JLOCK lsof path:\n{}",
-            run(
-                "/usr/sbin/lsof",
-                &["-nP", path.display().to_string().as_str()]
-            )
-        );
-        for pid in &frozen {
-            // SAFETY: resumes the processes stopped above.
-            unsafe { libc::kill(*pid, libc::SIGCONT) };
+    }
+
+    /// Temporary instrumentation for #185: lists the children at the failure, then waits until the
+    /// lock is free and reports when that happened. It freezes and lsof-s nothing.
+    fn lock_holder_diagnostic(state: &JobState, error: &str) {
+        let me = std::process::id() as i32;
+        let failed_at = mono_ns();
+        let mut candidates = Vec::new();
+        for child in children_of(me) {
+            candidates.push((child, me));
+            for grandchild in children_of(child) {
+                candidates.push((grandchild, child));
+            }
         }
+        raw_log(&format!(
+            "LOCKT failure t={failed_at} error={error} self={me} candidates={}\n",
+            candidates.len()
+        ));
+        for (pid, parent) in &candidates {
+            raw_log(&format!(
+                "LOCKT candidate child={pid} parent={parent} image={}\n",
+                pid_image(*pid).as_deref().unwrap_or("-")
+            ));
+        }
+        let started = std::time::Instant::now();
+        let mut freed = None;
+        while freed.is_none() && started.elapsed() < Duration::from_secs(10) {
+            match state.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    freed = Some(mono_ns());
+                }
+                Err(_) => std::thread::sleep(Duration::from_micros(100)),
+            }
+        }
+        raw_log(&format!(
+            "LOCKT lock-free t={freed:?} waited_ms={}\n",
+            started.elapsed().as_millis()
+        ));
     }
 
     #[test]
@@ -1630,8 +1773,11 @@ mod security_tests {
 
     #[test]
     fn lock_excludes_other_admissions_and_panic_block_is_nonblocking() {
+        register_atfork();
+        let _monitor = ChildMonitor::start();
         let fixture = Fixture::new();
         let guard = fixture.state.lock().unwrap();
+        log_event("main-acquired");
         assert!(fixture.state.try_lock().is_err());
         assert!(fixture.state.try_block(b"panic").is_err());
         assert!(!fixture.state.blocked().unwrap());
@@ -1639,20 +1785,26 @@ mod security_tests {
         let state = Arc::clone(&fixture.state);
         let (tx, rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
+            log_event("waiter-waiting");
             let _guard = state.lock().unwrap();
+            log_event("waiter-acquired");
             tx.send(()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        log_event("main-releasing");
         drop(guard);
         let received = rx.recv_timeout(Duration::from_secs(3));
         if received.is_err() {
-            lock_holder_diagnostic(&fixture.dir().join("journal.lock"), "waiter timed out");
+            log_event("main-timeout");
+            lock_holder_diagnostic(&fixture.state, "waiter timed out");
         }
         received.unwrap();
         waiter.join().unwrap();
+        log_event("main-joined");
         let result = fixture.state.try_lock();
         if let Err(error) = &result {
-            lock_holder_diagnostic(&fixture.dir().join("journal.lock"), error);
+            log_event("main-try-lock-failed");
+            lock_holder_diagnostic(&fixture.state, error);
         }
         assert!(result.is_ok());
     }
