@@ -5509,7 +5509,14 @@ mod tests {
 
     #[test]
     fn shim_positional_write_or_cleared_append_refuses() {
-        for operation in ["pwrite", "pwrite_nocancel", "clear-append", "mmap-shared"] {
+        for operation in [
+            "pwrite",
+            "pwrite_nocancel",
+            "pwritev",
+            "pwritev_nocancel",
+            "clear-append",
+            "mmap-shared",
+        ] {
             let (_tree, mut observer, events) = shim_observer(operation);
             let event = events.join("1-0123456789abcdef.ndjson");
             let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();

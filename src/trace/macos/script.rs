@@ -206,6 +206,8 @@ const SHIM_WRITE_CALLS: &[&str] = &[
     "writev_nocancel",
     "pwrite",
     "pwrite_nocancel",
+    "pwritev",
+    "pwritev_nocancel",
 ];
 
 /// A shared mapping can later become writable without another file write syscall.
@@ -428,6 +430,8 @@ const BENIGN: &[&str] = &[
     "writev_nocancel",
     "pwrite",
     "pwrite_nocancel",
+    "pwritev",
+    "pwritev_nocancel",
     "lseek",
     "fstat",
     "fstat64",
@@ -1044,9 +1048,15 @@ mod tests {
     }
 
     #[test]
-    fn positional_vector_writes_remain_unmodelled() {
-        assert_eq!(classify("pwritev"), Class::Unmodelled);
-        assert_eq!(classify("pwritev_nocancel"), Class::Unmodelled);
+    fn positional_vector_writes_are_probed_only_for_shims() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        for name in ["pwritev", "pwritev_nocancel"] {
+            assert_eq!(classify(name), Class::Known);
+            assert!(shim.contains(&format!("syscall::{name}:entry")));
+            assert!(!unhooked.contains(&format!("syscall::{name}:entry")));
+        }
     }
 
     #[test]
