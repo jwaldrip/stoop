@@ -787,6 +787,9 @@ fn python_pytest_records_and_ignores_new_runner_values() {
     ];
     let why = fixture.explain(&argv, &changed);
     assert!(why.contains("stoop: skip"), "{why}");
+    let second = success(&fixture.run(&argv, &changed));
+    println!("PYTHON_PYTEST_SECOND_RUN\n{second}");
+    assert!(second.contains("stoop: skip"), "{second}");
 }
 
 #[cfg(debug_assertions)]
