@@ -1316,6 +1316,9 @@ impl Observer {
                         member.forget_all_shared("failed duplication");
                         return;
                     }
+                    if new == old {
+                        return;
+                    }
                     member.forgotten_shared.remove(&new);
                     match member.fds.get(&old).cloned() {
                         Some(Fd::SharedMemory { .. })
@@ -6395,6 +6398,50 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("fd 4; guard: ambiguous duplication")));
         }
+    }
+
+    #[test]
+    fn ambiguous_duplicate_refuses_even_before_a_sequential_write() {
+        let (_tree, mut observer, _events) = shim_observer("shared-duplicate-write");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "DUP\t0.12\t100\t3\t4",
+                "FDW\t0.13\t100\t4\twrite\t10",
+                "FDEND\t0.14\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 4; guard: ambiguous duplication")));
+    }
+
+    #[test]
+    fn self_dup_preserves_shared_memory_after_a_second_thread() {
+        let (_tree, mut observer, _events) = shim_observer("shared-self-dup");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "DUP\t0.12\t100\t3\t3",
+                "FDW\t0.13\t100\t3\tmmap-shared-read-only\t10",
+                "FDEND\t0.14\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
     }
 
     #[test]
