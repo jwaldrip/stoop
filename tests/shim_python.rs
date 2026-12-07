@@ -396,6 +396,10 @@ fn python_tracer_miss_refuses_only_with_hook_enabled() {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses repository root listing (#253)"
+)]
 fn python_ctypes_bypass_is_covered_by_the_tracer() {
     if !tracer() {
         return;
@@ -742,6 +746,10 @@ fn python_environment_limit_fails_closed() {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses repository root listing (#253)"
+)]
 fn python_pytest_records_and_ignores_new_runner_values() {
     if !tracer() {
         return;

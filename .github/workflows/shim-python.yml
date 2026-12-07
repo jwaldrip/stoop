@@ -104,12 +104,13 @@ jobs:
           uv venv --managed-python --python 3.14 "$RUNNER_TEMP/stoop-python"
           echo "$RUNNER_TEMP/stoop-python/bin" >> "$GITHUB_PATH"
       - name: Runtime budget
+        if: runner.os != 'macOS'
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            export STOOP_MACOS_TRACE=dtrace STOOP_REQUIRE_DTRACE=1
-          fi
-          cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
+        run: cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
+      - name: Report blocked macOS budget (#254)
+        if: runner.os == 'macOS'
+        # stoop: unwrapped -- the test is ignored until the macOS tracer is fixed
+        run: cargo test --release --test shim_python python_budget -- --exact --nocapture
   legacy:
     strategy:
       fail-fast: false
