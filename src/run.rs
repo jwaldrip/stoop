@@ -4591,19 +4591,19 @@ fn lookup_worker(
                 )]
             } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
-                let input_diffs = if record {
-                    verify_seen(root, &p.inputs, true, &mut seen)
-                } else {
-                    verify(root, &p.inputs, true)
-                };
-                let (mut diffs, first, _) = environment_input_differences(env, input_diffs);
-                if i == 0 {
-                    first_changed_input = first;
-                }
+                // Environment misses cannot promote diagnostic input reads into
+                // stale-cache witnesses. Only an input-only displayed miss may
+                // retain the changed input for the recording decision.
+                let input_diffs = verify(root, &p.inputs, true);
+                let (mut diffs, first, environment_changed) =
+                    environment_input_differences(env, input_diffs);
                 let options_changed = p.allow_network != Some(o.allow_network)
                     || p.ignore
                         .as_ref()
                         .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set);
+                if i == 0 && !environment_changed && !options_changed {
+                    first_changed_input = first;
+                }
                 if options_changed {
                     diffs.insert(0, ("options".to_owned(), "changed"));
                 }
@@ -7573,6 +7573,46 @@ mod lookup_seen_tests {
         assert_eq!(changed.first_changed_input.as_deref(), Some("watched"));
         assert!(changed.why.contains("watched changed"), "{}", changed.why);
         assert!(!changed.why.contains("GITHUB_NOISE"), "{}", changed.why);
+
+        let changed_recording = legacy_lookup(&cx, "changed", true);
+        assert!(changed_recording.hit_idx.is_none());
+        assert_eq!(
+            changed_recording.first_changed_input.as_deref(),
+            Some("watched")
+        );
+        assert_eq!(changed_recording.seen.get("watched", false), None);
+
+        let mut environment_proof = proof.clone();
+        environment_proof
+            .env
+            .insert("NODE_ENV".into(), "old".into());
+        environment_proof
+            .env_relevance
+            .as_mut()
+            .unwrap()
+            .reasons
+            .insert("NODE_ENV".into(), "implicit runtime setting".into());
+        store.save("environment", environment_proof).unwrap();
+        cx.env_now = BTreeMap::from([("NODE_ENV".into(), "new".into())]);
+        let environment = legacy_lookup(&cx, "environment", true);
+        assert!(environment.hit_idx.is_none());
+        assert!(environment.why.contains("NODE_ENV"), "{}", environment.why);
+        assert!(environment.first_changed_input.is_none());
+        assert_eq!(environment.seen.get("watched", false), None);
+
+        let mut options_proof = proof.clone();
+        options_proof.ignore = Some(vec!["different".into()]);
+        store.save("options", options_proof).unwrap();
+        cx.env_now = BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]);
+        let options = legacy_lookup(&cx, "options", true);
+        assert!(options.hit_idx.is_none());
+        assert!(
+            options.why.starts_with("options changed"),
+            "{}",
+            options.why
+        );
+        assert!(options.first_changed_input.is_none());
+        assert_eq!(options.seen.get("watched", false), None);
 
         std::fs::write(&path, b"before").unwrap();
         let mut relevance =
