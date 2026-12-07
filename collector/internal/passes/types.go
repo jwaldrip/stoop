@@ -17,19 +17,20 @@ const (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrInvalid  = errors.New("invalid request")
-	ErrConflict = errors.New("conflict")
-	ErrQuota    = errors.New("quota exhausted")
+	ErrNotFound       = errors.New("not found")
+	ErrInvalid        = errors.New("invalid request")
+	ErrConflict       = errors.New("conflict")
+	ErrQuota          = errors.New("quota exhausted")
+	ErrCandidateLimit = errors.New("pass candidate limit exceeded")
 )
 
-type PathEntry struct {
-	Path   string `json:"path" firestore:"path"`
-	Listed bool   `json:"listed" firestore:"listed"`
-}
 type Pathset struct {
-	ID    string      `json:"id" firestore:"id"`
-	Paths []PathEntry `json:"paths" firestore:"paths"`
+	ID       string `json:"id" firestore:"id"`
+	BlobHash string `json:"blob_hash" firestore:"blob_hash"`
+}
+type PathsetPage struct {
+	Pathsets   []Pathset `json:"pathsets"`
+	NextCursor *string   `json:"next_cursor,omitempty"`
 }
 type Probe struct {
 	Pathset string `json:"pathset"`
@@ -65,13 +66,20 @@ type Pass struct {
 type Verifier interface {
 	Verify(context.Context, string) (oidc.Identity, error)
 }
+type UploadReservation struct {
+	Size        int64     `firestore:"size"`
+	UploadID    string    `firestore:"upload_id"`
+	SignedUntil time.Time `firestore:"signed_until"`
+	ExpireAt    time.Time `firestore:"expire_at"`
+}
 type Index interface {
-	Pathsets(context.Context, string, string, time.Time) ([]Pathset, error)
+	Allow(context.Context, string, time.Time) (bool, error)
+	Pathsets(context.Context, string, string, string, time.Time) (PathsetPage, error)
 	Find(context.Context, string, string, []Probe, time.Time) ([]Pass, error)
 	Publish(context.Context, string, Envelope, Origin, time.Time) error
 	Contradict(context.Context, string, string, string, Origin, time.Time) error
-	Reserve(context.Context, string, string, int64, time.Time) error
-	Reservation(context.Context, string, string, time.Time) (int64, error)
+	Reserve(context.Context, string, string, int64, time.Time) (UploadReservation, error)
+	Reservation(context.Context, string, string, time.Time) (UploadReservation, error)
 }
 type SignedURL struct {
 	Exists  bool              `json:"exists"`
@@ -79,8 +87,9 @@ type SignedURL struct {
 	Headers map[string]string `json:"headers"`
 }
 type Blobs interface {
-	Missing(context.Context, string, string, int64) (SignedURL, error)
-	Finalize(context.Context, string, string, int64) error
+	Exists(context.Context, string, string) (bool, error)
+	Missing(context.Context, string, string, UploadReservation) (SignedURL, error)
+	Finalize(context.Context, string, string, UploadReservation) error
 	Get(context.Context, string, string) (SignedURL, error)
 	Read(context.Context, string, string, int64) ([]byte, error)
 }

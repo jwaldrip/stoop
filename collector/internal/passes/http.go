@@ -32,12 +32,7 @@ type Handler struct {
 	Allowlist  map[string]bool
 	Now        func() time.Time
 	mu         sync.Mutex
-	buckets    map[string]rateBucket
 	proofSlots chan struct{}
-}
-type rateBucket struct {
-	tokens float64
-	last   time.Time
 }
 
 func (h *Handler) now() time.Time {
@@ -45,34 +40,6 @@ func (h *Handler) now() time.Time {
 		return h.Now().UTC()
 	}
 	return time.Now().UTC()
-}
-
-// The deployment limits this service to one instance. Each repository gets a
-// burst of 60 requests and a sustained rate of 10 requests per second.
-func (h *Handler) allow(repo string, now time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.buckets == nil {
-		h.buckets = make(map[string]rateBucket)
-	}
-	b, ok := h.buckets[repo]
-	if !ok {
-		b = rateBucket{tokens: 60, last: now}
-	}
-	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
-		b.tokens += elapsed * 10
-		if b.tokens > 60 {
-			b.tokens = 60
-		}
-		b.last = now
-	}
-	if b.tokens < 1 {
-		h.buckets[repo] = b
-		return false
-	}
-	b.tokens--
-	h.buckets[repo] = b
-	return true
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -94,10 +61,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	now := h.now()
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	id, err := h.Verifier.Verify(ctx, strings.TrimPrefix(values[0], "Bearer "))
+	now := h.now()
 	if errors.Is(err, oidc.ErrInvalid) || (err == nil && id.ExpiresAt <= now.Unix()) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -115,7 +82,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if !h.allow(id.RepositoryID, now) {
+	allowed, err := h.Index.Allow(ctx, id.RepositoryID, now)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if !allowed {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
@@ -163,6 +135,8 @@ func replyError(w http.ResponseWriter, err error) {
 		w.WriteHeader(http.StatusConflict)
 	case errors.Is(err, ErrQuota):
 		w.WriteHeader(http.StatusTooManyRequests)
+	case errors.Is(err, ErrCandidateLimit):
+		http.Error(w, ErrCandidateLimit.Error(), http.StatusServiceUnavailable)
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
@@ -170,21 +144,7 @@ func replyError(w http.ResponseWriter, err error) {
 func bad(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }
 func validKey(key string) bool  { return key != "." && key != ".." && keyPattern.MatchString(key) }
 func validPathset(p Pathset) bool {
-	if !pathsetPattern.MatchString(p.ID) || len(p.Paths) > 8192 {
-		return false
-	}
-	for i, e := range p.Paths {
-		if len(e.Path) == 0 || len(e.Path) > 4096 || strings.IndexByte(e.Path, 0) >= 0 {
-			return false
-		}
-		if i > 0 {
-			prev := p.Paths[i-1]
-			if prev.Path > e.Path || (prev.Path == e.Path && (prev.Listed || !e.Listed)) {
-				return false
-			}
-		}
-	}
-	return true
+	return hashPattern.MatchString(p.BlobHash) && p.ID == "ps-"+p.BlobHash
 }
 
 // Verify one proof at a time so 64 MiB objects cannot multiply the service's
@@ -202,14 +162,24 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env Envelope) er
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	exists, err := h.Blobs.Exists(ctx, repo, env.Pathset.BlobHash)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
 	proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, MaxBlobSize)
 	if err != nil {
 		return err
 	}
 	var info struct {
-		Created uint64 `json:"created"`
+		Version uint64 `json:"v"`
+		Proof   struct {
+			Created uint64 `json:"created"`
+		} `json:"proof"`
 	}
-	if json.Unmarshal(proof, &info) != nil || info.Created != env.Created {
+	if json.Unmarshal(proof, &info) != nil || info.Version == 0 || info.Proof.Created != env.Created {
 		return ErrInvalid
 	}
 	return nil
@@ -227,23 +197,22 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	switch r.URL.Path {
 	case "/v1/pathsets":
 		var req struct {
-			Key string `json:"key"`
+			Key    string `json:"key"`
+			Cursor string `json:"cursor"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) {
+		if !validKey(req.Key) || (req.Cursor != "" && !pathsetPattern.MatchString(req.Cursor)) {
 			bad(w)
 			return
 		}
-		sets, err := h.Index.Pathsets(ctx, repo, req.Key, now)
-		if err == nil && len(sets) == 0 {
+		page, err := h.Index.Pathsets(ctx, repo, req.Key, req.Cursor, now)
+		if err == nil && req.Cursor == "" && len(page.Pathsets) == 0 && page.NextCursor == nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		respond(w, struct {
-			Pathsets []Pathset `json:"pathsets"`
-		}{sets}, err)
+		respond(w, page, err)
 	case "/v1/passes:find":
 		var req struct {
 			Key    string  `json:"key"`
@@ -321,10 +290,21 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		result, err := h.Blobs.Missing(ctx, repo, req.Hash, req.Size)
-		if err == nil && !result.Exists {
-			err = h.Index.Reserve(ctx, repo, req.Hash, req.Size, now)
+		exists, err := h.Blobs.Exists(ctx, repo, req.Hash)
+		if err != nil {
+			replyError(w, err)
+			return
 		}
+		if exists {
+			respond(w, SignedURL{Exists: true, Headers: map[string]string{}}, nil)
+			return
+		}
+		reservation, err := h.Index.Reserve(ctx, repo, req.Hash, req.Size, now)
+		if err != nil {
+			replyError(w, err)
+			return
+		}
+		result, err := h.Blobs.Missing(ctx, repo, req.Hash, reservation)
 		respond(w, result, err)
 	case "/v1/blobs:finalize":
 		var req struct {

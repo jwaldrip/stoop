@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,9 +21,15 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/zeebo/blake3"
+	"google.golang.org/api/googleapi"
 )
 
 type testVerifier struct{ clock *time.Time }
+type verifierFunc func(context.Context, string) (oidc.Identity, error)
+
+func (f verifierFunc) Verify(ctx context.Context, token string) (oidc.Identity, error) {
+	return f(ctx, token)
+}
 
 func (v testVerifier) Verify(_ context.Context, token string) (oidc.Identity, error) {
 	parts := strings.Split(token, ":")
@@ -66,7 +74,7 @@ func TestSharedPassEmulators(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	storageClient, err := storage.NewClient(ctx, storage.WithJSONReads())
+	storageClient, err := storage.NewClient(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +83,36 @@ func TestSharedPassEmulators(t *testing.T) {
 	if err := storageClient.Bucket(bucket).Create(ctx, project, nil); err != nil {
 		t.Fatal(err)
 	}
+	// fake-gcs-server's signed XML upload ignores generation preconditions.
+	// This adapter preserves the signed URL target and maps that header onto
+	// its supported SDK multipart precondition. It does not validate signatures.
+	signedProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefix := "/" + bucket + "/"
+		if r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, prefix) || r.Header.Get("x-goog-if-generation-match") != "0" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, prefix)
+		writer := storageClient.Bucket(bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(r.Context())
+		writer.ContentEncoding = r.Header.Get("Content-Encoding")
+		_, copyErr := io.Copy(writer, r.Body)
+		closeErr := writer.Close()
+		if copyErr != nil {
+			http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if closeErr != nil {
+			var apiErr *googleapi.Error
+			if errors.As(closeErr, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			http.Error(w, closeErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer signedProxy.Close()
 	now := time.Now().UTC().Truncate(time.Second)
 	blobs := &GCS{Client: storageClient, Bucket: bucket, ServiceAccount: "test@example.invalid", Sign: func(_ context.Context, _ []byte) ([]byte, error) {
 		b := make([]byte, 64)
@@ -94,7 +132,37 @@ func TestSharedPassEmulators(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	upload := func(repo, run, hash string, content []byte) {
+	putSigned := func(signed SignedURL, content []byte, encoding ...string) int {
+		t.Helper()
+		u, err := url.Parse(*signed.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := url.Parse(signedProxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Scheme, u.Host = proxy.Scheme, proxy.Host
+		req, err := http.NewRequest(http.MethodPut, u.String(), bytes.NewReader(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range signed.Headers {
+			if name != "Content-Length" {
+				req.Header.Set(name, value)
+			}
+		}
+		if len(encoding) != 0 {
+			req.Header.Set("Content-Encoding", encoding[0])
+		}
+		response, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		return response.StatusCode
+	}
+	upload := func(repo, run, hash string, content []byte) SignedURL {
 		t.Helper()
 		w := call(repo, run, "POST", "/v1/blobs:missing", map[string]any{"hash": hash, "size": len(content)})
 		if w.Code != 200 {
@@ -105,50 +173,40 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatal(err)
 		}
 		if signed.Exists {
-			return
+			return signed
 		}
 		if signed.URL == nil || signed.Headers["Content-Length"] != fmt.Sprint(len(content)) || signed.Headers["x-goog-if-generation-match"] != "0" {
 			t.Fatalf("unsafe signed PUT: %+v", signed)
 		}
 		u, err := url.Parse(*signed.URL)
-		if err != nil || !strings.Contains(u.Path, "/staging/"+repo+"/"+hash) {
+		if err != nil || !strings.Contains(u.Path, "/staging/"+repo+"/"+hash+"/") {
 			t.Fatalf("wrong PUT scope: %v %v", u, err)
 		}
-		emulator, err := url.Parse(objects)
-		if err != nil {
-			t.Fatal(err)
+		if code := putSigned(signed, content); code != http.StatusOK {
+			t.Fatalf("signed PUT to emulator: %d", code)
 		}
-		u.Scheme, u.Host = emulator.Scheme, emulator.Host
-		req, err := http.NewRequest(http.MethodPut, u.String(), bytes.NewReader(content))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, value := range signed.Headers {
-			if name != "Content-Length" {
-				req.Header.Set(name, value)
-			}
-		}
-		response, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("signed PUT to emulator: %s", response.Status)
+		return signed
+	}
+	finish := func(repo, run, hash string) {
+		t.Helper()
+		if w := call(repo, run, "POST", "/v1/blobs:finalize", map[string]any{"hash": hash}); w.Code != 204 {
+			reservation, reserveErr := h.Index.Reservation(ctx, repo, hash, now)
+			finalizeErr := blobs.Finalize(ctx, repo, hash, reservation)
+			t.Fatalf("finalize: %d reservation=%+v %v storage=%v", w.Code, reservation, reserveErr, finalizeErr)
 		}
 	}
 	makeEnv := func(key, seed, repo, run string) Envelope {
 		t.Helper()
-		proof := []byte(fmt.Sprintf(`{"created":%d,"seed":%q}`, now.Unix(), seed))
+		paths := []byte(fmt.Sprintf(`[{"path":"src/%s.go","listed":false}]`, key))
+		pathHash := fmt.Sprintf("%x", blake3.Sum256(paths))
+		upload(repo, run, pathHash, paths)
+		finish(repo, run, pathHash)
+		proof := []byte(fmt.Sprintf(`{"v":9,"proof":{"created":%d,"seed":%q}}`, now.Unix(), seed))
 		hash := fmt.Sprintf("%x", blake3.Sum256(proof))
 		upload(repo, run, hash, proof)
-		if w := call(repo, run, "POST", "/v1/blobs:finalize", map[string]any{"hash": hash}); w.Code != 204 {
-			size, reservationErr := h.Index.Reservation(ctx, repo, hash, now)
-			finalizeErr := blobs.Finalize(ctx, repo, hash, size)
-			t.Fatalf("finalize: %d reservation=%d %v storage=%v", w.Code, size, reservationErr, finalizeErr)
-		}
+		finish(repo, run, hash)
 		duration := uint64(123)
-		return Envelope{Key: key, Signature: "s-" + strings.Repeat("a", 64), Pathset: Pathset{ID: "ps-" + strings.Repeat("b", 64), Paths: []PathEntry{{Path: "src/main.go"}}}, Content: "c-" + strings.Repeat("c", 64), ProofHash: hash, Created: uint64(now.Unix()), DurationMS: &duration}
+		return Envelope{Key: key, Signature: "s-" + strings.Repeat("a", 64), Pathset: Pathset{ID: "ps-" + pathHash, BlobHash: pathHash}, Content: "c-" + strings.Repeat("c", 64), ProofHash: hash, Created: uint64(now.Unix()), DurationMS: &duration}
 	}
 	put := func(repo, run string, env Envelope) {
 		t.Helper()
@@ -179,11 +237,63 @@ func TestSharedPassEmulators(t *testing.T) {
 	if raced.Pass.ProofHash != raceA.ProofHash && raced.Pass.ProofHash != raceB.ProofHash {
 		t.Fatalf("unexpected race winner: %+v", raced.Pass)
 	}
+	largePaths := make([]struct {
+		Path   string `json:"path"`
+		Listed bool   `json:"listed"`
+	}, 50000)
+	for i := range largePaths {
+		largePaths[i].Path = fmt.Sprintf("src/file-%05d.go", i)
+	}
+	largeBytes, err := json.Marshal(largePaths)
+	if err != nil || len(largeBytes) <= 1<<20 {
+		t.Fatalf("large fixture: %d %v", len(largeBytes), err)
+	}
+	largeHash := fmt.Sprintf("%x", blake3.Sum256(largeBytes))
+	upload("100", "11", largeHash, largeBytes)
+	finish("100", "11", largeHash)
+	large := a
+	large.Key = "large-pathset"
+	large.Pathset = Pathset{ID: "ps-" + largeHash, BlobHash: largeHash}
+	put("100", "11", large)
+	largeRead, err := blobs.Read(ctx, "100", largeHash, MaxBlobSize)
+	if err != nil || !bytes.Equal(largeRead, largeBytes) {
+		t.Fatalf("large pathset was truncated: %v", err)
+	}
+	pageCollection := db.Collection("repos").Doc("100").Collection("keys").Doc("paged").Collection("pathsets")
+	for i := range 35 {
+		hash := fmt.Sprintf("%064x", i)
+		ref := Pathset{ID: "ps-" + hash, BlobHash: hash}
+		if _, err := pageCollection.Doc(ref.ID).Set(ctx, storedPathset{Pathset: ref, ExpireAt: now.Add(Retention)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor, count := "", 0
+	for {
+		pageResponse := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": "paged", "cursor": cursor})
+		var page PathsetPage
+		if pageResponse.Code != 200 || json.Unmarshal(pageResponse.Body.Bytes(), &page) != nil || len(page.Pathsets) > 16 {
+			t.Fatalf("pathset page: %d %s", pageResponse.Code, pageResponse.Body.String())
+		}
+		count += len(page.Pathsets)
+		if page.NextCursor == nil {
+			break
+		}
+		if *page.NextCursor <= cursor {
+			t.Fatalf("invalid cursor: %q", *page.NextCursor)
+		}
+		cursor = *page.NextCursor
+	}
+	if count != 35 {
+		t.Fatalf("pathset pagination returned %d of 35", count)
+	}
 	if w := call("200", "22", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 404 {
 		t.Fatalf("B reading A pathsets: %d", w.Code)
 	}
 	if w := call("200", "22", "POST", "/v1/blobs:get", map[string]any{"hash": a.ProofHash}); w.Code != 404 {
 		t.Fatalf("B reading A blob: %d", w.Code)
+	}
+	if w := call("200", "22", "POST", "/v1/blobs:get", map[string]any{"hash": a.Pathset.BlobHash}); w.Code != 404 {
+		t.Fatalf("B reading A path list: %d", w.Code)
 	}
 	b := makeEnv("b-command", "B", "200", "22")
 	put("200", "22", b)
@@ -192,6 +302,9 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	if w := call("100", "11", "POST", "/v1/blobs:get", map[string]any{"hash": b.ProofHash}); w.Code != 404 {
 		t.Fatalf("A reading B blob: %d", w.Code)
+	}
+	if w := call("100", "11", "POST", "/v1/blobs:get", map[string]any{"hash": b.Pathset.BlobHash}); w.Code != 404 {
+		t.Fatalf("A reading B path list: %d", w.Code)
 	}
 	if w := call("100", "11", "POST", "/v1/blobs:get", map[string]any{"hash": a.ProofHash}); w.Code != 200 {
 		t.Fatalf("A reading own blob: %d", w.Code)
@@ -233,16 +346,54 @@ func TestSharedPassEmulators(t *testing.T) {
 	if w := call("100", "11", "PUT", "/v1/passes", old); w.Code != 400 {
 		t.Fatalf("old proof: %d", w.Code)
 	}
+	raceBlob := []byte("concurrent finalize")
+	raceHash := fmt.Sprintf("%x", blake3.Sum256(raceBlob))
+	upload("100", "11", raceHash, raceBlob)
+	finalized := make(chan int, 2)
+	go func() {
+		finalized <- call("100", "11", "POST", "/v1/blobs:finalize", map[string]any{"hash": raceHash}).Code
+	}()
+	go func() {
+		finalized <- call("100", "11", "POST", "/v1/blobs:finalize", map[string]any{"hash": raceHash}).Code
+	}()
+	if first, second := <-finalized, <-finalized; first != 204 || second != 204 {
+		t.Fatalf("concurrent finalize: %d %d", first, second)
+	}
 	badHash := fmt.Sprintf("%x", blake3.Sum256([]byte("good")))
-	upload("100", "11", badHash, []byte("evil"))
+	badURL := upload("100", "11", badHash, []byte("evil"))
+	quotaRef := db.Collection("repos").Doc("100").Collection("quota").Doc("uploads")
+	before, err := quotaRef.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if w := call("100", "11", "POST", "/v1/blobs:finalize", map[string]any{"hash": badHash}); w.Code != 422 {
 		t.Fatalf("wrong blob hash: %d", w.Code)
 	}
 	if w := call("100", "11", "POST", "/v1/blobs:get", map[string]any{"hash": badHash}); w.Code != 404 {
 		t.Fatalf("mismatched blob was promoted: %d", w.Code)
 	}
-	if _, err := storageClient.Bucket(bucket).Object(stageName("100", badHash)).NewReader(ctx); err == nil {
-		t.Fatal("bad staging object was not deleted")
+	if code := putSigned(badURL, []byte("evil")); code != http.StatusPreconditionFailed {
+		t.Fatalf("replayed signed PUT: %d", code)
+	}
+	after, err := quotaRef.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(before.Data()) != fmt.Sprint(after.Data()) {
+		t.Fatal("replayed PUT changed quota")
+	}
+	encodedBytes := []byte("matching raw object bytes")
+	encodedHash := fmt.Sprintf("%x", blake3.Sum256(encodedBytes))
+	encodedResponse := call("100", "11", "POST", "/v1/blobs:missing", map[string]any{"hash": encodedHash, "size": len(encodedBytes)})
+	var encodedURL SignedURL
+	if encodedResponse.Code != 200 || json.Unmarshal(encodedResponse.Body.Bytes(), &encodedURL) != nil || encodedURL.URL == nil {
+		t.Fatal("encoded upload URL unavailable")
+	}
+	if code := putSigned(encodedURL, encodedBytes, "gzip"); code != 200 {
+		t.Fatalf("encoded PUT: %d", code)
+	}
+	if w := call("100", "11", "POST", "/v1/blobs:finalize", map[string]any{"hash": encodedHash}); w.Code != 422 {
+		t.Fatalf("encoded object accepted: %d", w.Code)
 	}
 	if w := call("300", "1", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 404 {
 		t.Fatalf("not allowlisted: %d", w.Code)
@@ -250,31 +401,66 @@ func TestSharedPassEmulators(t *testing.T) {
 	if w := call("100", "expired", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 401 {
 		t.Fatalf("expired token: %d", w.Code)
 	}
+	beforeVerify, savedVerifier := now, h.Verifier
+	h.Verifier = verifierFunc(func(context.Context, string) (oidc.Identity, error) {
+		exp := now.Add(time.Second).Unix()
+		now = now.Add(2 * time.Second)
+		return oidc.Identity{RepositoryID: "100", RunID: "11", RunAttempt: "1", ExpiresAt: exp}, nil
+	})
+	if w := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 401 {
+		t.Fatalf("token expired during verification: %d", w.Code)
+	}
+	now, h.Verifier = beforeVerify, savedVerifier
 	h.Enabled = false
 	if w := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 410 {
 		t.Fatalf("disabled: %d", w.Code)
 	}
 	h.Enabled = true
-	now = now.Add(Retention + time.Second)
-	if w := call("100", "11", "POST", "/v1/passes:find", find); w.Code != 404 {
-		t.Fatalf("expired contested pass: %d", w.Code)
+	futureNow := now.Add(Retention + time.Second)
+	expiredPasses, err := h.Index.Find(ctx, "100", a.Key, []Probe{{Pathset: a.Pathset.ID, Content: a.Content}}, futureNow)
+	if err != nil || len(expiredPasses) != 0 {
+		t.Fatalf("expired contested pass: %v %v", expiredPasses, err)
 	}
-	fresh := makeEnv(a.Key, "fresh", "100", "44")
-	put("100", "44", fresh)
-	w = call("100", "44", "POST", "/v1/passes:find", find)
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &found) != nil || len(found.Passes) != 1 || found.Passes[0].ContestedBy != nil {
-		t.Fatalf("new pass remained contested: %d %s", w.Code, w.Body.String())
+	fresh := a
+	fresh.Created = uint64(futureNow.Unix())
+	if err := h.Index.Publish(ctx, "100", fresh, Origin{RunID: "44", RunAttempt: 1}, futureNow); err != nil {
+		t.Fatal(err)
+	}
+	freshPasses, err := h.Index.Find(ctx, "100", a.Key, []Probe{{Pathset: a.Pathset.ID, Content: a.Content}}, futureNow)
+	if err != nil || len(freshPasses) != 1 || freshPasses[0].ContestedBy != nil {
+		t.Fatalf("new pass remained contested: %v %v", freshPasses, err)
 	}
 	for i := range 16 {
 		hash := fmt.Sprintf("%064x", i)
-		if err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, now); err != nil {
+		if _, err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, now); err != nil {
 			t.Fatalf("reservation %d: %v", i, err)
 		}
 	}
-	if err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, now); err != ErrQuota {
+	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, now); err != ErrQuota {
 		t.Fatalf("quota did not refuse excess bytes: %v", err)
 	}
-	if err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, now.Add(10*24*time.Hour)); err != nil {
-		t.Fatalf("expired quota did not release: %v", err)
+	later := now.Add(10 * 24 * time.Hour)
+	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, later); err != nil {
+		t.Fatalf("quota window did not advance: %v", err)
+	}
+	otherProcess := &Firestore{Client: db}
+	for i := range 60 {
+		index := h.Index
+		if i%2 == 1 {
+			index = otherProcess
+		}
+		allowed, err := index.Allow(ctx, "777", now)
+		if err != nil || !allowed {
+			t.Fatalf("shared rate token %d: %v %v", i, allowed, err)
+		}
+	}
+	if allowed, err := otherProcess.Allow(ctx, "777", now); err != nil || allowed {
+		t.Fatalf("shared rate budget reset across handlers: %v %v", allowed, err)
+	}
+	if allowed, err := h.Index.Allow(ctx, "777", now.Add(100*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("shared rate did not refill: %v %v", allowed, err)
+	}
+	if allowed, err := h.Index.Allow(ctx, "778", now); err != nil || !allowed {
+		t.Fatalf("other repository was rate limited: %v %v", allowed, err)
 	}
 }

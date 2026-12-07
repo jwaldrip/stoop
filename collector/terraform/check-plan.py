@@ -198,7 +198,8 @@ def check_run(after, change, project, switches):
 
 
 def check_pass_run(after, change, project, plan):
-    for key in ("project", "name", "location", "ingress", "invoker_iam_disabled", "default_uri_disabled"):
+    for key in ("project", "name", "location", "ingress", "invoker_iam_disabled", "default_uri_disabled",
+                "deletion_protection", "labels"):
         known(change, key)
     number = variable(plan, "project_number")
     enabled = variable(plan, "passes_enabled")
@@ -211,6 +212,8 @@ def check_pass_run(after, change, project, plan):
     require(after.get("ingress") == "INGRESS_TRAFFIC_ALL" and after.get("invoker_iam_disabled") is True
             and after.get("default_uri_disabled") is False and after.get("deletion_protection") is False,
             "incorrect passes ingress, URL or deletion protection")
+    require(after.get("labels", {}).get("stoop-commit") == variable(plan, "commit_sha"),
+            "passes revision must carry the tested commit")
     if "create" in change.get("actions", []):
         require(not enabled, "passes must be off when its service is created")
     template = one(after.get("template"), "passes template")
@@ -221,7 +224,7 @@ def check_pass_run(after, change, project, plan):
     scaling = one(template.get("scaling"), "passes scaling")
     known(change, "template", 0, "scaling", 0, "max_instance_count")
     require(scaling.get("max_instance_count") == 1 and scaling.get("min_instance_count") in (0, None),
-            "passes must have at most one instance for its per-repository rate limit")
+            "passes must have at most one instance for cost control")
     require(template.get("max_instance_request_concurrency") == 10 and template.get("timeout") == "60s",
             "incorrect passes concurrency or timeout")
     container = one(template.get("containers"), "passes container")
@@ -229,7 +232,8 @@ def check_pass_run(after, change, project, plan):
         known(change, "template", 0, "containers", 0, key)
     image = container.get("image")
     pattern = rf"us-central1-docker\.pkg\.dev/{re.escape(project)}/collector/stoop-metrics@sha256:[0-9a-f]{{64}}"
-    require(isinstance(image, str) and re.fullmatch(pattern, image), "passes image must be digest-pinned")
+    require(isinstance(image, str) and re.fullmatch(pattern, image) and image == variable(plan, "image"),
+            "passes image must equal the tested digest")
     require(container.get("command") == ["/stoop-passes"] and empty(container.get("volume_mounts")),
             "unexpected passes command or mount")
     env = container.get("env")
@@ -461,6 +465,11 @@ def check_plan(root, plan):
                     "Cloud Run creation and replacement require reports and totals off")
         if actions != ["delete"]:
             check_after(kind, change.get("after"), change, project, switches, plan)
+    if root == "runtime" and "passes_provisioned" in plan.get("variables", {}):
+        provisioned = variable(plan, "passes_provisioned")
+        require(type(provisioned) is bool, "passes provisioning must be a known boolean")
+        require((("google_cloud_run_v2_service", "stoop-passes") in singletons) == provisioned,
+                "passes service presence must match owner provisioning")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")

@@ -480,8 +480,9 @@ class PlanGuardTest(unittest.TestCase):
 class PassesPlanGuardTest(unittest.TestCase):
     def candidate(self):
         candidate = plan("runtime", existing=True)
-        candidate["variables"].update(project_number={"value": "123456"},
-                                      passes_provisioned={"value": True}, passes_enabled={"value": False})
+        candidate["variables"].update(project_number={"value": "123456"}, passes_provisioned={"value": True},
+                                      passes_enabled={"value": False}, commit_sha={"value": "a"*40},
+                                      image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
         values = {
             "GOOGLE_CLOUD_PROJECT": PROJECT,
             "FIRESTORE_DATABASE": "(default)",
@@ -494,7 +495,7 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate["resource_changes"].append(change("google_cloud_run_v2_service", {
             "project": PROJECT, "name": "stoop-passes", "location": "us-central1",
             "ingress": "INGRESS_TRAFFIC_ALL", "invoker_iam_disabled": True,
-            "default_uri_disabled": False, "deletion_protection": False,
+            "default_uri_disabled": False, "deletion_protection": False, "labels": {"stoop-commit": "a"*40},
             "template": [{"service_account": values["PASSES_ACCOUNT"], "timeout": "60s",
                           "max_instance_request_concurrency": 10, "volumes": [],
                           "scaling": [{"max_instance_count": 1, "min_instance_count": 0}],
@@ -513,6 +514,9 @@ class PassesPlanGuardTest(unittest.TestCase):
             lambda c: c["resource_changes"][-1]["change"]["after"]["template"][0].update(service_account="other@example.invalid"),
             lambda c: c["variables"]["passes_enabled"].update(value=True),
             lambda c: c["variables"]["passes_provisioned"].update(value=False),
+            lambda c: c["resource_changes"][-1]["change"]["after"]["labels"].update({"stoop-commit": "b"*40}),
+            lambda c: c["variables"]["image"].update(value=f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{'b'*64}"),
+            lambda c: c["resource_changes"].pop(),
             lambda c: c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"][-2].update(value="*"),
         ):
             bad = copy.deepcopy(good)

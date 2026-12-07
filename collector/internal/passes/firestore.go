@@ -2,9 +2,8 @@ package passes
 
 import (
 	"context"
-	"fmt"
-	"reflect"
-	"sort"
+	"crypto/rand"
+	"encoding/hex"
 	"strconv"
 	"time"
 
@@ -26,11 +25,6 @@ type storedPass struct {
 	DurationMS *int64    `firestore:"duration_ms"`
 	ExpireAt   time.Time `firestore:"expire_at"`
 }
-type reservation struct {
-	Size     int64     `firestore:"size"`
-	Day      int64     `firestore:"day"`
-	ExpireAt time.Time `firestore:"expire_at"`
-}
 type quota struct {
 	Days map[string]int64 `firestore:"days"`
 }
@@ -41,41 +35,92 @@ func (s *Firestore) repo(repo string) *firestore.DocumentRef {
 func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 	return s.repo(repo).Collection("keys").Doc(key)
 }
-func (s *Firestore) Pathsets(ctx context.Context, repo, key string, now time.Time) ([]Pathset, error) {
-	it := s.key(repo, key).Collection("pathsets").Limit(128).Documents(ctx)
+
+// Allow uses a shared token bucket, so overlapping Cloud Run revisions and
+// cold starts do not each reset the repository's request budget.
+func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
+	ref := s.repo(repo).Collection("quota").Doc("rate")
+	type bucket struct {
+		Tokens float64   `firestore:"tokens"`
+		Last   time.Time `firestore:"last"`
+	}
+	allowed := false
+	err := s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		b := bucket{Tokens: 60, Last: now}
+		if err != nil && !notFound(err) {
+			return err
+		}
+		if err == nil {
+			if err := snap.DataTo(&b); err != nil {
+				return err
+			}
+			if b.Tokens < 0 || b.Tokens > 60 || b.Last.IsZero() {
+				return ErrInvalid
+			}
+			if elapsed := now.Sub(b.Last).Seconds(); elapsed > 0 {
+				b.Tokens += elapsed * 10
+				if b.Tokens > 60 {
+					b.Tokens = 60
+				}
+				b.Last = now
+			}
+		}
+		if b.Tokens < 1 {
+			allowed = false
+			return nil
+		}
+		b.Tokens--
+		allowed = true
+		return tx.Set(ref, b)
+	})
+	return allowed, err
+}
+func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now time.Time) (PathsetPage, error) {
+	query := s.key(repo, key).Collection("pathsets").OrderBy(firestore.DocumentID, firestore.Asc).Limit(17)
+	if cursor != "" {
+		query = query.StartAfter(cursor)
+	}
+	it := query.Documents(ctx)
 	defer it.Stop()
-	sets := make([]storedPathset, 0)
-	for {
+	page := PathsetPage{Pathsets: make([]Pathset, 0, 16)}
+	last := ""
+	for count := 0; ; count++ {
 		doc, err := it.Next()
 		if err == iterator.Done {
-			break
+			return page, nil
 		}
 		if err != nil {
-			return nil, err
+			return PathsetPage{}, err
 		}
+		if count == 16 {
+			page.NextCursor = &last
+			return page, nil
+		}
+		last = doc.Ref.ID
 		var item storedPathset
-		if err = doc.DataTo(&item); err != nil {
-			return nil, err
+		if err := doc.DataTo(&item); err != nil {
+			return PathsetPage{}, err
 		}
 		if item.ExpireAt.After(now) {
-			sets = append(sets, item)
+			page.Pathsets = append(page.Pathsets, item.Pathset)
 		}
 	}
-	sort.Slice(sets, func(i, j int) bool { return sets[i].ExpireAt.After(sets[j].ExpireAt) })
-	if len(sets) > 16 {
-		sets = sets[:16]
-	}
-	out := make([]Pathset, 0, len(sets))
-	for _, item := range sets {
-		out = append(out, item.Pathset)
-	}
-	return out, nil
 }
 func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, now time.Time) ([]Pass, error) {
 	out := make([]Pass, 0)
-	seen := make(map[string]bool)
+	seenPass := make(map[string]bool)
+	seenProbe := make(map[Probe]bool)
 	for _, probe := range probes {
-		it := s.key(repo, key).Collection("passes").Where("content", "==", probe.Content).Limit(256).Documents(ctx)
+		if seenProbe[probe] {
+			continue
+		}
+		seenProbe[probe] = true
+		it := s.key(repo, key).Collection("passes").
+			Where("content", "==", probe.Content).
+			Where("pathset", "==", probe.Pathset).
+			Where("expire_at", ">", now).
+			OrderBy("expire_at", firestore.Desc).Limit(257).Documents(ctx)
 		for {
 			doc, err := it.Next()
 			if err == iterator.Done {
@@ -90,10 +135,15 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 				it.Stop()
 				return nil, err
 			}
-			if item.Pathset == probe.Pathset && item.ExpireAt.After(now) && !seen[item.Pass.Signature] {
-				seen[item.Pass.Signature] = true
-				out = append(out, item.Pass)
+			if seenPass[item.Pass.Signature] {
+				continue
 			}
+			if len(out) >= 256 {
+				it.Stop()
+				return nil, ErrCandidateLimit
+			}
+			seenPass[item.Pass.Signature] = true
+			out = append(out, item.Pass)
 		}
 		it.Stop()
 	}
@@ -133,7 +183,7 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 			if err := setSnap.DataTo(&old); err != nil {
 				return err
 			}
-			if old.ExpireAt.After(now) && !reflect.DeepEqual(old.Pathset, env.Pathset) {
+			if old.ExpireAt.After(now) && old.Pathset != env.Pathset {
 				return ErrConflict
 			}
 		}
@@ -166,25 +216,42 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 		return tx.Update(ref, []firestore.Update{{Path: "pass.contested_by", Value: origin}})
 	})
 }
-func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, now time.Time) error {
+func reservationCharge(size int64) int64 {
+	if size < 64<<10 {
+		return 64 << 10
+	}
+	return size
+}
+func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, now time.Time) (UploadReservation, error) {
+	if size < 0 || size > MaxBlobSize {
+		return UploadReservation{}, ErrInvalid
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return UploadReservation{}, err
+	}
+	created := UploadReservation{Size: size, UploadID: hex.EncodeToString(random[:]),
+		SignedUntil: now.Add(5 * time.Minute), ExpireAt: now.Add(24 * time.Hour)}
+	var result UploadReservation
 	base := s.repo(repo)
 	quotaRef := base.Collection("quota").Doc("uploads")
 	reservationRef := base.Collection("reservations").Doc(hash)
 	day := now.Unix() / 86400
-	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+	err := s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		reserved, err := tx.Get(reservationRef)
 		if err != nil && !notFound(err) {
 			return err
 		}
 		if err == nil {
-			var old reservation
+			var old UploadReservation
 			if err := reserved.DataTo(&old); err != nil {
 				return err
 			}
-			if old.ExpireAt.After(now) {
+			if old.SignedUntil.After(now) {
 				if old.Size != size {
 					return ErrConflict
 				}
+				result = old
 				return nil
 			}
 		}
@@ -202,21 +269,18 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 			}
 		}
 		var total int64
-		for k, v := range q.Days {
-			d, parseErr := strconv.ParseInt(k, 10, 64)
-			if parseErr != nil || d > day || v < 0 {
-				return fmt.Errorf("invalid quota data")
+		for key, value := range q.Days {
+			d, parseErr := strconv.ParseInt(key, 10, 64)
+			if parseErr != nil || d > day || value < 0 || value > RepoQuota {
+				return ErrInvalid
 			}
 			if d < day-9 {
-				delete(q.Days, k)
+				delete(q.Days, key)
 			} else {
-				total += v
+				total += value
 			}
 		}
-		charge := size
-		if charge < 64<<10 {
-			charge = 64 << 10
-		}
+		charge := reservationCharge(size)
 		if total > RepoQuota-charge {
 			return ErrQuota
 		}
@@ -224,25 +288,25 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 		if err := tx.Set(quotaRef, q); err != nil {
 			return err
 		}
-		// A reservation is usable for at most one day. Quota remains charged
-		// for ten UTC days, covering the upload window and eight-day lifecycle.
-		return tx.Set(reservationRef, reservation{Size: size, Day: day, ExpireAt: now.Add(24 * time.Hour)})
+		result = created
+		return tx.Set(reservationRef, created)
 	})
+	return result, err
 }
-func (s *Firestore) Reservation(ctx context.Context, repo, hash string, now time.Time) (int64, error) {
+func (s *Firestore) Reservation(ctx context.Context, repo, hash string, now time.Time) (UploadReservation, error) {
 	doc, err := s.repo(repo).Collection("reservations").Doc(hash).Get(ctx)
 	if notFound(err) {
-		return 0, ErrNotFound
+		return UploadReservation{}, ErrNotFound
 	}
 	if err != nil {
-		return 0, err
+		return UploadReservation{}, err
 	}
-	var item reservation
+	var item UploadReservation
 	if err := doc.DataTo(&item); err != nil {
-		return 0, err
+		return UploadReservation{}, err
 	}
 	if !item.ExpireAt.After(now) {
-		return 0, ErrNotFound
+		return UploadReservation{}, ErrNotFound
 	}
-	return item.Size, nil
+	return item, nil
 }

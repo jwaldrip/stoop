@@ -542,6 +542,10 @@ jobs:
           jq -e --arg revision "$revision" --arg image "$expected" '.metadata.name == $revision and (.spec.containers | length == 1 and .[0].image == $image)' <<< "$details" >/dev/null
           origin="https://stoop-passes-${METRICS_GCP_PROJECT_NUMBER}.us-central1.run.app"
           [[ "$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' "$origin/healthz")" == 200 ]]
+          enabled="$(terraform -chdir=collector/terraform/runtime output -raw passes_enabled)"
+          status="$(curl --silent --show-error --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$origin/v1/pathsets")"
+          if [[ "$enabled" == false ]]; then [[ "$status" == 410 ]]; elif [[ "$enabled" == true ]]; then [[ "$status" == 401 ]]; else exit 1; fi
+          printf 'Passes unauthenticated route: HTTP %s (enabled=%s)\n' "$status" "$enabled" | tee -a "$GITHUB_STEP_SUMMARY"
           printf 'Passes serving revision: %s\nPasses origin: %s\nHealth: HTTP 200\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish deployment outputs
         id: publish

@@ -7,7 +7,8 @@
     {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"}]},
     {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"skipped","order":"ASCENDING"}]},
     {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"largest_saved_ms","order":"DESCENDING"}]},
-    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"longest_unchanged_s","order":"DESCENDING"}]}
+    {"collectionGroup":"jobs","queryScope":"COLLECTION","fields":[{"fieldPath":"established","order":"ASCENDING"},{"fieldPath":"source","order":"ASCENDING"},{"fieldPath":"day","order":"ASCENDING"},{"fieldPath":"longest_unchanged_s","order":"DESCENDING"}]},
+    {"collectionGroup":"passes","queryScope":"COLLECTION","fields":[{"fieldPath":"content","order":"ASCENDING"},{"fieldPath":"pathset","order":"ASCENDING"},{"fieldPath":"expire_at","order":"DESCENDING"}]}
   ],
   "fieldOverrides": []
 }

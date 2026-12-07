@@ -83,7 +83,7 @@ func run() error {
 		return errors.New("cannot initialize datastore")
 	}
 	defer db.Close()
-	objects, err := storage.NewClient(ctx, storage.WithJSONReads())
+	objects, err := storage.NewClient(ctx)
 	if err != nil {
 		return errors.New("cannot initialize object store")
 	}
