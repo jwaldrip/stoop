@@ -16,6 +16,7 @@ on:
       - 'tests/common/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/pytest-trial/requirements.txt'
       - '.github/workflows/shim-core.yml'
   push:
     branches: [main]
@@ -62,8 +63,26 @@ jobs:
           set -o pipefail
           target/debug/stoop run -- cargo test --features fault-injection --bin stoop shim::pathshim::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/path-shim-tests.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/path-shim-tests.log"
+      - uses: actions/setup-python@v5
+        id: pytest-python
+        with:
+          python-version: '3.12'
+          update-environment: false
+      - name: Install pinned pytest in a private venv
+        # stoop: unwrapped -- installs pinned test dependencies into a private venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ steps.pytest-python.outputs.python-path }}" -m venv "$RUNNER_TEMP/shim-pytest-venv"
+          "$RUNNER_TEMP/shim-pytest-venv/bin/python" -m pip install --require-hashes --retries 5 --only-binary=:all: -r .github/pytest-trial/requirements.txt
+          test -x "$RUNNER_TEMP/shim-pytest-venv/bin/pytest"
+          mkdir -p "$RUNNER_TEMP/pytest-bin"
+          ln -s "$RUNNER_TEMP/shim-pytest-venv/bin/pytest" "$RUNNER_TEMP/pytest-bin/pytest"
+          echo "$RUNNER_TEMP/pytest-bin" >> "$GITHUB_PATH"
       - name: Fake runtime and tracer boundary
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        env:
+          STOOP_REQUIRE_SHIM_PYTEST: '1'
         shell: bash
         run: |
           set -o pipefail
