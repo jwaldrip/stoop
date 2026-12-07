@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,35 @@ import (
 type config struct {
 	project, database, bucket, origin, account, port string
 	enabled                                          bool
-	repositories                                     map[string]bool
+	repositories                                     map[string]int64
+}
+
+// A null quota selects the documented default. IDs and explicit limits are
+// configured together, and duplicate keys fail closed.
+func parseRepositories(raw string) (map[string]int64, error) {
+	invalid := errors.New("invalid repository allowlist or quota")
+	d := json.NewDecoder(strings.NewReader(raw))
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') { return nil, invalid }
+	repos := make(map[string]int64)
+	for d.More() {
+		token, err := d.Token()
+		if err != nil { return nil, invalid }
+		id, ok := token.(string)
+		if !ok { return nil, invalid }
+		if _, err := identity.RepositoryIDProject(id); err != nil { return nil, invalid }
+		if _, duplicate := repos[id]; duplicate { return nil, invalid }
+		var quota *int64
+		if err := d.Decode(&quota); err != nil { return nil, invalid }
+		value := passes.RepoQuota
+		if quota != nil { value = *quota }
+		if value <= 0 { return nil, invalid }
+		repos[id] = value
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') || len(repos) == 0 { return nil, invalid }
+	if _, err := d.Token(); !errors.Is(err, io.EOF) { return nil, invalid }
+	return repos, nil
 }
 
 func readConfig() (config, error) {
@@ -62,13 +91,8 @@ func readConfig() (config, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return config{}, errors.New("invalid port")
 	}
-	c.repositories = make(map[string]bool)
-	for _, id := range strings.Split(os.Getenv("PASSES_REPOSITORIES"), ",") {
-		if _, err := identity.RepositoryIDProject(id); err != nil || c.repositories[id] {
-			return config{}, errors.New("invalid repository allowlist")
-		}
-		c.repositories[id] = true
-	}
+	c.repositories, err = parseRepositories(os.Getenv("PASSES_REPOSITORIES"))
+	if err != nil { return config{}, err }
 	return c, nil
 }
 func run() error {

@@ -81,5 +81,27 @@ variable "passes_provisioned" {
 variable "passes_enabled" {
   description = "Accept authenticated shared pass requests."
   type        = bool
-  default     = false
+  default     = true
+}
+
+# Add a repository here to allow it. Omit quota_bytes for the 1 GiB default,
+# or set a positive byte limit for that repository.
+variable "passes_repositories" {
+  type = map(object({
+    quota_bytes = optional(number)
+  }))
+  default = {
+    "1278135054" = {} # phoneware/monorepo
+    "1461965814" = {} # jwaldrip/stoop
+  }
+  validation {
+    condition = length(var.passes_repositories) > 0 && alltrue([
+      for id, repo in var.passes_repositories :
+      can(regex("^[1-9][0-9]*$", id)) && (repo.quota_bytes == null ? true : (
+        repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
+        floor(repo.quota_bytes) == repo.quota_bytes
+      ))
+    ])
+    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas."
+  }
 }

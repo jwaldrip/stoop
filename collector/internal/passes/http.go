@@ -29,7 +29,7 @@ type Handler struct {
 	Verifier   Verifier
 	Index      Index
 	Blobs      Blobs
-	Allowlist  map[string]bool
+	Allowlist  map[string]int64
 	Now        func() time.Time
 	mu         sync.Mutex
 	proofSlots chan struct{}
@@ -73,8 +73,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if !h.Allowlist[id.RepositoryID] {
+	quota, ok := h.Allowlist[id.RepositoryID]
+	if !ok {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if quota <= 0 {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	attempt, err := strconv.ParseInt(id.RunAttempt, 10, 64)
@@ -92,7 +97,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origin := Origin{RepositoryID: id.RepositoryID, RunID: id.RunID, RunAttempt: attempt, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.EventName, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
-	h.route(ctx, w, r, id.RepositoryID, origin, now)
+	h.route(ctx, w, r, id.RepositoryID, quota, origin, now)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
@@ -185,7 +190,7 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env Envelope) er
 	return nil
 }
 
-func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, origin Origin, now time.Time) {
+func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, quota int64, origin Origin, now time.Time) {
 	method := http.MethodPost
 	if r.URL.Path == "/v1/passes" {
 		method = http.MethodPut
@@ -299,7 +304,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			respond(w, SignedURL{Exists: true, Headers: map[string]string{}}, nil)
 			return
 		}
-		reservation, err := h.Index.Reserve(ctx, repo, req.Hash, req.Size, now)
+		reservation, err := h.Index.Reserve(ctx, repo, req.Hash, req.Size, quota, now)
 		if err != nil {
 			replyError(w, err)
 			return

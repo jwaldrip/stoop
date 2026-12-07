@@ -9,6 +9,11 @@ variable "project_number" {
 variable "image" { type = string }
 variable "commit_sha" { type = string }
 variable "enabled" { type = bool }
+variable "repositories" {
+  type = map(object({
+    quota_bytes = optional(number)
+  }))
+}
 
 locals {
   service_account = "stoop-metrics-passes-run@${var.project_id}.iam.gserviceaccount.com"
@@ -67,7 +72,7 @@ resource "google_cloud_run_v2_service" "passes" {
       }
       env {
         name  = "PASSES_REPOSITORIES"
-        value = "1278135054,1461965814"
+        value = jsonencode({ for id, repo in var.repositories : id => repo.quota_bytes })
       }
       env {
         name  = "PASSES_ENABLED"
