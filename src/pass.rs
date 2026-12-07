@@ -13,6 +13,8 @@ pub(crate) const MAX_BLOB_CHUNK: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_PUBLISH_HASHES_PER_PAGE: usize = 8192;
 pub(crate) const MAX_PUBLISH_PAGES: usize = 64;
+pub(crate) const MAX_PATHSETS_PER_PAGE: usize = 16;
+pub(crate) const MAX_PATHSET_PAGES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -81,7 +83,7 @@ pub(crate) struct Pass {
 
 #[cfg(unix)]
 impl Pass {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.signature.strip_prefix("s-").is_some_and(valid_hash)
             && valid_hash(&self.proof_hash)
             && self.origin.valid()
@@ -123,6 +125,8 @@ pub(crate) fn valid_instance(id: &str) -> bool {
 pub(crate) enum Request {
     Pathsets {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
     },
     Find {
         key: String,
@@ -170,6 +174,8 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     Pathsets {
         pathsets: Vec<PathsetRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
     },
     Found {
         passes: Vec<Pass>,
@@ -335,10 +341,47 @@ impl Client {
         key: &str,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<PathsetRef>, CallError> {
-        match self.call(&Request::Pathsets { key: key.into() }, deadline)? {
-            Response::Pathsets { pathsets } if pathsets.len() <= 16 => Ok(pathsets),
-            _ => Err(invalid_response()),
+        let mut cursor = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        let mut seen_pathsets = std::collections::BTreeSet::new();
+        let mut all = Vec::new();
+        for _ in 0..MAX_PATHSET_PAGES {
+            let response = self.call(
+                &Request::Pathsets {
+                    key: key.into(),
+                    cursor,
+                },
+                deadline,
+            )?;
+            let Response::Pathsets {
+                pathsets,
+                next_cursor,
+            } = response
+            else {
+                return Err(invalid_response());
+            };
+            if pathsets.len() > MAX_PATHSETS_PER_PAGE
+                || pathsets.iter().any(|pathset| !pathset.valid())
+            {
+                return Err(invalid_response());
+            }
+            for pathset in pathsets {
+                if seen_pathsets.insert(pathset.id.clone()) {
+                    all.push(pathset);
+                }
+            }
+            let Some(next) = next_cursor else {
+                return Ok(all);
+            };
+            if next.is_empty() || next.len() > 1024 || !seen_cursors.insert(next.clone()) {
+                return Err(invalid_response());
+            }
+            cursor = Some(next);
         }
+        Err(CallError {
+            code: "too_large".into(),
+            message: "pass pathset page limit exceeded".into(),
+        })
     }
 
     pub(crate) fn find(
@@ -781,9 +824,16 @@ mod tests {
     #[test]
     fn framed_messages_reject_invalid_lengths_and_json() {
         let mut frame = Vec::new();
-        write_frame(&mut frame, &Request::Pathsets { key: "k".into() }).unwrap();
+        write_frame(
+            &mut frame,
+            &Request::Pathsets {
+                key: "k".into(),
+                cursor: None,
+            },
+        )
+        .unwrap();
         assert!(
-            matches!(read_frame::<Request>(&mut frame.as_slice()).unwrap(), Request::Pathsets { key } if key == "k")
+            matches!(read_frame::<Request>(&mut frame.as_slice()).unwrap(), Request::Pathsets { key, cursor: None } if key == "k")
         );
         assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
         assert!(read_frame::<Request>(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
