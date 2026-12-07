@@ -182,6 +182,8 @@ pub struct Trace {
     pub reads_full_environment: bool,
     /// Runtime hook evidence for this launch, absent when no hook ran.
     pub(crate) shim: Option<crate::shim::Evidence>,
+    /// Hooks actually injected into the traced launch, whether or not they emitted events.
+    pub(crate) shim_runtimes: Vec<&'static str>,
     /// Kernel evidence about changes to the active runtime-hook scratch tree.
     #[cfg(unix)]
     pub(crate) shim_activity: Option<ShimActivity>,

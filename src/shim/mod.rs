@@ -5,6 +5,8 @@ pub(crate) mod compose;
 pub(crate) mod diagnostic;
 pub(crate) mod env;
 pub(crate) mod events;
+#[cfg(target_os = "linux")]
+pub(crate) mod lease;
 pub(crate) mod pathshim;
 pub(crate) mod runtimes;
 pub(crate) mod session;

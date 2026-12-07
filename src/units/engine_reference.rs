@@ -55,6 +55,15 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             false,
         );
     }
+    if let Some(id) = crate::proof::missing_runtime_hook(proof, &cx.whole_hooks) {
+        return verdict(
+            Decision::Full(Some(format!(
+                "runtime hook {id} was off when the full command was recorded"
+            ))),
+            None,
+            clean,
+        );
+    }
     if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
         return verdict(
             Decision::Full(Some(format!("{} {}", safe(&mismatch.path), mismatch.why))),
@@ -1071,6 +1080,9 @@ fn version_reasons(
     }
     if version.guard != cx.guard {
         reasons.push("the environment changed".to_owned());
+    }
+    if let Some(id) = crate::proof::missing_hook(version.runtime_hooks.as_ref(), &cx.unit_hooks) {
+        reasons.push(format!("runtime hook {id} was off when it was recorded"));
     }
     if let Some(mismatch) = version_socket_root_mismatch(cx.root, view, version) {
         reasons.push(format!("{} {}", safe(&mismatch.path), mismatch.why));
