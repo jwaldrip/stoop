@@ -141,7 +141,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    match pass::exchange(&socket_path()?, &request, deadline).map_err(|_| "relay unavailable")? {
+    match pass::exchange(&socket_path()?, &request, deadline)
+        .map_err(|error| format!("relay unavailable: {error}"))?
+    {
         Response::Ok => Ok(()),
         Response::Flushed {
             published,
@@ -202,6 +204,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     let state = crate::journal::JobState::open()?;
     let guard = state.lock()?;
     let path = socket_path()?;
+    let executable = executable_identity()?;
     remove_stale_socket(&path)?;
     let listener = UnixListener::bind(&path).map_err(|_| "cannot bind relay socket")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
@@ -211,7 +214,6 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     listener
         .set_nonblocking(true)
         .map_err(|_| "cannot start relay socket")?;
-    let executable = executable_identity()?;
     drop(guard);
 
     let service = Arc::new(Service {
@@ -600,6 +602,7 @@ struct Counts {
     done: u64,
     published: u64,
     failed: u64,
+    stopping: bool,
 }
 #[derive(Default)]
 struct Progress {
@@ -611,6 +614,9 @@ fn enqueue(server: &Server, work: Work) -> Response {
     let Ok(mut counts) = server.progress.counts.lock() else {
         return failure("unavailable", "publish queue unavailable");
     };
+    if counts.stopping {
+        return failure("unavailable", "relay is stopping");
+    }
     match server.queue.try_send(work) {
         Ok(()) => {
             counts.queued += 1;
@@ -720,6 +726,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
         Ok(request) => request,
         Err(_) => return,
     };
+    let mut stop_after_reply = false;
     let response = match request {
         Request::Flush { deadline_ms } => {
             if !trusted {
@@ -732,12 +739,14 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             if !trusted {
                 failure("forbidden", "untrusted peer")
             } else {
-                match flush(server, 0) {
-                    Response::Flushed { .. } => {
-                        server.stopped.store(true, Ordering::Release);
+                match server.progress.counts.lock() {
+                    Ok(mut counts) if counts.done == counts.queued => {
+                        counts.stopping = true;
+                        stop_after_reply = true;
                         Response::Ok
                     }
-                    other => other,
+                    Ok(_) => failure("unavailable", "flush the publish queue before stopping"),
+                    Err(_) => failure("unavailable", "publish queue unavailable"),
                 }
             }
         }
@@ -811,6 +820,9 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
         }
     };
     let _ = pass::write_frame(&mut stream, &response);
+    if stop_after_reply {
+        server.stopped.store(true, Ordering::Release);
+    }
 }
 
 fn pathsets(server: &Server, key: String) -> Response {
