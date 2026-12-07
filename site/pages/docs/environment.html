@@ -18,7 +18,7 @@
 
 <h2 id="stored">What the proof stores</h2>
 <p>Proofs store counted names and hashes of their values, not the values themselves. Ignored names can be stored without their values. An unsalted hash of a low-entropy value can be guessed, so use <code>STOOP_ENV_SALT</code> when sharing proofs. Diagnostics print names, not values.</p>
-<p>When a counted value changes, the miss names it as <code>env `APP_MODE` changed</code>. An added or removed value is labeled <code>(added)</code> or <code>(removed)</code>.</p>
+<p>When a counted value changes, the miss names it as <code>env `APP_MODE` changed</code>. An added or removed value is labeled <code>(added)</code> or <code>(removed)</code>. A newly counted name that is unset is labeled <code>(newly counted, unset)</code>.</p>
 
 <h2 id="restore">Restore the earlier default</h2>
 <p>Set <code>STOOP_ENV_COUNT_ALL=1</code> to count unnamed non-runner names as before. Runner names still need a qualifying mention or <code>--env</code>, so the switch does not count every runner variable. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</p>

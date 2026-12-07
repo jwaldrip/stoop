@@ -65,7 +65,7 @@ For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, under
 Each decision is one line on stderr:
 
 - `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes tracing overhead.
-- `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
+- `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. A newly counted name that is unset is reported as ``env `NAME` changed (newly counted, unset)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
 - `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.
 
