@@ -924,6 +924,8 @@ impl Observer {
             Some(member) => (member.cwd.clone(), member.fds.clone()),
             None => (None, HashMap::new()),
         };
+        // Failed spawns can leave a header but no child or action records. Validate the
+        // action count only when SPAWNX links the header to a child.
         if let Some(tid) = tid {
             match self.spawn_info.remove(&(parent, tid)) {
                 Some(info) => self.file_actions(parent, &info, &mut cwd, &mut fds),
@@ -4232,6 +4234,20 @@ mod tests {
         assert_eq!(reasons(&d), Vec::<&str>::new());
         assert!(d.trace.touched.contains_key(Path::new("/work/rel")));
         assert!(d.trace.touched.contains_key(Path::new("/work/a/inherited")));
+    }
+
+    #[test]
+    fn a_failed_spawn_without_a_child_does_not_require_action_records() {
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let mut o = recorder();
+        feed(&mut o, &[&header]);
+        let failed = finished(o);
+        assert_eq!(reasons(&failed), Vec::<&str>::new());
+        assert_eq!(failed.processes, 1);
+
+        // Once a child exists, the same missing action must make the run unsound.
+        let linked = spawn_with(&[], &header);
+        assert!(reasons(&linked).contains(&SPAWN_ACTIONS));
     }
 
     #[test]
