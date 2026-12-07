@@ -980,9 +980,18 @@ mod env_diagnostics_tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        let relevance = crate::env_relevance::record_all(&names, &command_mentions(&opts));
+        let slots: Vec<_> = maintenance_count()
+            .map(maintenance_slot_names)
+            .into_iter()
+            .flatten()
+            .collect();
+        let slot_env = env_hashes(&slots, None);
+        let mut relevance_names = names.clone();
+        relevance_names.extend(slots);
+        let relevance =
+            crate::env_relevance::record_all(&relevance_names, &command_mentions(&opts));
         let proof: Proof = serde_json::from_value(serde_json::json!({
-            "created": now(), "argv": [], "env": {}, "inputs": [],
+            "created": now(), "argv": [], "env": slot_env.clone(), "inputs": [],
             "env_excluded": names, "env_relevance": relevance
         }))
         .unwrap();
@@ -1011,8 +1020,8 @@ mod env_diagnostics_tests {
             remote: None,
         };
         let matching = relevant_environment(&cx, &proof).unwrap();
-        // Appended Git slots may be counted by a full environment; the excluded names stay out.
-        assert!(matching.saved.is_empty());
+        assert_eq!(matching.saved, slot_env);
+        assert_eq!(matching.current, slot_env);
         assert!(names
             .iter()
             .all(|name| !matching.current.contains_key(name)));
@@ -1242,6 +1251,16 @@ mod env_diagnostics_tests {
             }
         }))
         .unwrap();
+        let slots: Vec<_> = maintenance_count()
+            .map(maintenance_slot_names)
+            .into_iter()
+            .flatten()
+            .collect();
+        older.env = env_hashes(&slots, None);
+        older.env_relevance = Some(crate::env_relevance::record_all(
+            &slots,
+            &command_mentions(&opts),
+        ));
         older.cwd = Some(String::new());
         older.provenance = Some(trace::Provenance::current());
         older.allow_network = Some(false);
@@ -1286,14 +1305,9 @@ mod env_diagnostics_tests {
             remote: None,
         };
         let old_env = relevant_environment(&cx, &older).unwrap();
-        // The appended Git slots are part of a full-environment comparison now. A proof
-        // recorded before they were bound cannot vouch for them, so only those may differ.
-        let slots = maintenance_slot_names(maintenance_count().unwrap());
-        assert!(old_env.saved.is_empty(), "{:?}", old_env.saved);
-        assert!(
-            !old_env.current.is_empty() && old_env.current.keys().all(|name| slots.contains(name)),
-            "{:?}",
-            old_env.current
+        assert_eq!(
+            old_env.saved, old_env.current,
+            "main's no-hook decision changes"
         );
         let enum_env = relevant_environment(&cx, &enumerated).unwrap();
         assert!(enum_env.current.contains_key("GITHUB_NEW"));

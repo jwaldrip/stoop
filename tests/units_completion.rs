@@ -399,3 +399,92 @@ fn c12_explain_with_a_bundle_and_no_unit_proof_names_the_full_form() {
     );
     assert_eq!(launched(&s).first().map(String::as_str), Some(""));
 }
+
+/// C13: unchanged Git slots keep a recorded whole proof's guard aligned with unit launches.
+#[test]
+fn c13_unchanged_git_slot_values_take_the_unit_path() {
+    let s = Suite::new();
+    let env = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "fixture.value"),
+        ("GIT_CONFIG_VALUE_0", "first"),
+    ];
+    success(&split(&s, &env));
+    let bundle = s.bundle().expect("a suite bundle");
+    let expected = blake3::hash(b"first").to_hex().to_string();
+    assert_eq!(
+        bundle["guard"]["env"]["GIT_CONFIG_VALUE_0"].as_str(),
+        Some(expected.as_str())
+    );
+    for (name, value) in [
+        ("GIT_CONFIG_KEY_1", "maintenance.auto"),
+        ("GIT_CONFIG_VALUE_1", "false"),
+        ("GIT_CONFIG_KEY_2", "gc.auto"),
+        ("GIT_CONFIG_VALUE_2", "0"),
+    ] {
+        let hash = blake3::hash(value.as_bytes()).to_hex().to_string();
+        assert_eq!(
+            bundle["guard"]["env"][name].as_str(),
+            Some(hash.as_str()),
+            "{name}"
+        );
+    }
+    s.write("tests/c.t", "src/c.src\n\n");
+    s.clear_log();
+    let changed = split(&s, &env);
+    success(&changed);
+    assert!(
+        !stderr(&changed).contains("the environment changed since the last full run"),
+        "{}",
+        stderr(&changed)
+    );
+    assert_eq!(launched(&s), ["tests/c.t"], "{}", stderr(&changed));
+}
+
+/// C14: changing one counted Git slot value prevents the same changed-unit path.
+#[test]
+fn c14_changed_git_slot_value_misses_the_whole_guard() {
+    let s = Suite::new();
+    let before = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "fixture.value"),
+        ("GIT_CONFIG_VALUE_0", "first"),
+    ];
+    let after = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "fixture.value"),
+        ("GIT_CONFIG_VALUE_0", "second"),
+    ];
+    success(&split(&s, &before));
+    let bundle = s.bundle().expect("a suite bundle");
+    let expected = blake3::hash(b"first").to_hex().to_string();
+    assert_eq!(
+        bundle["guard"]["env"]["GIT_CONFIG_VALUE_0"].as_str(),
+        Some(expected.as_str())
+    );
+    let before_guard = model_current_guard(&s, &bundle, &before).expect("original guard");
+    let after_guard = model_current_guard(&s, &bundle, &after).expect("changed guard");
+    assert_ne!(before_guard, after_guard);
+    s.write("tests/c.t", "src/c.src\n\n");
+    let explained = explain(&s, &after);
+    assert!(
+        stderr(&explained).contains("env `GIT_CONFIG_VALUE_0` changed"),
+        "{}",
+        stderr(&explained)
+    );
+    assert!(
+        stderr(&explained)
+            .contains("no attribution pass: the environment changed since the last full run"),
+        "{}",
+        stderr(&explained)
+    );
+    s.clear_log();
+    let changed = split(&s, &after);
+    success(&changed);
+    assert!(
+        stderr(&changed).contains("stoop: run full "),
+        "{}",
+        stderr(&changed)
+    );
+    assert_eq!(launched(&s).first().map(String::as_str), Some(""));
+}
