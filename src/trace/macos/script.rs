@@ -1095,7 +1095,18 @@ mod tests {
         assert_eq!(op_of("stat64", 0), Some("stat"));
         assert_eq!(op_of("symlink", 0), Some("wr"));
         assert!(program.contains("syscall::renameat:entry"));
-        assert!(program.contains("pid, probefunc, (int)arg0, (int)arg4, strlen(this->p0)"));
+        let linkat = PATH_CALLS
+            .iter()
+            .find(|call| call.names == ["linkat"])
+            .unwrap();
+        assert_eq!(linkat.args[0].flags, Some(4));
+        let at_entry = program.contains("pid, probefunc, (int)arg0, (int)arg4, strlen(this->p0)");
+        let at_return = program.contains("self->efl = (int)arg4")
+            && program.contains("pid, probefunc, self->ed0, self->efl, strlen(this->p0)");
+        assert!(
+            at_entry || at_return,
+            "linkat source flags must reach the event"
+        );
     }
 
     #[test]
