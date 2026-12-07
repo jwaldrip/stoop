@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml"><img src="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tracing-Linux%20x86--64%20%7C%20arm64-4b5868" alt="Tracing: Linux x86-64 and arm64">
+  <img src="https://img.shields.io/badge/tracing-Linux%20%7C%20macOS%20opt--in-4b5868" alt="Tracing: Linux and macOS with DTrace opt-in">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4b5868" alt="MIT license"></a>
 </p>
 
@@ -43,10 +43,10 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 
 ## How it works
 
-1. **Watch.** The command runs under a tracer (ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls). Every path the process tree opens, executes, looks up or lists is noted.
-2. **Record.** When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
-3. **Compare.** Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
-4. **When unsure, run.** No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
+1. Watch: The command runs under a tracer, using ptrace and seccomp on Linux or opt-in DTrace on macOS. Every path the process tree opens, executes, looks up or lists is noted.
+2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
+3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
+4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -60,20 +60,42 @@ Failed recording runs normally retain prior proofs. A failed forced run with a m
 
 ## One step in GitHub Actions
 
-After checkout, add the action once, then wrap the commands you want it to check:
+After checkout, add the action and use `stoop sh` as the job's shell. The `run:` lines stay plain:
 
 ```yaml
-steps:
-  - uses: actions/checkout@v4
-  - uses: jwaldrip/stoop@v0.5.1
-  - run: stoop run -- cargo test
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0.6.1
+        with:
+          scope: test
+      - run: cargo test
 ```
 
 For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
 
-The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. To wrap every shell step instead, set `defaults.run.shell: stoop sh {0}` at the job level.
+The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. The action hashes the scoped store before attesting it and verifies restored stores before check jobs use them.
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
+
+## Restore selected outputs
+
+Since 0.4.0, `--restore PATH` captures a declared output created by a successful traced run. The path must be inside the repository and absent before the run. A matching skip restores it when all declared roots are absent; a partly present or different root makes the command run.
+
+```sh
+stoop run --restore dist -- npm run build
+stoop prune --outputs
+```
+
+Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore).
 
 ## Experimental job planning
 
@@ -111,7 +133,7 @@ JSON output has schema `stoop.plan/1`: top-level `workflow`, `path`, `rev`, `pla
 curl -fsSL https://stoop.build/install.sh | sh
 ```
 
-The installer places the binary in `~/.local/bin`. Set `STOOP_INSTALL_DIR` to another user-owned directory or `STOOP_VERSION=v0.1.0` to pin a release. Run the saved script with `--help`, `--dry-run`, or `--uninstall` for more options. `STOOP_RELEASE_BASE` is only for a local loopback test server.
+Without a pinned version, the installer finds the latest GitHub release. It places the binary in `~/.local/bin`. Set `STOOP_INSTALL_DIR` to another user-owned directory or `STOOP_VERSION=v0.1.0` to pin a release. Run the saved script with `--help`, `--dry-run`, or `--uninstall` for more options. `STOOP_RELEASE_BASE` is only for a local loopback test server.
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
@@ -182,7 +204,7 @@ Always single-quote the placeholder. Stoop refuses the shell-mangled forms befor
 
 A suite can set `unit_env` for unit launches while leaving the full command's environment unchanged. The overrides must preserve each test's result and repository file behavior apart from runner-cache effects. Python's bytecode cache can prevent a unit from reading its source; see the [pytest recipe and its limits](https://stoop.build/docs/blind-spots.html#unit-env). Attribution passes and completion learn proofs on local traced runs, not while `CI` is set.
 
-## What it sees, and what it can't
+## Inputs and blind spots
 
 | Counts as an input | How |
 |---|---|
@@ -198,7 +220,7 @@ Environment relevance is a heuristic, not complete observation of `getenv`. Unna
 
 Changed-unit hooks conservatively count their inherited environment, including runner variables. An explicit `--ignore-env` remains an exemption chosen by the caller.
 
-Runtime hooks are opt-in. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
+Unreleased source builds from main have opt-in Node.js and CPython runtime hooks; they are not in 0.6.1. Set `STOOP_SHIMS=node,python` to select both, or name just one. The hooks add observations to the file tracer and do not replace it. They do not yet implement the beacon and write-ahead contract for incomplete observations. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
 
 Decision diagnostics print changed paths by default. Paths can contain sensitive data. Set `STOOP_REDACT_PATHS=1` to show input and output categories without their paths. Environment values are never printed in environment-change diagnostics.
 
@@ -206,9 +228,9 @@ The script can change after the post-admission witness and before Bash opens it,
 
 stoop sees files. It can't see:
 
-- **The network.** A run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
-- **The clock and randomness.** Proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything. Run that nightly.
-- **Services outside the process tree**, and output written outside the repository.
+- The network: A run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
+- The clock and randomness: Proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything. Run that nightly.
+- Services outside the process tree, and output written outside the repository.
 
 [Blind spots and how to cover them](https://stoop.build/docs/blind-spots.html)
 
@@ -224,7 +246,7 @@ Build caches have to know what a task depends on. Most are told; stoop finds out
 | `actions/cache` | You compose the key, usually from `hashFiles()` over globs you choose ([docs](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)) |
 | **stoop** | Traces the files the command actually opened, executed, looked up or listed |
 
-Those tools do things stoop doesn't, like task graphs, restoring cached outputs and, in Bazel's case, remote execution. stoop is one binary around one command, and it works inside any of them.
+Those tools also offer task graphs and, in Bazel's case, remote execution. stoop restores outputs a command names with `--restore`; it is one binary around one command and works inside any of them.
 
 ## Let an agent use it
 
@@ -238,14 +260,14 @@ The [MCP reference](https://stoop.build/docs/mcp.html) covers the tools, the sco
 
 ## Roadmap
 
-Not built yet. Today a skip needs byte-equal inputs; the plan loosens that only where it can be shown not to hide a change:
+Today a skip needs byte-equal inputs. The plan loosens that only where it can be shown not to hide a change:
 
-- **Equal build artifacts:** skip downstream steps when a rebuild produced the same bytes.
-- **Normalized source:** ignore comment and whitespace edits, per language.
-- **Coverage granularity:** tie a test to the code it actually ran.
-- **A determinism check:** run twice at record time and refuse to record a step that disagrees with itself.
-- **Static vetoes:** refuse to skip a step whose code calls the clock or a random source.
-- **Restored outputs:** let a skip put back what the command produced.
+- Executable hashing: Hash what loads, ignoring build ids, timestamps and debug sections.
+- Normalized source: Ignore comment and whitespace edits, per language.
+- Coverage granularity: Tie a test to the code it actually ran.
+- A determinism check: Run twice at record time and refuse to record a step that disagrees with itself.
+- Static vetoes: Refuse to skip a step whose code calls the clock or a random source.
+- Remote output stores: Share captured outputs without a local directory or CI cache.
 
 [The roadmap, with the reasoning](https://stoop.build/docs/roadmap.html)
 

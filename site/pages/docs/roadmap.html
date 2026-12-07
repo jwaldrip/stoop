@@ -1,11 +1,11 @@
-<!--meta {"title": "Roadmap", "description": "Where stoop is going: equal artifacts, normalized source, coverage granularity, determinism checks, static vetoes and remote output stores.", "lede": "Where it's going, and what has shipped.", "image": "08-eyas", "alt": "A young peregrine at the edge of its cliff nest, wings half open."}-->
+<!--meta {"title": "Roadmap", "description": "Where stoop is going and what has shipped, from executable hashing to recent releases.", "lede": "Where it's going, and what has shipped.", "image": "08-eyas", "alt": "A young peregrine at the edge of its cliff nest, wings half open."}-->
 <h2 id="direction">The direction</h2>
 <p>Today stoop skips when every input is byte-equal to last time. The goal is to skip when the <em>effective</em> input is equal, loosening the rule only where it can be shown not to hide a change. Each step below either lets stoop skip more safely or makes it run more when it should.</p>
 
 <h2 id="items">Planned</h2>
 <dl class="plain">
-  <dt>Equal build artifacts (early cutoff)</dt>
-  <dd>When a rebuild produces the same bytes, steps downstream of it should skip. This already works when builds are reproducible, because a downstream step that reads the output sees the same bytes. Next is hashing executables by what loads, ignoring build ids, timestamps and debug sections.</dd>
+  <dt>Executable hashing</dt>
+  <dd>A downstream step already skips when it reads unchanged output bytes. Next is hashing executables by what loads, ignoring build ids, timestamps and debug sections.</dd>
   <dt>Normalized source</dt>
   <dd>Hash source with comments and whitespace removed, per language and conservatively, keeping directives that change behavior such as <code>//go:build</code>, pragmas, and docstrings that are runtime values.</dd>
   <dt>Coverage granularity</dt>
@@ -18,7 +18,27 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2>Released in 0.5.0</h2>
+<h2 id="shipped">Released in 0.6.1</h2>
+<ul>
+  <li>On supported macOS hosts, set <code>STOOP_MACOS_TRACE=dtrace</code> to record and skip with DTrace. Without it, commands run untraced.</li>
+  <li>Proof reuse handles missing GitHub file-command destinations in sandboxes when they do not alias recorded writes.</li>
+</ul>
+
+<h2 id="release-0-6-0">Released in 0.6.0</h2>
+<ul>
+  <li>Proofs count environment names by default, except selected runner variables absent from the command and traced input bytes.</li>
+  <li>Linux traces relative <code>openat2</code> paths with supported resolution flags.</li>
+  <li>CI summaries show lookup, command and saved time. Wrappers can read a JSON status stream with <code>--status-fd</code> and identify refusals safe to retry before launch.</li>
+</ul>
+
+<h2 id="release-0-5-1">Released in 0.5.1</h2>
+<ul>
+  <li>Linux refuses to record when a Unix socket peer cannot be observed inside the traced process tree.</li>
+  <li>Whole-command proofs gained environment-name matching based on the command, traced text and runtime variables. The stricter default arrived in 0.6.0.</li>
+  <li>Optional metrics reports are authenticated, with public totals reads controlled separately.</li>
+</ul>
+
+<h2 id="release-0-5-0">Released in 0.5.0</h2>
 <ul>
   <li>Environment misses name the changed variable, for example <code>env `NAME` changed</code>, with <code>(added)</code> or <code>(removed)</code> and <code>(+N more)</code> when applicable. Values remain private.</li>
   <li>Proofs record command durations; local statistics and badges show checks and savings. Optional reporting sends job metrics to a collector.</li>
@@ -26,7 +46,7 @@
   <li>Linux tracing supports ordinary <code>openat2</code> reads and guards against x32 and userfaultfd bypasses.</li>
 </ul>
 
-<h2>Released in 0.4.0</h2>
+<h2 id="release-0-4-0">Released in 0.4.0</h2>
 <ul>
   <li>Restored outputs on Linux, using a local directory store and roots named with <code>--restore</code>.</li>
   <li>Output-store pruning and refusal markers for failed proof cleanup.</li>
@@ -34,7 +54,7 @@
   <li>The GitHub Action, check role and shadow mode.</li>
 </ul>
 
-<h2 id="shipped">Recently shipped</h2>
+<h2 id="earlier">Earlier</h2>
 <ul>
   <li>Probes for external state (<code>--probe</code>).</li>
   <li>Hashing every byte of every input, with no sampling.</li>
