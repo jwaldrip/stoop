@@ -194,6 +194,8 @@ struct SavedEnvRelevance {
     hook_enumeration_floor: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hook_floor_legacy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_runtime_hooks: Option<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]

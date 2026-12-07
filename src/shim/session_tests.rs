@@ -40,6 +40,94 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn prediction_rejects_existing_invalid_home_and_runs_paths() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    assert!(predictable_home(&home));
+    fs::write(&home, b"not a directory").unwrap();
+    assert!(!predictable_home(&home));
+    fs::remove_file(&home).unwrap();
+    let session = Session::new_at(home.clone(), Vec::new()).unwrap();
+    assert!(predictable_home(&home));
+    drop(session);
+    fs::remove_dir(home.join("runs")).unwrap();
+    fs::write(home.join("runs"), b"not a directory").unwrap();
+    assert!(!predictable_home(&home));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn planned_hooks_match_injected_hooks_without_requiring_events() {
+    use super::super::runtimes::{Asset, Skip};
+    use std::collections::BTreeMap;
+
+    fn no_assets() -> Vec<Asset> {
+        Vec::new()
+    }
+    fn gated(context: &PlanCtx<'_>) -> Result<Vec<EnvEdit>, Skip> {
+        if (context.get)(OsStr::new("STOOP_TEST_PLAN_GATE")).as_deref() == Some(OsStr::new("1")) {
+            Ok(Vec::new())
+        } else {
+            Err(Skip("gate is off"))
+        }
+    }
+    static GATED: Runtime = Runtime {
+        id: "gated",
+        default_on: false,
+        windows: true,
+        reason: "test hook",
+        assets: no_assets,
+        plan: gated,
+        path_shims: &[],
+    };
+    let fixture = Fixture::new();
+    let fake = super::super::runtimes::by_id("fake").unwrap();
+    let stub = super::super::runtimes::by_id("node").unwrap();
+    let mut session = Session::new_at(fixture.0.join("home"), vec![stub, fake]).unwrap();
+    let off = BTreeMap::from([("STOOP_TEST_PLAN_GATE".into(), "0".into())]);
+    let on = BTreeMap::from([("STOOP_TEST_PLAN_GATE".into(), "1".into())]);
+    let events = session.run.join("l0");
+    assert_eq!(session.planned(&off), ["fake"]);
+    assert_eq!(
+        planned(
+            &[&GATED, fake],
+            &session.install,
+            &events,
+            &session.token,
+            &off
+        ),
+        ["fake"]
+    );
+    assert_eq!(
+        planned(
+            &[&GATED, fake],
+            &session.install,
+            &events,
+            &session.token,
+            &on
+        ),
+        ["gated", "fake"]
+    );
+    assert!(!events.exists());
+
+    let launch = session.launch().unwrap().unwrap();
+    let mut trace = crate::trace::Trace::default();
+    #[cfg(target_os = "linux")]
+    {
+        trace.shim_activity = Some(Default::default());
+    }
+    launch.collect(
+        &mut trace,
+        &Ignore::new(&[], None, &[]),
+        &fixture.0,
+        &fixture.0,
+    );
+    assert_eq!(trace.shim_runtimes, ["fake"]);
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
 #[test]
 fn installation_is_reused_verified_and_rebuilt_without_editing_it_in_place() {
     let fixture = Fixture::new();

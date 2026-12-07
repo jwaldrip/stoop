@@ -183,6 +183,27 @@ pub(crate) fn hook_enumeration_floor(proofs: &[Proof]) -> bool {
     })
 }
 
+/// Return the first hook required now which was not injected when recording.
+pub(crate) fn missing_hook(
+    recorded: Option<&BTreeSet<String>>,
+    active: &[&'static str],
+) -> Option<&'static str> {
+    active
+        .iter()
+        .copied()
+        .find(|id| recorded.is_none_or(|hooks| !hooks.contains(*id)))
+}
+
+pub(crate) fn missing_runtime_hook(proof: &Proof, active: &[&'static str]) -> Option<&'static str> {
+    missing_hook(
+        proof
+            .env_relevance
+            .as_ref()
+            .and_then(|relevance| relevance.active_runtime_hooks.as_ref()),
+        active,
+    )
+}
+
 pub(crate) fn satisfies_environment_floor<'a>(
     proof: &Proof,
     floor: impl IntoIterator<Item = &'a String>,
@@ -925,6 +946,49 @@ mod tests {
         });
         proof
     }
+    #[test]
+    fn active_hooks_are_proof_specific_and_part_of_identity() {
+        let plain = proof_with_floor("GITHUB_A");
+        let mut hooked = plain.clone();
+        hooked.env_relevance.as_mut().unwrap().active_runtime_hooks =
+            Some(BTreeSet::from(["fake".to_owned()]));
+
+        assert_eq!(missing_runtime_hook(&plain, &[]), None);
+        assert_eq!(missing_runtime_hook(&plain, &["fake"]), Some("fake"));
+        assert_eq!(missing_runtime_hook(&hooked, &[]), None);
+        assert_eq!(missing_runtime_hook(&hooked, &["fake"]), None);
+        assert_eq!(
+            missing_runtime_hook(&hooked, &["fake", "node"]),
+            Some("node")
+        );
+        assert_ne!(plain.digest(), hooked.digest());
+        assert_ne!(plain.core(), hooked.core());
+        assert!(!same_proof(&plain, &hooked));
+
+        let store = store("active-runtime-identity");
+        store.save("k", plain.clone()).unwrap();
+        store.save("k", hooked.clone()).unwrap();
+        store.save("k", hooked.clone()).unwrap();
+        assert_eq!(store.load("k").len(), 2);
+        let mut imported = vec![plain];
+        merge_imported(
+            &mut imported,
+            ProofFile {
+                v: PROOF_VERSION,
+                key: "k".into(),
+                proofs: vec![hooked],
+            },
+        );
+        assert_eq!(imported.len(), 2);
+        assert_eq!(
+            imported
+                .iter()
+                .filter(|proof| missing_runtime_hook(proof, &["fake"]).is_none())
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn runtime_hook_counts_do_not_change_proof_identity() {
         let mut first = proof_with_floor("GITHUB_A");
