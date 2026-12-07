@@ -916,6 +916,15 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     out.push_str(
         "BEGIN\n{\n\ttree[$1] = 1;\n\t@threads_seen = sum(0);\n\tprintf(\"READY\\n\");\n}\n\n",
     );
+    // XNU's fdalloc, falloc, close, dup and SCM_RIGHTS installation are BSD paths
+    // (bsd/kern/kern_descrip.c, posix_shm.c and uipc_usrreq.c). Its Mach trap
+    // table (osfmk/kern/syscall_sw.c) has no direct calls to those fd operations.
+    // iokit_user_client_trap dispatches driver methods, including third-party code;
+    // none is known to alter fd tables, but published XNU cannot rule that out.
+    let _ = write!(
+        out,
+        "syscall:::entry\n/tree[pid] && seen_thread[pid, image[pid], (uint64_t)tid] == 0/\n{{\n\tseen_thread[pid, image[pid], (uint64_t)tid] = 1;\n\t@threads_seen = sum(1);\n{TIME}\tprintf(\"THREAD\\t%u.%u\\t%d\\t%llu\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (uint64_t)tid);\n}}\n\n"
+    );
     out.push_str(&spawn_clauses());
     out.push_str("proc:::exec\n/pid == $1/\n{\n\tseen_root = 1;\n}\n\n");
     let _ = write!(
@@ -1143,10 +1152,6 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
 
     // The census: every system call of the tree, counted by name.
     out.push_str("syscall:::entry\n/tree[pid]/\n{\n\t@sys[probefunc] = count();\n}\n\n");
-    let _ = write!(
-        out,
-        "syscall:::entry\n/tree[pid] && seen_thread[pid, image[pid], (uint64_t)tid] == 0/\n{{\n\tseen_thread[pid, image[pid], (uint64_t)tid] = 1;\n\t@threads_seen = sum(1);\n{TIME}\tprintf(\"THREAD\\t%u.%u\\t%d\\t%llu\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (uint64_t)tid);\n}}\n\n"
-    );
     out.push_str(
         "END\n{\n\tprinta(\"AGG\\t%s\\t%@d\\n\", @sys);\n\tprinta(\"NETAGG\\t%s\\t%@d\\n\", @net);\n\tprinta(\"THREADCOUNT\\t%@d\\n\", @threads_seen);\n\tprintf(\"AGGEND\\n\");\n}\n",
     );
@@ -1295,6 +1300,20 @@ mod tests {
         let mut missing = available;
         missing.remove("shm_open");
         assert_eq!(missing_name(&missing), Some("shm_open"));
+    }
+
+    #[test]
+    fn thread_detection_precedes_other_syscall_clauses_and_brackets_mappings() {
+        let program = build_with_shim(&every_name());
+        let first_thread = program
+            .find("syscall:::entry\n/tree[pid] && seen_thread")
+            .unwrap();
+        assert!(first_thread < program.find("syscall::posix_spawn:entry").unwrap());
+        assert!(first_thread < program.find("syscall::mmap:entry").unwrap());
+        assert!(!program.contains("mach_trap:::entry"));
+        assert!(program.contains("proc:::exec-success\n/tree[pid]/"));
+        assert!(program.contains("printf(\"FDEND\\t"));
+        assert!(program.contains("printa(\"THREADCOUNT\\t"));
     }
 
     #[test]

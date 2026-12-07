@@ -1930,7 +1930,7 @@ case "$1" in
         /bin/rm external-stream
         [ ! -e external-stream ]
         ;;
-      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow)
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow|shm-shared-write|shm-reused-fileport|shm-exec-reuse|shm-after-thread|dup-mmap)
         ./scratch-syscall "$1" "$file"
         ;;
       *)
@@ -1962,11 +1962,20 @@ printf 'EXERCISED=%s\n' "$1"
             | "unknown-file-mmap"
             | "linkat-nofollow"
             | "linkat-follow"
+            | "shm-shared-write"
+            | "shm-reused-fileport"
+            | "shm-exec-reuse"
+            | "shm-after-thread"
+            | "dup-mmap"
     ) {
         fixture.write(
             "scratch-syscall.c",
             r#"#include <fcntl.h>
+#include <errno.h>
 #include <stdio.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <sys/fileport.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -1980,8 +1989,35 @@ static void require(int condition, const char *operation) {
     }
 }
 
+static int new_shared_memory(void) {
+    char name[64];
+    require(snprintf(name, sizeof(name), "/stoop-%ld", (long)getpid()) > 0, "shared memory name");
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    require(fd >= 0, "open shared memory");
+    require(shm_unlink(name) == 0, "unlink shared memory name");
+    return fd;
+}
+
+static void rewrite_mapping(int fd, size_t size) {
+    void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(mapping != MAP_FAILED, "map shared descriptor");
+    volatile char *bytes = (volatile char *)mapping;
+    char first = bytes[0];
+    bytes[0] = first;
+    require(msync(mapping, size, MS_SYNC) == 0, "sync shared descriptor");
+    require(munmap(mapping, size) == 0, "unmap shared descriptor");
+}
+
+static void *observe_thread(void *unused) {
+    (void)unused;
+    int fd = open("/dev/null", O_RDONLY);
+    require(fd >= 0, "thread syscall");
+    require(close(fd) == 0, "thread close");
+    return NULL;
+}
+
 int main(int argc, char **argv) {
-    require(argc == 3, "arguments");
+    require(argc == 3 || (argc == 4 && strcmp(argv[1], "after-exec-fileport") == 0), "arguments");
     int fd = open(argv[2], O_RDWR | O_APPEND);
     require(fd >= 0, "open append descriptor");
     int flags = fcntl(fd, F_GETFL);
@@ -1995,8 +2031,64 @@ int main(int argc, char **argv) {
     require(pread(fd, original, size, 0) == (ssize_t)size, "read original stream");
     memcpy(expected, original, size);
 
-    if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0 ||
-        strcmp(argv[1], "fd-duplicate-append") == 0) {
+    if (strcmp(argv[1], "shm-shared-write") == 0) {
+        int shared = new_shared_memory();
+        require(ftruncate(shared, 4096) == 0, "size shared memory");
+        int duplicate = dup(shared);
+        int duplicate2 = dup2(shared, 64);
+        int duplicate_cloexec = fcntl(shared, F_DUPFD_CLOEXEC, 80);
+        require(duplicate >= 0 && duplicate2 == 64 && duplicate_cloexec >= 80, "duplicate shared memory");
+        int descriptors[] = { shared, duplicate, duplicate2, duplicate_cloexec };
+        for (size_t i = 0; i < sizeof(descriptors) / sizeof(descriptors[0]); i++) {
+            void *mapping = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, descriptors[i], 0);
+            require(mapping != MAP_FAILED, "map shared memory");
+            ((volatile char *)mapping)[0] = (char)('a' + i);
+            require(munmap(mapping, 4096) == 0, "unmap shared memory");
+            require(close(descriptors[i]) == 0, "close shared memory descriptor");
+        }
+    } else if (strcmp(argv[1], "shm-after-thread") == 0) {
+        int shared = new_shared_memory();
+        require(ftruncate(shared, 4096) == 0, "size shared memory");
+        pthread_t thread;
+        require(pthread_create(&thread, NULL, observe_thread, NULL) == 0, "create thread");
+        require(pthread_join(thread, NULL) == 0, "join thread");
+        rewrite_mapping(shared, 4096);
+        require(close(shared) == 0, "close shared memory descriptor");
+    } else if (strcmp(argv[1], "shm-exec-reuse") == 0) {
+        int shared = new_shared_memory();
+        char number[32];
+        require(snprintf(number, sizeof(number), "%d", shared) > 0, "descriptor number");
+        require(close(fd) == 0, "close stream before exec");
+        execl("./scratch-syscall", "scratch-syscall", "after-exec-fileport", argv[2], number, (char *)NULL);
+        require(0, "exec descriptor fixture");
+    } else if (strcmp(argv[1], "shm-reused-fileport") == 0 ||
+               strcmp(argv[1], "after-exec-fileport") == 0) {
+        int expected;
+        if (strcmp(argv[1], "shm-reused-fileport") == 0) {
+            expected = new_shared_memory();
+            require(close(expected) == 0, "close shared memory descriptor");
+        } else {
+            expected = atoi(argv[3]);
+            errno = 0;
+            require(fcntl(expected, F_GETFD) == -1 && errno == EBADF, "exec closed shared descriptor");
+        }
+        fileport_t port = FILEPORT_NULL;
+        require(fileport_makeport(fd, &port) == 0, "make fileport");
+        int reused = fileport_makefd(port);
+        require(reused == expected, "fileport reused shared descriptor number");
+        rewrite_mapping(reused, size);
+        require(close(reused) == 0, "close fileport descriptor");
+        require(mach_port_deallocate(mach_task_self(), port) == KERN_SUCCESS, "release fileport");
+        if (strcmp(argv[1], "after-exec-fileport") == 0) {
+            printf("SYSCALL_OK=shm-exec-reuse\n");
+        }
+    } else if (strcmp(argv[1], "dup-mmap") == 0) {
+        int duplicate = dup(fd);
+        require(duplicate >= 0, "duplicate stream descriptor");
+        rewrite_mapping(duplicate, size);
+        require(close(duplicate) == 0, "close duplicated stream descriptor");
+    } else if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0 ||
+               strcmp(argv[1], "fd-duplicate-append") == 0) {
         char path[64];
         require(snprintf(path, sizeof(path), "/dev/fd/%d", fd) > 0, "descriptor path");
         int duplicate = open(path, O_RDWR);
@@ -2145,6 +2237,7 @@ fn macos_refuses_scratch_case(case: &str) {
             | "fd-duplicate-ftruncate"
             | "append-pwrite"
             | "append-mmap"
+            | "dup-mmap"
             | "linkat-follow"
     ) {
         assert!(
@@ -2154,7 +2247,7 @@ fn macos_refuses_scratch_case(case: &str) {
     }
     if matches!(
         case,
-        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap" | "linkat-follow"
+        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap" | "dup-mmap" | "linkat-follow"
     ) {
         assert!(text.contains(&format!("SYSCALL_OK={case}")), "{text}");
     }
@@ -2232,6 +2325,87 @@ fn macos_pwrite_through_append_descriptor_is_not_recorded() {
 #[test]
 fn macos_shared_mapping_of_stream_is_not_recorded() {
     macos_refuses_scratch_case("append-mmap");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_writable_shared_memory_and_duplicates_record() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-shared-write");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-shared-write")
+            && text.contains("EXERCISED=shm-shared-write")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("EXERCISED=shm-shared-write"),
+        "{second}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shared_mapping_after_second_thread_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-after-thread");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-after-thread")
+            && text.contains("EXERCISED=shm-after-thread")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_reused_shared_memory_descriptor_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-reused-fileport");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-reused-fileport")
+            && text.contains("EXERCISED=shm-reused-fileport")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_exec_reused_shared_memory_descriptor_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-exec-reuse");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-exec-reuse")
+            && text.contains("EXERCISED=shm-exec-reuse")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_duplicated_file_shared_mapping_is_not_recorded() {
+    macos_refuses_scratch_case("dup-mmap");
 }
 
 #[cfg(target_os = "macos")]
