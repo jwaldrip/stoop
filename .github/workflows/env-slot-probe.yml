@@ -1,0 +1,52 @@
+name: Environment slot probe
+on:
+  push:
+    branches: [probe/env-slot-02]
+permissions:
+  contents: read
+jobs:
+  fixed:
+    name: fixed code
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the shells the hook tests run under
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Finding 2 test on the fixed code
+        run: cargo test --locked --test shim_core hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it -- --exact --nocapture
+      - name: Full Linux suite on the fixed code
+        run: cargo test --locked --no-fail-fast
+  baseline:
+    name: dd1506e source, HEAD finding-2 test
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the shells the hook tests run under
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Replace src with the dd1506e source, keep the HEAD test
+        run: |
+          git checkout dd1506ee34ca441a2092dd5fb6d0ebcaebe23176 -- src
+          git diff --stat HEAD -- src
+          git diff --quiet HEAD -- tests && echo "tests are identical to HEAD"
+      - name: Finding 2 test on the dd1506e source
+        run: |
+          set +e
+          cargo test --locked --test shim_core hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it -- --exact --nocapture > baseline.log 2>&1
+          status=$?
+          set -e
+          cat baseline.log
+          if [ "$status" -eq 0 ]; then
+            echo "BASELINE RESULT: PASSED on dd1506e; the test does not cover finding 2 on Linux"
+          else
+            echo "BASELINE RESULT: FAILED on dd1506e (exit $status), as expected"
+          fi
