@@ -20,6 +20,10 @@
 //!   that moved during it.
 //! - It does not see environment reads. The recorder's scan of the inputs for variable names is
 //!   the same on every platform.
+//! - A shared mapping initially requested without `PROT_WRITE` is exempt when its descriptor
+//!   was identified as POSIX shared memory. Another thread can replace that descriptor before
+//!   `mmap` uses it; a subsequent `mprotect` or Mach VM protection change can make the resulting
+//!   file mapping writable. Neither protection upgrade is tracked here.
 //! - It does not see what a Mach service reads for a process (name resolution, preferences).
 //!   This is a standing blind spot, documented with the recorder.
 //!
@@ -195,6 +199,7 @@ enum FdWriteKind {
     Sequential,
     Positional,
     ClearAppend,
+    SharedMapReadOnly,
 }
 
 /// One record the tracer printed, checked and decoded.
@@ -956,6 +961,7 @@ impl Observer {
                             }
                             "pwrite" | "pwrite_nocancel" | "pwritev" | "pwritev_nocancel"
                             | "mmap-shared" => FdWriteKind::Positional,
+                            "mmap-shared-read-only" => FdWriteKind::SharedMapReadOnly,
                             "clear-append" => FdWriteKind::ClearAppend,
                             _ => FdWriteKind::Metadata,
                         },
@@ -1351,7 +1357,9 @@ impl Observer {
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd));
                 if matches!(entry, Some(Fd::SharedMemory { .. })) {
-                    if matches!(
+                    if matches!(kind, FdWriteKind::SharedMapReadOnly) {
+                        // A read-only mapping does not write through the descriptor at mmap time.
+                    } else if matches!(
                         kind,
                         FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
                     ) {
@@ -1388,12 +1396,20 @@ impl Observer {
                         (Some(entry), FdWriteKind::Sequential) if !entry.append => {
                             self.shim_stream_destructive(&entry.path);
                         }
-                        (Some(entry), FdWriteKind::Positional | FdWriteKind::ClearAppend) => {
+                        (
+                            Some(entry),
+                            FdWriteKind::Positional
+                            | FdWriteKind::ClearAppend
+                            | FdWriteKind::SharedMapReadOnly,
+                        ) => {
                             self.shim_stream_destructive(&entry.path);
                         }
                         (
                             None,
-                            FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional,
+                            FdWriteKind::Metadata
+                            | FdWriteKind::Truncate
+                            | FdWriteKind::Positional
+                            | FdWriteKind::SharedMapReadOnly,
                         ) => {
                             let guard = self
                                 .members
@@ -6191,6 +6207,7 @@ mod tests {
             "pwritev_nocancel",
             "clear-append",
             "mmap-shared",
+            "mmap-shared-read-only",
         ] {
             let (_tree, mut observer, events) = shim_observer(operation);
             let event = events.join("1-0123456789abcdef.ndjson");
@@ -6219,14 +6236,19 @@ mod tests {
 
     #[test]
     fn shim_unseen_file_backed_mapping_remains_unsound() {
-        let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
-        feed(&mut observer, &["FDW\t0.10\t100\t77\tmmap-shared\t10"]);
-        observer.settle();
-        assert!(observer
-            .trace
-            .unsound
-            .iter()
-            .any(|reason| reason.contains("fd 77; guard: unknown fd")));
+        for operation in ["mmap-shared", "mmap-shared-read-only"] {
+            let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
+            feed(
+                &mut observer,
+                &[&format!("FDW\t0.10\t100\t77\t{operation}\t10")],
+            );
+            observer.settle();
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("fd 77; guard: unknown fd")));
+        }
     }
 
     #[test]
@@ -6264,6 +6286,28 @@ mod tests {
             .unwrap()
             .destructive_paths
             .is_empty());
+    }
+
+    #[test]
+    fn read_only_shared_memory_mapping_is_exempt_after_a_second_thread() {
+        let (_tree, mut observer, _events) = shim_observer("shared-read-only");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "FDW\t0.12\t100\t3\tmmap-shared-read-only\t10",
+                "FDEND\t0.13\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+        assert!(observer.shared_pending.is_empty());
     }
 
     #[test]

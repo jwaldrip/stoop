@@ -1930,7 +1930,7 @@ case "$1" in
         /bin/rm external-stream
         [ ! -e external-stream ]
         ;;
-      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow|shm-shared-write|shm-reused-fileport|shm-exec-reuse|shm-after-thread|dup-mmap)
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow|shm-shared-write|shm-reused-fileport|shm-exec-reuse|shm-after-thread|shm-read-after-thread|dup-mmap)
         ./scratch-syscall "$1" "$file"
         ;;
       *)
@@ -1966,6 +1966,7 @@ printf 'EXERCISED=%s\n' "$1"
             | "shm-reused-fileport"
             | "shm-exec-reuse"
             | "shm-after-thread"
+            | "shm-read-after-thread"
             | "dup-mmap"
     ) {
         fixture.write(
@@ -2046,13 +2047,21 @@ int main(int argc, char **argv) {
             require(munmap(mapping, 4096) == 0, "unmap shared memory");
             require(close(descriptors[i]) == 0, "close shared memory descriptor");
         }
-    } else if (strcmp(argv[1], "shm-after-thread") == 0) {
+    } else if (strcmp(argv[1], "shm-after-thread") == 0 ||
+               strcmp(argv[1], "shm-read-after-thread") == 0) {
         int shared = new_shared_memory();
         require(ftruncate(shared, 4096) == 0, "size shared memory");
         pthread_t thread;
         require(pthread_create(&thread, NULL, observe_thread, NULL) == 0, "create thread");
         require(pthread_join(thread, NULL) == 0, "join thread");
-        rewrite_mapping(shared, 4096);
+        if (strcmp(argv[1], "shm-read-after-thread") == 0) {
+            void *mapping = mmap(NULL, 4096, PROT_READ, MAP_SHARED, shared, 0);
+            require(mapping != MAP_FAILED, "map read-only shared memory");
+            require(((volatile char *)mapping)[0] == 0, "read shared memory");
+            require(munmap(mapping, 4096) == 0, "unmap read-only shared memory");
+        } else {
+            rewrite_mapping(shared, 4096);
+        }
         require(close(shared) == 0, "close shared memory descriptor");
     } else if (strcmp(argv[1], "shm-exec-reuse") == 0) {
         int shared = new_shared_memory();
@@ -2346,6 +2355,22 @@ fn macos_writable_shared_memory_and_duplicates_record() {
         second.contains("stoop: skip") && !second.contains("EXERCISED=shm-shared-write"),
         "{second}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_read_only_shared_mapping_after_second_thread_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-read-after-thread");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-read-after-thread")
+            && text.contains("EXERCISED=shm-read-after-thread")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
 #[cfg(target_os = "macos")]
