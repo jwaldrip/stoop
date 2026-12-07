@@ -97,6 +97,8 @@ const SPAWN_SETEXEC: &str =
     "a process replaced itself with posix_spawn, which this tracer cannot follow";
 const SPAWN_ACTIONS: &str = "a spawn used file actions this tracer could not read";
 const SPAWN_OTHER: &str = "a spawn used attributes this tracer does not follow";
+const USER_BUFFER_UNREADABLE: &str =
+    "the tracer could not read a syscall argument from user memory";
 
 /// `AT_FDCWD` on macOS.
 const AT_FDCWD: i32 = -2;
@@ -617,6 +619,12 @@ impl Observer {
             ("SFA", [_, _, tid, index, action, fd, x, len, path]) => {
                 let (ts, pid) = head(rest)?;
                 let len = len.parse::<usize>().ok()?;
+                // The script's copy stops at STRSIZE - 1 bytes, so a longer path arrives cut
+                // short with a declared length that still looks whole.
+                if len >= STRSIZE - 1 {
+                    self.flag(CUT_OFF);
+                    return Some(None);
+                }
                 if path.len() != len {
                     self.flag(LENGTH_MISMATCH);
                     return Some(None);
@@ -669,6 +677,12 @@ impl Observer {
     /// is a message from DTrace or sudo about a loss or an error, so it is never a clean run.
     pub fn tracer_stderr(&mut self, lines: usize, first: &str) {
         self.losses += lines.max(1);
+        if first.contains("dtrace: error")
+            && first.contains("syscall::")
+            && first.contains("invalid address")
+        {
+            self.flag(USER_BUFFER_UNREADABLE);
+        }
         self.flag(format!(
             "the tracer wrote to its error stream: {}",
             first
@@ -3296,6 +3310,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_syscall_buffer_is_a_named_loss() {
+        let mut o = recorder();
+        o.tracer_stderr(
+            1,
+            "dtrace: error on enabled probe ID 1 (syscall::open:return): invalid address",
+        );
+        let d = finished(o);
+        assert_eq!(d.losses, 1);
+        assert_eq!(reasons(&d).first(), Some(&USER_BUFFER_UNREADABLE));
+        assert!(reasons(&d)
+            .iter()
+            .any(|reason| reason.contains("error stream")));
+    }
+
+    #[test]
     fn a_complete_fake_run_sees_the_commands_paths() {
         let argv = [OsString::from("/usr/bin/true")];
         let d = run_with(
@@ -3719,6 +3748,37 @@ mod tests {
     #[test]
     fn a_recording_run_has_no_standing_reason() {
         let d = finished(recorder());
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_return_seen_before_its_path_record_still_places_the_descriptor() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ret(100, 11, 10, 3),
+                &ev_at(10, 100, "open", "-", "1048576", "/work/a"),
+                &ev_at(12, 100, "openat", "3", "0", "child"),
+            ],
+        );
+        let d = finished(o);
+        assert!(d.trace.touched.contains_key(Path::new("/work/a/child")));
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_failure_seen_before_its_path_record_still_marks_the_lookup_failed() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &fail_with(100, 2, 10, "/work/missing"),
+                &ev_at(10, 100, "stat", "-", "-", "/work/missing"),
+            ],
+        );
+        let d = finished(o);
+        assert!(d.failed.contains(Path::new("/work/missing")));
         assert_eq!(reasons(&d), Vec::<&str>::new());
     }
 
