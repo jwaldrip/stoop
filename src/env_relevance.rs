@@ -512,6 +512,7 @@ fn direct_reason(
     mention: &str,
     forced: &[String],
     observed: Option<&BTreeMap<String, &'static str>>,
+    maintenance: Option<u32>,
 ) -> Option<&'static str> {
     if forced.iter().any(|item| item == name) {
         Some("forced by --env")
@@ -519,6 +520,8 @@ fn direct_reason(
         Some(*reason)
     } else if crate::volatile::mentioned(name, mention) {
         Some("named in command")
+    } else if maintenance.is_some_and(|count| crate::run::maintenance_override(name, count)) {
+        count_all().then_some("counted by default")
     } else if implicit(name) {
         Some("allowlisted")
     } else if count_all() && !requires_mention(name) {
@@ -583,8 +586,9 @@ pub(crate) fn record(
     if scanned.shell_dump {
         return record_full(root, inputs, candidates, mention, forced, observed);
     }
+    let maintenance = crate::run::maintenance_count();
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced, Some(observed)) {
+        if let Some(reason) = direct_reason(name, mention, forced, Some(observed), maintenance) {
             if forced.contains(name) || observed.contains_key(name) {
                 scanned.reasons.insert(name.clone(), reason.into());
             } else {
@@ -772,8 +776,9 @@ pub(crate) fn current(
     let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
     let mut relevant = BTreeMap::new();
     let mut maybe_new = Vec::new();
+    let maintenance = crate::run::maintenance_count();
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced, None) {
+        if let Some(reason) = direct_reason(name, mention, forced, None, maintenance) {
             let reason = if reason == "counted by default" {
                 saved
                     .reasons
@@ -1216,7 +1221,7 @@ mod tests {
             "NODE_ENV",
             "LC_TIME",
             "CARGO_TARGET_DIR",
-            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_GLOBAL",
             "VAR",
             "EXTRA",
         ]);

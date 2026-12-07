@@ -676,13 +676,20 @@ pub fn env_hash_bytes(name: &str, value: &[u8], salt: Option<&[u8]>) -> String {
 }
 
 fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String> {
+    let maintenance = maintenance_count();
     names
         .iter()
         .map(|name| {
-            let hash = std::env::var_os(env_name(name)).map_or_else(
-                || ENV_UNSET.to_string(),
-                |value| env_hash_bytes(name, value.as_encoded_bytes(), salt),
-            );
+            let hash = if let Some(value) =
+                maintenance.and_then(|count| maintenance_slot_value(name, count))
+            {
+                env_hash_bytes(name, value.as_bytes(), salt)
+            } else {
+                std::env::var_os(env_name(name)).map_or_else(
+                    || ENV_UNSET.to_string(),
+                    |value| env_hash_bytes(name, value.as_encoded_bytes(), salt),
+                )
+            };
             (name.clone(), hash)
         })
         .collect()
@@ -705,6 +712,15 @@ fn environment_differences(
     current: &BTreeMap<String, String>,
     limit: usize,
 ) -> (Vec<(String, &'static str)>, usize) {
+    environment_differences_filtered(saved, current, limit, |_| false)
+}
+
+fn environment_differences_filtered(
+    saved: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+    limit: usize,
+    ignored: impl Fn(&str) -> bool,
+) -> (Vec<(String, &'static str)>, usize) {
     let mut saved = saved.iter().peekable();
     let mut current = current.iter().peekable();
     let mut differences = Vec::new();
@@ -715,7 +731,8 @@ fn environment_differences(
                 (saved.next().unwrap().0, "changed (removed)")
             }
             (Some((old, _)), Some((new, _))) if old > new => {
-                (current.next().unwrap().0, "changed (added)")
+                let (name, value) = current.next().unwrap();
+                (name, added_environment_reason(value))
             }
             (Some(_), Some(_)) => {
                 let (name, old) = saved.next().unwrap();
@@ -731,9 +748,15 @@ fn environment_differences(
                 (name, reason)
             }
             (Some(_), None) => (saved.next().unwrap().0, "changed (removed)"),
-            (None, Some(_)) => (current.next().unwrap().0, "changed (added)"),
+            (None, Some(_)) => {
+                let (name, value) = current.next().unwrap();
+                (name, added_environment_reason(value))
+            }
             (None, None) => break,
         };
+        if ignored(name) {
+            continue;
+        }
         count += 1;
         if differences.len() == limit {
             continue;
@@ -741,6 +764,14 @@ fn environment_differences(
         differences.push((environment_label(name), reason));
     }
     (differences, count)
+}
+
+fn added_environment_reason(value: &str) -> &'static str {
+    if value == ENV_UNSET {
+        "changed (newly counted, unset)"
+    } else {
+        "changed (added)"
+    }
 }
 
 // The decision keeps an environment miss conservative for changed-unit execution,
@@ -933,6 +964,10 @@ mod env_diagnostics_tests {
         let comparison = relevant_environment(&cx, &proof).unwrap();
         assert_ne!(comparison.saved, comparison.current);
         assert_eq!(comparison.current["GITHUB_MODE"], ENV_UNSET);
+        assert_eq!(
+            environment_differences(&comparison.saved, &comparison.current, 1).0,
+            [("env `GITHUB_MODE`".into(), "changed (newly counted, unset)")]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1017,6 +1052,55 @@ mod env_diagnostics_tests {
         assert!(env_changed);
         assert!(diffs.iter().any(|(name, _)| name == "env `NODE_ENV`"));
         assert!(diffs.iter().all(|(name, _)| !name.contains("GITHUB_NOISE")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inferred_non_utf8_name_does_not_hide_a_distinct_changed_key() {
+        use std::os::unix::ffi::OsStrExt;
+        let literal = r"NODE_\xFF".to_owned();
+        let raw = env_key(OsStr::from_bytes(b"NODE_\xff"));
+        assert_eq!(environment_label(&literal), environment_label(&raw));
+        let comparison = EnvComparison {
+            saved: BTreeMap::from([(literal.clone(), "old".into())]),
+            current: BTreeMap::from([
+                (literal.clone(), "new".into()),
+                (raw.clone(), "opaque".into()),
+            ]),
+            reasons: BTreeMap::from([
+                (literal.clone(), "allowlisted".into()),
+                (raw, "input scan incomplete; counted conservatively".into()),
+            ]),
+            excluded: vec![],
+            learned: vec![],
+        };
+        let (diffs, first, changed) = environment_input_differences(
+            &comparison,
+            vec![crate::input::Mismatch {
+                path: "watched".into(),
+                why: "changed",
+            }],
+        );
+        assert_eq!(first.as_deref(), Some("watched"));
+        assert!(changed, "{diffs:?}");
+        assert_eq!(
+            diffs,
+            [
+                (environment_label(&literal), "changed"),
+                ("input watched".into(), "changed")
+            ]
+        );
+    }
+
+    #[test]
+    fn newly_counted_unset_name_is_reported_as_unset() {
+        let (diffs, count) =
+            environment_differences(&BTreeMap::new(), &env(&[("FOO", ENV_UNSET)]), 1);
+        assert_eq!(count, 1);
+        assert_eq!(
+            diffs,
+            [("env `FOO`".into(), "changed (newly counted, unset)")]
+        );
     }
 
     #[test]
@@ -1659,6 +1743,11 @@ mod env_diagnostics_tests {
                 "env `FOO` changed (added)",
             ),
             (
+                env(&[]),
+                env(&[("FOO", ENV_UNSET)]),
+                "env `FOO` changed (newly counted, unset)",
+            ),
+            (
                 env(&[("FOO", "hash")]),
                 env(&[]),
                 "env `FOO` changed (removed)",
@@ -1749,8 +1838,11 @@ fn ago(created: u64) -> String {
         _ => format!("{}d ago", s / 86_400),
     }
 }
+const GIT_MAINTENANCE_OPTIONS: [(&str, &str); 2] =
+    [("maintenance.auto", "false"), ("gc.auto", "0")];
+
 /// The caller's Git config count, when two settings can be appended.
-fn maintenance_count() -> Option<u32> {
+pub(crate) fn maintenance_count() -> Option<u32> {
     let count = match std::env::var_os("GIT_CONFIG_COUNT") {
         None => 0,
         Some(value) => value.to_str()?.parse::<u32>().ok()?,
@@ -1759,23 +1851,35 @@ fn maintenance_count() -> Option<u32> {
     Some(count)
 }
 
-/// Names overwritten by the appended settings, excluding the caller's count and pairs.
-fn maintenance_override(name: &str, count: u32) -> bool {
-    let Some(index) = name
-        .strip_prefix("GIT_CONFIG_KEY_")
-        .or_else(|| name.strip_prefix("GIT_CONFIG_VALUE_"))
-    else {
-        return false;
+fn maintenance_slot_value(name: &str, count: u32) -> Option<&'static str> {
+    let (index, key) = if let Some(index) = name.strip_prefix("GIT_CONFIG_KEY_") {
+        (index, true)
+    } else {
+        (name.strip_prefix("GIT_CONFIG_VALUE_")?, false)
     };
     if index.is_empty()
         || !index.bytes().all(|byte| byte.is_ascii_digit())
         || (index.len() > 1 && index.starts_with('0'))
     {
-        return false;
+        return None;
     }
-    index
-        .parse::<u32>()
-        .is_ok_and(|index| index == count || index == count + 1)
+    let offset = index.parse::<u32>().ok()?.checked_sub(count)? as usize;
+    let &(name, value) = GIT_MAINTENANCE_OPTIONS.get(offset)?;
+    Some(if key { name } else { value })
+}
+
+/// Names overwritten by the appended settings, excluding the caller's count and pairs.
+pub(crate) fn maintenance_override(name: &str, count: u32) -> bool {
+    maintenance_slot_value(name, count).is_some()
+}
+
+fn maintenance_slot_names(count: u32) -> [String; 4] {
+    [
+        format!("GIT_CONFIG_KEY_{count}"),
+        format!("GIT_CONFIG_VALUE_{count}"),
+        format!("GIT_CONFIG_KEY_{}", count + 1),
+        format!("GIT_CONFIG_VALUE_{}", count + 1),
+    ]
 }
 
 /// Append Git's maintenance settings after the caller's configuration entries.
@@ -1783,23 +1887,23 @@ pub(crate) fn maintenance_env() -> Vec<(OsString, OsString)> {
     let Some(count) = maintenance_count() else {
         return Vec::new();
     };
-    let total = count + 2;
-    let mut entries = vec![
-        ("GIT_CONFIG_COUNT".into(), total.to_string().into()),
-        (
-            format!("GIT_CONFIG_KEY_{count}").into(),
-            "maintenance.auto".into(),
-        ),
-        (format!("GIT_CONFIG_VALUE_{count}").into(), "false".into()),
-        (
-            format!("GIT_CONFIG_KEY_{}", count + 1).into(),
-            "gc.auto".into(),
-        ),
-        (format!("GIT_CONFIG_VALUE_{}", count + 1).into(), "0".into()),
-    ];
-    // Git applies parameters after numbered entries, so retain them and append the overrides there too.
-    if let Some(mut parameters) = std::env::var_os("GIT_CONFIG_PARAMETERS") {
-        parameters.push(" 'maintenance.auto=false' 'gc.auto=0'");
+    let parameters = std::env::var_os("GIT_CONFIG_PARAMETERS");
+    let mut entries = Vec::with_capacity(5 + usize::from(parameters.is_some()));
+    entries.push(("GIT_CONFIG_COUNT".into(), (count + 2).to_string().into()));
+    for (offset, (key, value)) in GIT_MAINTENANCE_OPTIONS.iter().enumerate() {
+        let index = count + offset as u32;
+        entries.push((format!("GIT_CONFIG_KEY_{index}").into(), (*key).into()));
+        entries.push((format!("GIT_CONFIG_VALUE_{index}").into(), (*value).into()));
+    }
+    // Git applies parameters after numbered entries, so append the same overrides there.
+    if let Some(mut parameters) = parameters {
+        for (key, value) in GIT_MAINTENANCE_OPTIONS {
+            parameters.push(" '");
+            parameters.push(key);
+            parameters.push("=");
+            parameters.push(value);
+            parameters.push("'");
+        }
         entries.push(("GIT_CONFIG_PARAMETERS".into(), parameters));
     }
     entries
@@ -3344,7 +3448,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     // Hook workloads inherit these variables too, including runner variables.
-    candidates.extend(forced.iter().cloned());
+    candidates.extend(o.env.iter().cloned());
     candidates.sort();
     candidates.dedup();
     let env_now = env_hashes(&candidates, salt.as_deref());
@@ -4006,19 +4110,16 @@ fn environment_input_differences(
         .first()
         .filter(|mismatch| mismatch.why == "changed")
         .map(|mismatch| mismatch.path.clone());
-    let (mut diffs, _) = environment_differences(&env.saved, &env.current, usize::MAX);
-    if !input_diffs.is_empty() {
-        let inferred: HashSet<String> = env
-            .reasons
-            .iter()
-            .filter(|(name, reason)| {
-                reason.as_str() == "input scan incomplete; counted conservatively"
-                    && !env.saved.contains_key(*name)
-            })
-            .map(|(name, _)| environment_label(name))
-            .collect();
-        diffs.retain(|(label, _)| !inferred.contains(label));
-    }
+    let changed_input = !input_diffs.is_empty();
+    let (mut diffs, _) =
+        environment_differences_filtered(&env.saved, &env.current, usize::MAX, |name| {
+            changed_input
+                && !env.saved.contains_key(name)
+                && env
+                    .reasons
+                    .get(name)
+                    .is_some_and(|reason| reason == "input scan incomplete; counted conservatively")
+        });
     let environment_changed = !diffs.is_empty();
     diffs.extend(
         input_diffs
@@ -4119,12 +4220,8 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     }
     let o = cx.o;
     let maintenance = maintenance_count();
-    let generated = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
-    // Internally generated Git slots are not inputs. Keep previously bound slots
-    // in the comparison so an older proof that counted one cannot authorize a hit.
-    let included = |name: &String| {
-        env_is_included(o, name) && (proof.env.contains_key(name) || !generated(name))
-    };
+    let generated = maintenance.map(maintenance_slot_names);
+    let included = |name: &String| env_is_included(o, name);
     let candidates: Vec<String> = cx
         .env_now
         .keys()
@@ -4136,6 +4233,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
                 .filter(|name| crate::env_relevance::runner_volatile(name)),
         )
         .chain(o.env.iter())
+        .chain(generated.iter().flatten())
         .filter(|name| included(name))
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -4162,8 +4260,22 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         .filter(|(name, _)| policy.reasons.contains_key(*name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    if let (Some(count), Some(names)) = (maintenance, generated.as_ref()) {
+        for name in names {
+            if !policy.reasons.contains_key(name) || current.contains_key(name) {
+                continue;
+            }
+            let Some(value) = maintenance_slot_value(name, count) else {
+                continue;
+            };
+            current.insert(
+                name.clone(),
+                env_hash_bytes(name, value.as_bytes(), cx.salt.as_deref()),
+            );
+        }
+    }
     for (name, value) in &saved {
-        if value == ENV_UNSET && policy.reasons.contains_key(name) && !generated(name) {
+        if value == ENV_UNSET && policy.reasons.contains_key(name) {
             current
                 .entry(name.clone())
                 .or_insert_with(|| ENV_UNSET.to_owned());
@@ -4601,8 +4713,13 @@ fn lookup_worker(
                     || p.ignore
                         .as_ref()
                         .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set);
-                if i == 0 && !environment_changed && !options_changed {
+                let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
+                let exclusions_changed = !exclusions_match(p, &excluded_now, &env.learned);
+                if i == 0 && !environment_changed && !exclusions_changed && !options_changed {
                     first_changed_input = first;
+                }
+                if exclusions_changed {
+                    diffs.insert(0, ("env exclusions".to_owned(), "changed"));
                 }
                 if options_changed {
                     diffs.insert(0, ("options".to_owned(), "changed"));
@@ -5329,6 +5446,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 stat.consumed &= candidates.contains(&stat.key);
             }
             let n = inputs.len();
+            let maintenance = maintenance_count();
+            let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
             let mut observed = trace
                 .shim
@@ -5347,6 +5466,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             }
             env_candidates.extend(observed.keys().cloned());
             env_candidates.extend(o.env.iter().cloned());
+            env_candidates.extend(
+                generated
+                    .iter()
+                    .flatten()
+                    .filter(|name| env_is_included(o, name))
+                    .cloned(),
+            );
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
@@ -5416,6 +5542,23 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 .filter(|(name, _)| policy.reasons.contains_key(*name))
                 .map(|(name, hash)| (name.clone(), hash.clone()))
                 .collect();
+            if let (Some(count), Some(names)) = (maintenance, generated.as_ref()) {
+                for name in names {
+                    if !env_is_included(o, name)
+                        || !policy.reasons.contains_key(name)
+                        || env.contains_key(name)
+                    {
+                        continue;
+                    }
+                    let Some(value) = maintenance_slot_value(name, count) else {
+                        continue;
+                    };
+                    env.insert(
+                        name.clone(),
+                        env_hash_bytes(name, value.as_bytes(), cx.salt.as_deref()),
+                    );
+                }
+            }
             for name in relevance.hook_floor.iter().flatten() {
                 if env_is_included(o, name) && policy.reasons.contains_key(name) {
                     env.entry(name.clone())
@@ -7619,6 +7762,40 @@ mod lookup_seen_tests {
         assert_eq!(options.seen.get("watched", false), None);
 
         std::fs::write(&path, b"before").unwrap();
+        let observed = BTreeMap::from([("NODE_ENV".into(), "read by runtime hook")]);
+        let full_relevance = crate::env_relevance::record_full(
+            &dir,
+            std::slice::from_ref(&input),
+            &["NODE_ENV".into()],
+            &mention,
+            &[],
+            &observed,
+        );
+        let mut excluded_proof = proof.clone();
+        excluded_proof.env = BTreeMap::from([("NODE_ENV".into(), "same".into())]);
+        excluded_proof.env_relevance = Some(full_relevance);
+        excluded_proof.env_excluded = vec!["NSC_VM_ID".into()];
+        excluded_proof.env_learned = Some(vec![]);
+        store.save("exclusions", excluded_proof).unwrap();
+        std::fs::write(&path, b"after!").unwrap();
+        cx.env_now = BTreeMap::from([
+            ("NODE_ENV".into(), "same".into()),
+            ("GITHUB_NEW".into(), "new".into()),
+        ]);
+        let exclusions = legacy_lookup(&cx, "exclusions", true);
+        assert!(exclusions.hit_idx.is_none());
+        assert!(
+            exclusions.first_changed_input.is_none(),
+            "{}",
+            exclusions.why
+        );
+        assert!(
+            exclusions.why.contains("env exclusions changed"),
+            "{}",
+            exclusions.why
+        );
+
+        std::fs::write(&path, b"before").unwrap();
         let mut relevance =
             crate::env_relevance::record(&dir, &[input], &[], &mention, &[], &BTreeMap::new());
         relevance.complete = false;
@@ -8785,6 +8962,188 @@ mod maintenance_guard_tests {
         ] {
             assert!(!maintenance_override(name, 1), "{name}");
         }
+    }
+
+    #[test]
+    fn generated_git_values_follow_child_layout_with_and_without_salt() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::generated_git_values_follow_child_layout_with_and_without_salt",
+        ) {
+            return;
+        }
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        std::env::set_var("GIT_CONFIG_KEY_1", "caller-stale");
+        let name = "GIT_CONFIG_KEY_1".to_string();
+        for salt in [None, Some(b"test-salt".as_slice())] {
+            assert_eq!(
+                env_hashes(std::slice::from_ref(&name), salt)[&name],
+                env_hash(&name, "gc.auto", salt)
+            );
+        }
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        assert_eq!(
+            env_hashes(std::slice::from_ref(&name), None)[&name],
+            env_hash(&name, "maintenance.auto", None)
+        );
+        for (name, value) in maintenance_env() {
+            if let Some(name) = name.to_str() {
+                if let Some(expected) = maintenance_slot_value(name, 1) {
+                    assert_eq!(value, OsString::from(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_git_slots_obey_mentions_and_full_environment() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::generated_git_slots_obey_mentions_and_full_environment",
+        ) {
+            return;
+        }
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        std::env::remove_var("STOOP_ENV_COUNT_ALL");
+        let root = std::env::temp_dir().join(format!("stoop-git-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut candidates = maintenance_slot_names(0).to_vec();
+        candidates.push("GIT_CONFIG_GLOBAL".into());
+        let observed = BTreeMap::new();
+        let ordinary =
+            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &observed);
+        assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_0"));
+        assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_1"));
+        assert!(ordinary.reasons.contains_key("GIT_CONFIG_GLOBAL"));
+        let command = crate::env_relevance::record(
+            &root,
+            &[],
+            &candidates,
+            "echo $GIT_CONFIG_KEY_1",
+            &[],
+            &observed,
+        );
+        assert_eq!(command.reasons["GIT_CONFIG_KEY_1"], "named in command");
+        let bytes = b"GIT_CONFIG_KEY_0";
+        std::fs::write(root.join("script"), bytes).unwrap();
+        let input = Input {
+            path: "script".into(),
+            id: format!("f:{}", blake3::hash(bytes).to_hex()),
+            oid: None,
+            oid_basis: None,
+        };
+        let file =
+            crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[], &observed);
+        assert_eq!(file.reasons["GIT_CONFIG_KEY_0"], "named in file script");
+        let full =
+            crate::env_relevance::record_full(&root, &[], &candidates, "env", &[], &observed);
+        for name in maintenance_slot_names(0) {
+            assert!(full.reasons.contains_key(&name), "{name}");
+        }
+        std::env::set_var("STOOP_ENV_COUNT_ALL", "1");
+        let count_all =
+            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &observed);
+        for name in maintenance_slot_names(0) {
+            assert!(count_all.reasons.contains_key(&name), "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_git_slots_recheck_enumeration_and_newly_included_names() {
+        if super::launch_state_tests::isolated(
+            "run::maintenance_guard_tests::generated_git_slots_recheck_enumeration_and_newly_included_names",
+        ) {
+            return;
+        }
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        std::env::remove_var("STOOP_ENV_COUNT_ALL");
+        let root = std::env::temp_dir().join(format!("stoop-git-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = b"GIT_CONFIG_KEY_1";
+        std::fs::write(root.join("script"), bytes).unwrap();
+        let input = Input {
+            path: "script".into(),
+            id: format!("f:{}", blake3::hash(bytes).to_hex()),
+            oid: None,
+            oid_basis: None,
+        };
+        let mut opts = Opts::default();
+        opts.ignore_env = vec![
+            "GIT_CONFIG_COUNT".into(),
+            "GIT_CONFIG_KEY_0".into(),
+            "GIT_CONFIG_VALUE_0".into(),
+        ];
+        let mention = command_mentions(&opts);
+        let names: Vec<_> = maintenance_slot_names(0)
+            .into_iter()
+            .filter(|name| env_is_included(&opts, name))
+            .collect();
+        let mut relevance = crate::env_relevance::record_all(&names, &mention);
+        relevance.hook_enumeration_floor = Some(true);
+        let saved = env_hashes(&names, None);
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "env": saved, "inputs": [input.clone()],
+            "env_relevance": relevance
+        }))
+        .unwrap();
+        let store = Store::new(root.join("store"));
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &opts,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let same = relevant_environment(&cx, &proof).unwrap();
+        assert_eq!(same.saved, same.current);
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        let shifted = relevant_environment(&cx, &proof).unwrap();
+        assert_ne!(shifted.saved, shifted.current);
+        assert_eq!(
+            shifted.current["GIT_CONFIG_KEY_1"],
+            env_hash("GIT_CONFIG_KEY_1", "maintenance.auto", None)
+        );
+
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        let mut old_opts = opts.clone();
+        old_opts.ignore_env.push("GIT_CONFIG_KEY_1".into());
+        let old_names: Vec<_> = maintenance_slot_names(0)
+            .into_iter()
+            .filter(|name| env_is_included(&old_opts, name))
+            .collect();
+        proof.env.clear();
+        proof.env_relevance = Some(crate::env_relevance::record(
+            &root,
+            &[input],
+            &old_names,
+            &mention,
+            &[],
+            &BTreeMap::new(),
+        ));
+        let included = relevant_environment(&cx, &proof).unwrap();
+        assert!(!included.saved.contains_key("GIT_CONFIG_KEY_1"));
+        assert_eq!(
+            included.current["GIT_CONFIG_KEY_1"],
+            env_hash("GIT_CONFIG_KEY_1", "gc.auto", None)
+        );
+        assert_ne!(included.saved, included.current);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
