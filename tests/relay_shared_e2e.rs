@@ -6,12 +6,15 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct FakeService {
     origin: String,
@@ -231,7 +234,11 @@ struct Fixture {
 
 impl Fixture {
     fn start(origin: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("stoop-relay-shared-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "stoop-relay-shared-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let bin = root.join("bin");
@@ -276,6 +283,23 @@ impl Fixture {
         command
     }
 
+    fn request(&self, request: Value) -> Value {
+        let mut stream = UnixStream::connect(&self.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = serde_json::to_vec(&request).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+        let mut size = [0u8; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut response).unwrap();
+        serde_json::from_slice(&response).unwrap()
+    }
+
     fn run(&self, root: &Path) -> Output {
         self.cli()
             .current_dir(root)
@@ -302,6 +326,58 @@ impl Drop for Fixture {
         let _ = self.cli().args(["relay", "stop"]).output();
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn real_relay_roundtrips_verified_blobs_and_pass_index() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let pathset_hash = blake3::hash(b"[]").to_hex().to_string();
+    let proof_hash = blake3::hash(b"proof").to_hex().to_string();
+    for (hash, bytes, encoded) in [
+        (&pathset_hash, b"[]".as_slice(), "W10"),
+        (&proof_hash, b"proof".as_slice(), "cHJvb2Y"),
+    ] {
+        let result = fixture.request(json!({
+            "op":"blob_put","hash":hash,"offset":0,"total":bytes.len(),"data":encoded
+        }));
+        assert_eq!(result["type"], "ok");
+    }
+    let mut required = vec![pathset_hash.clone(), proof_hash.clone()];
+    required.sort();
+    let signature = format!("s-{}", "2".repeat(64));
+    let content = format!("c-{}", "3".repeat(64));
+    let result = fixture.request(json!({
+        "op":"publish", "publication_id":"1".repeat(32), "offset":0,
+        "total":required.len(), "required_blobs":required,
+        "envelope":{
+            "key":"key", "signature":signature,
+            "pathset":{"id":format!("ps-{pathset_hash}"),"blob_hash":pathset_hash},
+            "content":content, "proof_hash":proof_hash, "created":1, "duration_ms":null
+        }
+    }));
+    assert_eq!(result["type"], "queued");
+    let flushed = fixture
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(
+        flushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flushed.stderr)
+    );
+    let indexed = fixture.request(json!({"op":"pathsets","key":"key","cursor":null}));
+    assert_eq!(indexed["pathsets"][0]["blob_hash"], pathset_hash);
+    let found = fixture.request(json!({
+        "op":"find","key":"key",
+        "probes":[{"pathset":format!("ps-{pathset_hash}"),"content":content}]
+    }));
+    assert_eq!(found["type"], "found");
+    assert_eq!(found["passes"][0]["proof_hash"], proof_hash);
+    let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
+    assert_eq!(blob["type"], "blob");
+    assert_eq!(blob["data"], "cHJvb2Y");
 }
 
 #[test]
