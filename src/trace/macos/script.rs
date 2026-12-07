@@ -831,6 +831,10 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     }
     out.push_str(&return_clauses(available));
 
+    // An ERROR probe adds context without reading user memory. The observer still refuses every
+    // fault, even if DTrace's separate error stream is lost.
+    out.push_str("dtrace:::ERROR\n{\n\tprintf(\"DFAULT\\tpid=%d\\ttid=%d\\terrno=%d\\tepid=%d\\taction=%d\\toffset=%d\\tfault=%d\\taddress=0x%llx\\texec=%s\\n\", pid, tid, (int)errno, (int)arg1, (int)arg2, (int)arg3, (int)arg4, arg5, execname);\n}\n\n");
+
     // chdir saves its path at entry and reads it at its return, with the result.
     if let Some(header) = probes(&["chdir"], available, "entry") {
         let _ = write!(
@@ -1232,6 +1236,19 @@ mod tests {
             "{}",
             header[0]
         );
+    }
+
+    #[test]
+    fn error_probe_reports_fault_context_without_reading_user_memory() {
+        let program = build(&every_name());
+        let clauses: Vec<&str> = clauses_of(&program)
+            .into_iter()
+            .filter(|clause| clause.starts_with("dtrace:::ERROR"))
+            .collect();
+        assert_eq!(clauses.len(), 1);
+        assert!(clauses[0].contains("DFAULT\\t"));
+        assert!(clauses[0].contains("errno=%d"));
+        assert!(!clauses[0].contains("copyin"));
     }
 
     #[test]

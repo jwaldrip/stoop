@@ -289,6 +289,8 @@ pub struct Observer {
     errnos: BTreeMap<PathBuf, i32>,
     losses: usize,
     loss_reported: bool,
+    /// Bounded context from DTrace's ERROR probe, captured only when a probe faults.
+    fault_context: Vec<String>,
     raw: Vec<String>,
     spawns: Vec<(u32, u32)>,
     execs: Vec<(u32, PathBuf)>,
@@ -357,6 +359,7 @@ impl Observer {
             errnos: BTreeMap::new(),
             losses: 0,
             loss_reported: false,
+            fault_context: Vec::new(),
             raw: Vec::new(),
             spawns: Vec::new(),
             execs: Vec::new(),
@@ -416,6 +419,20 @@ impl Observer {
         }
         if line.starts_with("dtrace:") {
             self.loss(line);
+            return;
+        }
+        if let Some(context) = line.strip_prefix("DFAULT\t") {
+            if self.fault_context.len() < 8 {
+                let mut shown = String::new();
+                for ch in context.chars().take(256) {
+                    if ch == '\t' {
+                        shown.push(' ');
+                    } else if !ch.is_control() {
+                        shown.push(ch);
+                    }
+                }
+                self.fault_context.push(shown);
+            }
             return;
         }
         let kind = line.split('\t').next().unwrap_or("");
@@ -706,6 +723,10 @@ impl Observer {
             } else {
                 reason.push(ch);
             }
+        }
+        for context in &self.fault_context {
+            reason.push_str("; DTrace fault context: ");
+            reason.push_str(context);
         }
         self.flag(reason);
     }
@@ -1254,6 +1275,13 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
+        if self.losses == 0 && !self.fault_context.is_empty() {
+            self.losses += 1;
+            self.push_reason(format!(
+                "the tracer reported a probe fault: {}",
+                self.fault_context[0]
+            ));
+        }
         if !self.saw_root_exit {
             self.push_reason(ROOT_EXIT_UNSEEN);
         }
@@ -3378,6 +3406,7 @@ mod tests {
     #[test]
     fn an_unreadable_syscall_buffer_is_a_named_loss() {
         let mut o = recorder();
+        o.feed("DFAULT\tpid=100\ttid=7\terrno=14\tepid=124\taction=1\toffset=12\tfault=1\taddress=0x1234\texec=sh");
         o.tracer_stderr(
             1,
             "dtrace: error on enabled probe ID 1 (syscall::open:return): invalid address",
@@ -3387,6 +3416,18 @@ mod tests {
         let first = reasons(&d)[0];
         assert!(first.starts_with(USER_BUFFER_UNREADABLE));
         assert!(first.contains("error stream") && first.contains("syscall::open:return"));
+        assert!(first.contains("errno=14") && first.contains("exec=sh"));
+    }
+
+    #[test]
+    fn a_fault_context_without_stderr_still_refuses_recording() {
+        let mut o = recorder();
+        o.feed("DFAULT\tpid=100\ttid=7\terrno=14");
+        let d = finished(o);
+        assert_eq!(d.losses, 1);
+        assert!(reasons(&d)
+            .iter()
+            .any(|reason| reason.contains("probe fault") && reason.contains("errno=14")));
     }
 
     #[test]
