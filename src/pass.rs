@@ -107,7 +107,7 @@ impl FailureReason {
         match self {
             Self::Quota => "pass service rate limit or pass store quota reached",
             Self::TooLarge => "pass blob exceeds 64 MiB",
-            Self::Refused => "pass service refused publication",
+            Self::Refused => "pass service refused a delivery",
             Self::Unavailable => "pass service unavailable",
         }
     }
@@ -136,6 +136,7 @@ impl FlushSnapshot {
                     done <= self.publish_queued && self.publish_queued - done <= self.pending
                 })
             && self.publish_failed <= self.failed
+            && (self.failure_reason.is_none() || self.failed > 0)
     }
 }
 
@@ -346,6 +347,11 @@ impl Client {
             .map(|socket| Self {
                 socket: socket.into(),
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(socket: std::path::PathBuf) -> Self {
+        Self { socket }
     }
 
     fn call<T: Serialize>(
@@ -842,12 +848,48 @@ fn connect(
             break;
         }
     }
+    require_same_uid(peer_credentials(&stream)?)?;
     Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_reason_requires_a_failed_delivery() {
+        let mut snapshot = FlushSnapshot {
+            instance_id: "1".repeat(32),
+            publish_queued: 1,
+            published: 1,
+            publish_failed: 0,
+            failed: 0,
+            pending: 0,
+            failure_reason: Some(FailureReason::Quota),
+        };
+        assert!(!snapshot.valid());
+        snapshot.failed = 1;
+        assert!(snapshot.valid());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn peer_uid_is_enforced_and_pid_is_not_authority() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let peer = peer_credentials(&client).unwrap();
+        assert!(peer.same_uid);
+        assert!(require_same_uid(PeerCredentials {
+            same_uid: true,
+            pid: None
+        })
+        .is_ok());
+        let error = require_same_uid(PeerCredentials {
+            same_uid: false,
+            pid: Some(1),
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn chunks_round_trip_and_reject_noncanonical_input() {
