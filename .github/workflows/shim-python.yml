@@ -11,6 +11,9 @@ on:
       - 'src/units/attribution.rs'
       - 'tests/shim_python.rs'
       - 'tests/fixtures/shim/python/**'
+      - 'tests/shim_coverage.rs'
+      - 'tests/fixtures/shim/coverage/**'
+      - 'shims/COVERAGE.md'
       - 'tests/common/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -24,6 +27,50 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  coverage:
+    name: CPython 3.14.6 coverage (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+      - name: Measure tracer and v1 hook
+        env:
+          STOOP_COVERAGE_ARTIFACT_DIR: ${{ runner.temp }}/stoop-shim-coverage
+        # stoop: unwrapped -- the fixture runs the real tracer and cannot nest in a tracer
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_python -- --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-python-${{ matrix.runner }}
+          path: ${{ runner.temp }}/stoop-shim-coverage/
+          if-no-files-found: warn
+
+  coverage-macos:
+    name: CPython unprivileged diagnostic
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+      - name: Exercise direct untraced diagnostic
+        # stoop: unwrapped -- verifies the no-DTrace diagnostic path directly
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_python -- --exact --nocapture
+
   linux:
     strategy:
       fail-fast: false

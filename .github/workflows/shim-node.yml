@@ -13,6 +13,9 @@ on:
       - 'src/units/attribution.rs'
       - 'tests/shim_node.rs'
       - 'tests/fixtures/shim/node/**'
+      - 'tests/shim_coverage.rs'
+      - 'tests/fixtures/shim/coverage/**'
+      - 'shims/COVERAGE.md'
       - 'tests/common/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -31,6 +34,50 @@ env:
   STOOP_REPORT: 'off'
 
 jobs:
+  coverage:
+    name: Node 26.7.0 coverage (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.7.0'
+      - name: Measure tracer and v1 hook
+        env:
+          STOOP_COVERAGE_ARTIFACT_DIR: ${{ runner.temp }}/stoop-shim-coverage
+        # stoop: unwrapped -- the fixture runs the real tracer and cannot nest in a tracer
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_node -- --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-node-${{ matrix.runner }}
+          path: ${{ runner.temp }}/stoop-shim-coverage/
+          if-no-files-found: warn
+
+  coverage-macos:
+    name: Node unprivileged diagnostic
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.7.0'
+      - name: Exercise direct untraced diagnostic
+        # stoop: unwrapped -- verifies the no-DTrace diagnostic path directly
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_node -- --exact --nocapture
+
   linux:
     name: Node ${{ matrix.node }} on ${{ matrix.runner }}
     strategy:

@@ -1,0 +1,1473 @@
+//! Differential coverage of the existing v1 Node and CPython hooks.
+#![cfg(feature = "fault-injection")]
+
+mod common;
+mod support;
+
+#[cfg(target_os = "linux")]
+use common::shim::ShimCapture;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use common::shim::{require, ShimFixture};
+#[cfg(target_os = "linux")]
+use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use std::collections::{BTreeMap, HashMap};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize)]
+struct Manifest {
+    schema: u32,
+    fixture: String,
+    runtime: String,
+    version: String,
+    abi: String,
+    roles: Vec<String>,
+    observations: Vec<Expected>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize)]
+struct Expected {
+    role: String,
+    op: String,
+    path: Option<String>,
+    env: Option<String>,
+    outcome: String,
+    hook: bool,
+    phase: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct Fact {
+    role: String,
+    process: (u64, u64),
+    pid: u64,
+    op: String,
+    path: Option<PathBuf>,
+    name: Option<String>,
+    ok: Option<bool>,
+    at: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn manifest(runtime: &str) -> Manifest {
+    let text = match runtime {
+        "node" => include_str!("fixtures/shim/coverage/node.json"),
+        "python" => include_str!("fixtures/shim/coverage/python.json"),
+        _ => panic!("unknown runtime"),
+    };
+    let result: Manifest = serde_json::from_str(text).expect("valid fixture manifest");
+    assert_eq!(result.schema, 1);
+    assert_eq!(result.runtime, runtime);
+    assert!(!result.abi.is_empty());
+    assert!(result.roles.iter().any(|role| role == "root"));
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            Some(digit(pair[0])? << 4 | digit(pair[1])?)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn path_from_hex(text: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(parse_hex(
+        text,
+    )?)))
+}
+
+#[cfg(target_os = "linux")]
+fn path_hex(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+    let mut encoded = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        write!(encoded, "{byte:02x}").unwrap();
+    }
+    encoded
+}
+
+#[cfg(target_os = "linux")]
+fn event_path(event: &Value) -> Option<PathBuf> {
+    if let Some(path) = event.get("p").and_then(Value::as_str) {
+        Some(PathBuf::from(path))
+    } else {
+        path_from_hex(event.get("px")?.as_str()?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn expected_fact(expected: &Expected, fact: &Fact, root: &Path) -> bool {
+    let same_identity = if let Some(path) = &expected.path {
+        fact.path.as_ref() == Some(&root.join(path))
+    } else {
+        fact.name.as_ref() == expected.env.as_ref()
+    };
+    same_identity
+        && fact.role == expected.role
+        && fact.op == expected.op
+        && (expected.env.is_some() || fact.ok == Some(expected.outcome == "success"))
+}
+
+#[cfg(target_os = "linux")]
+/// Only the declared data directory is the application differential. Other hook
+/// events remain in the receipt and in the full tracer reconciliation.
+fn compare(manifest: &Manifest, facts: &[Fact], root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    for expected in &manifest.observations {
+        let present = facts.iter().any(|fact| expected_fact(expected, fact, root));
+        if expected.hook != present {
+            errors.push(format!(
+                "{} {} {} expected hook={} got {}",
+                expected.role,
+                expected.op,
+                expected
+                    .path
+                    .as_deref()
+                    .or(expected.env.as_deref())
+                    .unwrap_or("?"),
+                expected.hook,
+                present
+            ));
+        }
+    }
+    for fact in facts {
+        let Some(path) = fact.path.as_deref() else {
+            continue;
+        };
+        if !path.starts_with(root.join("data")) {
+            continue;
+        }
+        if !manifest
+            .observations
+            .iter()
+            .any(|expected| expected.hook && expected_fact(expected, fact, root))
+        {
+            errors.push(format!(
+                "unexpected {} {} {}",
+                fact.role,
+                fact.op,
+                path.display()
+            ));
+        }
+    }
+    errors.sort();
+    errors.dedup();
+    errors
+}
+
+#[cfg(target_os = "linux")]
+fn escaped(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .flat_map(|byte| std::ascii::escape_default(*byte))
+        .map(char::from)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn normalized(path: &Path, prefixes: &[(&Path, &str)]) -> String {
+    for (prefix, label) in prefixes {
+        if let Ok(rest) = path.strip_prefix(prefix) {
+            if rest.as_os_str().is_empty() {
+                return (*label).to_owned();
+            }
+            return format!("{label}/{}", escaped(rest));
+        }
+    }
+    escaped(path)
+}
+
+#[cfg(target_os = "linux")]
+fn unique_normalization<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    prefixes: &[(&Path, &str)],
+) -> Result<(), String> {
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    for path in paths {
+        let row = normalized(path, prefixes);
+        if seen
+            .insert(row.clone(), path.to_path_buf())
+            .is_some_and(|previous| previous != path)
+        {
+            return Err(format!("normalization collision for {row}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normalization_uses_exact_issued_directory_and_rejects_collisions() {
+    let events = Path::new("/fixture/shims/runs/issued/l0");
+    let root = Path::new("/fixture");
+    let other = Path::new("/fixture/shims/runs/other/l0/input");
+    let prefixes = [(events, "<hook-events>"), (root, "<fixture>")];
+    assert_eq!(
+        normalized(&events.join("input"), &prefixes),
+        "<hook-events>/input"
+    );
+    assert_eq!(
+        normalized(other, &prefixes),
+        "<fixture>/shims/runs/other/l0/input"
+    );
+    let colliding = [(Path::new("/a"), "<same>"), (Path::new("/b"), "<same>")];
+    assert!(unique_normalization([Path::new("/a/x"), Path::new("/b/x")], &colliding).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn comparator_rejects_wrong_operation_and_omitted_path() {
+    let root = Path::new("/fixture/root");
+    let expected = Expected {
+        role: "root".into(),
+        op: "open".into(),
+        path: Some("data/input".into()),
+        env: None,
+        outcome: "success".into(),
+        hook: true,
+        phase: None,
+    };
+    let mut spec = Manifest {
+        schema: 1,
+        fixture: "comparator".into(),
+        runtime: "node".into(),
+        version: "test".into(),
+        abi: "test".into(),
+        roles: vec!["root".into()],
+        observations: vec![expected],
+    };
+    let facts = vec![Fact {
+        role: "root".into(),
+        process: (1, 1),
+        pid: 1,
+        op: "open".into(),
+        path: Some(root.join("data/input")),
+        name: None,
+        ok: Some(true),
+        at: 0,
+    }];
+    assert!(compare(&spec, &facts, root).is_empty());
+    spec.observations[0].op = "stat".into();
+    assert!(!compare(&spec, &facts, root).is_empty());
+    spec.observations[0].op = "open".into();
+    spec.observations[0].outcome = "failure".into();
+    assert!(!compare(&spec, &facts, root).is_empty());
+    spec.observations.clear();
+    assert!(!compare(&spec, &facts, root).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    type Image = (u64, u64);
+    type HookedImages = BTreeMap<Image, (String, u64, usize)>;
+    type StreamFacts = (Vec<Fact>, HookedImages, Vec<String>);
+
+    #[derive(Clone, Debug, Serialize)]
+    struct Process {
+        instance: u64,
+        image: u64,
+        pid: u64,
+        role: String,
+        hook: String,
+        executable_hex: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    struct Row {
+        instance: u64,
+        image: u64,
+        pid: u64,
+        tid: u64,
+        thread: usize,
+        role: String,
+        op: String,
+        path_hex: String,
+        group: String,
+        product_ignored: bool,
+        observations: u64,
+    }
+
+    struct Analysis {
+        facts: Vec<Fact>,
+        processes: Vec<Process>,
+        rows: Vec<Row>,
+        events: PathBuf,
+        faults: Vec<String>,
+    }
+
+    fn output_text(capture: &ShimCapture) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&capture.output.stdout),
+            String::from_utf8_lossy(&capture.output.stderr)
+        )
+    }
+
+    fn field(event: &Value, name: &str) -> u64 {
+        event[name].as_u64().expect("numeric trace field")
+    }
+
+    fn image(event: &Value) -> Image {
+        (field(event, "instance"), field(event, "image"))
+    }
+
+    fn stream_facts(
+        capture: &ShimCapture,
+        root: &Path,
+        spec: &Manifest,
+        baseline: bool,
+    ) -> StreamFacts {
+        let trace = capture.trace.as_ref().expect("tracer capture required");
+        let events = trace
+            .first()
+            .and_then(|event| event["events_hex"].as_str())
+            .and_then(path_from_hex)
+            .expect("issued events directory required");
+        let mut facts = Vec::new();
+        let mut processes: BTreeMap<Image, (String, u64, usize)> = BTreeMap::new();
+        let mut faults = capture.faults.clone();
+        let root_pid = field(&trace[0], "pid");
+        let mut streams_per_image: BTreeMap<Image, usize> = BTreeMap::new();
+        for stream in &capture.streams {
+            let issued = events
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str());
+            let hello = &stream[0];
+            if hello["run"].as_str() != issued
+                || hello["rt"] != spec.runtime
+                || hello["rtv"] != spec.version
+                || hello["sync"] != true
+                || hello["ppid"].as_u64().is_none()
+            {
+                faults.push("hello does not match the issued session and runtime".into());
+                continue;
+            }
+            let Some(pid) = hello["pid"].as_u64() else {
+                faults.push("hello is missing a PID".into());
+                continue;
+            };
+            let Some(instance) = hello["inst"].as_str() else {
+                faults.push("hello is missing an instance".into());
+                continue;
+            };
+            let filename = format!("{pid}-{instance}.ndjson");
+            let stream_path = events.join(filename);
+            let stream_hex = path_hex(&stream_path);
+            let writes: Vec<usize> = trace
+                .iter()
+                .enumerate()
+                .filter_map(|(index, event)| {
+                    (event["t"] == "stream_write" && event["path_hex"] == stream_hex)
+                        .then_some(index)
+                })
+                .collect();
+            if writes.len() != stream.len() {
+                faults.push(format!(
+                    "stream write census has {} writes for {} events",
+                    writes.len(),
+                    stream.len()
+                ));
+                continue;
+            }
+            let Some(&first) = writes.first() else {
+                continue;
+            };
+            let key = image(&trace[first]);
+            if field(&trace[first], "pid") != pid {
+                faults.push("hello PID does not match the traced writer".into());
+                continue;
+            }
+            if writes.iter().any(|index| image(&trace[*index]) != key) {
+                faults.push("one stream spans multiple process images".into());
+                continue;
+            }
+            let role = ["root", "child", "grandchild"]
+                .into_iter()
+                .find(|role| {
+                    let marker = root.join(format!("data/active-{role}.txt"));
+                    stream.iter().any(|event| {
+                        event["t"] == "file" && event_path(event).as_ref() == Some(&marker)
+                    })
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if baseline && pid == root_pid {
+                        "root".into()
+                    } else {
+                        "unproven".into()
+                    }
+                });
+            *streams_per_image.entry(key).or_default() += 1;
+            processes.insert(key, (role.clone(), pid, first));
+            for (event, at) in stream.iter().zip(writes) {
+                let kind = event["t"].as_str().unwrap_or("");
+                if kind == "file" || kind == "env" {
+                    facts.push(Fact {
+                        role: role.clone(),
+                        process: key,
+                        pid,
+                        op: event["op"].as_str().unwrap_or("").to_owned(),
+                        path: event_path(event),
+                        name: event["name"].as_str().map(str::to_owned),
+                        ok: event["ok"].as_bool(),
+                        at,
+                    });
+                }
+            }
+        }
+        for (key, count) in streams_per_image {
+            if count > 1 {
+                if let Some(process) = processes.get_mut(&key) {
+                    process.0 = "unproven".into();
+                }
+                for fact in facts.iter_mut().filter(|fact| fact.process == key) {
+                    fact.role = "unproven".into();
+                }
+            }
+        }
+        (facts, processes, faults)
+    }
+
+    fn op_matches(trace_op: &str, hook_op: &str) -> bool {
+        match trace_op {
+            "open" => hook_op == "open",
+            "list" => hook_op == "readdir",
+            "lookup" => matches!(
+                hook_op,
+                "stat" | "lstat" | "access" | "readlink" | "realpath"
+            ),
+            _ => false,
+        }
+    }
+
+    fn outcome_discrepancies(trace: &[Value], facts: &[Fact], root: &Path) -> Vec<String> {
+        let mut errors = Vec::new();
+        for event in trace.iter().filter(|event| event["t"] == "outcome") {
+            let Some(nr) = event["syscall"].as_i64() else {
+                continue;
+            };
+            let open = nr == libc::SYS_openat || nr == libc::SYS_openat2;
+            #[cfg(target_arch = "x86_64")]
+            let open = open || nr == libc::SYS_open;
+            if !open {
+                continue;
+            }
+            let Some(raw) = event["lexical_hex"].as_str().and_then(path_from_hex) else {
+                continue;
+            };
+            let path = if raw.is_absolute() {
+                raw
+            } else {
+                root.join(raw)
+            };
+            if !path.starts_with(root.join("data")) {
+                continue;
+            }
+            let Some(success) = event["success"].as_bool() else {
+                continue;
+            };
+            let same: Vec<&Fact> = facts
+                .iter()
+                .filter(|fact| {
+                    fact.process == image(event)
+                        && fact.op == "open"
+                        && fact.path.as_ref() == Some(&path)
+                        && fact.ok.is_some()
+                })
+                .collect();
+            if !same.is_empty() && !same.iter().any(|fact| fact.ok == Some(success)) {
+                errors.push(format!(
+                    "hook and tracer outcomes differ for {}",
+                    path.display()
+                ));
+            }
+        }
+        errors
+    }
+
+    fn analyze(
+        capture: &ShimCapture,
+        fixture: &ShimFixture,
+        spec: &Manifest,
+        baseline: bool,
+    ) -> Analysis {
+        let trace = capture.trace.as_ref().expect("missing tracer capture");
+        let events = trace
+            .first()
+            .and_then(|event| event["events_hex"].as_str())
+            .and_then(path_from_hex)
+            .expect("missing issued event directory");
+        let (facts, hooked, mut faults) = stream_facts(capture, &fixture.root, spec, baseline);
+        if capture.streams.is_empty() {
+            faults.push("no hook stream was captured".into());
+        }
+        if !baseline {
+            for role in ["root", "child", "grandchild"] {
+                if !hooked.values().any(|(actual, _, _)| actual == role) {
+                    faults.push(format!("no attributable {role} hook stream"));
+                }
+            }
+        }
+        let mut all_images: BTreeMap<Image, (u64, Option<String>, usize)> = BTreeMap::new();
+        for (index, event) in trace.iter().enumerate() {
+            if event["t"] == "exec" {
+                all_images.insert(
+                    image(event),
+                    (
+                        field(event, "pid"),
+                        event["path_hex"].as_str().map(str::to_owned),
+                        index,
+                    ),
+                );
+            } else if event["t"] == "fork" && event["thread"] == false {
+                let key = (field(event, "child_instance"), field(event, "child_image"));
+                all_images
+                    .entry(key)
+                    .or_insert((field(event, "child_pid"), None, index));
+            }
+        }
+        let native_path = fixture.root.join("data/raw-child.txt");
+        let native_hex = path_hex(&native_path);
+        let native = trace
+            .iter()
+            .find(|event| event["t"] == "read" && event["path_hex"] == native_hex)
+            .map(image);
+        let mut images = Vec::new();
+        let mut unknown = 0;
+        for (key, (pid, executable_hex, _)) in &all_images {
+            let (role, hook) = if let Some((role, _, _)) = hooked.get(key) {
+                (
+                    role.clone(),
+                    if role == "unproven" {
+                        "unproven"
+                    } else {
+                        "hooked"
+                    },
+                )
+            } else if Some(*key) == native {
+                ("native".into(), "unhooked")
+            } else {
+                unknown += 1;
+                (format!("unhooked-{unknown}"), "unhooked")
+            };
+            images.push(Process {
+                instance: key.0,
+                image: key.1,
+                pid: *pid,
+                role,
+                hook: hook.into(),
+                executable_hex: executable_hex.clone(),
+            });
+        }
+        let by_key: BTreeMap<Image, &Process> = images
+            .iter()
+            .map(|process| ((process.instance, process.image), process))
+            .collect();
+        let mut thread_counts = BTreeMap::<u64, usize>::new();
+        let mut thread_roles = BTreeMap::<(u64, u64), usize>::new();
+        for event in trace {
+            if event["t"] == "fork" && event["thread"] == true {
+                let instance = field(event, "child_instance");
+                let tid = field(event, "child_tid");
+                let number = thread_counts.entry(instance).or_default();
+                *number += 1;
+                thread_roles.insert((instance, tid), *number);
+            }
+        }
+        let mut rows: BTreeMap<(u64, u64, String, String, String), Row> = BTreeMap::new();
+        for (index, event) in trace
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["t"] == "read")
+        {
+            let key = image(event);
+            let Some(path) = event["path_hex"].as_str().and_then(path_from_hex) else {
+                faults.push("invalid trace path".into());
+                continue;
+            };
+            let pid = field(event, "pid");
+            let tid = field(event, "tid");
+            let thread = if tid == pid {
+                0
+            } else if let Some(number) = thread_roles.get(&(key.0, tid)) {
+                *number
+            } else {
+                faults.push("thread observation lacks lifecycle attribution".into());
+                0
+            };
+            let op = event["op"].as_str().unwrap_or("unknown");
+            let ignored = event["ignored"].as_bool().unwrap_or(false);
+            let process = by_key.get(&key).copied();
+            let role = process.map_or("pre-exec", |process| process.role.as_str());
+            let hook_start = hooked.get(&key).map(|(_, _, at)| *at);
+            let active = facts
+                .iter()
+                .find(|fact| {
+                    fact.process == key
+                        && fact.path.as_ref().is_some_and(|path| {
+                            ["root", "child", "grandchild"].iter().any(|role| {
+                                *path == fixture.root.join(format!("data/active-{role}.txt"))
+                            })
+                        })
+                })
+                .map(|fact| fact.at);
+            let owned = path.starts_with(&fixture.home) && ignored;
+            let hook_match = facts.iter().any(|fact| {
+                fact.process == key && fact.path.as_ref() == Some(&path) && op_matches(op, &fact.op)
+            });
+            let known = spec.observations.iter().any(|expected| {
+                expected
+                    .path
+                    .as_ref()
+                    .is_some_and(|name| fixture.root.join(name) == path)
+                    && (expected.role == role || expected.role == "native" && Some(key) == native)
+            });
+            let group = if owned {
+                "bootstrap-owned"
+            } else if hook_start.is_some_and(|start| index < start) || key == (1, 0) {
+                "pre-hook"
+            } else if hook_match {
+                "matched"
+            } else if hook_start.is_some() && active.is_none_or(|marker| index < marker) {
+                "bootstrap"
+            } else if process.is_none_or(|process| process.hook != "hooked") || known || baseline {
+                "tracer-only"
+            } else {
+                "unexplained"
+            };
+            let path_text = path_hex(&path);
+            let row_key = (
+                key.0,
+                key.1,
+                op.to_owned(),
+                path_text.clone(),
+                group.to_owned(),
+            );
+            rows.entry(row_key)
+                .and_modify(|row| row.observations += 1)
+                .or_insert(Row {
+                    instance: key.0,
+                    image: key.1,
+                    pid,
+                    tid,
+                    thread,
+                    role: role.to_owned(),
+                    op: op.into(),
+                    path_hex: path_text,
+                    group: group.into(),
+                    product_ignored: ignored,
+                    observations: 1,
+                });
+        }
+        Analysis {
+            facts,
+            processes: images,
+            rows: rows.into_values().collect(),
+            events,
+            faults,
+        }
+    }
+
+    fn setup(runtime: &str, version: &str) -> Option<(ShimFixture, PathBuf)> {
+        let executable = require(runtime, if runtime == "node" { "node" } else { "python3" })?;
+        let output = Command::new(&executable)
+            .arg("--version")
+            .output()
+            .expect("runtime version");
+        assert!(output.status.success());
+        let actual = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_start_matches('v')
+            .trim_start_matches("Python ")
+            .to_owned();
+        assert_eq!(actual, version, "coverage requires the pinned runtime");
+        let fixture = ShimFixture::new(&format!("coverage-{runtime}"));
+        for role in ["root", "child", "grandchild"] {
+            fixture.write(
+                &format!("data/active-{role}.txt"),
+                &format!("active-{role}"),
+            );
+            fixture.write(&format!("data/{role}.txt"), role);
+        }
+        for (path, content) in [
+            ("data/listing/member", "member"),
+            ("data/map-api.txt", "api-map"),
+            ("data/native.txt", "native"),
+            ("data/map-native.txt", "native-map"),
+            ("data/raw-child.txt", "raw-child"),
+            ("data/undeclared.txt", "undeclared"),
+            ("data/node-pre.env", "COVERAGE_PREHOOK=present\n"),
+            ("data/python-pre.txt", "prehook"),
+        ] {
+            fixture.write(path, content);
+        }
+        fixture.write("node.cjs", include_str!("fixtures/shim/coverage/node.cjs"));
+        fixture.write(
+            "python.py",
+            include_str!("fixtures/shim/coverage/python.py"),
+        );
+        fixture.write("native.c", include_str!("fixtures/shim/coverage/native.c"));
+        fixture.write(
+            "node-native.c",
+            include_str!("fixtures/shim/coverage/node-native.c"),
+        );
+        let site = fixture.root.join("py-user/lib/python3.14/site-packages");
+        fs::create_dir_all(&site).unwrap();
+        let prehook = fixture.root.join("data/python-pre.txt");
+        fs::write(
+            site.join("coverage-pre.pth"),
+            format!(
+                "import builtins; builtins.open({:?}, 'rb').read()\n",
+                prehook.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let status = Command::new("cc")
+            .current_dir(&fixture.root)
+            .args(["native.c", "-o", "coverage-native"])
+            .status()
+            .expect("C compiler");
+        assert!(status.success(), "compile raw syscall fixture");
+        if runtime == "node" {
+            let real = fs::canonicalize(&executable).expect("resolve node");
+            let include = real
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("include/node");
+            let status = Command::new("cc")
+                .current_dir(&fixture.root)
+                .args(["-shared", "-fPIC", "-DNODE_GYP_MODULE_NAME=coverage", "-I"])
+                .arg(include)
+                .args(["node-native.c", "-o", "coverage.node"])
+                .status()
+                .expect("C compiler");
+            assert!(status.success(), "compile Node addon");
+        } else {
+            let status = Command::new("cc")
+                .current_dir(&fixture.root)
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-DCOVERAGE_SHARED",
+                    "native.c",
+                    "-o",
+                    "coverage-native.so",
+                ])
+                .status()
+                .expect("C compiler");
+            assert!(status.success(), "compile ctypes library");
+        }
+        Some((fixture, executable))
+    }
+
+    fn environment<'a>(
+        runtime: &'a str,
+        userbase: &'a str,
+        undeclared: &'a str,
+    ) -> Vec<(&'a str, &'a str)> {
+        vec![
+            ("STOOP_SHIMS", runtime),
+            ("COVERAGE_PROBE", "present"),
+            ("COVERAGE_UNDECLARED", undeclared),
+            ("PYTHONUSERBASE", userbase),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+        ]
+    }
+
+    fn assert_declared_trace(spec: &Manifest, analysis: &Analysis, root: &Path) -> Vec<String> {
+        let mut faults = Vec::new();
+        for expected in &spec.observations {
+            let Some(path) = expected.path.as_ref() else {
+                continue;
+            };
+            let hex = path_hex(&root.join(path));
+            let op = match expected.op.as_str() {
+                "open" => "open",
+                "readdir" => "list",
+                "stat" | "lstat" | "access" => "lookup",
+                _ => continue,
+            };
+            if !analysis
+                .rows
+                .iter()
+                .any(|row| row.path_hex == hex && row.op == op && row.role == expected.role)
+            {
+                faults.push(format!("missing tracer {} {} {}", expected.role, op, path));
+            }
+            if expected.phase.as_deref() == Some("pre-hook")
+                && !analysis
+                    .rows
+                    .iter()
+                    .any(|row| row.path_hex == hex && row.group == "pre-hook")
+            {
+                faults.push(format!("pre-hook ordering not proven for {path}"));
+            }
+        }
+        faults
+    }
+
+    fn fingerprint(runtime: &str) -> String {
+        let mut hash = blake3::Hasher::new();
+        for bytes in [
+            &include_bytes!("../src/trace/linux.rs")[..],
+            &include_bytes!("../src/trace/mod.rs")[..],
+            &include_bytes!("../src/shim/session.rs")[..],
+            &include_bytes!("../src/shim/assets.rs")[..],
+            &include_bytes!("../src/ignore.rs")[..],
+            &include_bytes!("../src/pathutil.rs")[..],
+            &include_bytes!("../src/run.rs")[..],
+            &include_bytes!("common/shim.rs")[..],
+            &include_bytes!("shim_coverage.rs")[..],
+            &include_bytes!("fixtures/shim/coverage/native.c")[..],
+        ] {
+            hash.update(bytes);
+        }
+        match runtime {
+            "node" => {
+                hash.update(include_bytes!("../shims/node/hook.cjs"));
+                hash.update(include_bytes!("fixtures/shim/coverage/node.cjs"));
+                hash.update(include_bytes!("fixtures/shim/coverage/node-native.c"));
+                hash.update(include_bytes!("fixtures/shim/coverage/node.json"));
+            }
+            _ => {
+                hash.update(include_bytes!("../shims/python/_stoop_hook.py"));
+                hash.update(include_bytes!("../shims/python/sitecustomize.py"));
+                hash.update(include_bytes!("fixtures/shim/coverage/python.py"));
+                hash.update(include_bytes!("fixtures/shim/coverage/python.json"));
+            }
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    fn revision() -> String {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git revision");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn table(
+        runtime: &str,
+        version: &str,
+        arch: &str,
+        analysis: &Analysis,
+        fixture: &ShimFixture,
+        executable: &Path,
+        verdict: &str,
+    ) -> Result<String, String> {
+        let root = fixture.base();
+        let real = fs::canonicalize(executable).map_err(|error| error.to_string())?;
+        let runtime_dir = real
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("runtime install missing")?;
+        let prefixes = [
+            (analysis.events.as_path(), "<hook-events>"),
+            (runtime_dir, "<runtime-install>"),
+            (root, "<fixture>"),
+        ];
+        let mut seen = HashMap::<String, PathBuf>::new();
+        let mut paths = Vec::new();
+        for row in &analysis.rows {
+            let path = path_from_hex(&row.path_hex).expect("valid path");
+            let proc_prefix = PathBuf::from(format!("/proc/{}", row.tid));
+            let proc_role = if row.thread == 0 {
+                format!("/proc/<{}>", row.role)
+            } else {
+                format!("/proc/<{}-thread-{}>", row.role, row.thread)
+            };
+            let rendered = if let Ok(rest) = path.strip_prefix(&proc_prefix) {
+                if rest.as_os_str().is_empty() {
+                    proc_role
+                } else {
+                    format!("{proc_role}/{}", escaped(rest))
+                }
+            } else {
+                normalized(&path, &prefixes)
+            };
+            if seen
+                .insert(rendered.clone(), path.clone())
+                .is_some_and(|previous| previous != path)
+            {
+                return Err(format!("normalization collision for {rendered}"));
+            }
+            paths.push(rendered);
+        }
+        let mut groups = BTreeMap::<&str, usize>::new();
+        for row in &analysis.rows {
+            *groups.entry(row.group.as_str()).or_default() += 1;
+        }
+        let mut text = format!("<!-- coverage:{runtime}:{arch}:start -->\n### {runtime} {version} on {arch}\n\nSource fingerprint: `{}`. Standalone: **{verdict}**. Artifact: `coverage-{runtime}-{arch}`.\n\n", fingerprint(runtime));
+        for group in [
+            "matched",
+            "pre-hook",
+            "bootstrap",
+            "bootstrap-owned",
+            "tracer-only",
+            "unexplained",
+        ] {
+            text.push_str(&format!(
+                "{group}: {}. ",
+                groups.get(group).copied().unwrap_or(0)
+            ));
+        }
+        text.push_str("\n\n| Group | Process | Operation | Path |\n|---|---|---|---|\n");
+        let mut lines = BTreeSet::new();
+        for (row, path) in analysis.rows.iter().zip(paths) {
+            let path = path.replace('|', "\\|").replace('`', "\\`");
+            lines.insert(format!(
+                "| {} | {} | {} | `{}` |\n",
+                row.group, row.role, row.op, path
+            ));
+        }
+        for line in lines {
+            text.push_str(&line);
+        }
+        text.push_str("\nUnhooked or unproven process images:\n");
+        for process in analysis
+            .processes
+            .iter()
+            .filter(|process| process.hook != "hooked")
+        {
+            let executable = process
+                .executable_hex
+                .as_deref()
+                .and_then(path_from_hex)
+                .map(|path| normalized(&path, &prefixes))
+                .unwrap_or_else(|| "inherited image".into());
+            text.push_str(&format!(
+                "- {}: {} (`{}`)\n",
+                process.role, process.hook, executable
+            ));
+        }
+        text.push_str(&format!("\n<!-- coverage:{runtime}:{arch}:end -->\n"));
+        Ok(text)
+    }
+
+    fn section_matches(original: &str, start: &str, end: &str, section: &str) -> bool {
+        let actual = original.find(start).and_then(|first| {
+            original[first..]
+                .find(end)
+                .map(|last| &original[first..first + last + end.len()])
+        });
+        actual == Some(section.trim_end())
+    }
+
+    #[test]
+    pub(super) fn stale_table_control_rejects_changed_and_missing_sections() {
+        let start = "<!-- coverage:node:test:start -->";
+        let end = "<!-- coverage:node:test:end -->";
+        let section = format!("{start}\nactual measurement\n{end}");
+        assert!(section_matches(&section, start, end, &section));
+        assert!(!section_matches(
+            &section.replace("actual", "stale"),
+            start,
+            end,
+            &section
+        ));
+        assert!(!section_matches("", start, end, &section));
+    }
+
+    fn check_table(runtime: &str, arch: &str, section: &str) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/COVERAGE.md");
+        let start = format!("<!-- coverage:{runtime}:{arch}:start -->");
+        let end = format!("<!-- coverage:{runtime}:{arch}:end -->");
+        let original = fs::read_to_string(&path).unwrap_or_default();
+        if std::env::var_os("STOOP_COVERAGE_UPDATE").is_some() {
+            let updated = if let Some(first) = original.find(&start) {
+                let last = original[first..]
+                    .find(&end)
+                    .expect("unterminated table section")
+                    + first
+                    + end.len();
+                format!(
+                    "{}{}{}",
+                    &original[..first],
+                    section.trim_end(),
+                    &original[last..]
+                )
+            } else {
+                format!("{}\n{}", original.trim_end(), section)
+            };
+            fs::write(path, updated).expect("update coverage table");
+        } else {
+            assert!(
+                section_matches(&original, &start, &end, section),
+                "coverage table section missing or stale; generated section is in the artifact"
+            );
+        }
+    }
+
+    fn proof_contains(capture: &ShimCapture, path: &str) -> bool {
+        capture.proof.as_ref().is_some_and(|proof| {
+            proof["proofs"].as_array().is_some_and(|proofs| {
+                proofs.iter().any(|proof| {
+                    proof["inputs"].as_array().is_some_and(|inputs| {
+                        inputs.iter().any(|input| {
+                            input["path"] == path
+                                && input["id"].as_str().is_some_and(|id| id.starts_with("f:"))
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    pub(super) fn measure(runtime: &str) {
+        let spec = manifest(runtime);
+        let arch = std::env::consts::ARCH;
+        let artifact = std::env::var_os("STOOP_COVERAGE_ARTIFACT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("stoop-shim-coverage-{}", std::process::id()))
+            });
+        fs::create_dir_all(&artifact).unwrap();
+        let basename = format!("coverage-{runtime}-{arch}");
+        let runner_details = Command::new("uname")
+            .arg("-a")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_else(|| "unknown".into());
+        for suffix in ["", "-noop", "-undeclared", "-drop", "-hooks-off"] {
+            let unfinished = json!({
+                "schema": 1, "source_revision": revision(), "source_fingerprint": fingerprint(runtime),
+                "runtime": runtime, "version": spec.version, "abi": spec.abi,
+                "fixture": format!("{}{suffix}", spec.fixture),
+                "arch": arch, "capture_complete": false, "can_record_alone": "no",
+                "capture_faults": ["fixture did not finish"], "processes": [],
+                "matched_observations": [], "raw_hook_misses": [], "missed_reads": [],
+                "auxiliary_receipts": [], "unhooked_processes": []
+            });
+            fs::write(
+                artifact.join(format!("{basename}{suffix}.json")),
+                serde_json::to_vec_pretty(&unfinished).unwrap(),
+            )
+            .unwrap();
+        }
+        let Some((fixture, executable)) = setup(runtime, &spec.version) else {
+            return;
+        };
+        let exe = executable.to_str().unwrap();
+        let userbase = fixture.root.join("py-user");
+        let userbase = userbase.to_str().unwrap();
+        let env = environment(runtime, userbase, "0");
+        let argv = if runtime == "node" {
+            vec![exe, "--env-file=data/node-pre.env", "node.cjs", "root"]
+        } else {
+            vec![exe, "python.py", "root"]
+        };
+        let noop = if runtime == "node" {
+            vec![exe, "--env-file=data/node-pre.env", "-e", ""]
+        } else {
+            vec![exe, "-c", "pass"]
+        };
+        let baseline = fixture.capture(&noop, &env);
+        let baseline_analysis = analyze(&baseline, &fixture, &spec, true);
+        let prehook = spec
+            .observations
+            .iter()
+            .find(|entry| entry.phase.as_deref() == Some("pre-hook"))
+            .and_then(|entry| entry.path.as_deref())
+            .expect("manifest has a pre-hook control");
+        let prehook_path = fixture.root.join(prehook);
+        let prehook_hex = path_hex(&prehook_path);
+        let baseline_ok = baseline.output.status.success()
+            && baseline_analysis
+                .rows
+                .iter()
+                .any(|row| row.path_hex == prehook_hex && row.group == "pre-hook")
+            && !baseline_analysis
+                .facts
+                .iter()
+                .any(|fact| fact.path.as_ref() == Some(&prehook_path));
+        let captured = fixture.capture(&argv, &env);
+        let mut result = analyze(&captured, &fixture, &spec, false);
+        let declared_faults = assert_declared_trace(&spec, &result, &fixture.root);
+        result.faults.extend(declared_faults);
+        let mut discrepancies = compare(&spec, &result.facts, &fixture.root);
+        discrepancies.extend(outcome_discrepancies(
+            captured.trace.as_deref().unwrap_or(&[]),
+            &result.facts,
+            &fixture.root,
+        ));
+        if !baseline_ok {
+            discrepancies.push("same-runtime no-op did not prove the pre-hook read".into());
+        }
+        let mut altered = spec.clone();
+        altered
+            .observations
+            .iter_mut()
+            .find(|entry| entry.role == "root" && entry.path.as_deref() == Some("data/root.txt"))
+            .unwrap()
+            .op = "stat".into();
+        if compare(&altered, &result.facts, &fixture.root).is_empty() {
+            discrepancies.push("wrong-operation comparator control passed".into());
+        }
+        altered = spec.clone();
+        altered.observations.retain(|entry| {
+            !(entry.role == "root" && entry.path.as_deref() == Some("data/root.txt"))
+        });
+        if compare(&altered, &result.facts, &fixture.root).is_empty() {
+            discrepancies.push("omitted-path comparator control passed".into());
+        }
+        let unknown = fixture.capture(&argv, &environment(runtime, userbase, "1"));
+        let unknown_analysis = analyze(&unknown, &fixture, &spec, false);
+        let unknown_hex = path_hex(&fixture.root.join("data/undeclared.txt"));
+        if !unknown_analysis
+            .rows
+            .iter()
+            .any(|row| row.path_hex == unknown_hex && row.group == "unexplained")
+        {
+            discrepancies.push("undeclared post-load bypass was not unexplained".into());
+        }
+        let all_output = output_text(&captured);
+        let text_ok = captured.output.status.success()
+            && [
+                "coverage root ok",
+                "coverage child ok",
+                "coverage grandchild ok",
+                "coverage native child ok",
+            ]
+            .iter()
+            .all(|marker| all_output.contains(marker));
+        let product_ok =
+            all_output.contains("stoop: recorded") && proof_contains(&captured, "data/native.txt");
+        let unchanged = fixture.explain_capture(&captured, &argv, &env);
+        fixture.write("data/native.txt", "changed");
+        let changed = fixture.explain_capture(&captured, &argv, &env);
+        fixture.write("data/native.txt", "native");
+        let explain_ok = unchanged.contains("stoop: skip")
+            && changed.contains("would run")
+            && changed.contains("native.txt");
+        let drop_fixture = ShimFixture::new(&format!("coverage-drop-{runtime}"));
+        drop_fixture.write("input.txt", "drop-control");
+        if runtime == "node" {
+            drop_fixture.write(
+                "control.cjs",
+                "console.log(require('node:fs').readFileSync('input.txt','utf8'))\n",
+            );
+        } else {
+            drop_fixture.write("control.py", "print(open('input.txt').read())\n");
+        }
+        let script = if runtime == "node" {
+            "control.cjs"
+        } else {
+            "control.py"
+        };
+        let drop_path = drop_fixture.root.join("input.txt");
+        let drop_path = drop_path.to_str().unwrap();
+        let drop_capture = drop_fixture.capture(
+            &[exe, script],
+            &[
+                ("STOOP_SHIMS", runtime),
+                ("STOOP_TEST_TRACE_DROP", drop_path),
+            ],
+        );
+        let drop_text = output_text(&drop_capture);
+        let drop_analysis = analyze(&drop_capture, &drop_fixture, &spec, true);
+        let off_fixture = ShimFixture::new(&format!("coverage-off-{runtime}"));
+        off_fixture.write("input.txt", "drop-control");
+        if runtime == "node" {
+            off_fixture.write(
+                "control.cjs",
+                "console.log(require('node:fs').readFileSync('input.txt','utf8'))\n",
+            );
+        } else {
+            off_fixture.write("control.py", "print(open('input.txt').read())\n");
+        }
+        let off_path = off_fixture.root.join("input.txt");
+        let off = off_fixture.capture(
+            &[exe, script],
+            &[
+                ("STOOP_SHIMS", "0"),
+                ("STOOP_TEST_TRACE_DROP", off_path.to_str().unwrap()),
+            ],
+        );
+        let drop_ok = drop_capture.output.status.success()
+            && off.output.status.success()
+            && drop_text.contains("not recorded")
+            && drop_text.contains("hook saw")
+            && off.streams.is_empty()
+            && output_text(&off).contains("stoop: recorded");
+        let unexplained = result.rows.iter().any(|row| row.group == "unexplained");
+        let missed = result
+            .rows
+            .iter()
+            .any(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"));
+        let unhooked = result
+            .processes
+            .iter()
+            .any(|process| process.hook != "hooked");
+        let complete = result.faults.is_empty()
+            && baseline_analysis.faults.is_empty()
+            && unknown_analysis.faults.is_empty()
+            && drop_capture.faults.is_empty()
+            && drop_analysis.faults.is_empty()
+            && off.faults.is_empty()
+            && drop_capture.trace.is_some()
+            && off.trace.is_some();
+        let verdict = if complete
+            && !missed
+            && !unhooked
+            && discrepancies.is_empty()
+            && text_ok
+            && product_ok
+            && explain_ok
+            && drop_ok
+        {
+            "yes"
+        } else {
+            "no"
+        };
+        let missing: Vec<&Row> = result
+            .rows
+            .iter()
+            .filter(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"))
+            .collect();
+        let raw_misses: Vec<&Row> = result
+            .rows
+            .iter()
+            .filter(|row| row.group != "matched")
+            .collect();
+        let extra_facts: Vec<Value> = result.facts.iter().map(|fact| json!({
+            "role": fact.role, "pid": fact.pid, "instance": fact.process.0, "image": fact.process.1,
+            "op": fact.op, "path_hex": fact.path.as_deref().map(path_hex), "name": fact.name, "ok": fact.ok,
+            "trace_order": fact.at
+        })).collect();
+        let summary = json!({
+            "schema": 1, "source_revision": revision(), "source_fingerprint": fingerprint(runtime),
+            "runtime": runtime, "version": spec.version, "abi": spec.abi, "fixture": spec.fixture,
+            "arch": arch, "runner": std::env::var("RUNNER_OS").unwrap_or_else(|_| "linux".into()),
+            "runner_details": runner_details,
+            "capture_complete": complete, "capture_faults": result.faults,
+            "can_record_alone": verdict, "processes": result.processes,
+            "matched_observations": result.rows.iter().filter(|row| row.group == "matched").collect::<Vec<_>>(),
+            "raw_hook_misses": raw_misses, "missed_reads": missing, "auxiliary_receipts": [],
+            "unhooked_processes": result.processes.iter().filter(|process| process.hook != "hooked").collect::<Vec<_>>(),
+            "observations": result.rows, "hook_facts": extra_facts, "trace": captured.trace,
+            "baseline_trace": baseline.trace, "baseline_faults": baseline_analysis.faults,
+            "control_trace_phase": "before STOOP_TEST_TRACE_DROP",
+            "manifest_discrepancies": discrepancies, "product_recorded_bypass": product_ok,
+            "explain_checks_bypass": explain_ok,
+            "drop_refusal_and_fresh_hooks_off": drop_ok
+        });
+        fs::write(
+            artifact.join(format!("{basename}.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        for (id, analysis, capture) in [
+            ("noop", &baseline_analysis, &baseline),
+            ("undeclared", &unknown_analysis, &unknown),
+            ("drop", &drop_analysis, &drop_capture),
+        ] {
+            let complete = analysis.faults.is_empty() && capture.trace.is_some();
+            let remaining: Vec<&Row> = analysis
+                .rows
+                .iter()
+                .filter(|row| !matches!(row.group.as_str(), "matched" | "bootstrap-owned"))
+                .collect();
+            let unhooked: Vec<&Process> = analysis
+                .processes
+                .iter()
+                .filter(|process| process.hook != "hooked")
+                .collect();
+            let verdict = if id != "drop" && complete && remaining.is_empty() && unhooked.is_empty()
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            let receipt = json!({
+                "schema": 1, "source_revision": revision(), "source_fingerprint": fingerprint(runtime),
+                "runtime": runtime, "version": spec.version, "abi": spec.abi,
+                "fixture": format!("{}-{id}", spec.fixture), "arch": arch,
+                "capture_complete": complete, "capture_faults": analysis.faults,
+                "can_record_alone": verdict, "processes": analysis.processes,
+                "matched_observations": analysis.rows.iter().filter(|row| row.group == "matched").collect::<Vec<_>>(),
+                "raw_hook_misses": analysis.rows.iter().filter(|row| row.group != "matched").collect::<Vec<_>>(),
+                "missed_reads": remaining, "auxiliary_receipts": [], "unhooked_processes": unhooked,
+                "observations": analysis.rows, "trace": capture.trace
+            });
+            fs::write(
+                artifact.join(format!("{basename}-{id}.json")),
+                serde_json::to_vec_pretty(&receipt).unwrap(),
+            )
+            .unwrap();
+        }
+        let off_complete = off.output.status.success()
+            && off.faults.is_empty()
+            && off.streams.is_empty()
+            && off.trace.is_some();
+        let off_trace = off.trace.as_deref().unwrap_or(&[]);
+        let off_reads: Vec<&Value> = off_trace
+            .iter()
+            .filter(|event| event["t"] == "read")
+            .collect();
+        let off_processes: Vec<Value> = off_trace
+            .iter()
+            .filter(|event| event["t"] == "exec")
+            .map(|event| {
+                json!({
+                    "pid": event["pid"], "instance": event["instance"], "image": event["image"],
+                    "executable_hex": event["path_hex"], "hook": "unhooked"
+                })
+            })
+            .collect();
+        let off_receipt = json!({
+            "schema": 1, "source_revision": revision(), "source_fingerprint": fingerprint(runtime),
+            "runtime": runtime, "version": spec.version, "abi": spec.abi,
+            "fixture": format!("{}-hooks-off", spec.fixture), "arch": arch,
+            "capture_complete": off_complete, "capture_faults": off.faults,
+            "can_record_alone": "no", "processes": off_processes,
+            "matched_observations": [], "raw_hook_misses": off_reads, "missed_reads": off_reads,
+            "auxiliary_receipts": [], "unhooked_processes": off_processes, "trace": off.trace,
+            "trace_phase": "before STOOP_TEST_TRACE_DROP"
+        });
+        fs::write(
+            artifact.join(format!("{basename}-hooks-off.json")),
+            serde_json::to_vec_pretty(&off_receipt).unwrap(),
+        )
+        .unwrap();
+        let section = table(
+            runtime,
+            &spec.version,
+            arch,
+            &result,
+            &fixture,
+            &executable,
+            verdict,
+        )
+        .unwrap_or_else(|error| {
+            fs::write(artifact.join(format!("{basename}.error")), &error).unwrap();
+            panic!("cannot generate coverage section: {error}")
+        });
+        fs::write(artifact.join(format!("{basename}.md")), &section).unwrap();
+        assert!(text_ok, "fixture failed: {all_output}");
+        assert!(complete, "capture faults: {:?}", result.faults);
+        assert!(
+            discrepancies.is_empty(),
+            "manifest discrepancies: {discrepancies:?}"
+        );
+        assert!(!unexplained, "unexplained tracer reads in artifact");
+        assert!(
+            product_ok,
+            "tracer-backed bypass was not recorded: {all_output}"
+        );
+        assert!(
+            explain_ok,
+            "bypass proof did not invalidate:\n{unchanged}\n{changed}"
+        );
+        assert!(drop_ok, "drop controls failed: {drop_text}");
+        assert!(
+            unhooked && missed && verdict == "no",
+            "negative process and bypass controls must reject standalone"
+        );
+        check_table(runtime, arch, &section);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn diagnostic(runtime: &str) {
+    let Some(executable) = require(runtime, if runtime == "node" { "node" } else { "python3" })
+    else {
+        return;
+    };
+    let fixture = ShimFixture::new(&format!("coverage-diagnostic-{runtime}"));
+    fixture.write("input.txt", "input");
+    let source = if runtime == "node" {
+        "const fs=require('node:fs');if(fs.readFileSync('input.txt','utf8')!=='input')process.exit(1);fs.appendFileSync('count','x');console.log('coverage diagnostic');"
+    } else {
+        "assert open('input.txt').read() == 'input'; open('count','a').write('x'); print('coverage diagnostic')"
+    };
+    let flag = if runtime == "node" { "-e" } else { "-c" };
+    let capture = fixture.capture(
+        &[executable.to_str().unwrap(), flag, source],
+        &[
+            ("STOOP_SHIMS", runtime),
+            ("STOOP_SHIM_DIAGNOSTIC", "1"),
+            ("STOOP_MACOS_TRACE", "0"),
+        ],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&capture.output.stdout),
+        String::from_utf8_lossy(&capture.output.stderr)
+    );
+    assert!(capture.output.status.success(), "{text}");
+    assert_eq!(fs::read_to_string(fixture.root.join("count")).unwrap(), "x");
+    assert_eq!(text.matches("coverage diagnostic").count(), 1, "{text}");
+    assert!(
+        !text.contains("stoop: recorded") && !text.contains("stoop: skip"),
+        "{text}"
+    );
+    assert!(capture.proof.is_none() && capture.trace.is_none());
+    assert!(
+        !capture.streams.is_empty() && capture.faults.is_empty(),
+        "{:?}",
+        capture.faults
+    );
+}
+
+#[test]
+fn coverage_node() {
+    #[cfg(target_os = "linux")]
+    {
+        normalization_uses_exact_issued_directory_and_rejects_collisions();
+        comparator_rejects_wrong_operation_and_omitted_path();
+        linux::stale_table_control_rejects_changed_and_missing_sections();
+        linux::measure("node");
+    }
+    #[cfg(target_os = "macos")]
+    diagnostic("node");
+}
+
+#[test]
+fn coverage_python() {
+    #[cfg(target_os = "linux")]
+    {
+        normalization_uses_exact_issued_directory_and_rejects_collisions();
+        comparator_rejects_wrong_operation_and_omitted_path();
+        linux::stale_table_control_rejects_changed_and_missing_sections();
+        linux::measure("python");
+    }
+    #[cfg(target_os = "macos")]
+    diagnostic("python");
+}

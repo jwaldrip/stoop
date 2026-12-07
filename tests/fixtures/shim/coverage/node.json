@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "fixture": "node-coverage",
+  "runtime": "node",
+  "version": "26.7.0",
+  "abi": "node-api",
+  "roles": ["root", "child", "grandchild", "shell", "native"],
+  "observations": [
+    {"role":"root","op":"open","path":"data/active-root.txt","outcome":"success","hook":true},
+    {"role":"root","op":"open","path":"data/root.txt","outcome":"success","hook":true},
+    {"role":"root","op":"readdir","path":"data/listing","outcome":"success","hook":true},
+    {"role":"root","op":"stat","path":"data/missing.txt","outcome":"failure","hook":true},
+    {"role":"root","op":"open","path":"data/map-api.txt","outcome":"success","hook":true},
+    {"role":"root","op":"open","path":"data/native.txt","outcome":"success","hook":false},
+    {"role":"root","op":"open","path":"data/map-native.txt","outcome":"success","hook":false},
+    {"role":"root","op":"get","env":"COVERAGE_PROBE","outcome":"success","hook":true},
+    {"role":"root","op":"open","path":"data/node-pre.env","outcome":"success","hook":false,"phase":"pre-hook"},
+    {"role":"child","op":"open","path":"data/active-child.txt","outcome":"success","hook":true},
+    {"role":"child","op":"open","path":"data/child.txt","outcome":"success","hook":true},
+    {"role":"child","op":"get","env":"COVERAGE_PROBE","outcome":"success","hook":true},
+    {"role":"grandchild","op":"open","path":"data/active-grandchild.txt","outcome":"success","hook":true},
+    {"role":"grandchild","op":"open","path":"data/grandchild.txt","outcome":"success","hook":true},
+    {"role":"grandchild","op":"get","env":"COVERAGE_PROBE","outcome":"success","hook":true},
+    {"role":"native","op":"open","path":"data/raw-child.txt","outcome":"success","hook":false}
+  ]
+}
