@@ -309,11 +309,32 @@ struct Member {
     cwd: Option<PathBuf>,
     /// The descriptors this process is known to hold. A descriptor that is not here is unknown.
     fds: HashMap<i32, Fd>,
+    forgotten_shared: HashMap<i32, &'static str>,
     thread: Option<u64>,
     multiple_threads: bool,
     image: u64,
     ambiguous: bool,
     exited: bool,
+}
+
+impl Member {
+    fn forget_all_shared(&mut self, guard: &'static str) {
+        let forgotten = &mut self.forgotten_shared;
+        self.fds.retain(|fd, entry| {
+            if matches!(entry, Fd::SharedMemory { .. }) {
+                forgotten.insert(*fd, guard);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SharedPending {
+    image: u64,
+    fd: i32,
 }
 
 struct PendingOpen {
@@ -482,8 +503,8 @@ pub struct Observer {
     pending: HashMap<u32, Vec<(u64, Record)>>,
     queued: Vec<Queued>,
     tied_events: HashSet<(u32, u64)>,
-    shared_pending: HashMap<(u32, u64), u64>,
-    used_shared_exemption: bool,
+    shared_pending: HashMap<(u32, u64), SharedPending>,
+    shared_example_fd: Option<i32>,
     thread_records: u64,
     thread_count: Option<u64>,
     seq: u64,
@@ -567,6 +588,7 @@ impl Observer {
             Member {
                 cwd: Some(start),
                 fds: HashMap::new(),
+                forgotten_shared: HashMap::new(),
                 thread: None,
                 multiple_threads: false,
                 image: 0,
@@ -583,7 +605,7 @@ impl Observer {
             queued: Vec::new(),
             tied_events: HashSet::new(),
             shared_pending: HashMap::new(),
-            used_shared_exemption: false,
+            shared_example_fd: None,
             thread_records: 0,
             thread_count: None,
             seq: 0,
@@ -625,6 +647,10 @@ impl Observer {
         if self.trace.unsound.len() < MAX_REASONS {
             self.push_reason(reason);
         }
+    }
+
+    fn fd_write_unknown(&mut self, fd: i32, guard: &str) {
+        self.flag(format!("{FD_WRITE_UNKNOWN} (fd {fd}; guard: {guard})"));
     }
 
     /// A reason that is always kept: the end-of-run reasons must not be dropped by the cap.
@@ -1097,8 +1123,12 @@ impl Observer {
         match record {
             Record::Spawn { child, tid } => self.spawn(pid, child, tid),
             Record::Exit => {
-                if self.shared_pending.keys().any(|(owner, _)| *owner == pid) {
-                    self.flag(FD_WRITE_UNKNOWN);
+                if let Some(fd) = self
+                    .shared_pending
+                    .iter()
+                    .find_map(|((owner, _), pending)| (*owner == pid).then_some(pending.fd))
+                {
+                    self.fd_write_unknown(fd, "thread guard: process exited before syscall return");
                     self.shared_pending.retain(|(owner, _), _| *owner != pid);
                 }
                 if let Some(member) = self.members.get_mut(&pid) {
@@ -1109,12 +1139,17 @@ impl Observer {
                 }
             }
             Record::ExecSuccess => {
-                if self.shared_pending.keys().any(|(owner, _)| *owner == pid) {
-                    self.flag(FD_WRITE_UNKNOWN);
+                if let Some(fd) = self
+                    .shared_pending
+                    .iter()
+                    .find_map(|((owner, _), pending)| (*owner == pid).then_some(pending.fd))
+                {
+                    self.fd_write_unknown(fd, "thread guard: exec before syscall return");
                     self.shared_pending.retain(|(owner, _), _| *owner != pid);
                 }
                 if let Some(member) = self.members.get_mut(&pid) {
-                    member.fds.retain(|_, fd| matches!(fd, Fd::File(_)));
+                    member.forgotten_shared.clear();
+                    member.forget_all_shared("exec-success drop");
                     member.thread = None;
                     member.multiple_threads = false;
                     member.image += 1;
@@ -1134,19 +1169,26 @@ impl Observer {
                 if let Some(member) = self.members.get_mut(&pid) {
                     if matches!(member.fds.get(&fd), Some(Fd::SharedMemory { .. })) {
                         member.fds.remove(&fd);
+                        member.forgotten_shared.insert(fd, "F_SETFD invalidation");
                     }
                 }
             }
             Record::FdEnd { tid } => {
-                if let Some(image) = self.shared_pending.remove(&(pid, tid)) {
-                    let safe = self.members.get(&pid).is_some_and(|member| {
-                        member.image == image
-                            && member.thread == Some(tid)
-                            && !member.multiple_threads
-                            && !member.ambiguous
-                    });
-                    if !safe {
-                        self.flag(FD_WRITE_UNKNOWN);
+                if let Some(pending) = self.shared_pending.remove(&(pid, tid)) {
+                    let guard = match self.members.get(&pid) {
+                        None => Some("thread guard: process missing"),
+                        Some(member) if member.image != pending.image => Some("exec-success drop"),
+                        Some(member) if member.ambiguous => Some("thread guard: equal timestamps"),
+                        Some(member) if member.multiple_threads => {
+                            Some("thread guard: second syscall thread")
+                        }
+                        Some(member) if member.thread != Some(tid) => {
+                            Some("thread guard: missing owning thread")
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(guard) = guard {
+                        self.fd_write_unknown(pending.fd, guard);
                     }
                 }
             }
@@ -1231,6 +1273,7 @@ impl Observer {
                     }
                 }
                 if let Some(member) = self.members.get_mut(&pid) {
+                    member.forgotten_shared.remove(&fd);
                     let opened = match (open, source_fd) {
                         (Some(_), Some(_)) => source.filter(|entry| matches!(entry, Fd::File(_))),
                         (Some(open), None) => Some(Fd::File(FileFd {
@@ -1252,15 +1295,17 @@ impl Observer {
             }
             Record::ShmOpen { fd, name } => {
                 if let Some(member) = self.members.get_mut(&pid) {
+                    member.forgotten_shared.remove(&fd);
                     member.fds.insert(fd, Fd::SharedMemory { _name: name });
                 }
             }
             Record::Dup { old, new } => {
                 if let Some(member) = self.members.get_mut(&pid) {
                     if new < 0 {
-                        member.fds.retain(|_, fd| matches!(fd, Fd::File(_)));
+                        member.forget_all_shared("failed duplication");
                         return;
                     }
+                    member.forgotten_shared.remove(&new);
                     match member.fds.get(&old).cloned() {
                         Some(entry) => {
                             member.fds.insert(new, entry);
@@ -1273,7 +1318,15 @@ impl Observer {
             }
             Record::Close { fd } => {
                 if let Some(member) = self.members.get_mut(&pid) {
-                    member.fds.remove(&fd);
+                    match member.fds.remove(&fd) {
+                        Some(Fd::SharedMemory { .. }) => {
+                            member.forgotten_shared.insert(fd, "close-entry drop");
+                        }
+                        Some(Fd::File(_)) => {
+                            member.forgotten_shared.remove(&fd);
+                        }
+                        None => {}
+                    }
                 }
             }
             Record::List { fd } => {
@@ -1302,17 +1355,21 @@ impl Observer {
                         kind,
                         FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
                     ) {
-                        self.used_shared_exemption = true;
+                        self.shared_example_fd.get_or_insert(fd);
                         let image = self
                             .members
                             .get(&pid)
                             .map(|member| member.image)
                             .unwrap_or(0);
-                        if self.shared_pending.insert((pid, tid), image).is_some() {
-                            self.flag(FD_WRITE_UNKNOWN);
+                        if self
+                            .shared_pending
+                            .insert((pid, tid), SharedPending { image, fd })
+                            .is_some()
+                        {
+                            self.fd_write_unknown(fd, "thread guard: overlapping operations");
                         }
                     } else {
-                        self.flag(FD_WRITE_UNKNOWN);
+                        self.fd_write_unknown(fd, "shared-memory operation outside the exemption");
                     }
                 } else {
                     let entry = entry.and_then(Fd::file).cloned();
@@ -1338,7 +1395,13 @@ impl Observer {
                             None,
                             FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional,
                         ) => {
-                            self.flag(FD_WRITE_UNKNOWN);
+                            let guard = self
+                                .members
+                                .get(&pid)
+                                .and_then(|member| member.forgotten_shared.get(&fd))
+                                .copied()
+                                .unwrap_or("unknown fd");
+                            self.fd_write_unknown(fd, guard);
                         }
                         _ => {}
                     }
@@ -1393,6 +1456,7 @@ impl Observer {
     /// A new process. A child of fork has its parent's working directory and descriptors. A
     /// child of posix_spawn has them after the file actions the call asked for.
     fn spawn(&mut self, parent: u32, child: u32, tid: Option<u32>) {
+        let mut forgotten_shared = HashMap::new();
         let (mut cwd, mut fds) = match self.members.get(&parent) {
             Some(member) => {
                 let mut fds = member.fds.clone();
@@ -1401,7 +1465,19 @@ impl Observer {
                     || member.ambiguous
                     || member.thread.is_none()
                 {
-                    fds.retain(|_, fd| matches!(fd, Fd::File(_)));
+                    let guard = if tid.is_some() {
+                        "spawn inheritance drop"
+                    } else {
+                        "thread guard: unsafe fork inheritance"
+                    };
+                    fds.retain(|fd, entry| {
+                        if matches!(entry, Fd::SharedMemory { .. }) {
+                            forgotten_shared.insert(*fd, guard);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 (member.cwd.clone(), fds)
             }
@@ -1420,6 +1496,7 @@ impl Observer {
                 }
             }
         }
+        forgotten_shared.retain(|fd, _| !fds.contains_key(fd));
         if self.members.get(&child).is_some_and(|m| !m.exited) {
             self.flag(PID_REUSED);
         }
@@ -1428,6 +1505,7 @@ impl Observer {
             Member {
                 cwd,
                 fds,
+                forgotten_shared,
                 thread: None,
                 multiple_threads: false,
                 image: 0,
@@ -1913,10 +1991,19 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
-        if !self.shared_pending.is_empty()
-            || (self.used_shared_exemption && self.thread_count != Some(self.thread_records))
+        if let Some(fd) = self
+            .shared_pending
+            .values()
+            .next()
+            .map(|pending| pending.fd)
         {
-            self.flag(FD_WRITE_UNKNOWN);
+            self.fd_write_unknown(fd, "thread guard: missing syscall return");
+        }
+        if let Some(fd) = self
+            .shared_example_fd
+            .filter(|_| self.thread_count != Some(self.thread_records))
+        {
+            self.fd_write_unknown(fd, "thread guard: incomplete thread census");
         }
         let unresolved_scratch = self.shim_scope.as_ref().is_some_and(|scope| {
             self.pending_opens.iter().any(|((pid, _), open)| {
@@ -6119,7 +6206,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.contains("fd 77; guard: unknown fd")));
     }
 
     #[test]
@@ -6147,7 +6234,8 @@ mod tests {
         assert!(!observer
             .trace
             .unsound
-            .contains(&FD_WRITE_UNKNOWN.to_owned()));
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         assert!(observer.trace.written.is_empty());
         assert!(observer
             .trace
@@ -6175,11 +6263,8 @@ mod tests {
                 );
                 observer.settle();
                 assert!(
-                    observer
-                        .trace
-                        .unsound
-                        .iter()
-                        .any(|reason| reason == FD_WRITE_UNKNOWN),
+                    observer.trace.unsound.iter().any(|reason| reason
+                        .contains("fd 3; guard: thread guard: second syscall thread")),
                     "{operation}: second thread at {second}"
                 );
             }
@@ -6204,7 +6289,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         assert!(observer.shared_pending.is_empty());
     }
 
@@ -6226,12 +6311,15 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.contains("fd 3; guard: thread guard: equal timestamps")));
     }
 
     #[test]
     fn failed_dup_or_descriptor_flag_change_forgets_shared_memory() {
-        for event in ["DUP\t0.11\t100\t3\t-1", "SHMFORGET\t0.11\t100\t3"] {
+        for (event, guard) in [
+            ("DUP\t0.11\t100\t3\t-1", "failed duplication"),
+            ("SHMFORGET\t0.11\t100\t3", "F_SETFD invalidation"),
+        ] {
             let (_tree, mut observer, _events) = shim_observer("shared-invalidation");
             feed(
                 &mut observer,
@@ -6247,7 +6335,7 @@ mod tests {
                 .trace
                 .unsound
                 .iter()
-                .any(|reason| reason == FD_WRITE_UNKNOWN));
+                .any(|reason| reason.contains(&format!("fd 3; guard: {guard}"))));
             assert!(!observer.members[&100].fds.contains_key(&-1));
         }
     }
@@ -6270,7 +6358,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
     }
 
     #[test]
@@ -6294,7 +6382,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         assert!(matches!(
             observer.members[&100].fds.get(&3),
             Some(Fd::SharedMemory { .. })
@@ -6320,7 +6408,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.contains("fd 3; guard: thread guard: incomplete thread census")));
     }
 
     #[test]
@@ -6342,11 +6430,13 @@ mod tests {
             );
             observer.settle();
             assert!(
-                observer
-                    .trace
-                    .unsound
-                    .iter()
-                    .any(|reason| reason == FD_WRITE_UNKNOWN),
+                observer.trace.unsound.iter().any(|reason| reason.contains(
+                    if transition == "close" {
+                        "fd 3; guard: close-entry drop"
+                    } else {
+                        "fd 3; guard: exec-success drop"
+                    }
+                )),
                 "{transition}"
             );
         }
@@ -6372,7 +6462,7 @@ mod tests {
             .trace
             .unsound
             .iter()
-            .any(|reason| reason == FD_WRITE_UNKNOWN));
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
     }
 
     #[test]
