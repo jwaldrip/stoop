@@ -22,6 +22,7 @@ mod mcp;
 mod metrics;
 mod oid_attrs;
 mod outputs;
+mod pass;
 mod pathutil;
 #[allow(dead_code)]
 mod plan;
