@@ -38,6 +38,8 @@
 //! comes back with `unsound` set, because an `Err` would make the caller run the command a
 //! second time.
 
+#[cfg(test)]
+mod root_listing;
 mod script;
 
 use super::{Scope, Touch, Trace};
