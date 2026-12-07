@@ -895,8 +895,13 @@ fn python_budget() {
     for i in 0..10_000 {
         std::fs::write(fixture.root.join("inputs").join(i.to_string()), b"x").unwrap();
     }
+    let script = if cfg!(target_os = "macos") {
+        "bench/benchmark.py"
+    } else {
+        "benchmark.py"
+    };
     fixture.write(
-        "benchmark.py",
+        script,
         r#"import statistics, subprocess, sys, time
 times = []
 for _ in range(50):
@@ -912,7 +917,7 @@ print('THROUGHPUT_MS=%.6f' % ((time.perf_counter() - start) * 1000))
     );
     let measure = |fixture: &ShimFixture, mode: &str| {
         let result = fixture.run(
-            &[python.to_str().unwrap(), "benchmark.py"],
+            &[python.to_str().unwrap(), script],
             &[("STOOP_SHIMS", mode)],
         );
         let text = success(&result);

@@ -107,10 +107,13 @@ jobs:
         if: runner.os != 'macOS'
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
-      - name: Report blocked macOS budget (#254)
+      - name: Runtime budget (macOS DTrace)
         if: runner.os == 'macOS'
-        # stoop: unwrapped -- the test is ignored until the macOS tracer is fixed
-        run: cargo test --release --test shim_python python_budget -- --exact --nocapture
+        env:
+          STOOP_MACOS_TRACE: dtrace
+          STOOP_REQUIRE_DTRACE: '1'
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --release --test shim_python python_budget -- --ignored --exact --nocapture --test-threads=1
   legacy:
     strategy:
       fail-fast: false
