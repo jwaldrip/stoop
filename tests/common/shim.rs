@@ -166,7 +166,15 @@ impl ShimFixture {
         for (name, value) in env {
             command.env(name, value);
         }
-        command.output().expect("run fixture command")
+        let output = command.output().expect("run fixture command");
+        if std::env::var_os("STOOP_PR262_FD_DIAGNOSTIC").is_some() {
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                if line.starts_with("PR262_FD_") {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        output
     }
 
     pub fn run(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {

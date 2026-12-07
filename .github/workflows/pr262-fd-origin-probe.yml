@@ -1,0 +1,37 @@
+name: PR262 descriptor origin probe
+on:
+  push:
+    branches: [probe/pr262-fd-origin-67bac]
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: MacOS Core descriptor origin
+    runs-on: macos-latest
+    env:
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+      STOOP_REQUIRE_SHIM_FAKE: '1'
+      STOOP_PR262_FD_DIAGNOSTIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare failing and passing fixtures
+        # stoop: unwrapped -- these tests start the tracer being diagnosed
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --features fault-injection --test shim_core enabling_runtime_hooks_requires_a_hooked_proof -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-failing.log" 2>&1
+          failing=$?
+          cargo test --locked --features fault-injection --test shim_core macos_stream_truncated_through_directory_alias_is_not_recorded -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-control.log" 2>&1
+          control=$?
+          echo '=== FAILING FIXTURE ==='
+          cat "$RUNNER_TEMP/pr262-failing.log"
+          echo '=== PASSING CONTROL ==='
+          cat "$RUNNER_TEMP/pr262-control.log"
+          printf 'failing_status=%s control_status=%s\n' "$failing" "$control"
+          if [ "$failing" -eq 0 ] || [ "$control" -ne 0 ]; then exit 1; fi
+          grep -Fq 'a file was changed through a descriptor the tracer did not see opened' "$RUNNER_TEMP/pr262-failing.log" || exit 1
+          grep -Fq 'PR262_FD_UNKNOWN' "$RUNNER_TEMP/pr262-failing.log" || exit 1
+          grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr262-control.log" || exit 1

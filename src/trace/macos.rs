@@ -171,7 +171,7 @@ pub struct Diagnostic {
 }
 
 /// One file action of a `posix_spawn` call.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Action {
     kind: i32,
     fd: i32,
@@ -188,7 +188,7 @@ struct SpawnInfo {
     actions: BTreeMap<u32, Action>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FdWriteKind {
     Metadata,
     Truncate,
@@ -240,6 +240,8 @@ enum Record {
     FdWrite {
         fd: i32,
         kind: FdWriteKind,
+        name: String,
+        executable: String,
     },
     SpawnHeader {
         tid: u32,
@@ -266,7 +268,7 @@ struct Queued {
     record: Record,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Fd {
     path: PathBuf,
     writable: bool,
@@ -278,6 +280,7 @@ struct Member {
     cwd: Option<PathBuf>,
     /// The descriptors this process is known to hold. A descriptor that is not here is unknown.
     fds: HashMap<i32, Fd>,
+    parent: Option<u32>,
     exited: bool,
 }
 
@@ -441,6 +444,7 @@ impl ShimScope {
 pub struct Observer {
     root: u32,
     recording: bool,
+    fd_debug: bool,
     allow_network: bool,
     members: HashMap<u32, Member>,
     /// Records for pids not in the tree yet, held until a spawn edge links them.
@@ -527,12 +531,14 @@ impl Observer {
             Member {
                 cwd: Some(start),
                 fds: HashMap::new(),
+                parent: None,
                 exited: false,
             },
         );
         Self {
             root,
             recording,
+            fd_debug: std::env::var_os("STOOP_PR262_FD_DIAGNOSTIC").is_some(),
             allow_network: false,
             members,
             pending: HashMap::new(),
@@ -575,6 +581,21 @@ impl Observer {
     fn flag(&mut self, reason: impl Into<String>) {
         if self.trace.unsound.len() < MAX_REASONS {
             self.push_reason(reason);
+        }
+    }
+
+    fn fd_ancestors(&self, pid: u32, fd: i32) {
+        let mut current = Some(pid);
+        for _ in 0..=self.members.len() {
+            let Some(ancestor) = current else { break };
+            let Some(member) = self.members.get(&ancestor) else {
+                break;
+            };
+            eprintln!(
+                "PR262_FD_ANCESTOR root={} fault_pid={} pid={} parent={:?} fd={} current_at_fault={:?}",
+                self.root, pid, ancestor, member.parent, fd, member.fds.get(&fd)
+            );
+            current = member.parent;
         }
     }
 
@@ -806,13 +827,15 @@ impl Observer {
                     },
                 ))
             }
-            ("FDW", [_, _, fd, name]) => {
+            ("FDW", [_, _, fd, name, extra @ ..]) if extra.len() <= 1 => {
                 let (ts, pid) = head(rest)?;
                 Some((
                     ts,
                     pid,
                     Record::FdWrite {
                         fd: fd.parse().ok()?,
+                        name: (*name).to_owned(),
+                        executable: extra.first().copied().unwrap_or("<unreported>").to_owned(),
                         kind: match *name {
                             "ftruncate" => FdWriteKind::Truncate,
                             "write" | "write_nocancel" | "writev" | "writev_nocancel" => {
@@ -961,7 +984,7 @@ impl Observer {
 
     fn apply(&mut self, pid: u32, ts: u64, record: Record) {
         match record {
-            Record::Spawn { child, tid } => self.spawn(pid, child, tid),
+            Record::Spawn { child, tid } => self.spawn(pid, child, tid, ts),
             Record::Exit => {
                 if let Some(member) = self.members.get_mut(&pid) {
                     member.exited = true;
@@ -997,7 +1020,15 @@ impl Observer {
             } => self.path_event(pid, ts, &op, dirfd, value, &path),
             Record::Fail { errno, entry } => {
                 self.shim_pending.remove(&(pid, entry));
-                self.pending_opens.remove(&(pid, entry));
+                let failed_open = self.pending_opens.remove(&(pid, entry));
+                if self.fd_debug {
+                    if let Some(open) = failed_open {
+                        eprintln!(
+                            "PR262_FD_TRACE root={} ts={} pid={} event=open-failed entry={} errno={} path={:?} flags={:#x}",
+                            self.root, ts, pid, entry, errno, open.path, open.flags
+                        );
+                    }
+                }
                 // A call that failed did not write or create anything: the paths it named were
                 // only looked at, so they are inputs again.
                 for (path, created) in self
@@ -1044,6 +1075,13 @@ impl Observer {
                         .and_then(|member| member.fds.get(&old))
                         .cloned()
                 });
+                if self.fd_debug {
+                    eprintln!(
+                        "PR262_FD_TRACE root={} ts={} pid={} event=open-return entry={} fd={} path={:?} flags={:?} source_fd={:?} source={:?}",
+                        self.root, ts, pid, entry, fd, open.as_ref().map(|item| &item.path),
+                        open.as_ref().map(|item| item.flags), source_fd, source
+                    );
+                }
                 if let Some(open) = &open {
                     if source_fd.is_none() {
                         self.shim_open(&open.path, open.flags);
@@ -1070,6 +1108,15 @@ impl Observer {
                 }
             }
             Record::Dup { old, new } => {
+                if self.fd_debug {
+                    let member = self.members.get(&pid);
+                    eprintln!(
+                        "PR262_FD_TRACE root={} ts={} pid={} event=dup-return old={} new={} source={:?} replaced={:?}",
+                        self.root, ts, pid, old, new,
+                        member.and_then(|item| item.fds.get(&old)),
+                        member.and_then(|item| item.fds.get(&new))
+                    );
+                }
                 if let Some(member) = self.members.get_mut(&pid) {
                     match member.fds.get(&old).cloned() {
                         Some(entry) => {
@@ -1082,6 +1129,16 @@ impl Observer {
                 }
             }
             Record::Close { fd } => {
+                if self.fd_debug {
+                    eprintln!(
+                        "PR262_FD_TRACE root={} ts={} pid={} event=close-entry fd={} outcome=unobserved before={:?}",
+                        self.root,
+                        ts,
+                        pid,
+                        fd,
+                        self.members.get(&pid).and_then(|item| item.fds.get(&fd))
+                    );
+                }
                 if let Some(member) = self.members.get_mut(&pid) {
                     member.fds.remove(&fd);
                 }
@@ -1101,12 +1158,30 @@ impl Observer {
                     None => self.flag(LIST_UNKNOWN),
                 }
             }
-            Record::FdWrite { fd, kind } => {
+            Record::FdWrite {
+                fd,
+                kind,
+                name,
+                executable,
+            } => {
                 let entry = self
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd))
                     .cloned();
+                if self.fd_debug
+                    && entry.is_none()
+                    && matches!(
+                        kind,
+                        FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional
+                    )
+                {
+                    eprintln!(
+                        "PR262_FD_UNKNOWN root={} ts={} pid={} executable={} fd={} event={} kind={:?} known=false",
+                        self.root, ts, pid, executable, fd, name, kind
+                    );
+                    self.fd_ancestors(pid, fd);
+                }
                 match (entry, kind) {
                     (Some(entry), FdWriteKind::Metadata) => {
                         if !entry.writable {
@@ -1182,16 +1257,30 @@ impl Observer {
 
     /// A new process. A child of fork has its parent's working directory and descriptors. A
     /// child of posix_spawn has them after the file actions the call asked for.
-    fn spawn(&mut self, parent: u32, child: u32, tid: Option<u32>) {
+    fn spawn(&mut self, parent: u32, child: u32, tid: Option<u32>, ts: u64) {
         let (mut cwd, mut fds) = match self.members.get(&parent) {
             Some(member) => (member.cwd.clone(), member.fds.clone()),
             None => (None, HashMap::new()),
         };
+        if self.fd_debug {
+            eprintln!(
+                "PR262_FD_TRACE root={} ts={} event=spawn parent={} child={} tid={:?} inherited_before_actions={:?}",
+                self.root, ts, parent, child, tid, fds
+            );
+        }
         // Failed spawns can leave a header but no child or action records. Validate the
         // action count only when SPAWNX links the header to a child.
         if let Some(tid) = tid {
             match self.spawn_info.remove(&(parent, tid)) {
-                Some(info) => self.file_actions(parent, &info, &mut cwd, &mut fds),
+                Some(info) => {
+                    if self.fd_debug {
+                        eprintln!(
+                            "PR262_FD_TRACE root={} ts={} event=spawn-actions parent={} child={} actions={:?}",
+                            self.root, ts, parent, child, info.actions
+                        );
+                    }
+                    self.file_actions(parent, &info, &mut cwd, &mut fds);
+                }
                 None => {
                     // The call was not described: the child's state cannot be stated.
                     cwd = None;
@@ -1203,11 +1292,18 @@ impl Observer {
         if self.members.get(&child).is_some_and(|m| !m.exited) {
             self.flag(PID_REUSED);
         }
+        if self.fd_debug {
+            eprintln!(
+                "PR262_FD_TRACE root={} ts={} event=inherit parent={} child={} known_fds={:?}",
+                self.root, ts, parent, child, fds
+            );
+        }
         self.members.insert(
             child,
             Member {
                 cwd,
                 fds,
+                parent: Some(parent),
                 exited: false,
             },
         );
@@ -1414,6 +1510,12 @@ impl Observer {
                 self.read(resolved);
             }
             "exec" => {
+                if self.fd_debug {
+                    eprintln!(
+                        "PR262_FD_TRACE root={} ts={} pid={} event=exec path={:?}",
+                        self.root, ts, pid, resolved
+                    );
+                }
                 if pid == self.root {
                     self.saw_root_exec = true;
                 }
@@ -1422,6 +1524,12 @@ impl Observer {
             }
             "open" | "openat" => {
                 let flags = value.unwrap_or(0);
+                if self.fd_debug {
+                    eprintln!(
+                        "PR262_FD_TRACE root={} ts={} pid={} event=open-attempt syscall={} path={:?} dirfd={:?} flags={:#x}",
+                        self.root, ts, pid, syscall, resolved, dirfd, flags
+                    );
+                }
                 let writable = open_writable(flags);
                 let writes = writable || flags & (O_APPEND | O_CREAT | O_TRUNC) != 0;
                 let source = descriptor_alias(&resolved, flags).and_then(|old| {
@@ -5496,6 +5604,30 @@ mod tests {
         let scope = ShimScope::capture(&events).unwrap();
         let observer = Observer::recording_with_shim(100, &tree.root, false, Some(scope));
         (tree, observer, events)
+    }
+
+    #[test]
+    fn fd_probe_extended_record_keeps_refusal_and_ancestry() {
+        let (_tree, mut observer, _events) = shim_observer("fd-probe");
+        observer.fd_debug = true;
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", "1", "/tmp/pr262-observed"),
+                &ret(100, 11, 10, 3),
+                "DUP\t0.12\t100\t3\t7",
+                "CLOSE\t0.13\t100\t7",
+                "SPAWN\t0.14\t100\t200",
+                "FDW\t0.15\t200\t77\tmmap-shared\tprobe-exec",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason == FD_WRITE_UNKNOWN));
+        assert_eq!(observer.members.get(&200).unwrap().parent, Some(100));
     }
 
     #[test]

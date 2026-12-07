@@ -1014,28 +1014,32 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     out.push_str(&simple_clause(
         FD_WRITE_CALLS,
         available,
-        &pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc"),
+        &pid_line("FDW", "%d\\t%s\\t%s", "(int)arg0, probefunc, execname"),
     ));
     if with_shim {
         if let Some(header) = probes(SHIM_WRITE_CALLS, available, "entry") {
             let _ = write!(
                 out,
                 "{header}\n/tree[pid] && arg2 != 0/\n{{\n{TIME}{}}}\n\n",
-                pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc")
+                pid_line("FDW", "%d\\t%s\\t%s", "(int)arg0, probefunc, execname")
             );
         }
         if let Some(header) = probes(SHIM_MAP_CALLS, available, "entry") {
             let _ = write!(
                 out,
                 "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n{TIME}{}}}\n\n",
-                pid_line("FDW", "%d\\t%s", "(int)arg4, \"mmap-shared\"")
+                pid_line("FDW", "%d\\t%s\\t%s", "(int)arg4, \"mmap-shared\", execname")
             );
         }
         if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
             let _ = write!(
                 out,
                 "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
-                pid_line("FDW", "%d\\t%s", "(int)arg0, \"clear-append\"")
+                pid_line(
+                    "FDW",
+                    "%d\\t%s\\t%s",
+                    "(int)arg0, \"clear-append\", execname"
+                )
             );
         }
     }
@@ -1176,7 +1180,7 @@ mod tests {
             .unwrap();
         assert!(clause.starts_with("\n/tree[pid] && arg2 != 0/\n{\n"));
         assert!(clause.contains(
-            "printf(\"FDW\\t%u.%u\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, probefunc);"
+            "printf(\"FDW\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, probefunc, execname);"
         ));
         for name in SHIM_WRITE_CALLS {
             assert!(!unhooked.contains(&format!("syscall::{name}:entry")));
@@ -1195,7 +1199,11 @@ mod tests {
         let header = "syscall::fcntl:entry,\nsyscall::fcntl_nocancel:entry";
         let clear = format!(
             "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
-            pid_line("FDW", "%d\\t%s", "(int)arg0, \"clear-append\"")
+            pid_line(
+                "FDW",
+                "%d\\t%s\\t%s",
+                "(int)arg0, \"clear-append\", execname"
+            )
         );
         assert!(shim.contains(&clear));
         assert!(!unhooked.contains("clear-append"));
