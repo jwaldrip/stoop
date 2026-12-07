@@ -11,6 +11,8 @@ use std::io::{self, Read, Write};
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_BLOB_CHUNK: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PUBLISH_HASHES_PER_PAGE: usize = 8192;
+pub(crate) const MAX_PUBLISH_PAGES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -25,6 +27,19 @@ pub(crate) struct Pathset {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct PathsetRef {
+    pub id: String,
+    pub blob_hash: String,
+}
+
+#[cfg(unix)]
+impl PathsetRef {
+    pub(crate) fn valid(&self) -> bool {
+        valid_hash(&self.blob_hash) && self.id.strip_prefix("ps-") == Some(self.blob_hash.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Probe {
     pub pathset: String,
     pub content: String,
@@ -36,11 +51,18 @@ pub(crate) struct Origin {
     pub run_attempt: u64,
 }
 
+#[cfg(unix)]
+impl Origin {
+    fn valid(&self) -> bool {
+        self.run_id.parse::<u64>().is_ok_and(|id| id > 0) && self.run_attempt > 0
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Envelope {
     pub key: String,
     pub signature: String,
-    pub pathset: Pathset,
+    pub pathset: PathsetRef,
     pub content: String,
     /// Lowercase BLAKE3 hex of the serialized proof blob.
     pub proof_hash: String,
@@ -57,6 +79,45 @@ pub(crate) struct Pass {
     pub contested_by: Option<Origin>,
 }
 
+#[cfg(unix)]
+impl Pass {
+    fn valid(&self) -> bool {
+        self.signature.strip_prefix("s-").is_some_and(valid_hash)
+            && valid_hash(&self.proof_hash)
+            && self.origin.valid()
+            && self.contested_by.as_ref().is_none_or(Origin::valid)
+    }
+}
+
+/// Cumulative delivery counts from one relay process.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct FlushSnapshot {
+    pub instance_id: String,
+    pub publish_queued: u64,
+    pub published: u64,
+    pub publish_failed: u64,
+    pub failed: u64,
+    pub pending: u64,
+}
+
+impl FlushSnapshot {
+    pub(crate) fn valid(&self) -> bool {
+        valid_instance(&self.instance_id)
+            && self
+                .published
+                .checked_add(self.publish_failed)
+                .is_some_and(|done| done <= self.publish_queued)
+            && self.publish_failed <= self.failed
+    }
+}
+
+pub(crate) fn valid_instance(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
@@ -68,7 +129,11 @@ pub(crate) enum Request {
         probes: Vec<Probe>,
     },
     Publish {
+        publication_id: String,
         envelope: Envelope,
+        offset: u32,
+        total: u32,
+        required_blobs: Vec<String>,
     },
     Contradict {
         key: String,
@@ -104,13 +169,15 @@ pub(crate) enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Response {
     Pathsets {
-        pathsets: Vec<Pathset>,
+        pathsets: Vec<PathsetRef>,
     },
     Found {
         passes: Vec<Pass>,
     },
     /// Accepted into the relay's bounded queue; flush reports delivery failures.
-    Queued,
+    Queued {
+        instance_id: String,
+    },
     Blob {
         hash: String,
         offset: u64,
@@ -118,8 +185,8 @@ pub(crate) enum Response {
         data: String,
     },
     Flushed {
-        published: u64,
-        failed: u64,
+        #[serde(flatten)]
+        snapshot: FlushSnapshot,
     },
     Ok,
     Error {
@@ -249,9 +316,9 @@ impl Client {
             })
     }
 
-    fn call(
+    fn call<T: Serialize>(
         &self,
-        request: &Request,
+        request: &T,
         overall: Option<std::time::Instant>,
     ) -> Result<Response, CallError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -267,7 +334,7 @@ impl Client {
         &self,
         key: &str,
         deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<Pathset>, CallError> {
+    ) -> Result<Vec<PathsetRef>, CallError> {
         match self.call(&Request::Pathsets { key: key.into() }, deadline)? {
             Response::Pathsets { pathsets } if pathsets.len() <= 16 => Ok(pathsets),
             _ => Err(invalid_response()),
@@ -287,16 +354,73 @@ impl Client {
             },
             deadline,
         )? {
-            Response::Found { passes } => Ok(passes),
+            Response::Found { passes } if passes.iter().all(Pass::valid) => Ok(passes),
             _ => Err(invalid_response()),
         }
     }
 
-    pub(crate) fn publish(&self, envelope: Envelope) -> Result<(), CallError> {
-        match self.call(&Request::Publish { envelope }, None)? {
-            Response::Queued => Ok(()),
-            _ => Err(invalid_response()),
+    pub(crate) fn publish(
+        &self,
+        envelope: Envelope,
+        required_blobs: Vec<String>,
+    ) -> Result<String, CallError> {
+        use ring::rand::SecureRandom;
+        use std::fmt::Write as _;
+        #[derive(Serialize)]
+        struct Page<'a> {
+            op: &'static str,
+            publication_id: &'a str,
+            envelope: &'a Envelope,
+            offset: u32,
+            total: u32,
+            required_blobs: &'a [String],
         }
+        if required_blobs.is_empty()
+            || required_blobs.len() > MAX_PUBLISH_HASHES_PER_PAGE * MAX_PUBLISH_PAGES
+            || required_blobs.iter().any(|hash| !valid_hash(hash))
+            || required_blobs.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(CallError {
+                code: "too_large".into(),
+                message: "invalid or oversized publish dependency list".into(),
+            });
+        }
+        let mut random = [0u8; 16];
+        ring::rand::SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| CallError {
+                code: "unavailable".into(),
+                message: "cannot create publication ID".into(),
+            })?;
+        let mut publication_id = String::with_capacity(32);
+        for byte in random {
+            write!(&mut publication_id, "{byte:02x}").expect("writing to a string succeeds");
+        }
+        let total = required_blobs.len() as u32;
+        for (number, page) in required_blobs
+            .chunks(MAX_PUBLISH_HASHES_PER_PAGE)
+            .enumerate()
+        {
+            let offset = number * MAX_PUBLISH_HASHES_PER_PAGE;
+            let request = Page {
+                op: "publish",
+                publication_id: &publication_id,
+                envelope: &envelope,
+                offset: offset as u32,
+                total,
+                required_blobs: page,
+            };
+            match self.call(&request, None)? {
+                Response::Ok if offset + page.len() < total as usize => {}
+                Response::Queued { instance_id }
+                    if offset + page.len() == total as usize && valid_instance(&instance_id) =>
+                {
+                    return Ok(instance_id);
+                }
+                _ => return Err(invalid_response()),
+            }
+        }
+        Err(invalid_response())
     }
 
     pub(crate) fn contradict(&self, key: &str, signature: &str) -> Result<(), CallError> {
@@ -307,7 +431,7 @@ impl Client {
             },
             None,
         )? {
-            Response::Queued => Ok(()),
+            Response::Queued { instance_id } if valid_instance(&instance_id) => Ok(()),
             _ => Err(invalid_response()),
         }
     }
@@ -380,10 +504,16 @@ impl Client {
         size: u64,
         input: &mut impl Read,
     ) -> Result<(), CallError> {
-        if !valid_hash(hash) || size > MAX_BLOB_SIZE {
+        if !valid_hash(hash) {
+            return Err(CallError {
+                code: "invalid".into(),
+                message: "invalid shared object hash".into(),
+            });
+        }
+        if size > MAX_BLOB_SIZE {
             return Err(CallError {
                 code: "too_large".into(),
-                message: "invalid or oversized blob".into(),
+                message: "shared object exceeds 64 MiB and is not shared yet".into(),
             });
         }
         let mut offset = 0u64;
@@ -425,25 +555,43 @@ fn invalid_response() -> CallError {
 }
 
 #[cfg(unix)]
-pub(crate) fn exchange(
+pub(crate) fn exchange<T: Serialize>(
     socket: &std::path::Path,
-    request: &Request,
+    request: &T,
     deadline: std::time::Instant,
 ) -> io::Result<Response> {
-    let stream = connect(socket, deadline)?;
-    let mut stream = DeadlineStream { stream, deadline };
-    write_frame(&mut stream, request)?;
-    read_frame(&mut stream)
+    let mut stream = connect(socket, deadline)?;
+    write_frame_until(&mut stream, request, deadline)?;
+    read_frame_until(&mut stream, deadline)
 }
 
 #[cfg(unix)]
-struct DeadlineStream {
-    stream: std::os::unix::net::UnixStream,
+pub(crate) fn read_frame_until<T: DeserializeOwned>(
+    stream: &mut std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+) -> io::Result<T> {
+    stream.set_nonblocking(true)?;
+    read_frame(&mut DeadlineStream { stream, deadline })
+}
+
+#[cfg(unix)]
+pub(crate) fn write_frame_until<T: Serialize>(
+    stream: &mut std::os::unix::net::UnixStream,
+    value: &T,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    write_frame(&mut DeadlineStream { stream, deadline }, value)
+}
+
+#[cfg(unix)]
+struct DeadlineStream<'a> {
+    stream: &'a mut std::os::unix::net::UnixStream,
     deadline: std::time::Instant,
 }
 
 #[cfg(unix)]
-impl DeadlineStream {
+impl DeadlineStream<'_> {
     fn remaining(&self) -> io::Result<std::time::Duration> {
         self.deadline
             .checked_duration_since(std::time::Instant::now())
@@ -484,7 +632,7 @@ impl DeadlineStream {
 }
 
 #[cfg(unix)]
-impl Read for DeadlineStream {
+impl Read for DeadlineStream<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
@@ -503,7 +651,7 @@ impl Read for DeadlineStream {
 }
 
 #[cfg(unix)]
-impl Write for DeadlineStream {
+impl Write for DeadlineStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
@@ -701,9 +849,12 @@ mod tests {
             send.send(()).unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = connect(&path, deadline).unwrap();
+        let mut socket = connect(&path, deadline).unwrap();
         receive.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut stream = DeadlineStream { stream, deadline };
+        let mut stream = DeadlineStream {
+            stream: &mut socket,
+            deadline,
+        };
         let reply = read_frame::<Response>(&mut stream);
         server.join().unwrap();
         assert!(matches!(reply, Ok(Response::Ok)), "{reply:?}");
@@ -715,11 +866,11 @@ mod tests {
     fn response_read_stops_at_absolute_deadline() {
         use std::os::unix::net::UnixStream;
         use std::time::{Duration, Instant};
-        let (client, _peer) = UnixStream::pair().unwrap();
+        let (mut client, _peer) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let start = Instant::now();
         let mut stream = DeadlineStream {
-            stream: client,
+            stream: &mut client,
             deadline: start + Duration::from_millis(30),
         };
         let error = read_frame::<Response>(&mut stream).unwrap_err();

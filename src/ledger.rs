@@ -42,6 +42,37 @@ pub(crate) struct Row {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FlushRow {
+    pub v: u8,
+    pub kind: String,
+    #[serde(flatten)]
+    pub snapshot: crate::pass::FlushSnapshot,
+}
+
+/// Called by the relay control after each flush, including an incomplete one.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn append_relay_flush(snapshot: &crate::pass::FlushSnapshot) {
+    let Some(dir) = directory() else { return };
+    if !snapshot.valid() {
+        eprintln!("stoop: ledger: invalid relay flush snapshot; continuing");
+        return;
+    }
+    let row = FlushRow {
+        v: 1,
+        kind: "pass-flush".into(),
+        snapshot: snapshot.clone(),
+    };
+    if let Err(error) = unix::append_row(&dir, &row) {
+        eprintln!(
+            "stoop: ledger: {}; continuing",
+            crate::safe_workflow(&error.to_string())
+        );
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn directory() -> Option<PathBuf> {
     if !run::env_switch("GITHUB_ACTIONS", true) {
         return None;
@@ -182,7 +213,7 @@ fn row_for(
 
 #[cfg(unix)]
 mod unix {
-    use super::Row;
+    use serde::Serialize;
     use std::ffi::{CStr, CString};
     use std::fs::{File, OpenOptions, Permissions};
     use std::io::{self, Write};
@@ -367,7 +398,7 @@ mod unix {
         Ok((directory, lock))
     }
 
-    pub(super) fn append_row(dir: &Path, row: &Row) -> io::Result<()> {
+    pub(super) fn append_row<T: Serialize>(dir: &Path, row: &T) -> io::Result<()> {
         let (directory, lock) = locked(dir, true)?;
         let mut file = private_file(&directory, LEDGER, libc::O_WRONLY | libc::O_APPEND, true)?;
         ensure_link(&directory, LOCK, &lock)?;
