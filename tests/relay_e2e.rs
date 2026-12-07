@@ -184,6 +184,106 @@ fn another_binary_can_reach_the_same_uid_relay() {
     assert_eq!(reply["code"], "invalid");
 }
 
+#[test]
+fn same_uid_other_binary_can_publish_through_the_relay() {
+    let root = std::env::temp_dir().join(format!(
+        "stoop-relay-publish-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\nconfig=$(/bin/cat)\ncase \"$config\" in\n  *actions.githubusercontent.com*) printf '%s\\n200' '{\"value\":\"header.payload.signature\"}' ;;\n  *blobs:missing*) printf '%s\\n200' '{\"exists\":true,\"url\":null,\"headers\":{}}' ;;\n  */v1/passes*) printf '\\n204' ;;\n  *) printf '\\n404' ;;\nesac\n",
+    ).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let fixture = Fixture {
+        socket: root.join("stoop/relay.sock"),
+        root,
+    };
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let output = fixture
+        .command()
+        .args(["relay", "start", "--url", SERVICE_URL])
+        .env("PATH", path)
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", REQUEST_URL)
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pathset_hash = blake3::hash(b"[]").to_hex().to_string();
+    let proof_hash = blake3::hash(b"proof").to_hex().to_string();
+    for (hash, bytes, encoded) in [
+        (&pathset_hash, b"[]".as_slice(), "W10"),
+        (&proof_hash, b"proof".as_slice(), "cHJvb2Y"),
+    ] {
+        let response = fixture.request(json!({
+            "op":"blob_put", "hash":hash, "offset":0, "total":bytes.len(), "data":encoded
+        }));
+        assert_eq!(response["type"], "ok");
+    }
+    let mut required = vec![pathset_hash.clone(), proof_hash.clone()];
+    required.sort();
+    let response = fixture.request(json!({
+        "op":"publish", "publication_id":"1".repeat(32), "offset":0,
+        "total":required.len(), "required_blobs":required,
+        "envelope":{
+            "key":"key", "signature":format!("s-{}", "2".repeat(64)),
+            "pathset":{"id":format!("ps-{pathset_hash}"), "blob_hash":pathset_hash},
+            "content":format!("c-{}", "3".repeat(64)),
+            "proof_hash":proof_hash, "created":1, "duration_ms":null
+        }
+    }));
+    assert_eq!(response["type"], "queued");
+    let output = fixture.command().args(["relay", "flush"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("published 1"));
+}
+
+#[test]
+fn incomplete_frame_has_an_absolute_deadline() {
+    let fixture = Fixture::new(false);
+    let mut stream = UnixStream::connect(&fixture.socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    stream.write_all(&1024u32.to_be_bytes()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let started = Instant::now();
+    let trickle = std::thread::spawn(move || {
+        for _ in 0..32 {
+            std::thread::sleep(Duration::from_millis(250));
+            if writer.write_all(b" ").is_err() {
+                break;
+            }
+        }
+    });
+    let mut byte = [0u8; 1];
+    let result = stream.read(&mut byte);
+    assert!(
+        matches!(&result, Ok(0))
+            || result
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+    assert!(started.elapsed() < Duration::from_secs(7));
+    trickle.join().unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_arguments_and_environment_do_not_contain_credentials_or_service_url() {

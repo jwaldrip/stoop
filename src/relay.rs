@@ -185,6 +185,17 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
                 snapshot.publish_failed,
                 snapshot.pending
             );
+            if let Some(reason) = snapshot.failure_reason {
+                if snapshot.publish_failed > 0 {
+                    eprintln!(
+                        "stoop: {} passes not shared: {}",
+                        snapshot.publish_failed,
+                        reason.message()
+                    );
+                } else {
+                    eprintln!("stoop: pass delivery failed: {}", reason.message());
+                }
+            }
             if snapshot.pending > 0 {
                 Err("publish queue did not flush before the deadline".into())
             } else if snapshot.failed > 0 {
@@ -428,7 +439,7 @@ fn peer(stream: &UnixStream) -> Option<i32> {
         return None;
     }
     let credentials = unsafe { credentials.assume_init() };
-    if credentials.uid != unsafe { libc::geteuid() } || credentials.pid <= 0 {
+    if credentials.uid != unsafe { libc::geteuid() } {
         return None;
     }
     Some(credentials.pid)
@@ -457,9 +468,8 @@ fn peer(stream: &UnixStream) -> Option<i32> {
         )
     } != 0
         || length as usize != std::mem::size_of::<libc::pid_t>()
-        || pid <= 0
     {
-        return None;
+        return Some(0);
     }
     Some(pid)
 }
@@ -557,8 +567,14 @@ impl Service {
             &json!({"hash": hash, "size": size}),
             deadline,
         )?;
+        if status == 413 {
+            return Err("too_large");
+        }
+        if status == 429 {
+            return Err("quota");
+        }
         if status != 200 {
-            return Err("blob reservation failed");
+            return Err(status_reason(status));
         }
         if answer.get("exists").and_then(Value::as_bool) == Some(true) {
             return Ok(());
@@ -587,9 +603,9 @@ impl Service {
             },
             &mut std::io::sink(),
         )
-        .map_err(|_| "blob upload failed")?;
+        .map_err(|_| "unavailable")?;
         if !(200..300).contains(&status) && status != 412 {
-            return Err("blob upload failed");
+            return Err(status_reason(status));
         }
         let (status, _) = self.api(
             "POST",
@@ -600,7 +616,7 @@ impl Service {
         if status == 204 {
             Ok(())
         } else {
-            Err("blob verification failed")
+            Err(status_reason(status))
         }
     }
 
@@ -644,6 +660,14 @@ impl Service {
             return Err("blob hash mismatch");
         }
         Ok(file)
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        429 => "quota",
+        400..=499 => "refused",
+        _ => "unavailable",
     }
 }
 
@@ -787,6 +811,7 @@ struct Counts {
     published: u64,
     publish_failed: u64,
     failed: u64,
+    failure_reason: Option<pass::FailureReason>,
     stopping: bool,
 }
 #[derive(Default)]
@@ -981,7 +1006,8 @@ fn work_queue(
                             published = true;
                             Ok(())
                         }
-                        _ => Err("pass publication failed"),
+                        Ok((status, _)) => Err(status_reason(status)),
+                        Err(_) => Err("unavailable"),
                     }
                 }
             }
@@ -992,7 +1018,8 @@ fn work_queue(
                 Instant::now() + TRANSFER_TIMEOUT,
             ) {
                 Ok((204, _)) => Ok(()),
-                _ => Err("contradiction failed"),
+                Ok((status, _)) => Err(status_reason(status)),
+                Err(_) => Err("unavailable"),
             },
         };
         if let Ok(mut counts) = progress.counts.lock() {
@@ -1000,6 +1027,27 @@ fn work_queue(
             counts.published += u64::from(published);
             counts.publish_failed += u64::from(is_publish && result.is_err());
             counts.failed += u64::from(result.is_err());
+            if let Err(reason) = result {
+                use pass::FailureReason;
+                let reason = match reason {
+                    "too_large" => FailureReason::TooLarge,
+                    "quota" => FailureReason::Quota,
+                    "refused" => FailureReason::Refused,
+                    _ => FailureReason::Unavailable,
+                };
+                let rank = |value| match value {
+                    FailureReason::TooLarge => 3,
+                    FailureReason::Quota => 2,
+                    FailureReason::Refused => 1,
+                    FailureReason::Unavailable => 0,
+                };
+                if counts
+                    .failure_reason
+                    .is_none_or(|old| rank(reason) > rank(old))
+                {
+                    counts.failure_reason = Some(reason);
+                }
+            }
             progress.changed.notify_all();
         }
     }
@@ -1032,6 +1080,7 @@ fn flush(server: &Server, ms: u64) -> Response {
             publish_failed: counts.publish_failed,
             failed: counts.failed,
             pending: counts.queued - counts.done,
+            failure_reason: counts.failure_reason.clone(),
         },
     }
 }
@@ -1092,26 +1141,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             length,
         } => blob_get(server, &hash, offset, length),
         Request::Pathsets { key, cursor } => pathsets(server, key, cursor),
-        Request::Find { key, probes } => {
-            match server.service.api(
-                "POST",
-                "/v1/passes:find",
-                &json!({"key":key,"probes":probes}),
-                Instant::now() + CALL_TIMEOUT,
-            ) {
-                Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
-                    value.get("passes").cloned().unwrap_or(Value::Null),
-                ) {
-                    Ok(passes) if passes.iter().all(pass::Pass::valid) => {
-                        Response::Found { passes }
-                    }
-                    _ => failure("unavailable", "invalid service response"),
-                },
-                Ok((404, _)) => Response::Found { passes: Vec::new() },
-                Ok((503, Value::String(reason))) => failure("unavailable", &reason),
-                _ => failure("unavailable", "pass service unavailable"),
-            }
-        }
+        Request::Find { key, probes } => find(server, key, probes),
         Request::Watch { .. } | Request::Unwatch { .. } => {
             failure("unsupported", "watch is not available")
         }
@@ -1119,6 +1149,37 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     let _ = pass::write_frame_until(&mut stream, &response, Instant::now() + CALL_TIMEOUT);
     if stop_after_reply {
         server.stopped.store(true, Ordering::Release);
+    }
+}
+
+fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
+    if probes.len() > 16 {
+        return failure("invalid", "pass probe limit exceeded (16)");
+    }
+    if probes.iter().any(|probe| {
+        !valid_cursor(&probe.pathset) || !probe.content.strip_prefix("c-").is_some_and(valid_hash)
+    }) {
+        return failure("invalid", "invalid pass probe");
+    }
+    match server.service.api(
+        "POST",
+        "/v1/passes:find",
+        &json!({"key":key,"probes":probes}),
+        Instant::now() + CALL_TIMEOUT,
+    ) {
+        Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
+            value.get("passes").cloned().unwrap_or(Value::Null),
+        ) {
+            Ok(passes) if passes.len() > 256 => {
+                failure("unavailable", "pass candidate limit exceeded")
+            }
+            Ok(passes) if passes.iter().all(pass::Pass::valid) => Response::Found { passes },
+            _ => failure("unavailable", "invalid service response"),
+        },
+        Ok((404, _)) => Response::Found { passes: Vec::new() },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        Ok((503, Value::String(reason))) => failure("unavailable", &reason),
+        _ => failure("unavailable", "pass service unavailable"),
     }
 }
 
@@ -1152,7 +1213,14 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
             let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
                 value.get("pathsets").cloned().unwrap_or(Value::Null),
             ) {
-                Ok(pathsets) if pathsets.len() <= 16 && pathsets.iter().all(PathsetRef::valid) => {
+                Ok(pathsets)
+                    if pathsets.len() <= 16
+                        && pathsets.iter().all(PathsetRef::valid)
+                        && pathsets.windows(2).all(|pair| pair[0].id < pair[1].id)
+                        && cursor.as_ref().is_none_or(|before| {
+                            pathsets.first().is_none_or(|first| &first.id > before)
+                        }) =>
+                {
                     pathsets
                 }
                 _ => return failure("unavailable", "invalid service response"),
@@ -1160,7 +1228,7 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
             let next_cursor = match value.get("next_cursor") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(next))
-                    if valid_cursor(next) && cursor.as_ref() != Some(next) =>
+                    if valid_cursor(next) && cursor.as_ref().is_none_or(|before| next > before) =>
                 {
                     Some(next.clone())
                 }
@@ -1188,6 +1256,7 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
             pathsets: Vec::new(),
             next_cursor: None,
         },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
         _ => failure("unavailable", "pass service unavailable"),
     }
 }
@@ -1280,8 +1349,11 @@ fn blob_put(
     total: u64,
     encoded: &str,
 ) -> Response {
-    if !valid_hash(&hash) || total > pass::MAX_BLOB_SIZE {
-        return failure("invalid", "invalid blob identity or size");
+    if !valid_hash(&hash) {
+        return failure("invalid", "invalid blob identity");
+    }
+    if total > pass::MAX_BLOB_SIZE {
+        return failure("too_large", "pass blob exceeds 64 MiB");
     }
     let data = match pass::decode_chunk(encoded) {
         Ok(data) => data,
@@ -1606,6 +1678,7 @@ mod tests {
                 publish_failed,
                 failed,
                 pending,
+                failure_reason: (failed > 0).then_some(pass::FailureReason::Unavailable),
             },
         }
     }
@@ -1684,6 +1757,31 @@ mod tests {
         expire_uploads(&server);
         assert!(server.publications.lock().unwrap().is_empty());
         assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn publication_rejects_missing_required_blob() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let response = publish_page(
+            &server,
+            "1".repeat(32),
+            envelope(),
+            0,
+            1,
+            vec!["0".repeat(64)],
+        );
+        assert!(matches!(response, Response::Error { code, .. } if code == "invalid"));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn oversized_blob_reports_the_actual_limit() {
+        let server = fixture("http://127.0.0.1:1".into());
+        assert_eq!(
+            blob_put(&server, 1, "0".repeat(64), 0, pass::MAX_BLOB_SIZE + 1, ""),
+            failure("too_large", "pass blob exceeds 64 MiB")
+        );
+        assert_eq!(server.budget.lock().unwrap().files, 0);
     }
 
     #[test]
@@ -1781,17 +1879,49 @@ mod tests {
     fn candidate_limit_reason_survives_service_error() {
         let (origin, service) = fake_body(503, "pass candidate limit exceeded\n".into());
         let server = fixture(origin);
-        let (status, body) = server
-            .service
-            .api(
-                "POST",
-                "/v1/passes:find",
-                &json!({"key":"key","probes":[]}),
-                Instant::now() + CALL_TIMEOUT,
-            )
-            .unwrap();
-        assert_eq!(status, 503);
-        assert_eq!(body, Value::String("pass candidate limit exceeded".into()));
+        assert!(matches!(
+            find(&server, "key".into(), Vec::new()),
+            Response::Error { code, message }
+                if code == "unavailable" && message == "pass candidate limit exceeded"
+        ));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn find_rejects_probe_overflow_and_invalid_ids() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let probe = pass::Probe {
+            pathset: format!("ps-{}", "0".repeat(64)),
+            content: format!("c-{}", "1".repeat(64)),
+        };
+        assert!(matches!(
+            find(&server, "key".into(), vec![probe; 17]),
+            Response::Error { message, .. } if message == "pass probe limit exceeded (16)"
+        ));
+        assert!(matches!(
+            find(&server, "key".into(), vec![pass::Probe { pathset: "bad".into(), content: "bad".into() }]),
+            Response::Error { code, .. } if code == "invalid"
+        ));
+    }
+
+    #[test]
+    fn malformed_find_candidate_is_rejected() {
+        let (origin, service) = fake_body(
+            200,
+            json!({
+                "passes": [{
+                    "signature":"s-invalid",
+                    "proof_hash":"0".repeat(64),
+                    "origin":{"run_id":"42","run_attempt":1},
+                    "contested_by":null
+                }]
+            })
+            .to_string(),
+        );
+        let server = fixture(origin);
+        assert!(
+            matches!(find(&server, "key".into(), Vec::new()), Response::Error { code, .. } if code == "unavailable")
+        );
         service.join().unwrap();
     }
 
@@ -1999,6 +2129,43 @@ mod tests {
         let requests = service.join().unwrap();
         assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
         assert!(requests[1].starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn async_blob_cap_failures_are_named_in_flush() {
+        for (status, expected) in [
+            (413, pass::FailureReason::TooLarge),
+            (429, pass::FailureReason::Quota),
+        ] {
+            let (origin, service) = fake_service(status, Duration::ZERO);
+            let server = fixture(origin);
+            let file = File::open(std::env::temp_dir()).unwrap();
+            server
+                .blob_states
+                .lock()
+                .unwrap()
+                .insert("0".repeat(64), false);
+            assert_eq!(
+                enqueue(
+                    &server,
+                    Work::Blob {
+                        hash: "0".repeat(64),
+                        size: 0,
+                        file: Arc::new(StoredBlob {
+                            file,
+                            _lease: reserve_blob(&server, 0).unwrap()
+                        }),
+                    }
+                ),
+                queued(&server)
+            );
+            let Response::Flushed { snapshot } = flush(&server, 3000) else {
+                panic!("expected a flush snapshot");
+            };
+            assert_eq!(snapshot.failed, 1);
+            assert_eq!(snapshot.failure_reason, Some(expected));
+            service.join().unwrap();
+        }
     }
 
     #[test]
