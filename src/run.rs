@@ -743,6 +743,16 @@ fn environment_differences(
     (differences, count)
 }
 
+// The decision keeps an environment miss conservative for changed-unit execution,
+// even when the only displayed difference is a changed input.
+fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
+    if reason_code == "environment" && why.starts_with("input ") {
+        "input"
+    } else {
+        reason_code
+    }
+}
+
 #[cfg(test)]
 mod env_diagnostics_tests {
     use super::*;
@@ -760,6 +770,28 @@ mod env_diagnostics_tests {
         assert!(!conservative_hook_environment(false, false, "environment"));
         assert!(!conservative_hook_environment(true, true, "environment"));
         assert!(!conservative_hook_environment(true, false, "input"));
+    }
+
+    #[test]
+    fn input_reason_does_not_change_the_conservative_environment_decision() {
+        let reason_code = "environment";
+        assert!(conservative_hook_environment(true, false, reason_code));
+        assert_eq!(
+            reported_reason_code(reason_code, "input watched changed"),
+            "input"
+        );
+        assert_eq!(
+            reported_reason_code(reason_code, "env `NODE_ENV` changed; input watched changed"),
+            "environment"
+        );
+        assert_eq!(
+            reported_reason_code(reason_code, "options changed"),
+            "environment"
+        );
+        assert_eq!(
+            reported_reason_code("forced", "input watched changed"),
+            "forced"
+        );
     }
 
     #[test]
@@ -3460,7 +3492,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         runtime.compared = true;
         runtime.report.lookup_ms = milliseconds(lookup.t0);
         runtime.report.reason.clone_from(&lookup.why);
-        runtime.report.reason_code = lookup.reason_code;
+        runtime.report.reason_code = reported_reason_code(lookup.reason_code, &lookup.why);
     });
     units::profile::record("run.lookup", started);
     // A malformed or differently keyed proof cannot authorize a unit decision,
@@ -4086,7 +4118,13 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         return None;
     }
     let o = cx.o;
-    let included = |name: &String| !o.ignore_env.contains(name) || o.env.contains(name);
+    let maintenance = maintenance_count();
+    let generated = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
+    // Internally generated Git slots are not inputs. Keep previously bound slots
+    // in the comparison so an older proof that counted one cannot authorize a hit.
+    let included = |name: &String| {
+        env_is_included(o, name) && (proof.env.contains_key(name) || !generated(name))
+    };
     let candidates: Vec<String> = cx
         .env_now
         .keys()
@@ -4125,7 +4163,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     for (name, value) in &saved {
-        if value == ENV_UNSET && policy.reasons.contains_key(name) {
+        if value == ENV_UNSET && policy.reasons.contains_key(name) && !generated(name) {
             current
                 .entry(name.clone())
                 .or_insert_with(|| ENV_UNSET.to_owned());
@@ -5061,7 +5099,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.report.reason.clone_from(why);
-        runtime.report.reason_code = *reason_code;
+        runtime.report.reason_code = reported_reason_code(reason_code, why);
     });
     if o.no_record {
         return Outcome {
