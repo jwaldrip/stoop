@@ -1,0 +1,103 @@
+name: PR262 Yarn shared memory facts
+on:
+  push:
+    branches: [probe/pr262-yarn-shm-facts]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install locked fixtures
+        run: |
+          npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+          cd tests/fixtures/shim/node/pnp
+          node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
+      - name: Observe PR and pre-PR base
+        # stoop: unwrapped, this test runs its own DTrace observer
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/pr262-yarn.d" <<'DTRACE'
+          #pragma D option quiet
+          #pragma D option strsize=1024
+          #pragma D option bufsize=16m
+          #pragma D option dynvarsize=64m
+          #pragma D option switchrate=10ms
+          BEGIN
+          {
+              printf("TRACE_START target=%d time=%llu\n", (int)$target, (uint64_t)timestamp);
+          }
+          syscall:::entry
+          /(pid == $target || progenyof($target)) && execname == "node" && seen[pid, (uint64_t)tid] == 0/
+          {
+              seen[pid, (uint64_t)tid] = 1;
+              observed[pid]++;
+              printf("THREAD time=%llu pid=%d tid=%llu observed_syscall_threads=%d active_threads=%d call=%s\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, observed[pid], curpsinfo->pr_nlwp, probefunc);
+          }
+          syscall::shm_open:entry
+          /(pid == $target || progenyof($target)) && execname == "node" && arg0 != 0/
+          {
+              printf("SHM_ENTRY time=%llu pid=%d tid=%llu name=%s flags=0x%x\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, copyinstr(arg0), (int)arg1);
+              self->shm = 1;
+          }
+          syscall::shm_open:return
+          /self->shm/
+          {
+              printf("SHM_RETURN time=%llu pid=%d tid=%llu ret0=%lld ret1=%lld errno=%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, (int64_t)arg0, (int64_t)arg1, (int)errno);
+              self->shm = 0;
+          }
+          syscall::mmap:entry
+          /(pid == $target || progenyof($target)) && execname == "node" && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/
+          {
+              printf("MMAP time=%llu pid=%d tid=%llu fd=%d prot=0x%x flags=0x%x size=%llu observed_syscall_threads=%d active_threads=%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, (int)arg4, (int)arg2, (int)arg3, (uint64_t)arg1, observed[pid], curpsinfo->pr_nlwp);
+              ustack(30);
+          }
+          DTRACE
+          cat > "$RUNNER_TEMP/pr262-yarn-target.sh" <<'SCRIPT'
+          #!/bin/bash
+          set +e
+          cargo test --locked --features fault-injection --test shim_node node_yarn_pnp_preload_order -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-yarn-test.log" 2>&1
+          echo "$?" > "$RUNNER_TEMP/pr262-yarn-test.status"
+          exit 0
+          SCRIPT
+          set +e
+          for rev in pr262 base; do
+            if [ "$rev" = base ]; then git switch --detach f2015c6b63659b651d7a58c5ab2c381c682c3ff9; fi
+            cargo test --locked --features fault-injection --test shim_node --no-run > "$RUNNER_TEMP/pr262-${rev}-build.log" 2>&1
+            build_status=$?
+            if [ "$build_status" -ne 0 ]; then cat "$RUNNER_TEMP/pr262-${rev}-build.log"; exit "$build_status"; fi
+            target="sudo -n -u $(id -un) env HOME=$HOME PATH=$PATH RUNNER_TEMP=$RUNNER_TEMP STOOP_REQUIRE_SHIM_NODE=1 STOOP_MACOS_TRACE=dtrace STOOP_REQUIRE_DTRACE=1 /bin/bash $RUNNER_TEMP/pr262-yarn-target.sh"
+            sudo -n /usr/sbin/dtrace -q -o "$RUNNER_TEMP/pr262-${rev}-trace.log" -s "$RUNNER_TEMP/pr262-yarn.d" -c "$target" 2> "$RUNNER_TEMP/pr262-${rev}-trace.err"
+            trace_status=$?
+            echo "=== $rev TEST status=$(cat "$RUNNER_TEMP/pr262-yarn-test.status") trace_status=$trace_status ==="
+            cat "$RUNNER_TEMP/pr262-yarn-test.log"
+            echo "=== $rev SHM AND MMAP TRACE ==="
+            cat "$RUNNER_TEMP/pr262-${rev}-trace.log" "$RUNNER_TEMP/pr262-${rev}-trace.err"
+            cp "$RUNNER_TEMP/pr262-yarn-test.log" "$RUNNER_TEMP/pr262-${rev}-test.log"
+            cp "$RUNNER_TEMP/pr262-yarn-test.status" "$RUNNER_TEMP/pr262-${rev}-test.status"
+            if [ "$trace_status" -ne 0 ]; then exit "$trace_status"; fi
+          done
+      - name: Save trace evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr262-yarn-shm-facts
+          path: |
+            ${{ runner.temp }}/pr262-yarn.d
+            ${{ runner.temp }}/pr262-*-trace.log
+            ${{ runner.temp }}/pr262-*-trace.err
+            ${{ runner.temp }}/pr262-*-test.log
+            ${{ runner.temp }}/pr262-*-test.status
+          if-no-files-found: warn
