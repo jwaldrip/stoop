@@ -1316,7 +1316,7 @@ mod tests {
         let program = build(&every_name());
         let clauses = clauses_of(&program);
         for call in OPEN_CALLS.iter().chain(PATH_CALLS) {
-            for name in call.names.iter().copied() {
+            for name in call.names {
                 for kind in ["entry", "return"] {
                     let probe = format!("syscall::{name}:{kind}");
                     let reads: Vec<_> = clauses
