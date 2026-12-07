@@ -505,12 +505,56 @@ mod classify {
         guarded && ignored
     }
 
+    /// What the loader's `--help` says about one glibc-hwcaps subdirectory.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Listing {
+        /// Listed, and the loader says it searches the subdirectory.
+        Searched,
+        /// Listed without that statement: a bare name, a masked level or `not searched`.
+        NotSearched,
+        /// No line names the token, or there is no section.
+        Unknown,
+    }
+
+    impl Listing {
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Listing::Searched => "searched",
+                Listing::NotSearched => "not-searched",
+                Listing::Unknown => "unknown",
+            }
+        }
+    }
+
+    /// The loader's listing for one token, read from its saved glibc-hwcaps block. A line names
+    /// the token only as its first word. `searched` in the rest of that line, without `not
+    /// searched`, is the loader's statement that it searches the subdirectory.
+    pub(super) fn loader_listing(block: &[impl AsRef<str>], token: &str) -> Listing {
+        let named = block
+            .iter()
+            .map(|line| line.as_ref().trim())
+            .find(|line| line.split_whitespace().next() == Some(token));
+        match named {
+            None => Listing::Unknown,
+            Some(line) => {
+                let rest = &line[token.len()..];
+                if rest.contains("searched") && !rest.contains("not searched") {
+                    Listing::Searched
+                } else {
+                    Listing::NotSearched
+                }
+            }
+        }
+    }
+
     /// The conditional group's state for one launch: present in every hooked process or absent
-    /// from every one. A loader that lists its search directory must agree with the rows.
+    /// from every one. A loader that says it searches the subdirectory must find the group
+    /// present, one that says it does not must find it absent, and with no statement the rows
+    /// alone decide.
     pub(super) fn conditional_state(
         per_process: &[usize],
         rows_per_process: usize,
-        loader_lists: Option<bool>,
+        listing: Listing,
     ) -> Result<bool, String> {
         if per_process.is_empty() {
             return Err("no hooked process to measure the group in".into());
@@ -522,10 +566,17 @@ mod classify {
                 "partial group: {per_process:?} reads per hooked process, expected {rows_per_process} in each or none"
             ));
         }
-        if let Some(lists) = loader_lists.filter(|lists| *lists != present) {
-            return Err(format!(
-                "the loader lists its search directory: {lists}, but the group is present: {present}"
-            ));
+        let disagreement = match listing {
+            Listing::Searched if !present => {
+                Some("the loader searches the directory, but the group is absent")
+            }
+            Listing::NotSearched if present => {
+                Some("the loader does not search the directory, but the group is present")
+            }
+            _ => None,
+        };
+        if let Some(problem) = disagreement {
+            return Err(problem.into());
         }
         Ok(present)
     }
@@ -791,35 +842,105 @@ mod classify {
         }
         // conditional group: present or absent in every hooked process, and the loader must agree
         assert_eq!(
-            conditional_state(&[2, 2, 2], 2, Some(true)),
+            conditional_state(&[2, 2, 2], 2, Listing::Searched),
             Ok(true),
-            "present, loader lists it"
+            "present, loader searches it"
         );
         assert_eq!(
-            conditional_state(&[0, 0, 0], 2, Some(false)),
+            conditional_state(&[0, 0, 0], 2, Listing::NotSearched),
             Ok(false),
-            "absent, loader does not list it"
+            "absent, loader does not search it"
         );
         assert_eq!(
-            conditional_state(&[2, 2, 2], 2, None),
+            conditional_state(&[2, 2, 2], 2, Listing::Unknown),
             Ok(true),
             "present, no loader statement"
         );
+        assert_eq!(
+            conditional_state(&[0, 0, 0], 2, Listing::Unknown),
+            Ok(false),
+            "absent, no loader statement"
+        );
         assert!(
-            conditional_state(&[2, 0, 2], 2, None).is_err(),
+            conditional_state(&[2, 0, 2], 2, Listing::Unknown).is_err(),
             "partial group"
         );
         assert!(
-            conditional_state(&[2, 2, 2], 2, Some(false)).is_err(),
-            "present, loader does not list it"
+            conditional_state(&[2, 2, 2], 2, Listing::NotSearched).is_err(),
+            "present, loader does not search it"
         );
         assert!(
-            conditional_state(&[0, 0, 0], 2, Some(true)).is_err(),
-            "absent, loader lists it"
+            conditional_state(&[0, 0, 0], 2, Listing::Searched).is_err(),
+            "absent, loader searches it"
         );
         assert!(
-            conditional_state(&[], 2, None).is_err(),
+            conditional_state(&[], 2, Listing::Unknown).is_err(),
             "no hooked process"
+        );
+        // loader listing: the first word names the token; `searched` in the rest means searched
+        let real = [
+            "Subdirectories of glibc-hwcaps directories, in priority order:",
+            "  x86-64-v4 (supported, searched)",
+            "  x86-64-v3 (supported, searched)",
+            "  x86-64-v2 (supported, searched)",
+        ];
+        assert_eq!(
+            loader_listing(&real, "x86-64-v4"),
+            Listing::Searched,
+            "v4 in real output"
+        );
+        assert_eq!(
+            loader_listing(&real, "x86-64-v3"),
+            Listing::Searched,
+            "v3 in real output"
+        );
+        assert_eq!(
+            loader_listing(&real, "x86-64-v2"),
+            Listing::Searched,
+            "v2 in real output"
+        );
+        let bare = [
+            "Subdirectories of glibc-hwcaps directories, in priority order:",
+            "  x86-64-v4",
+        ];
+        assert_eq!(
+            loader_listing(&bare, "x86-64-v4"),
+            Listing::NotSearched,
+            "bare name"
+        );
+        let masked = [
+            "Subdirectories of glibc-hwcaps directories, in priority order:",
+            "  x86-64-v4 (supported, masked)",
+        ];
+        assert_eq!(
+            loader_listing(&masked, "x86-64-v4"),
+            Listing::NotSearched,
+            "masked level"
+        );
+        assert_eq!(
+            loader_listing(&["  x86-64-v4 (supported, not searched)"], "x86-64-v4"),
+            Listing::NotSearched,
+            "not searched"
+        );
+        let without = [
+            "Subdirectories of glibc-hwcaps directories, in priority order:",
+            "  x86-64-v3 (supported, searched)",
+        ];
+        assert_eq!(
+            loader_listing(&without, "x86-64-v4"),
+            Listing::Unknown,
+            "token not printed"
+        );
+        assert_eq!(
+            loader_listing(&real, "x86-64-v"),
+            Listing::Unknown,
+            "prefix of first word"
+        );
+        let none: [&str; 0] = [];
+        assert_eq!(
+            loader_listing(&none, "x86-64-v4"),
+            Listing::Unknown,
+            "no section"
         );
     }
 }
@@ -919,7 +1040,7 @@ mod linux {
     fn group_state(
         analysis: &Analysis,
         group: &Conditional,
-        lists: Option<bool>,
+        listing: classify::Listing,
     ) -> (Vec<usize>, Result<bool, String>) {
         let mut observed = Vec::new();
         let mut detail = Vec::new();
@@ -950,9 +1071,10 @@ mod linux {
                 .collect();
             detail.push(format!("{}: [{}]", process.role, listed.join("; ")));
         }
-        let state = classify::conditional_state(&observed, group.rows_per_process, lists).map_err(
-            |message| format!("{message}; rows per hooked process: {}", detail.join(" | ")),
-        );
+        let state = classify::conditional_state(&observed, group.rows_per_process, listing)
+            .map_err(|message| {
+                format!("{message}; rows per hooked process: {}", detail.join(" | "))
+            });
         (observed, state)
     }
 
@@ -2079,19 +2201,14 @@ mod linux {
             "one conditional group per architecture"
         );
         let conditional = applicable.first().copied();
-        let lists = conditional.and_then(|group| {
-            loader.section.then(|| {
-                loader
-                    .block
-                    .iter()
-                    .any(|line| line.trim() == group.loader_token)
-            })
+        let listing = conditional.map_or(classify::Listing::Unknown, |group| {
+            classify::loader_listing(loader.block.as_slice(), &group.loader_token)
         });
         let mut conditional_json = Value::Null;
         if let Some(group) = conditional {
-            let (observed, state) = group_state(&result, group, lists);
+            let (observed, state) = group_state(&result, group, listing);
             let (observed_undeclared, state_undeclared) =
-                group_state(&unknown_analysis, group, lists);
+                group_state(&unknown_analysis, group, listing);
             if let Err(message) = &state {
                 discrepancies.push(format!("{}: {message}", group.name));
             }
@@ -2106,7 +2223,7 @@ mod linux {
                 "reason": group.reason,
                 "rows_per_process": group.rows_per_process,
                 "loader_token": group.loader_token,
-                "loader_lists_token": lists,
+                "loader_lists_token": listing.name(),
                 "loader_note": loader.note,
                 "observed_per_hooked_process": observed,
                 "observed_per_hooked_process_undeclared": observed_undeclared,
