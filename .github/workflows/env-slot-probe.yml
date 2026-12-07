@@ -1,3 +1,4 @@
+# Retry after the GitHub Actions outage.
 name: Environment slot regression probe
 on:
   push:
