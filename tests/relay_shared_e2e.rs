@@ -1,0 +1,353 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+struct FakeService {
+    origin: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeService {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let address = origin.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut staged = HashMap::<String, Vec<u8>>::new();
+            let mut blobs = HashMap::<String, Vec<u8>>::new();
+            let mut passes = Vec::<Value>::new();
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("fake service accept: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let Some((method, path, headers, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                let authenticated = headers.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: Bearer header.payload.signature")
+                });
+                if path.starts_with("/v1/") && !authenticated {
+                    reply(&mut stream, 401, b"");
+                    continue;
+                }
+                let parsed = || serde_json::from_slice::<Value>(&body).unwrap();
+                let (status, output) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/v1/blobs:missing") => {
+                        let request = parsed();
+                        let hash = request["hash"].as_str().unwrap();
+                        let size = request["size"].as_u64().unwrap();
+                        let result = if blobs.contains_key(hash) {
+                            json!({"exists":true,"url":null,"headers":{}})
+                        } else {
+                            json!({"exists":false,"url":format!("{address}/upload/{hash}"),"headers":{"Content-Length":size.to_string(),"x-goog-if-generation-match":"0"}})
+                        };
+                        (200, serde_json::to_vec(&result).unwrap())
+                    }
+                    ("POST", "/v1/blobs:finalize") => {
+                        let request = parsed();
+                        let hash = request["hash"].as_str().unwrap();
+                        match staged.remove(hash) {
+                            Some(bytes) if blake3::hash(&bytes).to_hex().as_str() == hash => {
+                                blobs.insert(hash.into(), bytes);
+                                (204, Vec::new())
+                            }
+                            _ => (422, Vec::new()),
+                        }
+                    }
+                    ("POST", "/v1/blobs:get") => {
+                        let request = parsed();
+                        let hash = request["hash"].as_str().unwrap();
+                        if blobs.contains_key(hash) {
+                            (
+                                200,
+                                serde_json::to_vec(
+                                    &json!({"url":format!("{address}/object/{hash}"),"headers":{}}),
+                                )
+                                .unwrap(),
+                            )
+                        } else {
+                            (404, Vec::new())
+                        }
+                    }
+                    ("POST", "/v1/pathsets") => {
+                        let request = parsed();
+                        let key = request["key"].as_str().unwrap();
+                        let mut references: Vec<Value> = passes
+                            .iter()
+                            .filter(|pass| pass["key"].as_str() == Some(key))
+                            .map(|pass| pass["pathset"].clone())
+                            .collect();
+                        references.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                        references.dedup();
+                        if references.is_empty() {
+                            (404, Vec::new())
+                        } else {
+                            (
+                                200,
+                                serde_json::to_vec(&json!({"pathsets":references})).unwrap(),
+                            )
+                        }
+                    }
+                    ("POST", "/v1/passes:find") => {
+                        let request = parsed();
+                        let key = request["key"].as_str().unwrap();
+                        let probes = request["probes"].as_array().unwrap();
+                        let found: Vec<Value> = passes.iter().filter(|pass| {
+                            pass["key"].as_str() == Some(key) && probes.iter().any(|probe| {
+                                probe["pathset"] == pass["pathset"]["id"] && probe["content"] == pass["content"]
+                            })
+                        }).map(|pass| json!({"signature":pass["signature"],"proof_hash":pass["proof_hash"],"origin":{"run_id":"42","run_attempt":1},"contested_by":null})).collect();
+                        if found.is_empty() {
+                            (404, Vec::new())
+                        } else {
+                            (200, serde_json::to_vec(&json!({"passes":found})).unwrap())
+                        }
+                    }
+                    ("PUT", "/v1/passes") => {
+                        let envelope = parsed();
+                        let proof = envelope["proof_hash"].as_str().unwrap();
+                        let pathset = envelope["pathset"]["blob_hash"].as_str().unwrap();
+                        if !blobs.contains_key(proof) || !blobs.contains_key(pathset) {
+                            (422, Vec::new())
+                        } else {
+                            passes.push(envelope);
+                            (204, Vec::new())
+                        }
+                    }
+                    ("PUT", path) if path.starts_with("/upload/") => {
+                        let hash = path.trim_start_matches("/upload/");
+                        if !headers
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case("x-goog-if-generation-match: 0"))
+                        {
+                            (400, Vec::new())
+                        } else {
+                            staged.insert(hash.into(), body);
+                            (200, Vec::new())
+                        }
+                    }
+                    ("GET", path) if path.starts_with("/object/") => {
+                        let hash = path.trim_start_matches("/object/");
+                        match blobs.get(hash) {
+                            Some(bytes) => (200, bytes.clone()),
+                            None => (404, Vec::new()),
+                        }
+                    }
+                    _ => (404, Vec::new()),
+                };
+                reply(&mut stream, status, &output);
+            }
+        });
+        Self {
+            origin,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let end = loop {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let headers = String::from_utf8(bytes[..end].to_vec()).ok()?;
+    let mut words = headers.lines().next()?.split_whitespace();
+    let method = words.next()?.to_owned();
+    let path = words.next()?.to_owned();
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while bytes.len() - end < length {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Some((method, path, headers, bytes[end..end + length].to_vec()))
+}
+
+fn reply(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+}
+
+struct Fixture {
+    root: PathBuf,
+    socket: PathBuf,
+}
+
+impl Fixture {
+    fn start(origin: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("stoop-relay-shared-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let curl = bin.join("curl");
+        fs::write(&curl, "#!/bin/sh\nconfig=$(/bin/cat)\ncase \"$config\" in\n  *actions.githubusercontent.com*) printf '%s\\n200' '{\"value\":\"header.payload.signature\"}' ;;\n  *) printf '%s\\n' \"$config\" | /usr/bin/curl \"$@\" ;;\nesac\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = Self {
+            socket: root.join("stoop/relay.sock"),
+            root,
+        };
+        let output = fixture
+            .cli()
+            .args(["relay", "start", "--url", origin])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://example.actions.githubusercontent.com/token",
+            )
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture
+    }
+
+    fn cli(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("RUNNER_TEMP", &self.root)
+            .env("STOOP_PASS", &self.socket)
+            .env("STOOP_PASS_MODE", "on");
+        command
+    }
+
+    fn run(&self, root: &Path) -> Output {
+        self.cli()
+            .current_dir(root)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--",
+                "sh",
+                "-c",
+                "cat input >/dev/null; printf ran",
+            ])
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self
+            .cli()
+            .args(["relay", "flush", "--deadline-ms", "3000"])
+            .output();
+        let _ = self.cli().args(["relay", "stop"]).output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let a = fixture.root.join("a");
+    let b = fixture.root.join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(a.join("input"), b"same bytes").unwrap();
+    fs::write(b.join("input"), b"same bytes").unwrap();
+    let first = fixture.run(&a);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"ran");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    let flushed = fixture
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(
+        flushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flushed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&flushed.stdout).contains("published 1"));
+    let second = fixture.run(&b);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stderr).contains("stoop: skip"));
+    assert!(second.stdout.is_empty());
+    fs::write(b.join("input"), b"changed bytes").unwrap();
+    let changed = fixture.run(&b);
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(changed.stdout, b"ran");
+}
