@@ -1,0 +1,21 @@
+name: Environment ledger probe
+on:
+  push:
+    branches: [probe/env-ledger-01]
+permissions:
+  contents: read
+jobs:
+  ledger:
+    runs-on: ubuntu-24.04-arm
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test focused regressions
+        run: |
+          cargo test --locked --bin stoop run::env_diagnostics_tests::input_reason_does_not_change_the_conservative_environment_decision -- --exact
+          cargo test --locked --bin stoop run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses -- --exact
+          cargo test --locked --test ledger_e2e a_changed_package_filename_produces_input_reason_code -- --exact
+          cargo test --locked --test ledger_e2e git_overrides_are_not_inputs_and_skips_report_saved_time -- --exact
