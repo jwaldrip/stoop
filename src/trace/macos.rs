@@ -1412,7 +1412,10 @@ impl Observer {
             "rmdir" | "unlink" | "renamefrom" | "renameto" => {
                 self.write_at(key, resolved, false, false)
             }
-            "wr" => self.write_at(key, resolved, true, false),
+            "wr" => {
+                let follows = !matches!(syscall, "symlink" | "symlinkat" | "link" | "linkat");
+                self.write_at(key, resolved, follows, false);
+            }
             _ => self.flag(format!(
                 "the tracer printed an operation this parser does not know: {}",
                 shown_text(op)
@@ -5345,7 +5348,7 @@ mod tests {
         std::os::unix::fs::symlink(&events, &alias).unwrap();
         let event = alias.join("1-0123456789abcdef.ndjson");
         std::fs::write(events.join("1-0123456789abcdef.ndjson"), b"{}\n").unwrap();
-        observer.shim_open(&event, O_WRONLY | O_APPEND | O_CREAT);
+        observer.shim_open(&event, O_WRONLY | O_APPEND | O_CREAT | O_EXCL);
         observer.shim_open(&event, O_WRONLY | O_CREAT | O_TRUNC);
         let activity = observer.trace.shim_activity.as_ref().unwrap();
         assert!(activity.destructive_paths.contains(&event));
@@ -5360,6 +5363,48 @@ mod tests {
         let activity = observer.trace.shim_activity.as_ref().unwrap();
         assert!(activity.event_writes.is_empty());
         assert!(activity.destructive_paths.contains(&event));
+    }
+
+    #[test]
+    fn shim_append_reopen_needs_an_exclusive_start() {
+        let (_tree, mut observer, events) = shim_observer("shim-append-start");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_APPEND);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.event_writes.is_empty());
+        assert!(activity.destructive_paths.is_empty());
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_append_reopen_and_sequential_write_preserve_a_stream() {
+        let (_tree, mut observer, events) = shim_observer("shim-safe-append");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+        let append = (O_WRONLY | O_CREAT | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", &append, event.to_str().unwrap()),
+                &ret(100, 13, 12, 4),
+                "FDW\t0.14\t100\t4\twrite",
+            ],
+        );
+        observer.settle();
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert_eq!(activity.event_writes.len(), 1);
+        assert!(activity.destructive_paths.is_empty());
+        assert!(!activity.uncertain);
     }
 
     #[test]
@@ -5408,6 +5453,33 @@ mod tests {
             )],
         );
         assert!(finished(observer).trace.shim_activity.unwrap().uncertain);
+    }
+
+    #[test]
+    fn shim_failed_outside_and_readonly_opens_do_not_leave_uncertainty() {
+        for case in ["failed", "outside", "readonly"] {
+            let (tree, mut observer, events) = shim_observer(case);
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let outside = tree.root.join("unrelated");
+            let path = if case == "outside" { &outside } else { &event };
+            let flags = if case == "readonly" {
+                0
+            } else {
+                O_WRONLY | O_TRUNC
+            };
+            let flags = flags.to_string();
+            feed(
+                &mut observer,
+                &[&ev_at(10, 100, "open", "-", &flags, path.to_str().unwrap())],
+            );
+            if case == "failed" {
+                feed(&mut observer, &[&fail_with(100, 2, 10, "")]);
+            }
+            assert!(
+                !finished(observer).trace.shim_activity.unwrap().uncertain,
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -5471,6 +5543,7 @@ mod tests {
         std::os::unix::fs::symlink(&events, &alias).unwrap();
         observer.path_event(100, 10, "symlink", None, None, alias.to_str().unwrap());
         assert!(observer.shim_pending.is_empty());
+        assert!(!observer.follow_writes.contains(&alias));
         let stream = alias.join("1-0123456789abcdef.ndjson");
         let scope = observer.shim_scope.as_ref().unwrap();
         assert!(matches!(
