@@ -206,17 +206,15 @@ mod tests {
 
     #[test]
     fn explicit_stubs_do_not_claim_to_be_installed() {
-        for id in ["ruby"] {
-            let selected = select(Some(OsStr::new(id)), true).unwrap();
-            assert_eq!(selected.len(), 1);
-            let ctx = PlanCtx {
-                install: Path::new("."),
-                events: Path::new("."),
-                token: "run",
-                get: &|_| None,
-            };
-            assert!(matches!((selected[0].plan)(&ctx), Err(Skip(_))));
-        }
+        let selected = select(Some(OsStr::new("ruby")), true).unwrap();
+        assert_eq!(selected.len(), 1);
+        let ctx = PlanCtx {
+            install: Path::new("."),
+            events: Path::new("."),
+            token: "run",
+            get: &|_| None,
+        };
+        assert!(matches!((selected[0].plan)(&ctx), Err(Skip(_))));
     }
 
     #[cfg(debug_assertions)]
