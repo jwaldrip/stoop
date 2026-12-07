@@ -8,7 +8,7 @@ resource "google_firestore_database" "collector" {
 }
 
 resource "google_firestore_field" "expire_at" {
-  for_each = toset(["jobs", "projects"])
+  for_each = toset(["jobs", "projects", "pathsets", "passes", "reservations"])
 
   project    = var.project_id
   database   = google_firestore_database.collector.name

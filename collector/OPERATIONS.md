@@ -2,6 +2,22 @@
 
 The main-branch deployment rail is enabled for an all-off first deployment. Owner setup alone does not deploy it.
 
+## Shared passes setup
+
+The passes runtime starts only after the owner provisions its private bucket and identity. Run these from the repository root in the authenticated owner session:
+
+```bash
+collector/terraform/owner-setup.sh passes-print stoop-metrics 423865385875 stoop-metrics-tfstate
+collector/terraform/owner-setup.sh passes-apply stoop-metrics 423865385875 stoop-metrics-tfstate
+collector/terraform/owner-setup.sh passes-verify stoop-metrics 423865385875 stoop-metrics-tfstate
+```
+
+`passes-print` is read-only. `passes-apply` creates the `stoop-metrics-passes-run` service account and `stoop-metrics-passes` bucket only when absent. The bucket uses Standard storage in `us-central1`, uniform access, public-access prevention, disabled soft delete, a one-day staging lifecycle, and an eight-day verified-object custom-time lifecycle. It grants that account `roles/storage.objectUser` on the bucket and database-scoped `roles/datastore.user`. It grants `roles/iam.serviceAccountUser` to `stoop-metrics-deploy-apply` on the passes account and `roles/iam.serviceAccountTokenCreator` to the passes account on itself. It verifies these boundaries before setting the `STOOP_PASSES_PROVISIONED` repository variable. `passes-verify` checks them again. It does not read or replace the collector owner secret.
+
+After setup, rerun the main-branch collector deployment. CI creates the `stoop-passes` Cloud Run service and Firestore TTL policies. The service scales to zero and `PASSES_ENABLED` is false: `/healthz` is readable, while pass routes return 410. Provisioning alone does not enable sharing. The retained-object limit is 64 MiB per object and 1 GiB of upload reservations per repository across ten UTC calendar dates. Staging reservations expire after one day. Lifecycle deletion is asynchronous, so the reservation limit is not a physical storage cap.
+
+An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The storage emulator does not validate signed URL signatures; production signature enforcement requires a real provider path.
+
 ## Trust and approval
 
 The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:

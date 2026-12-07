@@ -42,3 +42,13 @@ output "auth_routes_accepted" {
   description = "Whether authenticated claim and delete requests are accepted."
   value       = var.auth_routes_accepted
 }
+
+output "passes_origin" {
+  description = "Canonical passes origin, or empty until the owner provisions its resources."
+  value       = var.passes_provisioned ? module.passes[0].origin : ""
+}
+
+output "passes_enabled" {
+  description = "Whether the pass service accepts authenticated requests."
+  value       = var.passes_provisioned && var.passes_enabled
+}

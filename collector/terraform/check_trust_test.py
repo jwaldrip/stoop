@@ -1233,5 +1233,71 @@ class GcpTrustTest(unittest.TestCase):
             trust.check_gcp(**data)
 
 
+class PassesTrustTest(unittest.TestCase):
+    def configured(self):
+        data = fixture()
+        email = trust.account(P, trust.PASSES_IDENTITY)
+        data["accounts"].append({"email": email})
+        data["keys"][email] = []
+        data["account_policies"][email] = policy({
+            ("roles/iam.serviceAccountTokenCreator", f"serviceAccount:{email}", None),
+            ("roles/iam.serviceAccountUser", f"serviceAccount:{trust.account(P, 'deploy-apply')}", None),
+        })
+        data["project_policy"] = policy(trust.expected_project_bindings(P, include_passes=True) | {("roles/owner", OWNER, None)})
+        data["ancestors"][0]["policy"] = data["project_policy"]
+        data["role_definitions"].append(role("roles/iam.serviceAccountTokenCreator", {
+            "iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken",
+            "iam.serviceAccounts.implicitDelegation", "iam.serviceAccounts.signBlob", "iam.serviceAccounts.signJwt",
+        }))
+        return data
+
+    def test_self_sign_and_act_as_are_exact_resource_grants(self):
+        data = self.configured()
+        trust.check_gcp(**data)
+        email = trust.account(P, trust.PASSES_IDENTITY)
+        for member in ("allUsers", "user:other@example.invalid", f"serviceAccount:{trust.account(P, 'run')}"):
+            bad = copy.deepcopy(data)
+            bad["account_policies"][email]["bindings"].extend(policy({
+                ("roles/iam.serviceAccountTokenCreator", member, None),
+            })["bindings"])
+            with self.subTest(member=member), self.assertRaises(trust.Invalid):
+                trust.check_gcp(**bad)
+        for role_name in ("roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser"):
+            bad = copy.deepcopy(data)
+            add_project_binding(bad, f"serviceAccount:{email}", role_name)
+            bad["ancestors"][0]["policy"] = bad["project_policy"]
+            with self.subTest(role=role_name), self.assertRaises(trust.Invalid):
+                trust.check_gcp(**bad)
+
+    def test_bucket_policy_and_retention_fail_closed(self):
+        metadata = {
+            "kind": "storage#bucket", "name": f"{P}-passes", "projectNumber": N, "location": "US-CENTRAL1",
+            "storageClass": "STANDARD",
+            "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}, "publicAccessPrevention": "enforced"},
+            "softDeletePolicy": {"retentionDurationSeconds": "0"},
+            "lifecycle": {"rule": [
+                {"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["staging/"]}},
+                {"action": {"type": "Delete"}, "condition": {"daysSinceCustomTime": 8, "matchesPrefix": ["verified/"]}},
+            ]},
+        }
+        principal = f"serviceAccount:{trust.account(P, trust.PASSES_IDENTITY)}"
+        good = policy({("roles/storage.objectUser", principal, None)})
+        trust.check_passes_bucket(P, N, metadata, good)
+        for mutate in (
+            lambda m: m["iamConfiguration"].update(publicAccessPrevention="inherited"),
+            lambda m: m["softDeletePolicy"].update(retentionDurationSeconds="604800"),
+            lambda m: m["lifecycle"]["rule"][0]["condition"].update(age=30),
+            lambda m: m.update(projectNumber="1"),
+        ):
+            bad = copy.deepcopy(metadata)
+            mutate(bad)
+            with self.assertRaises(trust.Invalid):
+                trust.check_passes_bucket(P, N, bad, good)
+        for member in ("allUsers", "user:other@example.invalid"):
+            bad = policy({("roles/storage.objectUser", principal, None), ("roles/storage.objectViewer", member, None)})
+            with self.assertRaises(trust.Invalid):
+                trust.check_passes_bucket(P, N, metadata, bad)
+
+
 if __name__ == "__main__":
     unittest.main()

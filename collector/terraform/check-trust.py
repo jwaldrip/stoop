@@ -36,6 +36,7 @@ PERMISSION_FORMAT = re.compile(
     r"|[a-z0-9-]+(?:\.[a-z0-9-]+)+/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
 SLASH_FORM_READ_VERBS = {"get", "list", "getIamPolicy", "getAttestationRules"}
 IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply", "run")
+PASSES_IDENTITY = "passes-run"
 WIF_IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply")
 RETIRED_IDENTITIES = ("apply", "bootstrap", "deploy", "proof")
 ANCESTOR_READ_PERMISSIONS = {
@@ -177,6 +178,41 @@ def check_bucket_metadata(number, bucket, metadata):
             and versioning.get("enabled") is True, "state bucket metadata differs")
 
 
+def check_passes_bucket(project, number, metadata, policy, allow_missing=False):
+    bucket = f"{project}-passes"
+    metadata = obj(metadata, "passes bucket metadata")
+    require(metadata.get("kind") == "storage#bucket" and metadata.get("name") == bucket
+            and str(metadata.get("projectNumber")) == number
+            and metadata.get("location", "").upper() == "US-CENTRAL1"
+            and metadata.get("storageClass") == "STANDARD", "passes bucket identity differs")
+    iam = obj(metadata.get("iamConfiguration"), "passes bucket IAM configuration")
+    require(obj(iam.get("uniformBucketLevelAccess"), "passes bucket uniform access").get("enabled") is True
+            and iam.get("publicAccessPrevention") == "enforced", "passes bucket must be private")
+    require(not (metadata.get("versioning") or {}).get("enabled", False)
+            and not metadata.get("retentionPolicy"), "passes bucket must not retain old versions")
+    soft_delete = obj(metadata.get("softDeletePolicy"), "passes soft delete policy")
+    require(str(soft_delete.get("retentionDurationSeconds")) == "0", "passes bucket soft delete must be disabled")
+    lifecycle = obj(metadata.get("lifecycle"), "passes lifecycle")
+    rules = array(lifecycle.get("rule"), "passes lifecycle rules")
+    expected_rules = [
+        {"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["staging/"]}},
+        {"action": {"type": "Delete"}, "condition": {"daysSinceCustomTime": 8, "matchesPrefix": ["verified/"]}},
+    ]
+    require(len(rules) == 2 and all(rule in rules for rule in expected_rules), "passes lifecycle differs")
+    entries = binding_entries(policy, "passes bucket policy")
+    runtime = ("roles/storage.objectUser", f"serviceAccount:{account(project, PASSES_IDENTITY)}", None)
+    defaults = {
+        ("roles/storage.legacyBucketOwner", f"projectOwner:{project}", None),
+        ("roles/storage.legacyBucketOwner", f"projectEditor:{project}", None),
+        ("roles/storage.legacyBucketReader", f"projectViewer:{project}", None),
+        ("roles/storage.legacyObjectOwner", f"projectOwner:{project}", None),
+        ("roles/storage.legacyObjectOwner", f"projectEditor:{project}", None),
+        ("roles/storage.legacyObjectReader", f"projectViewer:{project}", None),
+    }
+    require(entries <= defaults | {runtime} and (allow_missing or runtime in entries),
+            "passes bucket IAM bindings differ")
+
+
 def storage_evidence(bucket, managed_folders, managed_folder_policies, hmac_keys):
     names = []
     for item in array(managed_folders, "managed folders"):
@@ -314,7 +350,7 @@ def pool_name(number):
     return f"projects/{number}/locations/global/workloadIdentityPools/stoop-github"
 
 
-def expected_project_bindings(project):
+def expected_project_bindings(project, include_passes=False):
     expected = set()
     for ident, roles in PROJECT_ROLES.items():
         for role in roles:
@@ -322,6 +358,9 @@ def expected_project_bindings(project):
     expected.add((f"projects/{project}/roles/stoopMetricsProofReader", f"serviceAccount:{account(project, 'plan')}", None))
     expected.add(("roles/datastore.user", f"serviceAccount:{account(project, 'run')}", condition(
         "stoop-metrics-collector-database", f"resource.name=='projects/{project}/databases/(default)'")))
+    if include_passes:
+        expected.add(("roles/datastore.user", f"serviceAccount:{account(project, PASSES_IDENTITY)}", condition(
+            "stoop-passes-database", f"resource.name=='projects/{project}/databases/(default)'")))
     return expected
 
 
@@ -511,7 +550,7 @@ def is_service_agent_binding(member, number, role, permissions):
 
 
 def check_scope(entries, scope, project, number, roles, owner_sha256, sdk_account=None):
-    collectors = {f"serviceaccount:{account(project, ident)}".casefold() for ident in IDENTITIES}
+    collectors = {f"serviceaccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}
     retired = {f"serviceaccount:{account(project, ident)}".casefold() for ident in RETIRED_IDENTITIES}
     plan = f"serviceaccount:{account(project, 'plan')}".casefold()
     read_permissions = set()
@@ -607,7 +646,7 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
         email = item.get("email")
         require(isinstance(email, str) and re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+", email) is not None,
                 "invalid service account inventory")
-        if email.casefold() in {account(project, ident).casefold() for ident in IDENTITIES}:
+        if email.casefold() in {account(project, ident).casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}:
             require(item.get("disabled", False) is False, "required service account disabled")
         emails.append(email)
     require(len(emails) == len({email.casefold() for email in emails}), "duplicate service account")
@@ -630,7 +669,7 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
                 "Firebase Admin SDK account has an additional account grant")
         require(not any(member.casefold() in retired for _, member, _ in actual),
                 "retired identity has service account access")
-        ident = next((name for name in IDENTITIES if email.casefold() == account(project, name).casefold()), None)
+        ident = next((name for name in (*IDENTITIES, PASSES_IDENTITY) if email.casefold() == account(project, name).casefold()), None)
         if ident in WIF_IDENTITIES:
             principal = f"principalSet://iam.googleapis.com/{pool_name(number)}/attribute.stoop_identity/{ident}"
             expected = {("roles/iam.workloadIdentityUser", principal, None)}
@@ -640,6 +679,19 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             expected = {("roles/iam.serviceAccountUser",
                          f"serviceAccount:{account(project, 'deploy-apply')}", None)}
             require(actual == expected if complete else actual <= expected, "run account policy bindings differ")
+        elif ident == PASSES_IDENTITY:
+            expected = {
+                ("roles/iam.serviceAccountUser", f"serviceAccount:{account(project, 'deploy-apply')}", None),
+                ("roles/iam.serviceAccountTokenCreator", f"serviceAccount:{account(project, PASSES_IDENTITY)}", None),
+            }
+            require(actual == expected if complete else actual <= expected, "passes account policy bindings differ")
+            if any(role == "roles/iam.serviceAccountTokenCreator" for role, _, _ in actual):
+                role = "roles/iam.serviceAccountTokenCreator"
+                permitted = {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken",
+                             "iam.serviceAccounts.implicitDelegation", "iam.serviceAccounts.signBlob",
+                             "iam.serviceAccounts.signJwt"}
+                require(role in roles and dangerous_permissions(roles[role]) <= permitted,
+                        "passes token creator role has unexpected permissions")
         else:
             require(not any(member.casefold() in {"allusers", "allauthenticatedusers"} or is_pool_principal(member)
                             for _, member, _ in actual), "non-collector account has public or pool binding")
@@ -651,7 +703,8 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
     require(not any(is_sdk_member(member, project) for _, member, _ in ancestor_entries),
             "Firebase Admin SDK account has an inherited grant")
     check_key_policy_sources(project, number, ancestors, key_policy_sources)
-    expected = expected_project_bindings(project)
+    has_passes = account(project, PASSES_IDENTITY).casefold() in {email.casefold() for email in emails}
+    expected = expected_project_bindings(project, include_passes=has_passes)
     found = set()
     for role, member, cond in project_entries:
         if not member.casefold().startswith("serviceaccount:"):
@@ -688,7 +741,7 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
         require_principal(not any(member.casefold() == f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com"
                                   for domain in SERVICE_AGENT_ROLES),
                           "Google service agent has an additional bucket grant", member)
-    members = {f"serviceAccount:{account(project, ident)}".casefold() for ident in IDENTITIES}
+    members = {f"serviceAccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}
     found = {entry for entry in bucket_entries if entry[1].casefold() in members}
     expected = expected_bucket_bindings(project, bucket)
     require(found == expected if complete else found <= expected, "bucket collector bindings differ")
@@ -957,6 +1010,12 @@ def main():
     bucket.add_argument("--project-number", required=True)
     bucket.add_argument("--bucket", required=True)
     bucket.add_argument("metadata")
+    passes_bucket = sub.add_parser("passes-bucket")
+    passes_bucket.add_argument("--project-id", required=True)
+    passes_bucket.add_argument("--project-number", required=True)
+    passes_bucket.add_argument("--allow-missing", action="store_true")
+    passes_bucket.add_argument("metadata")
+    passes_bucket.add_argument("policy")
     for name in ("preflight", "gcp"):
         command = sub.add_parser(name)
         command.add_argument("--owner-report", action="store_true")
@@ -985,6 +1044,8 @@ def main():
             check_proof_role(args.project_id, load(args.role), args.project_number)
         elif args.command == "bucket":
             check_bucket_metadata(args.project_number, args.bucket, load(args.metadata))
+        elif args.command == "passes-bucket":
+            check_passes_bucket(args.project_id, args.project_number, load(args.metadata), load(args.policy), args.allow_missing)
         else:
             kwargs = {
                 "project": args.project_id, "number": args.project_number,

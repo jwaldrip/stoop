@@ -65,3 +65,21 @@ variable "auth_routes_accepted" {
   nullable    = false
   default     = false
 }
+
+variable "project_number" {
+  description = "Project number used to form the canonical passes service origin."
+  type        = string
+  default     = ""
+}
+
+variable "passes_provisioned" {
+  description = "The owner has provisioned and verified the passes bucket and runtime identity."
+  type        = bool
+  default     = false
+}
+
+variable "passes_enabled" {
+  description = "Accept authenticated shared pass requests."
+  type        = bool
+  default     = false
+}

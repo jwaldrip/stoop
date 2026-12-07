@@ -3,11 +3,16 @@ set +x
 # Owner-operated setup. The CI workflows remain disabled until separately approved.
 set -euo pipefail
 
-if [[ $# != 4 || ! $1 =~ ^(print|apply|verify)$ ]]; then
-  echo 'usage: owner-setup.sh {print|apply|verify} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
+if [[ $# != 4 || ! $1 =~ ^(print|apply|verify|passes-print|passes-apply|passes-verify)$ ]]; then
+  echo 'usage: owner-setup.sh {print|apply|verify|passes-print|passes-apply|passes-verify} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
   exit 2
 fi
 mode=$1 project=$2 number=$3 bucket=$4
+passes_mode=false
+if [[ $mode == passes-* ]]; then
+  passes_mode=true
+  mode=${mode#passes-}
+fi
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ && $number =~ ^[0-9]+$ && $bucket =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ && $bucket != *..* ]] || { echo 'invalid project, project number or bucket' >&2; exit 2; }
 script_dir=$(cd -- "${0%/*}" && pwd -P)
 checker=$script_dir/check-trust.py
@@ -48,7 +53,7 @@ retry() {
 }
 notice() { printf '# %s\n' "$*"; }
 
-if [[ $mode == print ]]; then
+if [[ $mode == print && $passes_mode == false ]]; then
   notice 'REVIEW ONLY: operations below include conditional create branches.'
   notice 'After review, copy only this one invocation (without the leading comment) to perform the reviewed setup:'
   show "$script_dir/owner-setup.sh" apply "$project" "$number" "$bucket"
@@ -163,6 +168,76 @@ check_cloud_trust() {
     "$trust" "$phase" "$project" "$number" "$bucket" "$owner_sha256" --owner-report
   fi
 }
+
+passes_account=stoop-metrics-passes-run@$project.iam.gserviceaccount.com
+passes_bucket=$project-passes
+passes_lifecycle=$script_dir/passes/lifecycle.json
+
+verify_passes() {
+  capture "$tmp/passes-accounts.json" gcloud iam service-accounts list --project="$project" --format=json
+  run jq -e --arg e "$passes_account" 'type == "array" and ([.[] | select(.email == $e and (.disabled // false) == false)] | length) == 1' "$tmp/passes-accounts.json"
+  capture "$tmp/passes-bucket.json" gcloud storage buckets describe "gs://$passes_bucket" --raw --format=json
+  capture "$tmp/passes-policy.json" gcloud storage buckets get-iam-policy "gs://$passes_bucket" --format=json
+  run python3 "$checker" passes-bucket --project-id "$project" --project-number "$number" "$tmp/passes-bucket.json" "$tmp/passes-policy.json"
+  capture "$tmp/passes-variables.json" gh api "$api/actions/variables?per_page=100"
+  run jq -e '.total_count == (.variables | length) and ([.variables[] | select(.name == "STOOP_PASSES_PROVISIONED" and .value == "true")] | length) == 1' "$tmp/passes-variables.json"
+  check_cloud_trust gcp
+}
+
+setup_passes() {
+  check_cloud_trust preflight
+  capture "$tmp/passes-accounts.json" gcloud iam service-accounts list --project="$project" --format=json
+  run jq -e 'type == "array" and all(.[]; (.email | type) == "string") and ([.[].email] | length == (unique | length))' "$tmp/passes-accounts.json"
+  local account_present=false bucket_present=false
+  if [[ $mode != print ]]; then account_present=$(jq -r --arg e "$passes_account" 'any(.[]; .email == $e)' "$tmp/passes-accounts.json"); fi
+  if [[ $mode == print || $account_present == false ]]; then
+    notice 'Only if the passes runtime account is absent:'
+    run gcloud iam service-accounts create stoop-metrics-passes-run --project="$project" --display-name='Stoop passes runtime' --quiet
+  fi
+  capture "$tmp/passes-buckets.json" gcloud storage buckets list --project="$project" --format=json
+  run jq -e 'type == "array" and all(.[]; (.name | type) == "string") and ([.[].name] | length == (unique | length))' "$tmp/passes-buckets.json"
+  if [[ $mode != print ]]; then bucket_present=$(jq -r --arg n "$passes_bucket" 'any(.[]; .name == $n)' "$tmp/passes-buckets.json"); fi
+  if [[ $mode == print || $bucket_present == false ]]; then
+    notice 'Only if the passes bucket is absent:'
+    run gcloud storage buckets create "gs://$passes_bucket" --project="$project" --location=us-central1 --default-storage-class=STANDARD --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0s --lifecycle-file="$passes_lifecycle" --quiet
+  else
+    capture "$tmp/passes-bucket.json" gcloud storage buckets describe "gs://$passes_bucket" --raw --format=json
+    capture "$tmp/passes-policy.json" gcloud storage buckets get-iam-policy "gs://$passes_bucket" --format=json
+    run python3 "$checker" passes-bucket --project-id "$project" --project-number "$number" --allow-missing "$tmp/passes-bucket.json" "$tmp/passes-policy.json"
+  fi
+  retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$passes_account" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/(default)',title=stoop-passes-database" --quiet
+  retry gcloud iam service-accounts add-iam-policy-binding "$passes_account" --project="$project" --member="serviceAccount:$deploy_apply" --role=roles/iam.serviceAccountUser --condition=None --quiet
+  retry gcloud iam service-accounts add-iam-policy-binding "$passes_account" --project="$project" --member="serviceAccount:$passes_account" --role=roles/iam.serviceAccountTokenCreator --condition=None --quiet
+  retry gcloud storage buckets add-iam-policy-binding "gs://$passes_bucket" --member="serviceAccount:$passes_account" --role=roles/storage.objectUser --condition=None --quiet
+  # Establish the trust and bucket proof before enabling CI to create the service.
+  capture "$tmp/passes-bucket.json" gcloud storage buckets describe "gs://$passes_bucket" --raw --format=json
+  capture "$tmp/passes-policy.json" gcloud storage buckets get-iam-policy "gs://$passes_bucket" --format=json
+  run python3 "$checker" passes-bucket --project-id "$project" --project-number "$number" "$tmp/passes-bucket.json" "$tmp/passes-policy.json"
+  check_cloud_trust gcp
+  run gh variable set STOOP_PASSES_PROVISIONED --repo "$repo" --body true
+}
+
+if [[ $passes_mode == true ]]; then
+  if [[ $mode == print ]]; then
+    notice 'Review only. This operation provisions the passes runtime identity and private blob bucket.'
+    show "$script_dir/owner-setup.sh" passes-apply "$project" "$number" "$bucket"
+    owner_identity
+    setup_passes
+    verify_passes
+  else
+    owner_identity
+    check_variables verify
+    inspect_environments
+    for environment in production-bootstrap production; do
+      capture "$tmp/environment.json" gh api "$api/environments/$environment"
+      capture "$tmp/branches.json" gh api "$api/environments/$environment/deployment-branch-policies?per_page=100"
+      run python3 "$checker" environment "$tmp/environment.json" "$tmp/branches.json"
+    done
+    if [[ $mode == apply ]]; then setup_passes; fi
+    verify_passes
+  fi
+  exit 0
+fi
 
 owner_identity
 check_variables

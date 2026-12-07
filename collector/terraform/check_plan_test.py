@@ -477,5 +477,48 @@ class PlanGuardTest(unittest.TestCase):
         self.assert_accepts("runtime", candidate)
 
 
+class PassesPlanGuardTest(unittest.TestCase):
+    def candidate(self):
+        candidate = plan("runtime", existing=True)
+        candidate["variables"].update(project_number={"value": "123456"},
+                                      passes_provisioned={"value": True}, passes_enabled={"value": False})
+        values = {
+            "GOOGLE_CLOUD_PROJECT": PROJECT,
+            "FIRESTORE_DATABASE": "(default)",
+            "PASSES_BUCKET": f"{PROJECT}-passes",
+            "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
+            "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
+            "PASSES_REPOSITORIES": "1278135054,1461965814",
+            "PASSES_ENABLED": "false",
+        }
+        candidate["resource_changes"].append(change("google_cloud_run_v2_service", {
+            "project": PROJECT, "name": "stoop-passes", "location": "us-central1",
+            "ingress": "INGRESS_TRAFFIC_ALL", "invoker_iam_disabled": True,
+            "default_uri_disabled": False, "deletion_protection": False,
+            "template": [{"service_account": values["PASSES_ACCOUNT"], "timeout": "60s",
+                          "max_instance_request_concurrency": 10, "volumes": [],
+                          "scaling": [{"max_instance_count": 1, "min_instance_count": 0}],
+                          "containers": [{"image": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}",
+                                          "command": ["/stoop-passes"], "volume_mounts": [],
+                                          "env": [{"name": k, "value": v} for k, v in values.items()]}]}],
+        }))
+        return candidate
+
+    def test_exact_service_and_negative_controls(self):
+        good = self.candidate()
+        self.assertEqual(check("runtime", good).returncode, 0)
+        for mutate in (
+            lambda c: c["resource_changes"][-1]["change"]["after"].update(name="other-service"),
+            lambda c: c["resource_changes"][-1]["change"]["after"]["template"][0]["scaling"][0].update(max_instance_count=2),
+            lambda c: c["resource_changes"][-1]["change"]["after"]["template"][0].update(service_account="other@example.invalid"),
+            lambda c: c["variables"]["passes_enabled"].update(value=True),
+            lambda c: c["variables"]["passes_provisioned"].update(value=False),
+            lambda c: c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"][-2].update(value="*"),
+        ):
+            bad = copy.deepcopy(good)
+            mutate(bad)
+            self.assertNotEqual(check("runtime", bad).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
