@@ -2916,34 +2916,35 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     if !explain {
-        runtime.report.decision = if runtime.matched.is_some() {
-            if outcome.status != 0 {
-                Some(Decision::WouldSkipFailed)
-            } else {
-                Some(Decision::WouldSkip)
-            }
-        } else if off && runtime.launched {
-            Some(Decision::Off)
-        } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
-            Some(Decision::Ran)
-        } else if runtime.launched && outcome.status != 0 {
-            Some(Decision::Failed)
-        } else {
-            match &outcome.how {
-                How::Skipped { .. } | How::UnitsSkipped => Some(Decision::Skipped),
-                How::Recorded { .. } => Some(Decision::Recorded),
-                How::Units => Some(Decision::Ran),
-                How::Unrecorded(_) if !runtime.launched => None,
-                How::Unrecorded(_) if !record => Some(Decision::Ran),
-                How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
-                    Some(Decision::Plain)
+        runtime.report.decision =
+            if runtime.matched.is_some() && (!full || shadow || outcome.status != 0) {
+                if outcome.status != 0 {
+                    Some(Decision::WouldSkipFailed)
+                } else {
+                    Some(Decision::WouldSkip)
                 }
-                How::Unrecorded(_) => Some(Decision::Unrecorded),
-                How::Failed => Some(Decision::Failed),
-                How::Untraced if runtime.launched => Some(Decision::Untraced),
-                How::Untraced => None,
-            }
-        };
+            } else if off && runtime.launched {
+                Some(Decision::Off)
+            } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
+                Some(Decision::Ran)
+            } else if runtime.launched && outcome.status != 0 {
+                Some(Decision::Failed)
+            } else {
+                match &outcome.how {
+                    How::Skipped { .. } | How::UnitsSkipped => Some(Decision::Skipped),
+                    How::Recorded { .. } => Some(Decision::Recorded),
+                    How::Units => Some(Decision::Ran),
+                    How::Unrecorded(_) if !runtime.launched => None,
+                    How::Unrecorded(_) if !record => Some(Decision::Ran),
+                    How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
+                        Some(Decision::Plain)
+                    }
+                    How::Unrecorded(_) => Some(Decision::Unrecorded),
+                    How::Failed => Some(Decision::Failed),
+                    How::Untraced if runtime.launched => Some(Decision::Untraced),
+                    How::Untraced => None,
+                }
+            };
     }
     if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
         set_launch_state(LaunchState::Finished {
