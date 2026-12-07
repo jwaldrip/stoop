@@ -453,6 +453,93 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
 }
 
 #[cfg(target_os = "linux")]
+fn appended_git_slot_tracks_supplied_value(force: bool) {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("root");
+    let store = fixture.0.join("store");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "input").unwrap();
+    fs::write(root.join(".stoopignore"), ".git\n").unwrap();
+    let command = |with_count: bool, check: bool| {
+        let mut cmd = support::stoop();
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &fixture.0)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_REPORT", "off")
+            .current_dir(&root)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "slot",
+                "--ignore-env",
+                "GIT_CONFIG_COUNT",
+                "--ignore-env",
+                "GIT_CONFIG_KEY_0",
+                "--ignore-env",
+                "GIT_CONFIG_VALUE_0",
+            ]);
+        if force {
+            cmd.args(["--env", "GIT_CONFIG_KEY_1"]);
+        }
+        if with_count {
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "fixture.value")
+                .env("GIT_CONFIG_VALUE_0", "caller");
+        }
+        if check {
+            cmd.arg("--no-record");
+        }
+        cmd.args([
+            "--",
+            "sh",
+            "-c",
+            "cat input >/dev/null; printf '%s\\n' \"$GIT_CONFIG_KEY_1\"",
+        ]);
+        cmd.output().unwrap()
+    };
+    let first = command(false, false);
+    success(&first);
+    assert_eq!(first.stdout, b"gc.auto\n", "{}", text(&first));
+    assert!(text(&first).contains("stoop: recorded"), "{}", text(&first));
+    let same = command(false, true);
+    success(&same);
+    assert!(same.stdout.is_empty(), "{}", text(&same));
+    assert!(text(&same).contains("stoop: skip"), "{}", text(&same));
+    let changed = command(true, true);
+    success(&changed);
+    assert_eq!(changed.stdout, b"maintenance.auto\n", "{}", text(&changed));
+    assert!(
+        text(&changed).contains("env `GIT_CONFIG_KEY_1` changed"),
+        "{}",
+        text(&changed)
+    );
+    let proof: Value =
+        serde_json::from_slice(&fs::read(store.join("proofs/slot.json")).unwrap()).unwrap();
+    assert_eq!(
+        proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"],
+        blake3::hash(b"gc.auto").to_hex().to_string()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(false);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_changed_package_filename_produces_input_reason_code() {
     let fixture = Fixture::new();
