@@ -88,6 +88,19 @@ impl Work {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, body).unwrap();
     }
+    fn compile_c(&self, name: &str) {
+        let source = format!("{name}.c");
+        let out = Command::new("cc")
+            .args(["-Wno-deprecated-declarations", "-o", name, &source])
+            .current_dir(&self.dir)
+            .output()
+            .expect("C compiler is required for the DTrace fixture");
+        assert!(
+            out.status.success(),
+            "compiling {source} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 impl Drop for Work {
@@ -376,6 +389,202 @@ int main(int argc, char **argv) {
     let (_, second) = w.sh(script);
     assert!(!skipped(&second), "{second}");
     assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "second");
+}
+
+#[test]
+fn never_touched_paths_are_recorded_and_invalidate() {
+    if skip("never_touched_paths_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-paths");
+    w.write("sub/in.txt", "first\n");
+    w.write(
+        "cold-paths.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char absent[16384] __attribute__((aligned(16384))) = "absent.txt";
+static const char sub[16384] __attribute__((aligned(16384))) = "sub";
+static const char input[16384] __attribute__((aligned(16384))) = "in.txt";
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    struct stat st;
+    int present = stat(absent, &st) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (chdir(sub) != 0) _exit(3);
+    int fd = open(input, O_RDONLY);
+    if (fd < 0) _exit(4);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(5);
+    char buffer[256];
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof(buffer))) > 0)
+      if (write(STDOUT_FILENO, buffer, (size_t)n) != n) _exit(6);
+    if (n < 0 || close(fd) != 0) _exit(7);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 8;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 9;
+}
+"#,
+    );
+    w.compile_c("cold-paths");
+    let script = "./cold-paths > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    w.write("sub/in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nsecond\n"
+    );
+
+    w.write("absent.txt", "now present\n");
+    let (code, appeared) = w.sh(script);
+    assert_eq!(code, 0, "{appeared}");
+    assert!(recorded(&appeared) && !skipped(&appeared), "{appeared}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "present\nsecond\n"
+    );
+}
+
+#[test]
+fn never_touched_spawn_actions_are_recorded_and_invalidate() {
+    if skip("never_touched_spawn_actions_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-spawn-actions");
+    w.write("in.txt", "first\n");
+    w.write(
+        "cold-spawn.c",
+        r#"#include <fcntl.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int main(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) return 1;
+  posix_spawn_file_actions_t actions[64];
+  int selected = -1;
+  for (int i = 0; i < 64; ++i) {
+    if (posix_spawn_file_actions_init(&actions[i]) != 0) return 2;
+    if (posix_spawn_file_actions_addopen(&actions[i], 0, "in.txt", O_RDONLY, 0) != 0) return 2;
+    for (int j = 0; j < 7; ++j)
+      if (posix_spawn_file_actions_addinherit_np(&actions[i], 1) != 0) return 2;
+    uintptr_t start = (uintptr_t)actions[i];
+    if (start / (uintptr_t)page != (start + 8328 - 1) / (uintptr_t)page) {
+      selected = i;
+      break;
+    }
+  }
+  if (selected < 0) return 4;
+  pid_t child = fork();
+  if (child < 0) return 5;
+  if (child == 0) {
+    char *args[] = {"/bin/cat", 0};
+    pid_t spawned;
+    if (posix_spawn(&spawned, "/bin/cat", &actions[selected], 0, args, environ) != 0) _exit(6);
+    int status;
+    if (waitpid(spawned, &status, 0) != spawned) _exit(7);
+    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 8);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 9;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 10;
+}
+"#,
+    );
+    w.compile_c("cold-spawn");
+    let script = "./cold-spawn > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "first\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "first\n"
+    );
+
+    w.write("in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "second\n"
+    );
+}
+
+#[test]
+fn an_invalid_user_pointer_refuses_recording() {
+    if skip("an_invalid_user_pointer_refuses_recording") {
+        return;
+    }
+    let w = Work::new("invalid-pointer");
+    w.write(
+        "invalid-pointer.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+
+int main(void) {
+  int fd = open((const char *)(uintptr_t)8, O_RDONLY);
+  if (fd >= 0) { close(fd); return 1; }
+  if (errno != EFAULT) return 2;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("invalid-pointer");
+    let script = "./invalid-pointer > out.txt";
+    for _ in 0..2 {
+        let (code, stderr) = w.sh(script);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!recorded(&stderr) && !skipped(&stderr), "{stderr}");
+        assert!(
+            stderr.contains("the tracer could not read a syscall argument from user memory"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "EFAULT\n"
+        );
+    }
 }
 
 #[test]
