@@ -1019,6 +1019,55 @@ mod env_diagnostics_tests {
         assert!(diffs.iter().all(|(name, _)| !name.contains("GITHUB_NOISE")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inferred_non_utf8_name_does_not_hide_a_distinct_changed_key() {
+        use std::os::unix::ffi::OsStrExt;
+        let literal = r"NODE_\xFF".to_owned();
+        let raw = env_key(OsStr::from_bytes(b"NODE_\xff"));
+        assert_eq!(environment_label(&literal), environment_label(&raw));
+        let comparison = EnvComparison {
+            saved: BTreeMap::from([(literal.clone(), "old".into())]),
+            current: BTreeMap::from([
+                (literal.clone(), "new".into()),
+                (raw.clone(), "opaque".into()),
+            ]),
+            reasons: BTreeMap::from([
+                (literal.clone(), "allowlisted".into()),
+                (raw, "input scan incomplete; counted conservatively".into()),
+            ]),
+            excluded: vec![],
+            learned: vec![],
+        };
+        let (diffs, first, changed) = environment_input_differences(
+            &comparison,
+            vec![crate::input::Mismatch {
+                path: "watched".into(),
+                why: "changed",
+            }],
+        );
+        assert_eq!(first.as_deref(), Some("watched"));
+        assert!(changed, "{diffs:?}");
+        assert_eq!(
+            diffs,
+            [
+                (environment_label(&literal), "changed"),
+                ("input watched".into(), "changed")
+            ]
+        );
+    }
+
+    #[test]
+    fn newly_counted_unset_name_is_reported_as_unset() {
+        let (diffs, count) =
+            environment_differences(&BTreeMap::new(), &env(&[("FOO", ENV_UNSET)]), 1);
+        assert_eq!(count, 1);
+        assert_eq!(
+            diffs,
+            [("env `FOO`".into(), "changed (newly counted, unset)")]
+        );
+    }
+
     #[test]
     fn unchanged_inputs_with_incomplete_scan_remain_an_environment_miss() {
         let comparison = EnvComparison {
@@ -7617,6 +7666,40 @@ mod lookup_seen_tests {
         );
         assert!(options.first_changed_input.is_none());
         assert_eq!(options.seen.get("watched", false), None);
+
+        std::fs::write(&path, b"before").unwrap();
+        let observed = BTreeMap::from([("NODE_ENV".into(), "read by runtime hook")]);
+        let full_relevance = crate::env_relevance::record_full(
+            &dir,
+            std::slice::from_ref(&input),
+            &["NODE_ENV".into()],
+            &mention,
+            &[],
+            &observed,
+        );
+        let mut excluded_proof = proof.clone();
+        excluded_proof.env = BTreeMap::from([("NODE_ENV".into(), "same".into())]);
+        excluded_proof.env_relevance = Some(full_relevance);
+        excluded_proof.env_excluded = vec!["NSC_VM_ID".into()];
+        excluded_proof.env_learned = Some(vec![]);
+        store.save("exclusions", excluded_proof).unwrap();
+        std::fs::write(&path, b"after!").unwrap();
+        cx.env_now = BTreeMap::from([
+            ("NODE_ENV".into(), "same".into()),
+            ("GITHUB_NEW".into(), "new".into()),
+        ]);
+        let exclusions = legacy_lookup(&cx, "exclusions", true);
+        assert!(exclusions.hit_idx.is_none());
+        assert!(
+            exclusions.first_changed_input.is_none(),
+            "{}",
+            exclusions.why
+        );
+        assert!(
+            exclusions.why.contains("env exclusions changed"),
+            "{}",
+            exclusions.why
+        );
 
         std::fs::write(&path, b"before").unwrap();
         let mut relevance =
