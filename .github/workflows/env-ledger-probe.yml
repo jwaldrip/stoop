@@ -19,5 +19,8 @@ jobs:
           cargo test --locked --bin stoop run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses -- --exact
           cargo test --locked --test stale_cache an_unchecked_changed_input_refuses_even_if_read_and_keeps_status -- --exact
           cargo test --locked --test stale_cache an_unchecked_same_second_rewrite_refuses_until_its_mtime_changes -- --exact
+          cargo test --locked --test units_decide explain_before_any_unit_proof_prints_what_the_switch_off_prints -- --exact
+          cargo test --locked --test units_decide explain_of_a_disabled_suite_prints_what_the_switch_off_prints -- --exact
+          cargo test --locked --test e2e unnamed_ordinary_name_skips_and_a_repository_mention_runs -- --exact
           cargo test --locked --test ledger_e2e a_changed_package_filename_produces_input_reason_code -- --exact
           cargo test --locked --test ledger_e2e git_overrides_are_not_inputs_and_skips_report_saved_time -- --exact
