@@ -633,13 +633,9 @@ impl LaunchShims {
                     .push("a traced event file cannot be reconciled on this platform".into());
             }
         }
-        let beacons = beacon_problems(trace);
-        trace.unsound.splice(
-            0..0,
-            beacons
-                .into_iter()
-                .map(|problem| format!("runtime hook evidence: {problem}")),
-        );
+        let redact_paths = std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|value| value == "1");
+        let beacons = beacon_problems(trace, redact_paths);
+        trace.unsound.splice(0..0, beacons);
         #[cfg(unix)]
         if !streams.is_empty() || !events.problems.is_empty() {
             if let Some(problem) = events_filesystem_problem(&self.events_directory) {
@@ -663,7 +659,7 @@ impl LaunchShims {
     }
 }
 
-fn beacon_problems(trace: &crate::trace::Trace) -> Vec<String> {
+fn beacon_problems(trace: &crate::trace::Trace, redact_paths: bool) -> Vec<String> {
     let mut names = trace
         .touched
         .keys()
@@ -676,19 +672,32 @@ fn beacon_problems(trace: &crate::trace::Trace) -> Vec<String> {
     names
         .into_iter()
         .map(|name| {
-            let (runtime, kind) = name.rsplit_once('-').unwrap_or(("unknown", &name));
+            let known = super::runtimes::all()
+                .iter()
+                .filter_map(|runtime| {
+                    name.strip_prefix(runtime.id)
+                        .and_then(|suffix| suffix.strip_prefix('-'))
+                        .map(|kind| (runtime.id, kind))
+                })
+                .max_by_key(|(runtime, _)| runtime.len());
+            let (runtime, kind) =
+                known.unwrap_or_else(|| name.split_once('-').unwrap_or(("unknown", &name)));
             let runtime = if runtime.is_empty() {
                 "unknown"
             } else {
                 runtime
             };
-            match kind {
+            let problem = match kind {
                 "controls" => format!("the {runtime} hook started without its run controls"),
                 "declined" => format!("the {runtime} hook declined this runtime"),
                 "start" => format!("the {runtime} hook could not start its event stream"),
                 "lost" => format!("the {runtime} hook reported lost evidence"),
                 _ => format!("the {runtime} hook reported lost evidence ({kind})"),
-            }
+            };
+            super::events::refusal_for_display(
+                &format!("runtime hook evidence: {problem}"),
+                redact_paths,
+            )
         })
         .collect()
 }
@@ -765,26 +774,36 @@ mod collection_contract_tests {
             "/tmp/hooks/.stoop-hook-beacon-fake-start",
             "/tmp/hooks/.stoop-hook-beacon-jvm-env-lost",
             "/tmp/hooks/.stoop-hook-beacon-fake-unrecognized",
+            "/tmp/hooks/.stoop-hook-beacon-node-write-lost",
+            "/tmp/hooks/.stoop-hook-beacon-jvm-env-unknown-kind",
             "/tmp/hooks/.stoop-hook-beacon-malformed",
             "/tmp/.stoop-hook-beacon-fake-lost/not-a-beacon",
         ] {
             trace.touched.insert(path.into(), Default::default());
         }
-        let problems = beacon_problems(&trace);
-        assert_eq!(problems.len(), 6);
+        let problems = beacon_problems(&trace, false);
+        assert_eq!(problems.len(), 8);
         for expected in [
             "the node hook started without its run controls",
             "the python hook declined this runtime",
             "the fake hook could not start its event stream",
             "the jvm-env hook reported lost evidence",
             "the fake hook reported lost evidence (unrecognized)",
+            "the node hook reported lost evidence (write-lost)",
+            "the jvm-env hook reported lost evidence (unknown-kind)",
             "the unknown hook reported lost evidence (malformed)",
         ] {
             assert!(
-                problems.iter().any(|problem| problem == expected),
+                problems
+                    .iter()
+                    .any(|problem| problem == &format!("runtime hook evidence: {expected}")),
                 "{problems:?}"
             );
         }
+        let redacted = beacon_problems(&trace, true);
+        assert!(redacted
+            .iter()
+            .all(|problem| problem == "runtime hook evidence: [details redacted]"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
