@@ -278,6 +278,9 @@ struct ShimScope {
     events: PathBuf,
     real_run: PathBuf,
     real_events: PathBuf,
+    /// Identities of the run and events directories. A path reached by any spelling is placed by them.
+    run_id: (u64, u64),
+    events_id: (u64, u64),
 }
 
 enum ShimPath {
@@ -302,11 +305,15 @@ impl ShimScope {
         if real_events.parent() != Some(real_run.as_path()) {
             return Err(io::Error::other("runtime hook events directory changed"));
         }
+        let run_id = identity_of(&real_run)?;
+        let events_id = identity_of(&real_events)?;
         Ok(Self {
             run: run.to_path_buf(),
             events: events.to_path_buf(),
             real_run,
             real_events,
+            run_id,
+            events_id,
         })
     }
 
@@ -327,6 +334,28 @@ impl ShimScope {
         } else {
             ShimPath::Outside
         }
+    }
+
+    /// Places a path by the identity of the directories around it. A firmlink names the same
+    /// directory through another spelling, which the canonical paths above do not match.
+    fn place_by_identity(&self, location: &Path) -> ShimPath {
+        let on_scope = |id: (u64, u64)| id == self.events_id || id == self.run_id;
+        if identity_of(location).is_ok_and(on_scope) {
+            return ShimPath::Scratch;
+        }
+        for (depth, ancestor) in location.ancestors().skip(1).enumerate() {
+            match identity_of(ancestor) {
+                Ok(id) if id == self.events_id => {
+                    return match (depth, location.file_name()) {
+                        (0, Some(name)) => ShimPath::Event(name.to_os_string()),
+                        _ => ShimPath::Scratch,
+                    };
+                }
+                Ok(id) if id == self.run_id => return ShimPath::Scratch,
+                _ => {}
+            }
+        }
+        ShimPath::Outside
     }
 
     /// Where a path names after the run, or `Err` when it cannot be placed.
@@ -376,7 +405,11 @@ impl ShimScope {
         for gone in missing.iter().rev() {
             location.push(gone.file_name().ok_or(())?);
         }
-        Ok(self.known_path(&location.join(name)))
+        let placed = location.join(name);
+        match self.known_path(&placed) {
+            ShimPath::Outside => Ok(self.place_by_identity(&placed)),
+            inside => Ok(inside),
+        }
     }
 }
 
@@ -1113,7 +1146,7 @@ impl Observer {
                         Some(path) => {
                             let writes =
                                 flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
-                            self.shim_open(&path, flags);
+                            self.shim_spawned_open(&path, flags);
                             if writes {
                                 self.write(path.clone(), open_follows(flags));
                             } else {
@@ -1235,7 +1268,11 @@ impl Observer {
                 | "symlink"
                 | "symlinkat"
         ) {
-            self.shim_destructive(&resolved, syscall == "truncate", Some(key));
+            // Darwin's link follows a symbolic link named as its source, so the source is placed
+            // through that link.
+            let follows = syscall == "truncate"
+                || (matches!(syscall, "link" | "linkat") && !op.ends_with(":2"));
+            self.shim_destructive(&resolved, follows, Some(key));
         }
         let op = canonical_op(op);
         let op = op.as_str();
@@ -1359,6 +1396,26 @@ impl Observer {
             }
             Ok(ShimPath::Outside) => {}
             Err(()) => activity.uncertain = true,
+        }
+    }
+
+    /// A file action of a spawn opens its path in the child, and the spawn may fail before that
+    /// open runs. No result reaches the tracer, so an open of scratch cannot be counted as done.
+    fn shim_spawned_open(&mut self, path: &Path, flags: i32) {
+        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) == 0 {
+            return;
+        }
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let inside = !matches!(
+            scope.classify(path, true, &self.shim_links),
+            Ok(ShimPath::Outside)
+        );
+        if inside {
+            if let Some(activity) = &mut self.trace.shim_activity {
+                activity.uncertain = true;
+            }
         }
     }
 
@@ -1658,6 +1715,13 @@ fn stamp(text: &str) -> Option<u64> {
 /// Text for a reason: control characters removed and the length capped.
 fn shown_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+/// The device and inode of a path, following symbolic links.
+fn identity_of(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// `path` joined to `base` with `.` dropped. `..` stays: a name before it may be a symbolic link,
@@ -2435,11 +2499,10 @@ fn record_inner(
     }
     capability().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
     let available = available_syscalls()?;
-    let missing = script::missing_family(&available).filter(|_| events.is_some());
-    if let Some(family) = missing {
+    if let Some(name) = script::missing_name(&available).filter(|_| events.is_some()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("this host's DTrace has no probe for {family}, so runtime hook scratch cannot be observed"),
+            format!("this host's DTrace has no probe for {name}, so runtime hook scratch cannot be observed"),
         ));
     }
     let program = script::build(&available);
@@ -5120,6 +5183,23 @@ mod tests {
         std::fs::remove_file(&alias).unwrap();
         observer.shim_open(&event, O_WRONLY | O_TRUNC);
         assert!(observer.trace.shim_activity.as_ref().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_directory_reached_through_a_symbolic_link_is_placed_by_identity() {
+        let (tree, observer, events) = shim_observer("shim-identity");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let scope = observer.shim_scope.as_ref().unwrap();
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        assert!(matches!(
+            scope.place_by_identity(&stream),
+            ShimPath::Event(name) if name.to_str() == Some("1-0123456789abcdef.ndjson")
+        ));
+        assert!(matches!(
+            scope.place_by_identity(&alias.join("sub/1-0123456789abcdef.ndjson")),
+            ShimPath::Scratch
+        ));
     }
 
     #[test]

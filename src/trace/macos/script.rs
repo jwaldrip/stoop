@@ -527,25 +527,33 @@ fn probes(names: &[&str], available: &BTreeSet<String>, when: &str) -> Option<St
     (!found.is_empty()).then(|| found.join(",\n"))
 }
 
-/// System calls whose effects a shim recording must observe. A host whose DTrace has no probe for
-/// any name of one family could run such a call unseen.
-const REQUIRED_FAMILIES: &[&[&str]] = &[
-    &["open", "open_nocancel", "openat", "openat_nocancel"],
-    &["unlink", "unlinkat"],
-    &["rmdir"],
-    &["rename", "renameat", "renameatx_np"],
-    &["link", "linkat"],
-    &["symlink", "symlinkat"],
-    &["truncate"],
-    &["ftruncate"],
+/// System calls whose effects a shim recording must observe. Each is a call a host can make under
+/// its own name, so each needs its own probe: a probe for one name cannot show another.
+const REQUIRED_NAMES: &[&str] = &[
+    "open",
+    "open_nocancel",
+    "openat",
+    "openat_nocancel",
+    "unlink",
+    "unlinkat",
+    "rmdir",
+    "rename",
+    "renameat",
+    "renameatx_np",
+    "link",
+    "linkat",
+    "symlink",
+    "symlinkat",
+    "truncate",
+    "ftruncate",
 ];
 
-/// The first required family that the host's DTrace has no probe for.
-pub(super) fn missing_family(available: &BTreeSet<String>) -> Option<&'static str> {
-    REQUIRED_FAMILIES
+/// The first required system call that the host's DTrace has no probe for.
+pub(super) fn missing_name(available: &BTreeSet<String>) -> Option<&'static str> {
+    REQUIRED_NAMES
         .iter()
-        .find(|names| !names.iter().any(|name| available.contains(*name)))
-        .map(|names| names[0])
+        .copied()
+        .find(|name| !available.contains(*name))
 }
 
 const TIME: &str = "\tthis->s = timestamp / 1000000000;\n\tthis->n = timestamp % 1000000000;\n";
@@ -871,13 +879,11 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_a_probe_for_a_whole_family_is_named() {
+    fn a_destructive_call_without_its_own_probe_is_named() {
         let mut available = every_name();
-        assert_eq!(missing_family(&available), None);
-        available.remove("unlink");
-        assert_eq!(missing_family(&available), None);
+        assert_eq!(missing_name(&available), None);
         available.remove("unlinkat");
-        assert_eq!(missing_family(&available), Some("unlink"));
+        assert_eq!(missing_name(&available), Some("unlinkat"));
     }
 
     #[test]

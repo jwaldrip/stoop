@@ -1880,10 +1880,11 @@ case "$1" in
     printf '%s\n' "$hello" >> "$file"
     ;;
   alias-truncated)
-    /bin/ln -s "$STOOP_SHIM_EVENTS" events-alias
-    printf '%s\n' "$hello" >> events-alias/1-0123456789abcdef.ndjson
-    : > events-alias/1-0123456789abcdef.ndjson
-    printf '%s\n' "$hello" >> events-alias/1-0123456789abcdef.ndjson
+    # Outside the repository, so the run's refusal can only come from the truncation.
+    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
+    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
+    : > ../events-alias/1-0123456789abcdef.ndjson
+    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
     ;;
   external-alias)
     printf '%s\n' "$hello" >> "$file"
