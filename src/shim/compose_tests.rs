@@ -218,14 +218,38 @@ fn received_descriptors_require_intact_install_leases() {
     let install = fixture.0.join("install");
     let inodes = install_inodes(&install).unwrap();
     for (received, unknown, leases, expected) in [
-        (true, false, Some(true), None),
-        (true, false, None, Some("could not lease")),
-        (true, false, Some(false), Some("opened for writing")),
-        (false, false, Some(false), Some("opened for writing")),
+        (true, false, Leases::Trusted, None),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Failed),
+            Some("could not lease"),
+        ),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Unidentified),
+            Some("could not identify the filesystem"),
+        ),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Filesystem("overlay".into())),
+            Some("were on overlay"),
+        ),
+        (
+            false,
+            false,
+            Leases::Unproven(Unleased::Filesystem("overlay".into())),
+            None,
+        ),
+        (false, false, Leases::Unproven(Unleased::Unidentified), None),
+        (true, false, Leases::Broken, Some("opened for writing")),
+        (false, false, Leases::Broken, Some("opened for writing")),
         (
             true,
             true,
-            Some(true),
+            Leases::Trusted,
             Some("changed stoop's runtime hooks"),
         ),
     ] {
@@ -242,7 +266,7 @@ fn received_descriptors_require_intact_install_leases() {
                 path: Some(&install),
                 intact: true,
                 inodes: Some(&inodes),
-                leases,
+                leases: leases.clone(),
             },
             None,
         );

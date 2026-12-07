@@ -345,15 +345,7 @@ printf 'VECTOR=%s\n' "$2"
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn received_descriptor_keeps_leased_runtime_hooks() {
-    let Some(python) = require("fake", "python3") else {
-        return;
-    };
-    let fixture = ShimFixture::new("received-descriptor");
-    fixture.write(
-        "driver.py",
-        r#"import array, os, socket
+const RECEIVE_DESCRIPTOR: &str = r#"import array, os, socket
 sender, receiver = socket.socketpair()
 source = os.open("/dev/null", os.O_RDONLY)
 sender.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [source]))])
@@ -366,12 +358,61 @@ os.close(source)
 sender.close()
 receiver.close()
 print("RECEIVED_DESCRIPTOR")
-"#,
-    );
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn received_descriptor_keeps_leased_runtime_hooks() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let fixture = ShimFixture::new("received-descriptor");
+    if !fixture.ext4_home_or_skip() {
+        return;
+    }
+    fixture.write("driver.py", RECEIVE_DESCRIPTOR);
     let argv = [python.to_str().unwrap(), "driver.py"];
     let text = success(&fixture.run(&argv, &[]));
     assert!(
         text.contains("RECEIVED_DESCRIPTOR") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn received_descriptor_with_tmpfs_hook_home_names_tmpfs() {
+    let Some(python) = require("fake", "python3") else {
+        return;
+    };
+    let Some(fixture) = ShimFixture::with_home_on_tmpfs("tmpfs-received") else {
+        return;
+    };
+    fixture.write("driver.py", RECEIVE_DESCRIPTOR);
+    let argv = [python.to_str().unwrap(), "driver.py"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("RECEIVED_DESCRIPTOR")
+            && text.contains("not recorded")
+            && text.contains(
+                "runtime hook files were on tmpfs, and stoop trusts read leases only on ext4"
+            ),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tmpfs_hook_home_without_descriptor_reception_still_records() {
+    let Some(shell) = shell() else { return };
+    let Some(fixture) = ShimFixture::with_home_on_tmpfs("tmpfs-plain") else {
+        return;
+    };
+    fixture.write("driver.sh", "printf 'PLAIN\\n'\n");
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("PLAIN") && text.contains("stoop: recorded"),
         "{text}"
     );
 }
@@ -388,6 +429,9 @@ fn in_flight_writable_hook_descriptor_refuses_recording() {
         return;
     };
     let fixture = ShimFixture::new("in-flight-hook-fd");
+    if !fixture.ext4_home_or_skip() {
+        return;
+    }
     fixture.write("warm.py", "print('warm')\n");
     assert!(
         success(&fixture.run(&[python.to_str().unwrap(), "warm.py"], &[]))

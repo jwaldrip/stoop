@@ -198,6 +198,8 @@ Environment relevance is a heuristic, not observation of `getenv`. By default, `
 
 Changed-unit hooks conservatively count their inherited environment, including runner variables. An explicit `--ignore-env` remains an exemption chosen by the caller.
 
+Runtime hooks are opt-in. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
+
 Decision diagnostics print changed paths by default. Paths can contain sensitive data. Set `STOOP_REDACT_PATHS=1` to show input and output categories without their paths. Environment values are never printed in environment-change diagnostics.
 
 The script can change after the post-admission witness and before Bash opens it, including while lookup and probes run. Ledger and summary trust the configured `RUNNER_TEMP` route supplied by the runner. If `stoop/` already existed, marker survival across a machine crash is not guaranteed; a crashed runner ends the job. A test-only injected panic can occur before the restore veto; no stock-release trigger for that interval is known. Fault-injection exclusion applies to the stock release profile and published binaries; a custom release build with debug assertions can enable it.
