@@ -21,6 +21,7 @@ Explicit mentions of `STOOP_SHIM*` controls count toward environment relevance. 
 ## Adding a runtime
 
 1. Register the runtime in `src/shim/runtimes/` with deterministic assets and a plan that chains any user-provided settings. Keep `default_on` false until all gates pass. Compile-time or compiler-wrapper injection is allowed only when the wrapped subcommand is classified with certainty from argv as test-like. Never inject into build, install, release, publish, run or pack subcommands. The injected compilation's output must never be a recorded or restorable output. If the subcommand cannot be classified, do not inject.
+   Declare the runtime module in `src/shim/runtimes/mod.rs` and replace its `stub!` entry with the module's `RUNTIME`.
 
    Prefer runtime environment injection over PATH shims so absolute executable paths and child processes are covered. Preserve displaced values in `STOOP_SHIM_ORIG_<VAR>` when the hook must replace a variable. The installed assets are read-only; the per-launch event folder is private and excluded from proof inputs.
 2. Make the hook inert unless the child has a valid events directory and run token. On Unix the directory must be owned by the effective user with mode `0700`; on Windows it must exist. Below the supported runtime version, or on a hook error, preserve the program's behavior. Hook errors should emit `fault` when possible.
