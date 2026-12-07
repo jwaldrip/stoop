@@ -290,7 +290,7 @@ struct Queued {
 #[derive(Clone)]
 enum Fd {
     File(FileFd),
-    SharedMemory { _name: Arc<str> },
+    SharedMemory { _name: Arc<str>, duplicated: bool },
 }
 
 impl Fd {
@@ -1302,7 +1302,13 @@ impl Observer {
             Record::ShmOpen { fd, name } => {
                 if let Some(member) = self.members.get_mut(&pid) {
                     member.forgotten_shared.remove(&fd);
-                    member.fds.insert(fd, Fd::SharedMemory { _name: name });
+                    member.fds.insert(
+                        fd,
+                        Fd::SharedMemory {
+                            _name: name,
+                            duplicated: false,
+                        },
+                    );
                 }
             }
             Record::Dup { old, new } => {
@@ -1313,6 +1319,23 @@ impl Observer {
                     }
                     member.forgotten_shared.remove(&new);
                     match member.fds.get(&old).cloned() {
+                        Some(Fd::SharedMemory { .. })
+                            if member.thread.is_none()
+                                || member.multiple_threads
+                                || member.ambiguous =>
+                        {
+                            member.fds.remove(&new);
+                            member.forgotten_shared.insert(new, "ambiguous duplication");
+                        }
+                        Some(Fd::SharedMemory { _name, .. }) => {
+                            member.fds.insert(
+                                new,
+                                Fd::SharedMemory {
+                                    _name,
+                                    duplicated: true,
+                                },
+                            );
+                        }
                         Some(entry) => {
                             member.fds.insert(new, entry);
                         }
@@ -1356,9 +1379,25 @@ impl Observer {
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd));
-                if matches!(entry, Some(Fd::SharedMemory { .. })) {
+                if let Some(Fd::SharedMemory { duplicated, .. }) = entry {
+                    let duplicated = *duplicated;
                     if matches!(kind, FdWriteKind::SharedMapReadOnly) {
-                        // A read-only mapping does not write through the descriptor at mmap time.
+                        self.shared_example_fd.get_or_insert(fd);
+                        let guard = match self.members.get(&pid) {
+                            Some(member) if member.ambiguous => {
+                                Some("thread guard: equal timestamps")
+                            }
+                            Some(member)
+                                if duplicated
+                                    && (member.thread.is_none() || member.multiple_threads) =>
+                            {
+                                Some("ambiguous duplication")
+                            }
+                            _ => None,
+                        };
+                        if let Some(guard) = guard {
+                            self.fd_write_unknown(fd, guard);
+                        }
                     } else if matches!(
                         kind,
                         FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
@@ -6308,6 +6347,51 @@ mod tests {
             .iter()
             .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         assert!(observer.shared_pending.is_empty());
+    }
+
+    #[test]
+    fn read_only_mapping_refuses_an_ambiguous_duplicate_source() {
+        for second in [9, 12] {
+            let (_tree, mut observer, _events) = shim_observer("shared-duplicate-source");
+            feed(
+                &mut observer,
+                &[
+                    "THREAD\t0.1\t100\t10",
+                    &format!("THREAD\t0.{second}\t100\t20"),
+                    &shm(10, 100, 3, "object"),
+                    "DUP\t0.11\t100\t3\t4",
+                    "FDW\t0.13\t100\t4\tmmap-shared-read-only\t10",
+                    "FDEND\t0.14\t100\t10",
+                ],
+            );
+            observer.settle();
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("fd 4; guard: ambiguous duplication")));
+        }
+    }
+
+    #[test]
+    fn read_only_mapping_refuses_an_ambiguous_descriptor_order() {
+        let (_tree, mut observer, _events) = shim_observer("shared-read-only-tie");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                "CLOSE\t0.10\t100\t3",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.11\t100\t3\tmmap-shared-read-only\t10",
+                "FDEND\t0.12\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: equal timestamps")));
     }
 
     #[test]
