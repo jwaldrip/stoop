@@ -563,3 +563,30 @@ fn connect(
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_round_trip_and_reject_noncanonical_input() {
+        for bytes in [b"".as_slice(), b"f", b"fo", b"foo", b"\0\xff\x80"] {
+            assert_eq!(decode_chunk(&encode_chunk(bytes)).unwrap(), bytes);
+        }
+        for invalid in ["A", "Zg=", "Zh", "Zg==", "+/8"] {
+            assert!(decode_chunk(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn framed_messages_reject_invalid_lengths_and_json() {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &Request::Pathsets { key: "k".into() }).unwrap();
+        assert!(
+            matches!(read_frame::<Request>(&mut frame.as_slice()).unwrap(), Request::Pathsets { key } if key == "k")
+        );
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 1, b'{'].as_slice()).is_err());
+    }
+}

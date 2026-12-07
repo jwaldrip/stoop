@@ -27,6 +27,12 @@ struct Totals {
     commands: u64,
     skipped: u64,
     would_skip: u64,
+    skipped_shared: u64,
+    published: u64,
+    publish_failed: u64,
+    exited_early: u64,
+    would_exit_early: u64,
+    contested: u64,
     would_skip_failed: u64,
     ran: u64,
     recorded: u64,
@@ -74,6 +80,12 @@ impl Totals {
             commands: 0,
             skipped: 0,
             would_skip: 0,
+            skipped_shared: 0,
+            published: 0,
+            publish_failed: 0,
+            exited_early: 0,
+            would_exit_early: 0,
+            contested: 0,
             would_skip_failed: 0,
             ran: 0,
             recorded: 0,
@@ -94,6 +106,7 @@ impl Totals {
         let count = match row.decision.as_str() {
             "skipped" => Some(&mut self.skipped),
             "would-skip" => Some(&mut self.would_skip),
+            "exited-early" => Some(&mut self.exited_early),
             "would-skip-failed" => Some(&mut self.would_skip_failed),
             "ran" => Some(&mut self.ran),
             "recorded" => Some(&mut self.recorded),
@@ -107,6 +120,17 @@ impl Totals {
         if let Some(count) = count {
             *count = count.saturating_add(1);
         }
+        self.skipped_shared = self
+            .skipped_shared
+            .saturating_add(u64::from(row.decision == "skipped" && row.origin.is_some()));
+        self.published = self.published.saturating_add(u64::from(row.published));
+        self.publish_failed = self
+            .publish_failed
+            .saturating_add(u64::from(row.publish_failed));
+        self.would_exit_early = self
+            .would_exit_early
+            .saturating_add(u64::from(row.would_exit_early));
+        self.contested = self.contested.saturating_add(u64::from(row.contested));
         if row.status != 0 {
             self.failed = self.failed.saturating_add(1);
         }
@@ -153,6 +177,11 @@ fn report(rows: &[Row], totals: &Totals) -> String {
         totals.commands, totals.skipped, totals.would_skip, totals.would_skip_failed, totals.ran,
         totals.recorded, totals.unrecorded, totals.failed, totals.untraced, totals.plain, totals.off
     );
+    text.push_str(&format!(
+        "Shared skips: {}. Published: {}. Publish failed: {}. Exited early: {}. Would exit early: {}. Contested: {}.\n\n",
+        totals.skipped_shared, totals.published, totals.publish_failed, totals.exited_early,
+        totals.would_exit_early, totals.contested
+    ));
     text.push_str(&format!(
         "Lookup: {} ms. Command: {} ms. Estimated saved: {} ms.\n\n",
         totals.lookup_ms, totals.command_ms, totals.saved_ms
@@ -219,6 +248,7 @@ pub(crate) fn print() {
                             row.decision.as_str(),
                             "skipped"
                                 | "would-skip"
+                                | "exited-early"
                                 | "would-skip-failed"
                                 | "ran"
                                 | "recorded"

@@ -27,6 +27,16 @@ pub(crate) struct Row {
     pub reason: String,
     #[serde(default)]
     pub reason_code: String,
+    #[serde(default)]
+    pub origin: Option<crate::pass::Origin>,
+    #[serde(default)]
+    pub published: bool,
+    #[serde(default)]
+    pub publish_failed: bool,
+    #[serde(default)]
+    pub contested: bool,
+    #[serde(default)]
+    pub would_exit_early: bool,
     pub dir: String,
     pub command: String,
 }
@@ -53,6 +63,8 @@ pub(crate) fn reason_code(code: &str) -> &'static str {
         "options" => "options",
         "forced" => "forced",
         "restore" => "restore",
+        "pass-contested" => "pass-contested",
+        "pass-store-unavailable" => "pass-store-unavailable",
         "other" => "other",
         _ => "unknown",
     }
@@ -70,6 +82,7 @@ fn decision_text(decision: Decision) -> &'static str {
         Decision::Failed => "failed",
         Decision::Untraced => "untraced",
         Decision::Plain => "plain",
+        Decision::ExitedEarly => "exited-early",
         Decision::Off => "off",
     }
 }
@@ -146,6 +159,11 @@ fn row_for(
         dropped: outcome.report.dropped,
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
+        origin: outcome.report.origin.clone(),
+        published: outcome.report.published,
+        publish_failed: outcome.report.publish_failed,
+        contested: outcome.report.contested,
+        would_exit_early: false,
         dir: if relative.is_empty() {
             ".".into()
         } else {
@@ -548,6 +566,7 @@ mod tests {
             (Decision::Failed, "failed"),
             (Decision::Untraced, "untraced"),
             (Decision::Plain, "plain"),
+            (Decision::ExitedEarly, "exited-early"),
             (Decision::Off, "off"),
         ];
         for (decision, expected) in variants {
@@ -566,6 +585,7 @@ mod tests {
                     dropped: 2,
                     reason: "x".repeat(201),
                     reason_code: "input",
+                    ..Report::default()
                 },
             };
             let argv = vec![OsString::from(format!("hello\n{}", "á".repeat(201)))];

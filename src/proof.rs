@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,92 @@ pub struct Proof {
 }
 
 impl Proof {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn shared_bytes(&self) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct SharedProof<'a> {
+            v: u32,
+            proof: &'a Proof,
+        }
+        serde_json::to_vec(&SharedProof {
+            v: PROOF_VERSION,
+            proof: self,
+        })
+        .expect("proof serializes")
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn from_shared(bytes: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct SharedProof {
+            v: u32,
+            proof: Proof,
+        }
+        let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
+        (shared.v == PROOF_VERSION).then_some(shared.proof)
+    }
+
+    /// The signature indexes a pass; readers must still compare every candidate.
+    pub(crate) fn signature(&self, key: &str) -> String {
+        let bytes = serde_json::to_vec(&(
+            key,
+            &self.provenance,
+            &self.cwd,
+            &self.scope,
+            &self.inputs,
+            &self.priors,
+            &self.env,
+            &self.env_relevance,
+            &self.env_excluded,
+            &self.env_learned,
+            &self.probes,
+            &self.ignore,
+            &self.allow_network,
+            &self.unplannable,
+        ))
+        .expect("signature fields serialize");
+        format!("s-{}", blake3::hash(&bytes).to_hex())
+    }
+
+    /// Build the indexed start-state pathset. Ambiguous or socket facts stay local.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn shared_index(&self) -> Option<(crate::pass::Pathset, String)> {
+        let mut paths = BTreeMap::new();
+        for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
+            if matches!(
+                input.id.as_str(),
+                crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
+            ) {
+                return None;
+            }
+            let key = (input.path.clone(), input.id.starts_with("dl:"));
+            if paths
+                .insert(key, &input.id)
+                .is_some_and(|old| old != &input.id)
+            {
+                return None;
+            }
+        }
+        let entries = paths
+            .keys()
+            .map(|(path, listed)| crate::pass::PathEntry {
+                path: path.clone(),
+                listed: *listed,
+            })
+            .collect::<Vec<_>>();
+        let ids = paths
+            .iter()
+            .map(|((path, _), id)| (path.as_str(), id.as_str()))
+            .collect::<Vec<_>>();
+        Some((
+            crate::pass::Pathset {
+                id: pathset_id(&entries),
+                paths: entries,
+            },
+            content_id(&ids),
+        ))
+    }
+
     #[allow(dead_code)]
     pub fn digest(&self) -> String {
         self.digest_with_restore(self.restore.as_ref())
@@ -127,6 +213,53 @@ impl Proof {
         }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
     }
+}
+/// Hash the canonical list, including directory listing mode.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_id(paths: &[crate::pass::PathEntry]) -> String {
+    let bytes = serde_json::to_vec(paths).expect("pathset serializes");
+    format!("ps-{}", blake3::hash(&bytes).to_hex())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn content_id(ids: &[(&str, &str)]) -> String {
+    let bytes = serde_json::to_vec(ids).expect("content identities serialize");
+    format!("c-{}", blake3::hash(&bytes).to_hex())
+}
+
+/// Recompute the indexed content in this process, not in the host-side relay.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_content(root: &Path, set: &crate::pass::Pathset) -> Option<String> {
+    if set.id != pathset_id(&set.paths)
+        || set
+            .paths
+            .windows(2)
+            .any(|w| (&w[0].path, w[0].listed) >= (&w[1].path, w[1].listed))
+    {
+        return None;
+    }
+    let mut identities = Vec::with_capacity(set.paths.len());
+    for item in &set.paths {
+        let path = crate::pathutil::from_key(root, &item.path);
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
+        let id = crate::input::identify(&path, path.starts_with(root), item.listed)?;
+        if id == "u" {
+            return None;
+        }
+        identities.push(id);
+    }
+    let ids = set
+        .paths
+        .iter()
+        .zip(&identities)
+        .map(|(item, id)| (item.path.as_str(), id.as_str()))
+        .collect::<Vec<_>>();
+    Some(content_id(&ids))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -934,6 +1067,61 @@ mod tests {
             unplannable: vec![],
             restore: None,
         }
+    }
+
+    #[test]
+    fn shared_identifiers_bind_inputs_and_exclude_result_details() {
+        let root = std::env::temp_dir().join(format!("stoop-shared-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a"), b"one").unwrap();
+        let id = crate::input::identify(&root.join("a"), true, false).unwrap();
+        let original = proof(&id);
+        let (pathset, content) = original.shared_index().unwrap();
+        assert_eq!(pathset_content(&root, &pathset), Some(content));
+        let signature = original.signature("key");
+        let mut result = original.clone();
+        result.created += 1;
+        result.duration_ms = Some(20);
+        result.outputs.push(Input {
+            path: "out".into(),
+            id: "a".into(),
+            oid: None,
+            oid_basis: None,
+        });
+        result.removed.push("old".into());
+        assert_eq!(signature, result.signature("key"));
+        result.inputs[0].id = "a".into();
+        assert_ne!(signature, result.signature("key"));
+        assert_ne!(signature, original.signature("other-key"));
+        fs::write(root.join("a"), b"two").unwrap();
+        assert_ne!(
+            pathset_content(&root, &pathset),
+            original.shared_index().map(|(_, id)| id)
+        );
+        let mut invalid = pathset.clone();
+        invalid.paths[0].path = "../outside".into();
+        invalid.id = pathset_id(&invalid.paths);
+        assert!(pathset_content(&root, &invalid).is_none());
+        let mut ambiguous = original.clone();
+        ambiguous.priors = Some(vec![Input {
+            path: "a".into(),
+            id: "a".into(),
+            oid: None,
+            oid_basis: None,
+        }]);
+        assert!(ambiguous.shared_index().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_blob_requires_the_current_proof_version() {
+        let original = proof("a");
+        let bytes = original.shared_bytes();
+        assert!(Proof::from_shared(&bytes).is_some());
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["v"] = (PROOF_VERSION + 1).into();
+        assert!(Proof::from_shared(&serde_json::to_vec(&value).unwrap()).is_none());
     }
 
     fn proof_with_floor(name: &str) -> Proof {
