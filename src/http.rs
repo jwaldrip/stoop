@@ -106,20 +106,31 @@ pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Body::File(file) = request.body {
-        let fd = file.as_raw_fd();
-        // SAFETY: the borrowed file stays open until the child is spawned.
-        // dup2 creates the child's descriptor without changing the parent.
+    let upload_fd = if let Body::File(file) = request.body {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: F_DUPFD_CLOEXEC returns a fresh descriptor above the standard
+        // streams and the descriptor reserved for curl's upload.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+        if fd < 0 {
+            return Err("cannot prepare HTTP upload");
+        }
+        // SAFETY: fd is a new, owned descriptor returned by fcntl.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: owned keeps fd open until after spawn. dup2 affects only the child.
         unsafe {
             command.pre_exec(move || {
-                if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                if libc::dup2(fd, 3) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-    }
+        Some(owned)
+    } else {
+        None
+    };
     let mut child = command.spawn().map_err(|_| "cannot start HTTP transport")?;
+    drop(upload_fd);
     let Some(mut input) = child.stdin.take() else {
         terminate(&mut child);
         return Err("cannot start HTTP transport");

@@ -140,17 +140,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
-    let mut stream = UnixStream::connect(socket_path()?).map_err(|_| "relay unavailable")?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| "relay unavailable")?;
-    stream
-        .set_write_timeout(Some(CALL_TIMEOUT))
-        .map_err(|_| "relay unavailable")?;
-    pass::write_frame(&mut stream, &request).map_err(|_| "relay unavailable")?;
-    match pass::read_frame(&mut stream).map_err(|_| "relay unavailable")? {
+    let deadline = Instant::now() + timeout;
+    match pass::exchange(&socket_path()?, &request, deadline).map_err(|_| "relay unavailable")? {
         Response::Ok => Ok(()),
-        Response::Flushed { published, failed } if failed == 0 => {
+        Response::Flushed {
+            published,
+            failed: 0,
+        } => {
             println!("stoop: relay: published {published} passes");
             Ok(())
         }
@@ -180,8 +176,11 @@ fn serve_child() -> i32 {
         Err(_) => failure("unavailable", "relay failed to start"),
     };
     let ok = matches!(ready, Response::Ok);
-    if pass::write_frame(&mut std::io::stdout().lock(), &ready).is_err() || !ok {
-        return 1;
+    {
+        let mut output = std::io::stdout().lock();
+        if pass::write_frame(&mut output, &ready).is_err() || output.flush().is_err() || !ok {
+            return 1;
+        }
     }
     // The server thread owns the listener and queue; keep this process alive.
     loop {
@@ -297,7 +296,7 @@ fn executable_identity() -> Result<(u64, u64), String> {
         .map_err(|_| "cannot identify relay executable".into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn executable_identity() -> Result<(u64, u64), String> {
     std::env::current_exe()
         .and_then(fs::metadata)
@@ -305,8 +304,13 @@ fn executable_identity() -> Result<(u64, u64), String> {
         .map_err(|_| "cannot identify relay executable".into())
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn executable_identity() -> Result<(u64, u64), String> {
+    Err("relay peer identity is not supported on this platform".into())
+}
+
 #[cfg(target_os = "linux")]
-fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<bool> {
+fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
     let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the socket, output buffer and length are valid for getsockopt.
@@ -328,12 +332,49 @@ fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<bool> {
         return None;
     }
     let executable = fs::metadata(format!("/proc/{}/exe", credentials.pid)).ok()?;
-    Some(identity(&executable) == expected)
+    Some((identity(&executable) == expected, credentials.pid))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn peer(_stream: &UnixStream, _expected: (u64, u64)) -> Option<bool> {
-    // A platform without a verified peer PID must not accept mutations.
+#[cfg(target_os = "macos")]
+fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
+    let mut uid = 0;
+    let mut gid = 0;
+    // SAFETY: the socket and output pointers are valid.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0
+        || uid != unsafe { libc::geteuid() }
+    {
+        return None;
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the socket, PID buffer and length are valid for getsockopt.
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    } != 0
+        || length as usize != std::mem::size_of::<libc::pid_t>()
+        || pid <= 0
+    {
+        return None;
+    }
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: path is a writable buffer of the supplied size.
+    let count = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if count <= 0 {
+        return None;
+    }
+    let path = OsStr::from_bytes(&path[..count as usize]);
+    let metadata = fs::metadata(path).ok()?;
+    Some((identity(&metadata) == expected, pid))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer(_stream: &UnixStream, _expected: (u64, u64)) -> Option<(bool, i32)> {
     None
 }
 
@@ -531,16 +572,27 @@ struct Server {
     progress: Arc<Progress>,
     executable: (u64, u64),
     pathsets: Mutex<HashMap<String, (Instant, Vec<Pathset>)>>,
-    uploads: Mutex<HashMap<String, Upload>>,
+    uploads: Mutex<HashMap<(i32, String), Upload>>,
     blobs: Mutex<HashMap<String, Blob>>,
     stopped: AtomicBool,
     clients: AtomicUsize,
 }
 
 enum Work {
-    Blob { hash: String, size: u64, file: Blob },
-    Publish(Envelope),
-    Contradict { key: String, signature: String },
+    Blob {
+        owner: i32,
+        hash: String,
+        size: u64,
+        file: Blob,
+    },
+    Publish {
+        owner: i32,
+        envelope: Envelope,
+    },
+    Contradict {
+        key: String,
+        signature: String,
+    },
 }
 #[derive(Default)]
 struct Counts {
@@ -569,24 +621,34 @@ fn enqueue(server: &Server, work: Work) -> Response {
 }
 
 fn work_queue(rx: mpsc::Receiver<Work>, service: Arc<Service>, progress: Arc<Progress>) {
-    let mut failed_blobs = HashSet::new();
+    let mut failed_blobs: HashMap<i32, HashSet<String>> = HashMap::new();
     while let Ok(work) = rx.recv() {
         let mut published = false;
         let result = match work {
-            Work::Blob { hash, size, file } => {
+            Work::Blob {
+                owner,
+                hash,
+                size,
+                file,
+            } => {
                 let result = file
                     .lock()
                     .map_err(|_| "blob unavailable")
                     .and_then(|mut file| service.upload(&hash, size, &mut file));
                 if result.is_ok() {
-                    failed_blobs.remove(&hash);
+                    if let Some(failed) = failed_blobs.get_mut(&owner) {
+                        failed.remove(&hash);
+                    }
                 } else {
-                    failed_blobs.insert(hash);
+                    failed_blobs.entry(owner).or_default().insert(hash);
                 }
                 result
             }
-            Work::Publish(envelope) => {
-                if !failed_blobs.is_empty() {
+            Work::Publish { owner, envelope } => {
+                if failed_blobs
+                    .remove(&owner)
+                    .is_some_and(|failed| !failed.is_empty())
+                {
                     Err("an earlier blob failed")
                 } else {
                     let result = service.api(
@@ -649,7 +711,7 @@ fn flush(server: &Server, ms: u64) -> Response {
 }
 
 fn handle(mut stream: UnixStream, server: &Arc<Server>) {
-    let Some(trusted) = peer(&stream, server.executable) else {
+    let Some((trusted, owner)) = peer(&stream, server.executable) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
@@ -696,7 +758,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
                 if let Ok(mut cache) = server.pathsets.lock() {
                     cache.remove(&envelope.key);
                 }
-                enqueue(server, Work::Publish(envelope))
+                enqueue(server, Work::Publish { owner, envelope })
             }
         }
         Request::Contradict { key, signature } => {
@@ -718,7 +780,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             if !trusted {
                 failure("forbidden", "untrusted peer")
             } else {
-                blob_put(server, hash, offset, total, &data)
+                blob_put(server, owner, hash, offset, total, &data)
             }
         }
         Request::BlobGet {
@@ -740,6 +802,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
                     Ok(passes) => Response::Found { passes },
                     _ => failure("unavailable", "invalid service response"),
                 },
+                Ok((404, _)) => Response::Found { passes: Vec::new() },
                 _ => failure("unavailable", "pass service unavailable"),
             }
         }
@@ -782,6 +845,9 @@ fn pathsets(server: &Server, key: String) -> Response {
                 Response::Pathsets { pathsets }
             }
             _ => failure("unavailable", "invalid service response"),
+        },
+        Ok((404, _)) => Response::Pathsets {
+            pathsets: Vec::new(),
         },
         _ => failure("unavailable", "pass service unavailable"),
     }
@@ -826,7 +892,14 @@ fn temporary_file() -> Result<File, &'static str> {
     Err("cannot create temporary blob")
 }
 
-fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &str) -> Response {
+fn blob_put(
+    server: &Server,
+    owner: i32,
+    hash: String,
+    offset: u64,
+    total: u64,
+    encoded: &str,
+) -> Response {
     if !valid_hash(&hash) || total > pass::MAX_BLOB_SIZE {
         return failure("invalid", "invalid blob identity or size");
     }
@@ -844,6 +917,7 @@ fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &st
     let Ok(mut uploads) = server.uploads.lock() else {
         return failure("unavailable", "blob cache unavailable");
     };
+    let upload_key = (owner, hash.clone());
     if offset == 0 {
         if uploads.len() >= 256 {
             return failure("unavailable", "too many in-progress blobs");
@@ -852,11 +926,11 @@ fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &st
             Ok(file) => file,
             Err(message) => return failure("unavailable", message),
         };
-        if uploads.contains_key(&hash) {
+        if uploads.contains_key(&upload_key) {
             return failure("invalid", "blob upload already in progress");
         }
         uploads.insert(
-            hash.clone(),
+            upload_key.clone(),
             Upload {
                 file,
                 expected: total,
@@ -865,14 +939,14 @@ fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &st
             },
         );
     }
-    let Some(upload) = uploads.get_mut(&hash) else {
+    let Some(upload) = uploads.get_mut(&upload_key) else {
         return failure("invalid", "blob upload not started");
     };
     if upload.received != offset || upload.expected != total {
         return failure("invalid", "blob chunks are out of order");
     }
     if upload.file.write_all(&data).is_err() {
-        uploads.remove(&hash);
+        uploads.remove(&upload_key);
         return failure("unavailable", "cannot store blob");
     }
     upload.hasher.update(&data);
@@ -880,7 +954,7 @@ fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &st
     if upload.received != total {
         return Response::Ok;
     }
-    let Some(upload) = uploads.remove(&hash) else {
+    let Some(upload) = uploads.remove(&upload_key) else {
         return failure("unavailable", "blob upload disappeared");
     };
     if upload.hasher.finalize().to_hex().as_str() != hash {
@@ -890,6 +964,7 @@ fn blob_put(server: &Server, hash: String, offset: u64, total: u64, encoded: &st
     let result = enqueue(
         server,
         Work::Blob {
+            owner,
             hash: hash.clone(),
             size: total,
             file: Arc::clone(&file),
@@ -958,5 +1033,423 @@ fn failure(code: &str, message: &str) -> Response {
     Response::Error {
         code: code.into(),
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+            if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() - header_end < length {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+        bytes
+    }
+
+    fn fake_service(status: u16, delay: Duration) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_request(&mut stream);
+            std::thread::sleep(delay);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            bytes
+        });
+        (origin, thread)
+    }
+
+    fn fixture(origin: String) -> Server {
+        let service = Arc::new(Service {
+            origin,
+            credentials: Some(Credentials::from_parts(
+                "fixture-url".into(),
+                "fixture-token".into(),
+            )),
+            token: Mutex::new(Some((
+                "header.payload.signature".into(),
+                Instant::now() + Duration::from_secs(60),
+            ))),
+        });
+        let (queue, rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        let progress = Arc::new(Progress::default());
+        std::thread::spawn({
+            let service = Arc::clone(&service);
+            let progress = Arc::clone(&progress);
+            move || work_queue(rx, service, progress)
+        });
+        Server {
+            service,
+            queue,
+            progress,
+            executable: (0, 0),
+            pathsets: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            blobs: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+        }
+    }
+
+    fn envelope() -> Envelope {
+        Envelope {
+            key: "key".into(),
+            signature: "s-signature".into(),
+            pathset: Pathset {
+                id: "ps-pathset".into(),
+                paths: Vec::new(),
+            },
+            content: "c-content".into(),
+            proof_hash: "0".repeat(64),
+            created: 1,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn slow_publish_stays_queued_after_flush_timeout() {
+        let (origin, service) = fake_service(204, Duration::from_millis(250));
+        let server = fixture(origin);
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Publish {
+                    owner: 1,
+                    envelope: envelope()
+                }
+            ),
+            Response::Queued
+        );
+        assert!(matches!(flush(&server, 20), Response::Error { code, .. } if code == "timeout"));
+        assert_eq!(
+            flush(&server, 3000),
+            Response::Flushed {
+                published: 1,
+                failed: 0
+            }
+        );
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"PUT /v1/passes HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn absent_pathsets_are_a_cache_miss() {
+        let (origin, service) = fake_service(404, Duration::ZERO);
+        let server = fixture(origin);
+        assert_eq!(
+            pathsets(&server, "key".into()),
+            Response::Pathsets {
+                pathsets: Vec::new()
+            }
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn blob_finalizes_before_its_pass_is_published() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let upload_url = format!("{origin}/signed-upload");
+        let payload = b"output bytes";
+        let hash = blake3::hash(payload).to_hex().to_string();
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stage in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let body = if stage == 0 {
+                    json!({
+                        "exists": false,
+                        "url": upload_url,
+                        "headers": {
+                            "Content-Length": payload.len().to_string(),
+                            "x-goog-if-generation-match": "0"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                let status = if stage <= 1 { 200 } else { 204 };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let server = fixture(origin);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-order-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        file.write_all(payload).unwrap();
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Blob {
+                    owner: 1,
+                    hash: hash.clone(),
+                    size: payload.len() as u64,
+                    file: Arc::new(Mutex::new(file))
+                }
+            ),
+            Response::Queued
+        );
+        let mut proof = envelope();
+        proof.proof_hash = hash;
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Publish {
+                    owner: 1,
+                    envelope: proof
+                }
+            ),
+            Response::Queued
+        );
+        assert_eq!(
+            flush(&server, 3000),
+            Response::Flushed {
+                published: 1,
+                failed: 0
+            }
+        );
+        let requests = service.join().unwrap();
+        assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
+        assert!(requests[1].starts_with(b"PUT /signed-upload "));
+        assert!(requests[1].ends_with(payload));
+        assert!(!String::from_utf8_lossy(&requests[1])
+            .to_ascii_lowercase()
+            .contains("authorization:"));
+        assert!(requests[2].starts_with(b"POST /v1/blobs:finalize "));
+        assert!(requests[3].starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn failed_blob_blocks_only_its_own_publication() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for status in [503, 204] {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request(&mut stream));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let server = fixture(origin);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-failed-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Blob {
+                    owner: 1,
+                    hash: "0".repeat(64),
+                    size: 0,
+                    file: Arc::new(Mutex::new(file))
+                }
+            ),
+            Response::Queued
+        );
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Publish {
+                    owner: 1,
+                    envelope: envelope()
+                }
+            ),
+            Response::Queued
+        );
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Publish {
+                    owner: 2,
+                    envelope: envelope()
+                }
+            ),
+            Response::Queued
+        );
+        assert_eq!(
+            flush(&server, 3000),
+            Response::Flushed {
+                published: 1,
+                failed: 2
+            }
+        );
+        let requests = service.join().unwrap();
+        assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
+        assert!(requests[1].starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn signed_upload_streams_the_open_file_and_headers() {
+        let (origin, service) = fake_service(204, Duration::ZERO);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-upload-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        let data = b"verified binary payload \0\xfe";
+        file.write_all(data).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let length = data.len().to_string();
+        let headers = [
+            ("Content-Length", length.as_str()),
+            ("x-goog-if-generation-match", "0"),
+        ];
+        let code = http::request(
+            http::Request {
+                method: "PUT",
+                url: &origin,
+                headers: &headers,
+                body: Body::File(&file),
+                max_response: 4096,
+                deadline: Instant::now() + CALL_TIMEOUT,
+            },
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(code, 204);
+        let request = service.join().unwrap();
+        let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&request[header_end..], data);
+        assert!(String::from_utf8_lossy(&request[..header_end])
+            .to_ascii_lowercase()
+            .contains("x-goog-if-generation-match: 0"));
+    }
+
+    #[test]
+    fn token_request_uses_service_origin_as_audience() {
+        const MARKER: &str = "STOOP_RELAY_TOKEN_CAPTURE";
+        if std::env::var_os(MARKER).is_some() {
+            let credentials = Credentials::from_parts(
+                "https://pipelines.actions.githubusercontent.com/token".into(),
+                "request-token".into(),
+            );
+            assert_eq!(
+                send::token(
+                    &credentials,
+                    "https://passes.example.org",
+                    Instant::now() + CALL_TIMEOUT,
+                )
+                .unwrap(),
+                "header.payload.signature"
+            );
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "stoop-relay-token-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let curl = directory.join("curl");
+        let capture = directory.join("config");
+        fs::write(
+            &curl,
+            "#!/bin/sh\n/bin/cat > \"$STOOP_RELAY_TOKEN_CAPTURE\"\nprintf '%s\\n200' '{\"value\":\"header.payload.signature\"}'\n",
+        ).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::tests::token_request_uses_service_origin_as_audience",
+            ])
+            .env(MARKER, &capture)
+            .env("PATH", &directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config = fs::read_to_string(capture).unwrap();
+        assert!(config.contains("audience=https%3A%2F%2Fpasses.example.org"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn service_origin_is_the_oidc_audience() {
+        assert_eq!(
+            http::service_origin("https://passes.example.org:443"),
+            Some("https://passes.example.org:443")
+        );
+        assert_eq!(
+            http::service_origin("https://passes.example.org/path"),
+            None
+        );
+        assert_eq!(
+            http::service_origin("https://user@passes.example.org"),
+            None
+        );
     }
 }
