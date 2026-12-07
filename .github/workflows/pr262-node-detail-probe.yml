@@ -1,0 +1,154 @@
+name: PR262 Node mapping detail
+on:
+  push:
+    branches: [probe/pr262-node-detail]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: macOS Node mapping (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [candidate, baseline]
+    env:
+      STOOP_REQUIRE_SHIM_NODE: '1'
+      STOOP_MACOS_TRACE: dtrace
+      STOOP_REQUIRE_DTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.target == 'candidate' && github.sha || 'f44d069b4001cce4f7365bc88f90e6cfc5330dc3' }}
+          path: project
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: project
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install locked tool fixtures
+        working-directory: project
+        run: |
+          npm ci --prefix tests/fixtures/shim/node/tooling --no-audit --no-fund
+          cd tests/fixtures/shim/node/pnp
+          node ../tooling/node_modules/@yarnpkg/cli-dist/bin/yarn.js install --immutable
+      - name: Compile fixture
+        working-directory: project
+        run: cargo test --locked --features fault-injection --test shim_node --no-run
+      - name: Capture Node mapping
+        shell: bash
+        run: |
+          set +e
+          cat > "$RUNNER_TEMP/node-sidecar.d" <<'DTRACE'
+          #pragma D option quiet
+          #pragma D option strsize=1024
+          #pragma D option bufsize=16m
+          #pragma D option dynvarsize=64m
+          #pragma D option switchrate=10ms
+          uint64_t image[pid_t];
+          int seen[pid_t, uint64_t, uint64_t];
+          BEGIN { printf("START\t%llu\t%d\n", (uint64_t)timestamp, (int)$target); }
+          syscall:::entry
+          /(pid == $target || progenyof($target)) && seen[pid, image[pid], (uint64_t)tid] == 0/
+          {
+              seen[pid, image[pid], (uint64_t)tid] = 1;
+              printf("THREAD\t%llu\t%d\t%llu\t%s\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)curpsinfo->pr_nlwp);
+          }
+          proc:::create
+          /(pid == $target || progenyof($target)) && arg0 != 0/
+          {
+              printf("BIRTH\t%llu\t%d\t%d\t%s\n", (uint64_t)timestamp, (int)pid, (int)args[0]->pr_pid, execname);
+          }
+          proc:::exec-success
+          /(pid == $target || progenyof($target))/
+          {
+              image[pid] = image[pid] + 1;
+              printf("EXECOK\t%llu\t%d\t%llu\t%s\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname);
+          }
+          syscall::shm_open:entry
+          /(pid == $target || progenyof($target)) && arg0 != 0/
+          {
+              printf("SHM_ENTRY\t%llu\t%d\t%llu\t%s\t%s\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, copyinstr(arg0));
+          }
+          syscall::shm_open:return
+          /(pid == $target || progenyof($target))/
+          {
+              printf("SHM_RETURN\t%llu\t%d\t%llu\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)arg1, (int)errno);
+          }
+          syscall::mmap:entry
+          /(pid == $target || progenyof($target)) && (int)arg4 >= 0/
+          {
+              self->mmap_fd = (int)arg4 + 1;
+              printf("MMAP\t%llu\t%d\t%llu\t%s\t%d\t%d\t%d\t%llu\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)arg4, (int)arg2, (int)arg3, (uint64_t)arg1, (int)curpsinfo->pr_nlwp);
+          }
+          syscall::mmap:return
+          /self->mmap_fd != 0/
+          {
+              printf("MMAP_RETURN\t%llu\t%d\t%llu\t%s\t%d\t%lld\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)(self->mmap_fd - 1), (int64_t)arg1, (int)errno, (int)curpsinfo->pr_nlwp);
+              self->mmap_fd = 0;
+          }
+          syscall::close:entry, syscall::close_nocancel:entry
+          /(pid == $target || progenyof($target))/
+          {
+              self->close_fd = (int)arg0 + 1;
+              printf("CLOSE\t%llu\t%d\t%llu\t%s\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)arg0);
+          }
+          syscall::close:return, syscall::close_nocancel:return
+          /self->close_fd != 0/
+          {
+              printf("CLOSE_RETURN\t%llu\t%d\t%llu\t%s\t%d\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, (int)(self->close_fd - 1), (int)arg1, (int)errno);
+              self->close_fd = 0;
+          }
+          syscall::open:entry, syscall::open_nocancel:entry, syscall::openat:entry, syscall::openat_nocancel:entry
+          /(pid == $target || progenyof($target))/
+          {
+              printf("OPEN_ENTRY\t%llu\t%d\t%llu\t%s\t%s\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, probefunc);
+          }
+          syscall::dup:entry, syscall::dup2:entry, syscall::fcntl:entry, syscall::fcntl_nocancel:entry, syscall::recvmsg:entry, syscall::recvmsg_nocancel:entry, syscall::recvmsg_x:entry
+          /(pid == $target || progenyof($target))/
+          {
+              self->op = 1;
+              printf("FDOP_ENTRY\t%llu\t%d\t%llu\t%s\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, probefunc, (int)arg0, (int)arg1);
+          }
+          syscall::dup:return, syscall::dup2:return, syscall::fcntl:return, syscall::fcntl_nocancel:return, syscall::recvmsg:return, syscall::recvmsg_nocancel:return, syscall::recvmsg_x:return
+          /self->op/
+          {
+              printf("FDOP_RETURN\t%llu\t%d\t%llu\t%s\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, probefunc, (int)arg1, (int)errno);
+              self->op = 0;
+          }
+          syscall::open:return, syscall::open_nocancel:return, syscall::openat:return, syscall::openat_nocancel:return
+          /(pid == $target || progenyof($target))/
+          {
+              printf("OPEN_RETURN\t%llu\t%d\t%llu\t%s\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (uint64_t)tid, execname, probefunc, (int)arg1, (int)errno);
+          }
+          DTRACE
+          cat > "$RUNNER_TEMP/node-target.sh" <<'SCRIPT'
+          #!/bin/bash
+          cd "$GITHUB_WORKSPACE/project" || exit 1
+          cargo test --locked --features fault-injection --test shim_node node_yarn_pnp_preload_order -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/node-test.log" 2>&1
+          echo "$?" > "$RUNNER_TEMP/node-test.status"
+          SCRIPT
+          target="sudo -n -u $(id -un) env HOME=$HOME PATH=$PATH GITHUB_WORKSPACE=$GITHUB_WORKSPACE RUNNER_TEMP=$RUNNER_TEMP STOOP_MACOS_TRACE=dtrace STOOP_REQUIRE_DTRACE=1 STOOP_REQUIRE_SHIM_NODE=1 /bin/bash $RUNNER_TEMP/node-target.sh"
+          sudo -n /usr/sbin/dtrace -q -o "$RUNNER_TEMP/node-sidecar.log" -s "$RUNNER_TEMP/node-sidecar.d" -c "$target"
+          tracer_status=$?
+          echo '=== TEST OUTPUT ==='
+          cat "$RUNNER_TEMP/node-test.log"
+          echo '=== SIDECAR OUTPUT ==='
+          cat "$RUNNER_TEMP/node-sidecar.log"
+          printf 'tracer_status=%s test_status=%s\n' "$tracer_status" "$(cat "$RUNNER_TEMP/node-test.status")"
+          [ "$tracer_status" -eq 0 ] || exit 1
+          [ "$(cat "$RUNNER_TEMP/node-test.status")" -eq 0 ]
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr262-node-mapping-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/node-sidecar.d
+            ${{ runner.temp }}/node-sidecar.log
+            ${{ runner.temp }}/node-target.sh
+            ${{ runner.temp }}/node-test.log
+            ${{ runner.temp }}/node-test.status
+          if-no-files-found: warn

@@ -188,7 +188,7 @@ struct SpawnInfo {
     actions: BTreeMap<u32, Action>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FdWriteKind {
     Metadata,
     Truncate,
@@ -1188,6 +1188,10 @@ impl Observer {
                         Some(_) => None,
                     };
                     if let Some(guard) = guard {
+                        eprintln!(
+                            "PR262_GUARD ts={ts} pid={pid} tid={tid} fd={} guard={guard}",
+                            pending.fd
+                        );
                         self.fd_write_unknown(pending.fd, guard);
                     }
                 }
@@ -1350,7 +1354,8 @@ impl Observer {
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd));
-                if matches!(entry, Some(Fd::SharedMemory { .. })) {
+                if let Some(Fd::SharedMemory { _name }) = entry {
+                    eprintln!("PR262_SHM_OP ts={ts} pid={pid} tid={tid} fd={fd} name={_name:?} kind={kind:?}");
                     if matches!(
                         kind,
                         FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
