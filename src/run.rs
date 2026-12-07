@@ -1835,6 +1835,7 @@ pub(crate) enum LaunchState {
     Finished { status: i32 },
 }
 
+#[cfg(unix)]
 type PassPreflight = Option<(
     String,
     Result<Vec<crate::pass::PathsetRef>, (String, String)>,
@@ -1854,7 +1855,9 @@ struct Runtime {
     matched: Option<u64>,
     matched_signature: Option<String>,
     pass_unauthenticated: bool,
+    #[cfg(unix)]
     pass_preflight: PassPreflight,
+    #[cfg(unix)]
     pass_preflight_elapsed: Duration,
     compared: bool,
     command_duration_ms: Option<u64>,
@@ -4078,6 +4081,7 @@ fn verify_outside_restore(
 struct LookupControl {
     abandoned: AtomicBool,
     probe: Mutex<Option<u32>>,
+    #[cfg(unix)]
     preflight: PassPreflight,
 }
 
@@ -4139,6 +4143,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option<Lookup> {
     let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
+    #[cfg(unix)]
     let (preflight, preflight_elapsed) = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
         (
@@ -4146,6 +4151,8 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             runtime.pass_preflight_elapsed,
         )
     });
+    #[cfg(not(unix))]
+    let preflight_elapsed = Duration::ZERO;
     let mut remaining =
         (seconds != 0).then(|| Duration::from_secs(seconds).saturating_sub(preflight_elapsed));
     if remaining.is_some_and(|duration| duration.is_zero()) {
@@ -4156,6 +4163,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         let started = Instant::now();
         let deadline = remaining.and_then(|duration| started.checked_add(duration));
         let control = Arc::new(LookupControl {
+            #[cfg(unix)]
             preflight: preflight.clone(),
             ..LookupControl::default()
         });
@@ -4663,8 +4671,14 @@ fn lookup_worker(
     let mut hit_idx: Option<usize>;
     let mut pending_restore;
     let mut remote_import = None;
+    #[cfg(unix)]
     let mut shared_origins = HashMap::new();
+    #[cfg(not(unix))]
+    let shared_origins = HashMap::new();
+    #[cfg(unix)]
     let mut contested_by: Option<crate::pass::Origin> = None;
+    #[cfg(not(unix))]
+    let contested_by: Option<crate::pass::Origin> = None;
     let mut seen = Seen::default();
     loop {
         why = if refused {

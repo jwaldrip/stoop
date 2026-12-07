@@ -372,7 +372,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn shell_key(script: &str, matrix: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
-    for field in [script.as_bytes(), b"fixture", b"test", b""] {
+    h.update(b"stoop-sh-key-v2\0");
+    let body_hash = blake3::hash(script.as_bytes());
+    for field in [body_hash.as_bytes().as_slice(), b"fixture", b"test", b""] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field);
     }
@@ -954,6 +956,15 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oid_basis: Option<RecordedOidBasis>,
     }
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct RecordedShellIdentity {
+        body_hash: String,
+        workflow: String,
+        job: String,
+        cwd: String,
+        args: Vec<String>,
+        matrix: Option<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Proof {
         inputs: Vec<Input>,
@@ -974,6 +985,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        shell_identity: Option<RecordedShellIdentity>,
     }
     let scripts = ["cat in.txt > /dev/null\n", "true\n"];
     let w = Ws::new("remote-digests", &scripts);
@@ -1031,6 +1043,12 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 assert_eq!(bytes.pop(), Some(b']'));
                 bytes.extend_from_slice(b",{\"env_learned\":");
                 serde_json::to_writer(&mut bytes, learned).unwrap();
+                bytes.extend_from_slice(b"}]");
+            }
+            if let Some(identity) = &p.shell_identity {
+                assert_eq!(bytes.pop(), Some(b']'));
+                bytes.extend_from_slice(b",{\"shell_identity\":");
+                serde_json::to_writer(&mut bytes, identity).unwrap();
                 bytes.extend_from_slice(b"}]");
             }
             step["proof"] == format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
