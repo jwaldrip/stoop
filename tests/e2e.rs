@@ -1128,11 +1128,33 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
 fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do() {
     for (index, name) in ["HOSTNAME", "GITHUB_EVENT_NAME"].into_iter().enumerate() {
         let outside = Ws::new(&format!("outside-runner-{index}"));
-        let external = outside.root.with_extension("tool");
+        let external = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("stoop-external-env-{}-{index}", std::process::id()));
         fs::write(&external, name).unwrap();
         let path = external.to_str().unwrap();
         let command = ["cat", "in.txt", path];
         assert!(env_direct(&outside, "run", &[(name, "old")], &[], &command).contains("recorded"));
+        let proof: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                outside
+                    .root
+                    .with_extension("direct-store")
+                    .join("proofs/direct.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            proof["proofs"][0]["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|input| input["path"] == path),
+            "external file was not traced: {path}"
+        );
         let next = env_direct(&outside, "run", &[(name, "new")], &[], &command);
         assert!(skipped(&next), "{name}: {next}");
         fs::remove_file(external).unwrap();
@@ -1211,6 +1233,12 @@ fn external_implicit_and_forced_names_keep_their_negative_controls() {
     let forced = Ws::new("direct-forced-env");
     let options = ["--ignore-env", "SHLVL", "--env", "SHLVL"];
     assert!(env_direct(&forced, "run", &[("SHLVL", "1")], &options, &command).contains("recorded"));
+    let explain = env_direct(&forced, "explain", &[("SHLVL", "2")], &options, &command);
+    assert!(explain.contains("forced by --env"), "{explain}");
+    assert!(
+        !explain.contains("explicitly ignored by --ignore-env"),
+        "{explain}"
+    );
     assert!(!skipped(&env_direct(
         &forced,
         "run",
@@ -1224,6 +1252,11 @@ fn external_implicit_and_forced_names_keep_their_negative_controls() {
     let options = ["--ignore-env", "SHLVL"];
     assert!(
         env_direct(&ignored, "run", &[("SHLVL", "1")], &options, &command).contains("recorded")
+    );
+    let explain = env_direct(&ignored, "explain", &[("SHLVL", "2")], &options, &command);
+    assert!(
+        explain.contains("ignored env `SHLVL`: explicitly ignored by --ignore-env"),
+        "{explain}"
     );
     assert!(skipped(&env_direct(
         &ignored,

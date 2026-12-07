@@ -72,6 +72,7 @@ const LOGO = inline("stoop-logo-on-light.svg");
 const DOCS = [
   ["getting-started", "Getting started"],
   ["how-it-works", "How it works"],
+  ["environment", "Environment variables"],
   ["ci", "CI recipes"],
   ["cli", "CLI reference"],
   ["mcp", "MCP server"],
@@ -85,17 +86,18 @@ const DOCS = [
 // One line per page for the discovery files and the WebMCP index. These sentences are
 // metadata: they do not appear on the pages, whose own descriptions stay in <meta> tags.
 const SUMMARY = {
-  home: "stoop wraps a command, traces the files it reads, and skips it when none changed.",
-  "getting-started": "Install stoop, wrap a first command, and read the decision it prints.",
-  "how-it-works": "The tracer, the proof, the comparison, and every reason stoop runs instead of recording.",
-  ci: "Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite, and how proofs are shared.",
+  home: "Trace a command's inputs and skip it when they match.",
+  "getting-started": "Install stoop and wrap a first command.",
+  "how-it-works": "Traces, proofs, comparisons and recording refusals.",
+  environment: "How environment names count and how to declare them.",
+  ci: "CI recipes and proof sharing.",
   cli: "Every command, option, environment variable and exit code.",
   mcp: "Connect stoop to Claude Code, Cursor or VS Code over MCP, and why running commands is opt-in.",
   stoopignore: "Paths whose reads do not count, and outputs that need not stay in place.",
   "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   privacy: "What optional CI metrics contain, how the collector authenticates them, and what remains disabled.",
-  roadmap: "Where stoop is going. Nothing on it is built yet.",
+  roadmap: "Planned features and release history.",
 };
 
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied

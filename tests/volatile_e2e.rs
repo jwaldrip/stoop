@@ -307,6 +307,20 @@ fn learning_a_marker_gated_unnamed_name_does_not_invalidate_a_skip() {
 }
 
 #[test]
+fn restore_mode_does_not_let_runner_learning_invalidate_a_skip() {
+    let w = Ws::new("runner-learning-restore");
+    for i in 0..6 {
+        let stderr = w.run(&[("STOOP_ENV_COUNT_ALL", "1"), ("NSC_VM_ID", &opaque(i))]);
+        if i == 0 {
+            assert!(stderr.contains("recorded"), "{stderr}");
+        } else {
+            assert!(skipped(&stderr), "{stderr}");
+        }
+    }
+    assert!(w.history("NSC_VM_ID")["learned"].is_number());
+}
+
+#[test]
 fn a_repeated_value_revokes_learning_without_invalidating_the_proof() {
     let w = Ws::new("revoke");
     for i in 0..4 {

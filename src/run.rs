@@ -845,6 +845,66 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn moved_checkout_rechecks_a_now_unset_previously_ignored_runner_name() {
+        let root = std::env::temp_dir().join(format!("stoop-env-moved-{}", std::process::id()));
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let file = second.join("config");
+        std::fs::write(&file, b"GITHUB_MODE").unwrap();
+        let input = Input {
+            path: file.to_string_lossy().into_owned(),
+            id: format!("f:{}", blake3::hash(b"GITHUB_MODE").to_hex()),
+            oid: None,
+            oid_basis: None,
+        };
+        let opts = Opts::default();
+        let relevance = crate::env_relevance::record(
+            &first,
+            std::slice::from_ref(&input),
+            &["GITHUB_MODE".into()],
+            &command_mentions(&opts),
+            &[],
+            &BTreeMap::new(),
+        );
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "env": {}, "inputs": [input],
+            "env_relevance": relevance
+        }))
+        .unwrap();
+        let store = Store::new(root.join("store"));
+        let rel = String::new();
+        let scope = None;
+        let full_reason = None;
+        let hook = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &opts,
+            cwd: &second,
+            root: &second,
+            rel_cwd: &rel,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: vec![],
+            env_learned: vec![],
+            salt: &salt,
+            remote: None,
+        };
+        let comparison = relevant_environment(&cx, &proof).unwrap();
+        assert_ne!(comparison.saved, comparison.current);
+        assert_eq!(comparison.current["GITHUB_MODE"], ENV_UNSET);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
         let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3854,7 +3914,7 @@ fn env_policy(
     let count_all = crate::env_relevance::count_all();
     let track_exclusions = count_all || full_environment;
     let markers = volatile::markers_set();
-    env_policy_with(
+    let mut policy = env_policy_with(
         reasons,
         &cx.env_now,
         if track_exclusions {
@@ -3873,7 +3933,16 @@ fn env_policy(
                 && !crate::env_relevance::requires_mention(name)
                 && volatile::unvouched(name, std::env::var_os(env_name(name)).as_deref(), &markers)
         },
-    )
+    );
+    if !full_environment {
+        policy
+            .excluded
+            .retain(|name| !crate::env_relevance::runner_volatile(name));
+        policy
+            .learned
+            .retain(|name| !crate::env_relevance::runner_volatile(name));
+    }
+    policy
 }
 
 /// Compare only names the recorded command could read. Explicit exclusions win
@@ -3889,6 +3958,12 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         .env_now
         .keys()
         .chain(relevance.reasons.keys())
+        .chain(
+            relevance
+                .ignored
+                .iter()
+                .filter(|name| crate::env_relevance::runner_volatile(name)),
+        )
         .chain(o.env.iter())
         .filter(|name| included(name))
         .cloned()
@@ -3921,6 +3996,11 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
             current
                 .entry(name.clone())
                 .or_insert_with(|| ENV_UNSET.to_owned());
+        }
+    }
+    for name in policy.reasons.keys() {
+        if !saved.contains_key(name) && !current.contains_key(name) {
+            current.insert(name.clone(), ENV_UNSET.to_owned());
         }
     }
     Some(EnvComparison {
@@ -4571,6 +4651,14 @@ fn lookup_worker(
                         if env_is_included(o, name) && !env.reasons.contains_key(name) {
                             eprintln!(
                                 "  ignored env `{}`: not named by the command or its qualifying files",
+                                volatile::safe(name)
+                            );
+                        }
+                    }
+                    for name in &o.ignore_env {
+                        if !o.env.contains(name) {
+                            eprintln!(
+                                "  ignored env `{}`: explicitly ignored by --ignore-env",
                                 volatile::safe(name)
                             );
                         }

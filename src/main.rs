@@ -199,9 +199,9 @@ BLIND SPOTS
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
   Environment names count when the command or its inputs name them, a runtime
-  hook observes them, or they are implicit tool settings. Runner names only
-  count as file mentions inside the repository. A tool can read an unnamed
-  variable and cause a stale skip; use --env NAME for that dependency.
+  hook observes them, or they are implicit tool settings. In ordinary runs,
+  runner names only count as file mentions inside the repository. A tool can
+  read an unnamed variable and cause a stale skip; use --env NAME for it.
   --ignore-env NAME exempts one, unless --env also names it.
   STOOP_ENV_COUNT_ALL=1 restores counting unnamed non-runner names;
   STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.

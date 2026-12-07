@@ -208,6 +208,9 @@ fn static_value(v: &Value) -> Result<Value, String> {
 fn env(v: Option<&Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (k, v) in object(v, "env")? {
+        if k.contains("${{") {
+            return Err("expression in environment key".into());
+        }
         if k == "STOOP_ENV_COUNT_ALL" {
             let valid = match v {
                 Value::Null => true,
@@ -1488,6 +1491,28 @@ mod tests {
         }
         let legacy = fixture("    env: {STOOP_ENV_SCAN_ALL: '1'}\n", RUN);
         assert_eq!(base_key, key(&legacy));
+    }
+
+    #[test]
+    fn expression_environment_keys_block_planning() {
+        let env = "'${{ github.ref }}': '1'";
+        let workflow =
+            fixture("", RUN).replace("on: push\n", &format!("on: push\nenv: {{{env}}}\n"));
+        let job = fixture(&format!("    env: {{{env}}}\n"), RUN);
+        let step = fixture(
+            "",
+            &format!("      - run: cargo test\n        env: {{{env}}}\n"),
+        );
+        for text in [&workflow, &job, &step] {
+            let blocked = spec(text)
+                .blocked
+                .expect("dynamic environment key must block planning");
+            assert!(
+                blocked.detail.contains("expression in environment key"),
+                "{}",
+                blocked.detail
+            );
+        }
     }
 
     #[test]

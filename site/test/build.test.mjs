@@ -36,6 +36,16 @@ test("every page advertises its markdown twin, and the twin is served at that ad
   }
 });
 
+test("environment guide is indexed, linked from CI, and names both exclusion reasons", () => {
+  const page = index().pages.find((p) => p.path === "docs/environment.md");
+  assert.ok(page, "environment guide is in the docs index");
+  assert.ok(read("docs/ci.html").includes('href="environment.html"'));
+  const text = read("docs/environment.md");
+  assert.ok(text.includes("not named by the command or its qualifying files"));
+  assert.ok(text.includes("explicitly ignored by --ignore-env"));
+  assert.ok(text.includes("STOOP_ENV_COUNT_ALL=1"));
+});
+
 test("every page loads the WebMCP script, and no origin-trial tag appears unless a token is configured", () => {
   const configured = existsSync(join(SITE, "webmcp-origin-trial.txt"));
   for (const page of pagesOnly()) {

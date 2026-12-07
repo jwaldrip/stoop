@@ -204,9 +204,8 @@ pub(crate) fn implicit(name: &str) -> bool {
         "CARGO_",
         "RUSTUP_",
         "NODE_",
-        "NPM_CONFIG_",
-        "npm_config_",
         "PYTHON",
+        "PIP_",
         "CGO_",
         "PKG_CONFIG_",
         "CMAKE_",
@@ -216,7 +215,12 @@ pub(crate) fn implicit(name: &str) -> bool {
         "DYLD_",
         "BASH_FUNC_",
     ];
-    EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    EXACT.contains(&name)
+        || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || name
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"npm_config_"))
 }
 
 fn scannable(name: &str) -> bool {
@@ -249,6 +253,7 @@ struct Scan {
     reasons: BTreeMap<String, String>,
     complete: bool,
     repository_complete: bool,
+    runner_repo_only: bool,
     shell_dump: bool,
 }
 
@@ -261,7 +266,7 @@ impl Scan {
     }
 
     fn complete_for(&self, name: &str) -> bool {
-        if runner_volatile(name) {
+        if self.runner_repo_only && runner_volatile(name) {
             self.repository_complete
         } else {
             self.complete
@@ -281,11 +286,18 @@ fn inside_repository(root: Option<&Path>, path: &Path) -> Option<bool> {
 }
 
 /// Scan regular input bytes, including executable data, while verifying their proof hashes.
-fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
+fn scan(
+    root: &Path,
+    inputs: &[Input],
+    candidates: &[String],
+    runner_repo_only: bool,
+    detect_dump: bool,
+) -> Scan {
     let mut result = Scan {
         reasons: BTreeMap::new(),
         complete: true,
         repository_complete: true,
+        runner_repo_only,
         shell_dump: false,
     };
     let physical_root = std::fs::canonicalize(root).ok();
@@ -299,6 +311,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
                 .insert(name.clone(), "name cannot be scanned as text".into());
         }
     }
+    let only_runner_names = wanted.iter().all(|name| runner_volatile(name));
     // A binary may pass a pointer into the middle of a stored string.
     // Substring matching also works across arbitrary non-UTF-8 delimiters.
     let matcher = match regex::bytes::RegexSet::new(wanted.iter().map(|name| {
@@ -335,6 +348,9 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     for input in inputs {
         let path = from_key(root, &input.path);
         let inside = inside_repository(physical_root.as_deref(), &path);
+        if runner_repo_only && !detect_dump && only_runner_names && inside == Some(false) {
+            continue;
+        }
         let Some(expected_hash) = input
             .id
             .strip_prefix("f:")
@@ -358,7 +374,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
         }
         let mut hasher = blake3::Hasher::new();
         tail.clear();
-        let mut scan_shell = input.id.starts_with("f:");
+        let mut scan_shell = detect_dump && input.id.starts_with("f:");
         let mut first_chunk = true;
         let mut skip_shebang = false;
         let mut read_ok = true;
@@ -376,7 +392,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             }
             if first_chunk && bytes[..count].starts_with(b"#!") {
                 skip_shebang = true;
-                scan_shell = true;
+                scan_shell = detect_dump;
             } else if first_chunk && bytes[..count].contains(&0) {
                 // Shell commands cannot contain NUL. Binary strings such as "set"
                 // must not be interpreted as shell environment dumps.
@@ -399,7 +415,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
             }
             for index in matcher.matches(&window).iter() {
                 let name = wanted[index];
-                if !runner_volatile(name) || inside == Some(true) {
+                if !runner_repo_only || !runner_volatile(name) || inside == Some(true) {
                     result
                         .reasons
                         .entry(name.to_owned())
@@ -563,7 +579,7 @@ pub(crate) fn record(
     if dumps_environment {
         return record_full(root, inputs, candidates, mention, forced, observed);
     }
-    let mut scanned = scan(root, inputs, candidates);
+    let mut scanned = scan(root, inputs, candidates, true, true);
     if scanned.shell_dump {
         return record_full(root, inputs, candidates, mention, forced, observed);
     }
@@ -652,7 +668,7 @@ fn record_full_inner(
     observed: &BTreeMap<String, &'static str>,
     conservative: bool,
 ) -> EnvRelevance {
-    let scanned = scan(root, inputs, candidates);
+    let scanned = scan(root, inputs, candidates, false, true);
     let mut result = record_all(candidates, mention);
     result.reasons.retain(|name, reason| {
         if forced.contains(name) {
@@ -742,7 +758,7 @@ pub(crate) fn current(
             }
         }
         if !new_names.is_empty() {
-            let scanned = scan(root, inputs, &new_names);
+            let scanned = scan(root, inputs, &new_names, false, false);
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
@@ -770,7 +786,7 @@ pub(crate) fn current(
             relevant.insert(name.clone(), reason.into());
         } else if let Some(reason) = saved.reasons.get(name) {
             relevant.insert(name.clone(), reason.clone());
-        } else if !ignored.contains(name.as_str()) {
+        } else if runner_volatile(name) || !ignored.contains(name.as_str()) {
             if (!saved.complete && !runner_volatile(name)) || !scannable(name) {
                 relevant.insert(
                     name.clone(),
@@ -782,7 +798,7 @@ pub(crate) fn current(
         }
     }
     if !maybe_new.is_empty() {
-        let scan = scan(root, inputs, &maybe_new);
+        let scan = scan(root, inputs, &maybe_new, true, false);
         for name in maybe_new {
             if let Some(reason) = scan.reasons.get(&name) {
                 relevant.insert(name, reason.clone());
@@ -1266,6 +1282,8 @@ mod tests {
             "PS4",
             "NPM_CONFIG_REGISTRY",
             "npm_config_ignore_scripts",
+            "Npm_Config_ignore_scripts",
+            "PIP_REQUIRE_VIRTUALENV",
             "PNPM_HOME",
             "BASH_FUNC_fixture%%",
         ];
@@ -1578,6 +1596,54 @@ mod tests {
             let proof = record(&repo.0, &[], &candidates, &command, &[]);
             assert_eq!(proof.reasons[name], "named in command");
         }
+    }
+
+    #[test]
+    fn full_environment_keeps_outside_runner_mentions() {
+        let repo = Fixture::new();
+        let outside = Fixture::new();
+        let mut tool = outside.file("tool", b"GITHUB_MODE");
+        tool.path = outside.0.join("tool").to_string_lossy().into_owned();
+        let candidates = names(&["GITHUB_MODE"]);
+        let ordinary = record(
+            &repo.0,
+            std::slice::from_ref(&tool),
+            &candidates,
+            "run",
+            &[],
+        );
+        assert!(!ordinary.reasons.contains_key("GITHUB_MODE"));
+        let full = record_full(&repo.0, &[tool], &candidates, "run", &[]);
+        assert!(full.reasons["GITHUB_MODE"].starts_with("named in file "));
+    }
+
+    #[test]
+    fn ignored_runner_names_are_rechecked_in_a_different_checkout() {
+        let first = Fixture::new();
+        let second = Fixture::new();
+        let mut input = second.file("config", b"GITHUB_MODE");
+        input.path = second.0.join("config").to_string_lossy().into_owned();
+        let candidates = names(&["GITHUB_MODE"]);
+        let proof = record(
+            &first.0,
+            std::slice::from_ref(&input),
+            &candidates,
+            "run",
+            &[],
+        );
+        assert!(!proof.reasons.contains_key("GITHUB_MODE"));
+        let same = current(
+            &first.0,
+            std::slice::from_ref(&input),
+            &proof,
+            &candidates,
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert!(!same.contains_key("GITHUB_MODE"));
+        let moved = current(&second.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        assert!(moved["GITHUB_MODE"].starts_with("named in file "));
     }
 
     #[test]

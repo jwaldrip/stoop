@@ -1978,7 +1978,7 @@ mod tests {
     #[test]
     fn legacy_proof_resaves_byte_for_byte_without_duration() {
         let store = store("legacy-duration-bytes");
-        let before = br#"{"v":8,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
+        let before = br#"{"v":9,"key":"k","proofs":[{"created":1,"argv":["x"],"cwd":null,"scope":null,"provenance":null,"env":{},"inputs":[{"path":"a","id":"f:1","oid":null}],"outputs":[],"removed":[],"ignore":null,"allow_network":null,"priors":[{"path":"prior","id":"f:2","oid":null}],"unplannable":[],"probes":{},"env_excluded":[]}]}"#;
         let old = ProofFile::decode(before).unwrap();
         assert_eq!(old.proofs[0].duration_ms, None);
         store.save("k", old.proofs[0].clone()).unwrap();
