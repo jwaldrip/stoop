@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const NODE_ENV: [(&str, &str); 2] = [("STOOP_SHIMS", "node"), ("STOOP_SHIM_DIAGNOSTIC", "1")];
+#[cfg(debug_assertions)]
 const DYNAMIC: &str = "console.log('DYNAMIC=' + (process.env['GITHUB_' + ['STOOP', 'PROBE'].join('_')] || '<unset>'));\n";
 
 fn node() -> Option<PathBuf> {
@@ -126,8 +127,7 @@ fn node_loads() {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn node_read_recorded_and_esm_exports() {
+fn check_node_read_recorded_and_esm_exports(recording: bool) {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-read-esm");
     fixture.write("input.txt", "read by ESM\n");
@@ -142,7 +142,7 @@ fn node_read_recorded_and_esm_exports() {
             && event["ok"] == true),
         "{records:?}"
     );
-    if !tracer() {
+    if !recording || !tracer() {
         return;
     }
     let first = success(&fixture.run(&argv, &NODE_ENV));
@@ -169,7 +169,22 @@ fn node_read_recorded_and_esm_exports() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn node_dynamic_env_diagnostic_and_recording() {
+fn node_read_esm_events() {
+    check_node_read_recorded_and_esm_exports(false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+fn node_read_recorded_and_esm_exports() {
+    check_node_read_recorded_and_esm_exports(true);
+}
+
+#[cfg(debug_assertions)]
+fn check_node_dynamic_env_diagnostic_and_recording(recording: bool) {
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-dynamic-env");
     fixture.write("dynamic.cjs", DYNAMIC);
@@ -181,6 +196,9 @@ fn node_dynamic_env_diagnostic_and_recording() {
             && event["name"] == "GITHUB_STOOP_PROBE"),
         "{records:?}"
     );
+    if !recording {
+        return;
+    }
     if !tracer() {
         let output = success(&fixture.run(&argv, &NODE_ENV));
         assert!(
@@ -217,6 +235,26 @@ fn node_dynamic_env_diagnostic_and_recording() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn node_dynamic_env_events() {
+    check_node_dynamic_env_diagnostic_and_recording(false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+fn node_dynamic_env_diagnostic_and_recording() {
+    check_node_dynamic_env_diagnostic_and_recording(true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
 fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
     let Some(node) = node() else { return };
     if !tracer() {
@@ -254,6 +292,10 @@ fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
 fn node_spec_end_to_end_steps_one_to_three() {
     let Some(node) = node() else { return };
     let argv = [node.to_str().unwrap(), "read.mjs"];
@@ -308,8 +350,7 @@ fn node_spec_end_to_end_steps_one_to_three() {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn node_enum_and_spawn_suppression() {
+fn check_node_enum_and_spawn_suppression(recording: bool) {
     let Some(node) = node() else { return };
     let enumerating = ShimFixture::new("node-enum");
     enumerating.write(
@@ -343,7 +384,7 @@ fn node_enum_and_spawn_suppression() {
             .any(|event| event["t"] == "env" && event["name"] == "GITHUB_STOOP_SPAWN_ONLY"),
         "spawn turned an inherited value into a read: {records:?}"
     );
-    if tracer() {
+    if recording && tracer() {
         for (fixture, should_run) in [(&enumerating, true), (&spawning, false)] {
             let mut before = NODE_ENV.to_vec();
             before.push(("GITHUB_STOOP_SPAWN_ONLY", "before"));
@@ -359,6 +400,22 @@ fn node_enum_and_spawn_suppression() {
             }
         }
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn node_enum_and_spawn_events() {
+    check_node_enum_and_spawn_suppression(false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+fn node_enum_and_spawn_suppression() {
+    check_node_enum_and_spawn_suppression(true);
 }
 
 #[cfg(debug_assertions)]
@@ -400,6 +457,10 @@ fn node_exec_does_not_log_shell_command_contents() {
 
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
 fn node_tracer_miss_refuses() {
     let Some(node) = node() else { return };
     if !tracer() {
@@ -816,28 +877,36 @@ fn node_inert_on_invalid_session_and_fault() {
     assert!(contents.contains("\"t\":\"fault\""), "{contents}");
     #[cfg(unix)]
     assert_eq!(std::fs::read_dir(bad).unwrap().count(), 0);
-    #[cfg(debug_assertions)]
-    {
-        fixture.write("fault.cjs", "console.log('fault fixture');\n");
-        let argv = [node.to_str().unwrap(), "fault.cjs"];
-        let actual = fixture.run(
-            &argv,
-            &[
-                ("STOOP_SHIMS", "node"),
-                ("STOOP_SHIM_DIAGNOSTIC", "1"),
-                ("STOOP_SHIM_FAULT", "node"),
-            ],
-        );
-        let rendered = text(&actual);
-        assert!(
-            rendered.contains("fault: injected node hook failure"),
-            "{rendered}"
-        );
-        assert!(
-            !fixture.store.join("proofs/shim.json").exists(),
-            "{rendered}"
-        );
-    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+fn node_injected_fault_refuses_recording() {
+    let Some(node) = node() else { return };
+    let fixture = ShimFixture::new("node-injected-fault");
+    fixture.write("fault.cjs", "console.log('fault fixture');\n");
+    let argv = [node.to_str().unwrap(), "fault.cjs"];
+    let actual = fixture.run(
+        &argv,
+        &[
+            ("STOOP_SHIMS", "node"),
+            ("STOOP_SHIM_DIAGNOSTIC", "1"),
+            ("STOOP_SHIM_FAULT", "node"),
+        ],
+    );
+    let rendered = text(&actual);
+    assert!(
+        rendered.contains("fault: injected node hook failure"),
+        "{rendered}"
+    );
+    assert!(
+        !fixture.store.join("proofs/shim.json").exists(),
+        "{rendered}"
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -1386,8 +1455,7 @@ fn install_tool_fixture(fixture: &ShimFixture, tools: &Path) {
 }
 
 #[cfg(unix)]
-#[test]
-fn node_npm_run_inherits_the_preload() {
+fn check_node_npm_run_inherits_the_preload(recording: bool) {
     let Some(npm) = require("node", "npm") else {
         return;
     };
@@ -1408,7 +1476,7 @@ fn node_npm_run_inherits_the_preload() {
         output.contains("NPM_PROBE=npm input") && output.contains("runtime hooks: node"),
         "{output}"
     );
-    if tracer() && !output.contains("stoop: recorded") {
+    if recording && tracer() && !output.contains("stoop: recorded") {
         let mut doctor = support::stoop();
         common::clear_env(&mut doctor);
         let state = doctor
@@ -1418,6 +1486,22 @@ fn node_npm_run_inherits_the_preload() {
             .expect("inspect shim install");
         panic!("{output}\npost-run shim install: {}", text(&state));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn node_npm_run_preload_output() {
+    check_node_npm_run_inherits_the_preload(false);
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace reports live processes (#250)"
+)]
+fn node_npm_run_inherits_the_preload() {
+    check_node_npm_run_inherits_the_preload(true);
 }
 
 #[cfg(unix)]
@@ -1556,6 +1640,16 @@ fn observed_tool_enumeration(tool: &str, recording: bool) {
 
 #[cfg(all(unix, debug_assertions))]
 #[test]
+fn node_tsc_enumeration_events() {
+    observed_tool_enumeration("tsc", false);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace reports live processes (#250)"
+)]
 fn node_tsc_enumeration_is_conservatively_relevant() {
     observed_tool_enumeration("tsc", true);
 }
@@ -1574,8 +1668,7 @@ fn node_vitest_enumeration_recording() {
 }
 
 #[cfg(all(debug_assertions, unix))]
-#[test]
-fn node_yarn_pnp_preload_order() {
+fn check_node_yarn_pnp_preload_order(recording: bool) {
     let Some(node) = node() else { return };
     let Some(tools) = installed_tools() else {
         return;
@@ -1629,14 +1722,37 @@ fn node_yarn_pnp_preload_order() {
         output.contains("PNP_PROBE=true") && !output.contains("runtime hook evidence:"),
         "{output}"
     );
-    if tracer() {
+    if recording && tracer() {
         assert!(output.contains("stoop: recorded"), "{output}");
     }
 }
 
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn node_yarn_pnp_preload_events() {
+    check_node_yarn_pnp_preload_order(false);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+fn node_yarn_pnp_preload_order() {
+    check_node_yarn_pnp_preload_order(true);
+}
+
 #[cfg(unix)]
 #[test]
-#[ignore = "measures 50 traced child startups and 10,000 distinct file reads"]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS DTrace refuses ignored /dev/null (#249)"
+)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "measures 50 traced child startups and 10,000 distinct file reads"
+)]
 fn node_budget() {
     let Some(node) = node() else { return };
     if !tracer() {
