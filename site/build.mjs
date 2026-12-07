@@ -95,7 +95,7 @@ const SUMMARY = {
   "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   privacy: "What optional CI metrics contain, how the collector authenticates them, and what remains disabled.",
-  roadmap: "Where stoop is going. Nothing on it is built yet.",
+  roadmap: "Where stoop is going and what has shipped.",
 };
 
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied
@@ -270,9 +270,8 @@ const collapse = (s) => s.replace(/\s+/g, " ").trim();
 // The home page's search lists every docs page with its one-line summary, so it never drifts
 // from DOCS. It sits in the top bar, which is chrome and stays out of the twin.
 const DOC_SEARCH = DOCS.map(([slug, title]) => `<li><a href="docs/${slug}.html">${title}<span>${SUMMARY[slug]}</span></a></li>`).join("\n        ");
-// The home page names the release from Cargo.toml and pins every action example to its tag. The
-// source carries a real release tag, so the docs-ref check (.github/check_doc_refs.py) can verify
-// it; the build moves each one to the current release.
+// Source examples carry a real release tag for the docs-ref check. Built examples
+// use the current Cargo.toml version on the home page and throughout the docs.
 const home = (() => {
   const { meta, body } = readPage(join(here, "pages", "index.html"));
   const html = finish(head({ title: meta.title, description: meta.description, root: "", canonical: "", markdown: `${SITE}/index.md` }) +
@@ -282,16 +281,18 @@ const home = (() => {
       .replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`));
   const left = /\{\{(?:logo|toggle|root|version|docsearch|collector)\}\}/.exec(html);
   if (left) throw new Error(`index.html: ${left[0]} was not filled in`);
-  const pin = /jwaldrip\/stoop@([^\s<"'&]*)/g;
-  for (const [, ref] of html.matchAll(pin)) if (ref !== `v${VERSION}`) throw new Error(`index.html: action pinned to ${ref}, expected the release tag v${VERSION}`);
   return { kind: "home", key: "index.html", path: "index.md", canonicalUrl: `${SITE}/`, meta, html };
 })();
 const docsPages = DOCS.map(([slug]) => {
   const { meta, body } = readPage(join(here, "pages", "docs", `${slug}.html`));
-  return { kind: "docs", slug, key: `docs/${slug}.html`, path: `docs/${slug}.md`, canonicalUrl: `${SITE}/docs/${slug}.html`, meta, html: finish(docsPage(slug, meta, body.replaceAll("{{root}}", "../"))) };
+  const content = body.replaceAll("{{root}}", "../").replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`);
+  return { kind: "docs", slug, key: `docs/${slug}.html`, path: `docs/${slug}.md`, canonicalUrl: `${SITE}/docs/${slug}.html`, meta, html: finish(docsPage(slug, meta, content)) };
 });
 const pages = [home, ...docsPages];
 for (const page of pages) {
+  for (const [, ref] of page.html.matchAll(/jwaldrip\/stoop@([^\s<"'&]*)/g)) {
+    if (ref !== `v${VERSION}`) throw new Error(`${page.key}: action pinned to ${ref}, expected the release tag v${VERSION}`);
+  }
   page.url = `${SITE}/${page.path}`;
   page.title = page.meta.title;
   page.summary = page.kind === "home" ? SUMMARY.home : SUMMARY[page.slug];
