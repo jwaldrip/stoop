@@ -1,4 +1,4 @@
-//! Bounded reader for the runtime hook v1 newline-delimited JSON protocol.
+//! Bounded reader for the runtime hook newline-delimited JSON protocol.
 
 use super::Evidence;
 use serde_json::Value;
@@ -403,6 +403,7 @@ fn read_file(
     let mut highest = 0u64;
     let mut instance = None;
     let mut sync = true;
+    let mut version = 1;
     let mut bye = false;
     loop {
         line.clear();
@@ -411,6 +412,12 @@ fn read_file(
             .map_err(|error| format!("cannot read event file: {error}"))?;
         if n == 0 {
             break;
+        }
+        if bye {
+            return Err(format!(
+                "the event stream of process {} continues after bye",
+                filename.0
+            ));
         }
         file_bytes = file_bytes.saturating_add(n as u64);
         *total = total.saturating_add(n as u64);
@@ -441,6 +448,9 @@ fn read_file(
         if seq >= limits.file {
             return Err("event sequence exceeds limit".into());
         }
+        if version == 2 && seq != seen.len() as u64 {
+            return Err("event sequence is out of order".into());
+        }
         if !seen.insert(seq) {
             return Err("event sequence is duplicated".into());
         }
@@ -450,9 +460,11 @@ fn read_file(
             if kind != "hello" || seq != 0 {
                 return Err("first event is not hello sequence zero".into());
             }
-            if event.get("v").and_then(Value::as_u64) != Some(1) {
-                return Err("unsupported event protocol version".into());
-            }
+            version = event
+                .get("v")
+                .and_then(Value::as_u64)
+                .filter(|version| matches!(version, 1 | 2))
+                .ok_or_else(|| "unsupported event protocol version".to_string())?;
             if string(&event, "run")? != token {
                 return Err("event run token does not match".into());
             }
@@ -548,7 +560,10 @@ fn read_file(
         }
     }
     if seen.is_empty() {
-        return Ok(());
+        return Err(format!(
+            "the event stream of process {} has no opening record",
+            filename.0
+        ));
     }
     if highest != (seen.len() - 1) as u64 {
         return Err("event sequence has a gap".into());
