@@ -97,7 +97,7 @@ A matching suite may set `unit_env` to a table of string overrides for unit laun
 
 ## What a skip means
 
-A skip is a claim that the files the command read last time it passed, the environment it saw and any probe output are all unchanged. Network permission and the effective ignore rules must also match the proof.
+A skip compares the files the command read last time it passed, its relevant environment names and any probe output. A name is relevant if the command or a qualifying input names it, a runtime hook observed it, it is an implicit runtime setting, or it was forced with `--env`. For runner names only repository inputs qualify. A tool may read a variable without any of these signals, so declare such dependencies with `--env`; see the blind spots page. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Network permission and effective ignore rules must also match.
 
 `STOOP_LOOKUP_TIMEOUT` defaults to 300 seconds; 0 disables it. A timed-out lookup or pre-run probe runs the command plainly without recording, and a timed-out post-run probe keeps the command's status without recording. Some locks, restore planning, ordinary file reads and the post-run sync fetch are outside the deadline. See https://stoop.build/docs/cli.html#environment for the limits.
 

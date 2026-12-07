@@ -187,6 +187,8 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
       stoop run -- cargo test</code></pre>
 <p>Install stoop on the agent image once. Publishing needs the agent's git credentials to allow pushes from default-branch builds.</p>
 
+<p>Runner variables count when named by the command, a runtime hook, or a file the command read inside the repository. A tool outside the repository can still depend on one without a repository mention; declare that dependency with <code>--env NAME</code>. See <a href="blind-spots.html#volatile">environment relevance</a>.</p>
+
 <h2 id="sync">How git sync works</h2>
 <p>Git sync trusts anyone who can push <code>refs/stoop/*</code>. Restrict write access to those refs; <code>STOOP_SYNC_WRITE</code> is a stoop setting, not a server-side permission.</p>
 <ul>

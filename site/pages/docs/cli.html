@@ -135,8 +135,8 @@ unit_env = { PYTHONDONTWRITEBYTECODE = "1", PYTHONPYCACHEPREFIX = "/dev/null/sto
   <dd>Force this variable to count even when no command or input file names it. Repeatable; takes precedence over <code>--ignore-env</code>.</dd>
   <dt id="opt-ignore-env">--ignore-env NAME</dt>
   <dd>Exempt a variable, including one named in a file or on the implicit allowlist. Repeatable; <code>--env</code> takes precedence when both name it.</dd>
-  <dt id="env-scan-all">STOOP_ENV_SCAN_ALL=1</dt>
-  <dd>Opt into scanning all environment names for relevance rather than only the selected runner families. Dynamic and encoded lookups can be missed. Use <code>--env</code> to declare them.</dd>
+  <dt id="env-scan-all">STOOP_ENV_COUNT_ALL=1</dt>
+  <dd>Restore the earlier default of counting unnamed non-runner variables. Runner names still require a qualifying mention or <code>--env</code>. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</dd>
   <dt id="env-redact-paths">STOOP_REDACT_PATHS=1</dt>
   <dd>Hide input and output paths in decision diagnostics. Paths are printed by default and can contain sensitive information. Environment-change diagnostics print names, not values.</dd>
   <dt id="opt-no-learn-volatile">--no-learn-volatile</dt>
