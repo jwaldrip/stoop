@@ -277,7 +277,9 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size, limit 
 			if d < day-9 {
 				delete(q.Days, key)
 			} else {
-				if total > 1<<63-1-value { return ErrInvalid }
+				if total > 1<<63-1-value {
+					return ErrInvalid
+				}
 				total += value
 			}
 		}

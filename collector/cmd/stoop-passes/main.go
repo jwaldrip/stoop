@@ -37,25 +37,45 @@ func parseRepositories(raw string) (map[string]int64, error) {
 	invalid := errors.New("invalid repository allowlist or quota")
 	d := json.NewDecoder(strings.NewReader(raw))
 	start, err := d.Token()
-	if err != nil || start != json.Delim('{') { return nil, invalid }
+	if err != nil || start != json.Delim('{') {
+		return nil, invalid
+	}
 	repos := make(map[string]int64)
 	for d.More() {
 		token, err := d.Token()
-		if err != nil { return nil, invalid }
+		if err != nil {
+			return nil, invalid
+		}
 		id, ok := token.(string)
-		if !ok { return nil, invalid }
-		if _, err := identity.RepositoryIDProject(id); err != nil { return nil, invalid }
-		if _, duplicate := repos[id]; duplicate { return nil, invalid }
+		if !ok {
+			return nil, invalid
+		}
+		if _, err := identity.RepositoryIDProject(id); err != nil {
+			return nil, invalid
+		}
+		if _, duplicate := repos[id]; duplicate {
+			return nil, invalid
+		}
 		var quota *int64
-		if err := d.Decode(&quota); err != nil { return nil, invalid }
+		if err := d.Decode(&quota); err != nil {
+			return nil, invalid
+		}
 		value := passes.RepoQuota
-		if quota != nil { value = *quota }
-		if value <= 0 { return nil, invalid }
+		if quota != nil {
+			value = *quota
+		}
+		if value <= 0 {
+			return nil, invalid
+		}
 		repos[id] = value
 	}
 	end, err := d.Token()
-	if err != nil || end != json.Delim('}') || len(repos) == 0 { return nil, invalid }
-	if _, err := d.Token(); !errors.Is(err, io.EOF) { return nil, invalid }
+	if err != nil || end != json.Delim('}') || len(repos) == 0 {
+		return nil, invalid
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, invalid
+	}
 	return repos, nil
 }
 
@@ -92,7 +112,9 @@ func readConfig() (config, error) {
 		return config{}, errors.New("invalid port")
 	}
 	c.repositories, err = parseRepositories(os.Getenv("PASSES_REPOSITORIES"))
-	if err != nil { return config{}, err }
+	if err != nil {
+		return config{}, err
+	}
 	return c, nil
 }
 func run() error {

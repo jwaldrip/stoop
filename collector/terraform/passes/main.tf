@@ -84,3 +84,6 @@ resource "google_cloud_run_v2_service" "passes" {
 
 output "uri" { value = google_cloud_run_v2_service.passes.uri }
 output "origin" { value = local.origin }
+output "repositories_env" {
+  value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_REPOSITORIES"])
+}

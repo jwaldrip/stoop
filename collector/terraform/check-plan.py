@@ -207,6 +207,18 @@ def check_pass_run(after, change, project, plan):
             "passes project number must be known")
     require(type(enabled) is bool and variable(plan, "passes_provisioned") is True,
             "passes service requires provisioned owner resources")
+    repositories = variable(plan, "passes_repositories")
+    require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
+    quotas = {}
+    for repo_id, config in repositories.items():
+        require(isinstance(repo_id, str) and re.fullmatch(r"[1-9][0-9]{0,19}", repo_id),
+                "passes repository ID is invalid")
+        require(isinstance(config, dict) and set(config) == {"quota_bytes"},
+                "passes repository settings differ")
+        quota = config["quota_bytes"]
+        require(quota is None or (type(quota) is int and 0 < quota <= 9223372036854775807),
+                "passes repository quota is invalid")
+        quotas[repo_id] = quota
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")
     require(after.get("ingress") == "INGRESS_TRAFFIC_ALL" and after.get("invoker_iam_disabled") is True
@@ -245,7 +257,7 @@ def check_pass_run(after, change, project, plan):
         "PASSES_BUCKET": f"{project}-passes",
         "PASSES_ORIGIN": f"https://stoop-passes-{number}.us-central1.run.app",
         "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
-        "PASSES_REPOSITORIES": "1278135054,1461965814",
+        "PASSES_REPOSITORIES": json.dumps(quotas, sort_keys=True, separators=(",", ":")),
         "PASSES_ENABLED": str(enabled).lower(),
     }
     by_name = {e["name"]: e for e in env}

@@ -97,7 +97,7 @@ variable "passes_repositories" {
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
       for id, repo in var.passes_repositories :
-      can(regex("^[1-9][0-9]*$", id)) && (repo.quota_bytes == null ? true : (
+      can(regex("^[1-9][0-9]{0,19}$", id)) && (repo.quota_bytes == null ? true : (
         repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
         floor(repo.quota_bytes) == repo.quota_bytes
       ))
