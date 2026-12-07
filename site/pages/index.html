@@ -43,15 +43,26 @@
         </div>
         <div class="panel" role="tabpanel" id="ip2" aria-labelledby="i2">
           <h3 class="vh">GitHub Actions</h3>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
-- <span class="k">run</span>: stoop run -- cargo test</code></pre>
+<pre><code><span class="k">runs-on</span>: ubuntu-latest
+<span class="k">permissions</span>:
+  <span class="k">contents</span>: read
+  <span class="k">id-token</span>: write
+<span class="k">defaults</span>:
+  <span class="k">run</span>:
+    <span class="k">shell</span>: stoop sh {0}
+<span class="k">steps</span>:
+  - <span class="k">uses</span>: actions/checkout@v4
+  - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+    <span class="k">with</span>:
+      <span class="k">scope</span>: test
+  - <span class="k">run</span>: cargo test</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="ip3" aria-labelledby="i3">
           <h3 class="vh">From source</h3>
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release</code></pre>
         </div>
-        <p>Tracing needs Linux on x86-64 or arm64. On macOS and Windows stoop builds and runs the command untraced, and records nothing. The installer covers Linux and macOS; on Windows, build from source.</p>
+        <p>Tracing supports Linux on x86-64 or arm64. Since 0.6.1, macOS can trace with DTrace when <code>STOOP_MACOS_TRACE=dtrace</code> is set and the host permits it. Otherwise macOS and Windows run commands untraced. The installer covers Linux and macOS; on Windows, build from source.</p>
       </div>
       <p class="onward"><a href="docs/getting-started.html">Start with the field guide</a></p>
       <p class="tick" data-live="tick" hidden></p>
@@ -105,7 +116,7 @@
   <div class="top">
     <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
     <div>
-      <h2>It watches the command, not a list.</h2>
+      <h2>It watches what commands read.</h2>
       <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
     </div>
   </div>
@@ -296,7 +307,7 @@
 
 <section class="sight" id="sight">
   <div>
-    <h2>What it sees, and what it can't.</h2>
+    <h2>Inputs and blind spots.</h2>
     <table>
       <tbody>
         <tr><th scope="row">Files read, executed, looked up or listed</th><td>Traced. Every byte hashed, inside the repository and out, so a changed compiler or lockfile counts.</td></tr>
@@ -316,8 +327,8 @@
       <dd>A run that connects out is not recorded, and stoop names where it connected. Cover it with a probe, or pass <code>--allow-network</code>.</dd>
       <dt>The clock and randomness</dt>
       <dd>Invisible to a file trace. Proofs expire after 7 days, and <code>STOOP_FULL=1</code> re-proves everything. Run that nightly.</dd>
-      <dt>Anything outside Linux</dt>
-      <dd>Tracing is Linux only. Elsewhere the command just runs.</dd>
+      <dt>Platforms without tracing</dt>
+      <dd>macOS needs the DTrace opt-in and a supported host. Windows runs the command without recording or skipping.</dd>
     </dl>
     <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
   </div>
