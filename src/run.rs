@@ -3851,17 +3851,27 @@ fn env_policy(
     reasons: BTreeMap<String, String>,
     full_environment: bool,
 ) -> EnvPolicy {
+    let count_all = crate::env_relevance::count_all();
+    let track_exclusions = count_all || full_environment;
     let markers = volatile::markers_set();
     env_policy_with(
         reasons,
         &cx.env_now,
-        &cx.env_excluded,
-        &cx.env_learned,
+        if track_exclusions {
+            &cx.env_excluded
+        } else {
+            &[]
+        },
+        if track_exclusions {
+            &cx.env_learned
+        } else {
+            &[]
+        },
         full_environment,
         |name| {
-            let value = std::env::var_os(env_name(name));
-            !crate::env_relevance::requires_mention(name)
-                && volatile::unvouched(name, value.as_deref(), &markers)
+            count_all
+                && !crate::env_relevance::requires_mention(name)
+                && volatile::unvouched(name, std::env::var_os(env_name(name)).as_deref(), &markers)
         },
     )
 }
@@ -4555,6 +4565,16 @@ fn lookup_worker(
                         }
                     }
                     // Restore details are printed by the caller after it builds the plan.
+                }
+                if let Some(env) = &environment {
+                    for name in cx.env_now.keys() {
+                        if env_is_included(o, name) && !env.reasons.contains_key(name) {
+                            eprintln!(
+                                "  ignored env `{}`: not named by the command or its qualifying files",
+                                volatile::safe(name)
+                            );
+                        }
+                    }
                 }
             }
             if diffs.is_empty() {

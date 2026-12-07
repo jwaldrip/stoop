@@ -148,6 +148,8 @@ pub(crate) fn implicit(name: &str) -> bool {
         "GOPPC64",
         "GORISCV64",
         "GOWASM",
+        // pnpm global executable lookup.
+        "PNPM_HOME",
         // Rust compiler flags and wrapper selection.
         "RUSTFLAGS",
         "RUSTDOCFLAGS",
@@ -202,6 +204,8 @@ pub(crate) fn implicit(name: &str) -> bool {
         "CARGO_",
         "RUSTUP_",
         "NODE_",
+        "NPM_CONFIG_",
+        "npm_config_",
         "PYTHON",
         "CGO_",
         "PKG_CONFIG_",
@@ -244,7 +248,36 @@ fn open_input(path: &Path) -> std::io::Result<File> {
 struct Scan {
     reasons: BTreeMap<String, String>,
     complete: bool,
+    repository_complete: bool,
     shell_dump: bool,
+}
+
+impl Scan {
+    fn incomplete(&mut self, inside_repository: Option<bool>) {
+        self.complete = false;
+        if inside_repository != Some(false) {
+            self.repository_complete = false;
+        }
+    }
+
+    fn complete_for(&self, name: &str) -> bool {
+        if runner_volatile(name) {
+            self.repository_complete
+        } else {
+            self.complete
+        }
+    }
+}
+
+/// Classify the physical location, following intermediate links. Missing files
+/// can still be classified from their parent; an unknown location fails closed.
+fn inside_repository(root: Option<&Path>, path: &Path) -> Option<bool> {
+    let root = root?;
+    let physical = std::fs::canonicalize(path).or_else(|_| {
+        let parent = path.parent().ok_or(std::io::ErrorKind::NotFound)?;
+        std::fs::canonicalize(parent)
+    });
+    physical.ok().map(|path| path.starts_with(root))
 }
 
 /// Scan regular input bytes, including executable data, while verifying their proof hashes.
@@ -252,8 +285,10 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     let mut result = Scan {
         reasons: BTreeMap::new(),
         complete: true,
+        repository_complete: true,
         shell_dump: false,
     };
+    let physical_root = std::fs::canonicalize(root).ok();
     let mut wanted = Vec::with_capacity(candidates.len());
     for name in candidates {
         if scannable(name) {
@@ -279,7 +314,7 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     })) {
         Ok(matcher) => matcher,
         Err(_) => {
-            result.complete = false;
+            result.incomplete(None);
             return result;
         }
     };
@@ -298,35 +333,41 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
     let mut tail = Vec::new();
     let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES.saturating_add(overlap));
     for input in inputs {
+        let path = from_key(root, &input.path);
+        let inside = inside_repository(physical_root.as_deref(), &path);
         let Some(expected_hash) = input
             .id
             .strip_prefix("f:")
             .or_else(|| input.id.strip_prefix("x:"))
         else {
             if input.id == "u" {
-                result.complete = false;
-                break;
+                result.incomplete(inside);
             }
             continue;
         };
-        let Ok(mut file) = open_input(&from_key(root, &input.path)) else {
-            result.complete = false;
-            break;
+        if inside.is_none() {
+            result.repository_complete = false;
+        }
+        let Ok(mut file) = open_input(&path) else {
+            result.incomplete(inside);
+            continue;
         };
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            result.complete = false;
-            break;
+            result.incomplete(inside);
+            continue;
         }
         let mut hasher = blake3::Hasher::new();
         tail.clear();
         let mut scan_shell = input.id.starts_with("f:");
         let mut first_chunk = true;
         let mut skip_shebang = false;
+        let mut read_ok = true;
         loop {
             let count = match file.read(&mut bytes) {
                 Ok(count) => count,
                 Err(_) => {
-                    result.complete = false;
+                    result.incomplete(inside);
+                    read_ok = false;
                     break;
                 }
             };
@@ -357,38 +398,34 @@ fn scan(root: &Path, inputs: &[Input], candidates: &[String]) -> Scan {
                 result.shell_dump = true;
             }
             for index in matcher.matches(&window).iter() {
-                result
-                    .reasons
-                    .entry(wanted[index].to_owned())
-                    .or_insert_with(|| format!("named in file {}", input.path));
+                let name = wanted[index];
+                if !runner_volatile(name) || inside == Some(true) {
+                    result
+                        .reasons
+                        .entry(name.to_owned())
+                        .or_insert_with(|| format!("named in file {}", input.path));
+                }
             }
             let keep = overlap.min(window.len());
             tail.clear();
             tail.extend_from_slice(&window[window.len() - keep..]);
         }
-        for index in matcher.matches(&tail).iter() {
-            result
-                .reasons
-                .entry(wanted[index].to_owned())
-                .or_insert_with(|| format!("named in file {}", input.path));
-        }
-        if !result.complete || hasher.finalize().to_hex().as_str() != expected_hash {
-            result.complete = false;
-            break;
+        if read_ok && hasher.finalize().to_hex().as_str() != expected_hash {
+            result.incomplete(inside);
         }
     }
     result
 }
 
 pub(crate) fn mention_hash(mention: &str) -> String {
-    let policy = scan_all();
-    blake3::hash(format!("{policy}:{mention}").as_bytes())
+    // Deliberately incompatible with the old policy in both directions.
+    blake3::hash(format!("env-relevance-v2:{}:{mention}", count_all()).as_bytes())
         .to_hex()
         .to_string()
 }
 
-fn scan_all() -> bool {
-    std::env::var_os("STOOP_ENV_SCAN_ALL").is_some_and(|v| v == "1")
+pub(crate) fn count_all() -> bool {
+    std::env::var_os("STOOP_ENV_COUNT_ALL").is_some_and(|v| v == "1")
 }
 
 pub(crate) fn runner_volatile(name: &str) -> bool {
@@ -432,6 +469,7 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_DROP_ON_FAILURE"
                 | "STOOP_LOOKUP_TIMEOUT"
                 | "STOOP_ENV_SCAN_ALL"
+                | "STOOP_ENV_COUNT_ALL"
                 | "STOOP_STORE"
                 | "STOOP_STORE_STATE"
                 | "STOOP_OUTPUTS_STORE"
@@ -467,7 +505,7 @@ fn direct_reason(
         Some("named in command")
     } else if implicit(name) {
         Some("allowlisted")
-    } else if !scan_all() && !requires_mention(name) {
+    } else if count_all() && !requires_mention(name) {
         Some("counted by default")
     } else {
         None
@@ -539,7 +577,7 @@ pub(crate) fn record(
                     .entry(name.clone())
                     .or_insert_with(|| reason.into());
             }
-        } else if !scanned.complete {
+        } else if !scanned.complete_for(name) {
             scanned
                 .reasons
                 .entry(name.clone())
@@ -592,8 +630,8 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
     }
 }
 
-/// Full-environment operations still exclude runner noise unless the traced
-/// inputs or command name it explicitly. An incomplete scan counts it.
+/// Full-environment operations still exclude runner noise unless repository
+/// inputs or the command name it explicitly. An incomplete scan counts it.
 pub(crate) fn record_full(
     root: &Path,
     inputs: &[Input],
@@ -632,7 +670,7 @@ fn record_full_inner(
             *reason = found.clone();
             return true;
         }
-        crate::volatile::mentioned(name, mention) || (conservative && !scanned.complete)
+        crate::volatile::mentioned(name, mention) || (conservative && !scanned.complete_for(name))
     });
     result.ignored = candidates
         .iter()
@@ -691,7 +729,9 @@ pub(crate) fn current(
             } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
                 reasons.insert(name.clone(), "named in command or forced by --env".into());
             } else if !ignored.contains(name.as_str()) {
-                if hook_evidence && (!saved.complete || !scannable(name)) {
+                if hook_evidence
+                    && ((!saved.complete && !runner_volatile(name)) || !scannable(name))
+                {
                     reasons.insert(
                         name.clone(),
                         "input scan incomplete; counted conservatively".into(),
@@ -706,7 +746,7 @@ pub(crate) fn current(
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
-                } else if hook_evidence && !scanned.complete {
+                } else if hook_evidence && !scanned.complete_for(&name) {
                     reasons.insert(name, "input scan incomplete; counted conservatively".into());
                 }
             }
@@ -731,7 +771,7 @@ pub(crate) fn current(
         } else if let Some(reason) = saved.reasons.get(name) {
             relevant.insert(name.clone(), reason.clone());
         } else if !ignored.contains(name.as_str()) {
-            if !saved.complete || !scannable(name) {
+            if (!saved.complete && !runner_volatile(name)) || !scannable(name) {
                 relevant.insert(
                     name.clone(),
                     "input scan incomplete; counted conservatively".into(),
@@ -746,7 +786,7 @@ pub(crate) fn current(
         for name in maybe_new {
             if let Some(reason) = scan.reasons.get(&name) {
                 relevant.insert(name, reason.clone());
-            } else if !scan.complete {
+            } else if !scan.complete_for(&name) {
                 relevant.insert(name, "input scan incomplete; counted conservatively".into());
             }
         }
@@ -1092,7 +1132,10 @@ mod tests {
             assert!(proof.reasons.contains_key("STOOP_FULL"));
             assert!(!proof.reasons.contains_key("STOOP_SPLIT"));
             assert!(!proof.reasons.contains_key("STOOP_STORE_STATE"));
-            assert!(proof.reasons.contains_key("STOOP_CHANGED"));
+            assert_eq!(
+                proof.reasons.contains_key("STOOP_CHANGED"),
+                proof.full_environment
+            );
         }
     }
 
@@ -1115,15 +1158,8 @@ mod tests {
     }
 
     #[test]
-    fn unmentioned_non_runner_environment_counts() {
-        let proof = record(
-            Path::new("."),
-            &[],
-            &names(&["UNMENTIONED_VARIABLE"]),
-            "run",
-            &[],
-        );
-        assert!(proof.reasons.contains_key("UNMENTIONED_VARIABLE"));
+    fn unmentioned_non_runner_environment_is_irrelevant() {
+        assert_unmentioned_variable_is_irrelevant("SHLVL");
     }
 
     #[test]
@@ -1141,9 +1177,9 @@ mod tests {
         assert_eq!(proof.reasons["CI_MODE"], "named in file script");
         assert_eq!(proof.reasons["OTHER_SETTING"], "named in file script");
         assert_eq!(proof.reasons["FOO"], "named in file script");
-        assert!(proof.reasons.contains_key("UNKNOWN"));
+        assert!(!proof.reasons.contains_key("UNKNOWN"));
         let actual = current(&fixture.0, &[], &proof, &candidates, "run", &[]).unwrap();
-        assert!(actual.contains_key("FOO") && actual.contains_key("UNKNOWN"));
+        assert!(actual.contains_key("FOO") && !actual.contains_key("UNKNOWN"));
     }
 
     #[test]
@@ -1154,7 +1190,7 @@ mod tests {
         let candidates = names(&["USE_NEW_VAR", "NOT_IN_ANY_FILE"]);
         let actual = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
         assert!(actual.contains_key("USE_NEW_VAR"));
-        assert!(actual.contains_key("NOT_IN_ANY_FILE"));
+        assert!(!actual.contains_key("NOT_IN_ANY_FILE"));
     }
 
     #[test]
@@ -1228,6 +1264,9 @@ mod tests {
             "BASH_ENV",
             "ENV",
             "PS4",
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_ignore_scripts",
+            "PNPM_HOME",
             "BASH_FUNC_fixture%%",
         ];
         for name in expected {
@@ -1260,7 +1299,7 @@ mod tests {
         }
         assert!(proof.reasons.contains_key("CI_SWITCH"));
         assert!(proof.reasons.contains_key("SWITCH"));
-        assert!(proof.reasons.contains_key("ABSENT"));
+        assert!(!proof.reasons.contains_key("ABSENT"));
     }
 
     #[test]
@@ -1328,7 +1367,7 @@ mod tests {
         assert!(proof.complete);
         assert!(proof.reasons.contains_key("CI_VAR"));
         assert!(proof.reasons.contains_key("\0ff"));
-        assert!(proof.reasons.contains_key("HAS-DASH"));
+        assert!(!proof.reasons.contains_key("HAS-DASH"));
     }
 
     #[test]
@@ -1377,7 +1416,7 @@ mod tests {
         let input = fixture.file("large-binary", &vec![0; MAX_TEXT_BYTES as usize + 1]);
         let proof = record(&fixture.0, &[input], &names(&["NOT_IN_TEXT"]), "run", &[]);
         assert!(proof.complete);
-        assert!(proof.reasons.contains_key("NOT_IN_TEXT"));
+        assert!(!proof.reasons.contains_key("NOT_IN_TEXT"));
     }
 
     #[test]
@@ -1510,6 +1549,111 @@ mod tests {
         }
         for name in context {
             assert!(!proof.reasons.contains_key(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn runner_names_use_repository_inputs_while_ordinary_names_use_all_inputs() {
+        let repo = Fixture::new();
+        let outside = Fixture::new();
+        let mut tool = outside.file("tool", b"HOSTNAME GITHUB_EVENT_NAME SHLVL");
+        tool.path = outside.0.join("tool").to_string_lossy().into_owned();
+        let candidates = names(&["HOSTNAME", "GITHUB_EVENT_NAME", "SHLVL"]);
+        let proof = record(
+            &repo.0,
+            std::slice::from_ref(&tool),
+            &candidates,
+            "run",
+            &[],
+        );
+        assert!(!proof.reasons.contains_key("HOSTNAME"));
+        assert!(!proof.reasons.contains_key("GITHUB_EVENT_NAME"));
+        assert!(proof.reasons["SHLVL"].starts_with("named in file "));
+        let repository_file = repo.file("config", b"HOSTNAME GITHUB_EVENT_NAME");
+        let proof = record(&repo.0, &[tool, repository_file], &candidates, "run", &[]);
+        assert_eq!(proof.reasons["HOSTNAME"], "named in file config");
+        assert_eq!(proof.reasons["GITHUB_EVENT_NAME"], "named in file config");
+        for name in ["HOSTNAME", "GITHUB_EVENT_NAME"] {
+            let command = format!("run {name}");
+            let proof = record(&repo.0, &[], &candidates, &command, &[]);
+            assert_eq!(proof.reasons[name], "named in command");
+        }
+    }
+
+    #[test]
+    fn outside_scan_failure_does_not_invalidate_a_complete_repository_scan() {
+        let repo = Fixture::new();
+        let outside = Fixture::new();
+        let mut tool = outside.file("tool", b"old");
+        tool.path = outside.0.join("tool").to_string_lossy().into_owned();
+        fs::write(&tool.path, b"changed").unwrap();
+        let repository_file = repo.file("config", b"no variable names");
+        let inputs = [tool, repository_file];
+        let candidates = names(&["HOSTNAME", "GITHUB_EVENT_NAME", "SHLVL"]);
+        let proof = record(&repo.0, &inputs, &candidates, "run", &[]);
+        assert!(!proof.complete);
+        assert!(!proof.reasons.contains_key("HOSTNAME"));
+        assert!(!proof.reasons.contains_key("GITHUB_EVENT_NAME"));
+        assert_eq!(
+            proof.reasons["SHLVL"],
+            "input scan incomplete; counted conservatively"
+        );
+        let later = current(
+            &repo.0,
+            &inputs,
+            &proof,
+            &names(&["GITHUB_NEW"]),
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert!(!later.contains_key("GITHUB_NEW"));
+        fs::remove_file(repo.0.join("config")).unwrap();
+        let later = current(
+            &repo.0,
+            &inputs,
+            &proof,
+            &names(&["GITHUB_NEW"]),
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            later["GITHUB_NEW"],
+            "input scan incomplete; counted conservatively"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_location_follows_physical_paths_across_links() {
+        use std::os::unix::fs::symlink;
+
+        let repo = Fixture::new();
+        let outside = Fixture::new();
+        let mut tool = outside.file("tool", b"HOSTNAME");
+        symlink(&outside.0, repo.0.join("vendor")).unwrap();
+        tool.path = "vendor/tool".into();
+        let candidates = names(&["HOSTNAME"]);
+        let proof = record(&repo.0, &[tool], &candidates, "run", &[]);
+        assert!(!proof.reasons.contains_key("HOSTNAME"));
+        let mut repo_file = repo.file("config", b"HOSTNAME");
+        symlink(&repo.0, outside.0.join("checkout")).unwrap();
+        repo_file.path = outside
+            .0
+            .join("checkout/config")
+            .to_string_lossy()
+            .into_owned();
+        let proof = record(&repo.0, &[repo_file], &candidates, "run", &[]);
+        assert!(proof.reasons.contains_key("HOSTNAME"));
+    }
+
+    #[test]
+    fn earlier_relevance_policy_is_not_accepted() {
+        let mut proof = record(Path::new("."), &[], &[], "run", &[]);
+        for old in ["false:run", "true:run"] {
+            proof.mention_hash = blake3::hash(old.as_bytes()).to_hex().to_string();
+            assert!(current(Path::new("."), &[], &proof, &[], "run", &[]).is_none());
         }
     }
 

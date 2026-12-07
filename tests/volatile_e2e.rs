@@ -38,8 +38,9 @@ impl Ws {
             .args(args)
             .current_dir(self.repo())
             .env("STOOP_STORE", self.store())
-            // Exercise learned exclusions under the explicit broad-scan policy.
+            // The historical switch is accepted but the relevance rule is now the default.
             .env("STOOP_ENV_SCAN_ALL", "1")
+            .env_remove("STOOP_ENV_COUNT_ALL")
             .env_remove("STOOP_FULL")
             .env_remove("STOOP_OFF")
             .env_remove("STOOP_LEARN_VOLATILE")
@@ -289,6 +290,20 @@ fn learning_does_not_delay_skips_for_an_irrelevant_name() {
         }
     }
     assert!(w.history("SESSION_MARK_LEARN")["learned"].is_number());
+}
+
+#[test]
+fn learning_a_marker_gated_unnamed_name_does_not_invalidate_a_skip() {
+    let w = Ws::new("marker-gated-learning");
+    for i in 0..6 {
+        let stderr = w.run(&[("BUILD_NUMBER", &opaque(i))]);
+        if i == 0 {
+            assert!(stderr.contains("recorded"), "{stderr}");
+        } else {
+            assert!(skipped(&stderr), "{stderr}");
+        }
+    }
+    assert!(w.history("BUILD_NUMBER")["learned"].is_number());
 }
 
 #[test]

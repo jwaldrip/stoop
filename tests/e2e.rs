@@ -1058,12 +1058,180 @@ fn run_with_foo(w: &Ws, v: &str, extra: &[&str]) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+fn env_direct(
+    w: &Ws,
+    subcommand: &str,
+    variables: &[(&str, &str)],
+    options: &[&str],
+    program: &[&str],
+) -> String {
+    let mut command = support::stoop();
+    command
+        .current_dir(&w.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &w.root)
+        .env("STOOP_STORE", w.root.with_extension("direct-store"))
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .args([subcommand, "--root", ".", "--key", "direct"])
+        .args(options)
+        .arg("--")
+        .args(program);
+    for (name, value) in variables {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success() || (subcommand == "explain" && output.status.code() == Some(1)),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 #[test]
-fn an_unmentioned_non_runner_environment_change_runs() {
-    let w = Ws::new("env");
-    assert!(run_with_foo(&w, "a", &[]).contains("recorded"));
-    let output = run_with_foo(&w, "b", &[]);
-    assert!(!skipped(&output), "{output}");
+fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
+    let unnamed = Ws::new("unnamed-ordinary");
+    let command = ["cat", "in.txt"];
+    assert!(env_direct(&unnamed, "run", &[("SHLVL", "1")], &[], &command).contains("recorded"));
+    let explain = env_direct(&unnamed, "explain", &[("SHLVL", "2")], &[], &command);
+    assert!(
+        explain.contains("ignored env `SHLVL`: not named by the command or its qualifying files"),
+        "{explain}"
+    );
+    assert!(skipped(&env_direct(
+        &unnamed,
+        "run",
+        &[("SHLVL", "2")],
+        &[],
+        &command
+    )));
+
+    let named = Ws::new("named-ordinary");
+    named.write("in.txt", "SHLVL");
+    assert!(env_direct(&named, "run", &[("SHLVL", "1")], &[], &command).contains("recorded"));
+    let explain = env_direct(&named, "explain", &[("SHLVL", "2")], &[], &command);
+    assert!(
+        explain.contains("env `SHLVL`") && explain.contains("named in file in.txt"),
+        "{explain}"
+    );
+    assert!(!skipped(&env_direct(
+        &named,
+        "run",
+        &[("SHLVL", "2")],
+        &[],
+        &command
+    )));
+}
+
+#[test]
+fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do() {
+    for (index, name) in ["HOSTNAME", "GITHUB_EVENT_NAME"].into_iter().enumerate() {
+        let outside = Ws::new(&format!("outside-runner-{index}"));
+        let external = outside.root.with_extension("tool");
+        fs::write(&external, name).unwrap();
+        let path = external.to_str().unwrap();
+        let command = ["cat", "in.txt", path];
+        assert!(env_direct(&outside, "run", &[(name, "old")], &[], &command).contains("recorded"));
+        let next = env_direct(&outside, "run", &[(name, "new")], &[], &command);
+        assert!(skipped(&next), "{name}: {next}");
+        fs::remove_file(external).unwrap();
+
+        let repo = Ws::new(&format!("inside-runner-{name}"));
+        repo.write("in.txt", name);
+        let command = ["cat", "in.txt"];
+        assert!(env_direct(&repo, "run", &[(name, "old")], &[], &command).contains("recorded"));
+        let explain = env_direct(&repo, "explain", &[(name, "new")], &[], &command);
+        assert!(
+            explain.contains("named in file in.txt"),
+            "{name}: {explain}"
+        );
+        assert!(!skipped(&env_direct(
+            &repo,
+            "run",
+            &[(name, "new")],
+            &[],
+            &command
+        )));
+
+        let mentioned = Ws::new(&format!("command-runner-{name}"));
+        let command = ["printf", "%s", name];
+        assert!(
+            env_direct(&mentioned, "run", &[(name, "old")], &[], &command).contains("recorded")
+        );
+        let explain = env_direct(&mentioned, "explain", &[(name, "new")], &[], &command);
+        assert!(explain.contains("named in command"), "{name}: {explain}");
+        assert!(!skipped(&env_direct(
+            &mentioned,
+            "run",
+            &[(name, "new")],
+            &[],
+            &command
+        )));
+    }
+}
+
+#[test]
+fn restore_switch_counts_unnamed_non_runner_names_and_scan_all_is_a_noop() {
+    let w = Ws::new("env-policy-switch");
+    let command = ["cat", "in.txt"];
+    let vars = |scan: &'static str, count: &'static str, value: &'static str| {
+        [
+            ("STOOP_ENV_SCAN_ALL", scan),
+            ("STOOP_ENV_COUNT_ALL", count),
+            ("CUSTOM_ENV", value),
+        ]
+    };
+    assert!(env_direct(&w, "run", &vars("0", "0", "one"), &[], &command).contains("recorded"));
+    let no_op = env_direct(&w, "run", &vars("1", "0", "two"), &[], &command);
+    assert!(skipped(&no_op), "{no_op}");
+    assert!(env_direct(&w, "run", &vars("1", "1", "two"), &[], &command).contains("recorded"));
+    let restored = env_direct(&w, "run", &vars("1", "1", "three"), &[], &command);
+    assert!(
+        !skipped(&restored) && restored.contains("env `CUSTOM_ENV` changed"),
+        "{restored}"
+    );
+}
+
+#[test]
+fn external_implicit_and_forced_names_keep_their_negative_controls() {
+    let command = ["cat", "in.txt"];
+    let implicit = Ws::new("direct-implicit-env");
+    assert!(
+        env_direct(&implicit, "run", &[("NODE_ENV", "one")], &[], &command).contains("recorded")
+    );
+    assert!(!skipped(&env_direct(
+        &implicit,
+        "run",
+        &[("NODE_ENV", "two")],
+        &[],
+        &command
+    )));
+
+    let forced = Ws::new("direct-forced-env");
+    let options = ["--ignore-env", "SHLVL", "--env", "SHLVL"];
+    assert!(env_direct(&forced, "run", &[("SHLVL", "1")], &options, &command).contains("recorded"));
+    assert!(!skipped(&env_direct(
+        &forced,
+        "run",
+        &[("SHLVL", "2")],
+        &options,
+        &command
+    )));
+
+    let ignored = Ws::new("direct-ignored-env");
+    ignored.write("in.txt", "SHLVL");
+    let options = ["--ignore-env", "SHLVL"];
+    assert!(
+        env_direct(&ignored, "run", &[("SHLVL", "1")], &options, &command).contains("recorded")
+    );
+    assert!(skipped(&env_direct(
+        &ignored,
+        "run",
+        &[("SHLVL", "2")],
+        &options,
+        &command
+    )));
 }
 
 fn env_case(w: &Ws, name: &str, value: &str, extra: &[&str], subcommand: &str) -> String {
@@ -1105,7 +1273,7 @@ fn an_unmentioned_ci_environment_change_skips() {
 }
 
 #[test]
-fn scanning_all_names_requires_an_explicit_opt_in() {
+fn scan_all_legacy_switch_does_not_change_relevance() {
     let w = Ws::new("scan-all-opt-in");
     let invoke = |mode: &str, value: &str| {
         let output = support::stoop()
@@ -1133,7 +1301,7 @@ fn scanning_all_names_requires_an_explicit_opt_in() {
     };
     assert!(invoke("1", "a").contains("recorded"));
     assert!(skipped(&invoke("1", "b")));
-    assert!(!skipped(&invoke("0", "b")));
+    assert!(skipped(&invoke("0", "c")));
 }
 
 #[test]
@@ -1834,7 +2002,7 @@ fn old_format_proof_is_cold_even_with_tracer_version_fifteen() {
     assert!(env_case(&w, "UNUSED_ENV", "one", &[], "run").contains("recorded"));
     let path = w.root.with_extension("case-store").join("proofs/case.json");
     let recorded = fs::read(&path).unwrap();
-    for version in [4, 5] {
+    for version in [4, 5, 8] {
         let mut proof: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
         proof["v"] = version.into();
         proof["proofs"][0]["provenance"]["version"] = 15.into();
@@ -1977,7 +2145,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
         lines,
         [
             "  changed: env `DIAG_ALPHA` (named in file in.txt)",
-            "  changed (added): env `DIAG_BETA` (counted by default)",
+            "  changed (added): env `DIAG_BETA` (named in file in.txt)",
             "  changed (removed): env `DIAG_CHARLIE` (named in file in.txt)",
         ],
         "{output}"
@@ -2010,7 +2178,7 @@ fn environment_diagnostic_explain_lists_each_name_without_values() {
         .collect();
     assert_eq!(lines.len(), 25, "{output}");
     assert!(
-        lines.contains(&"  changed (added): env `DIAG_24` (counted by default)"),
+        lines.contains(&"  changed (added): env `DIAG_24` (named in file in.txt)"),
         "{output}"
     );
     assert!(!output.contains("secret"), "{output}");

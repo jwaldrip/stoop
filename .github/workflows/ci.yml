@@ -99,6 +99,24 @@ jobs:
           cargo build --release --target-dir "$RUNNER_TEMP/stoop-base"
           git switch --detach "$head"
           STOOP_BENCH_BASE_BIN="$RUNNER_TEMP/stoop-base/release/stoop" STOOP_DEBUG=1 cargo test --release --test record_e2e recorder_base_vs_head_timing_fixture -- --nocapture
+      - &legacy_compat
+        name: Verify v0.6.1 proof compatibility
+        # stoop: unwrapped -- this test runs both tracers; nested tracing changes the behavior under test
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            x86_64) target=x86_64-unknown-linux-musl; digest=6e55dd7fd51a59deecbbad3f7c4ac07a557b1fc9a43432140e64c86a3913ceca ;;
+            aarch64) target=aarch64-unknown-linux-musl; digest=8f1cc891a5662497ddd82e7c77a552ecb4f157c748b7c4a0f7847bf190f5900a ;;
+            *) echo "unsupported legacy compatibility architecture" >&2; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/stoop-v061"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --retry 2 \
+            "https://github.com/jwaldrip/stoop/releases/download/v0.6.1/stoop-0.6.1-$target.tar.gz" \
+            --output "$dir/legacy.tar.gz"
+          printf '%s  %s\n' "$digest" "$dir/legacy.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/legacy.tar.gz" -C "$dir"
+          STOOP_V061_BINARY="$dir/stoop" cargo test --test legacy_v061 -- --ignored
       - run: cargo test
       - name: Test panic recovery with fault injection
         run: |
@@ -143,6 +161,7 @@ jobs:
           cargo test --test e2e userfaultfd_
           cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
           cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
+      - *legacy_compat
       - run: cargo test
 
   macos:
