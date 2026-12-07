@@ -1091,11 +1091,28 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
     let unnamed = Ws::new("unnamed-ordinary");
     let command = ["cat", "in.txt"];
     assert!(env_direct(&unnamed, "run", &[("SHLVL", "1")], &[], &command).contains("recorded"));
-    let explain = env_direct(&unnamed, "explain", &[("SHLVL", "2")], &[], &command);
+    let explain = env_direct(
+        &unnamed,
+        "explain",
+        &[
+            ("SHLVL", "2"),
+            ("STOOP_SPLIT", "1"),
+            ("STOOP_USER_NOTE", "1"),
+            ("GITHUB_RUN_ID", "123"),
+        ],
+        &[],
+        &command,
+    );
     assert!(
         explain.contains("ignored env `SHLVL`: not named by the command or its qualifying files"),
         "{explain}"
     );
+    assert!(!explain.contains("ignored env `STOOP_SPLIT`"), "{explain}");
+    assert!(
+        explain.contains("ignored env `STOOP_USER_NOTE`"),
+        "{explain}"
+    );
+    assert!(explain.contains("ignored env `GITHUB_RUN_ID`"), "{explain}");
     assert!(skipped(&env_direct(
         &unnamed,
         "run",
