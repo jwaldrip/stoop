@@ -459,9 +459,11 @@ mod linux {
         (facts, processes, faults)
     }
 
-    fn op_matches(trace_op: &str, hook_op: &str) -> bool {
+    /// An `openat` of a directory starts a listing, which the hook reports as
+    /// `readdir`. A file open never matches a listing.
+    fn op_matches(trace_op: &str, hook_op: &str, is_dir: bool) -> bool {
         match trace_op {
-            "open" => hook_op == "open",
+            "open" => hook_op == "open" || (hook_op == "readdir" && is_dir),
             "list" => hook_op == "readdir",
             "lookup" => matches!(
                 hook_op,
@@ -469,6 +471,14 @@ mod linux {
             ),
             _ => false,
         }
+    }
+
+    #[test]
+    fn directory_open_matches_listing_and_file_open_does_not() {
+        assert!(op_matches("open", "readdir", true));
+        assert!(!op_matches("open", "readdir", false));
+        assert!(op_matches("open", "open", false));
+        assert!(!op_matches("open", "stat", true));
     }
 
     fn outcome_discrepancies(trace: &[Value], facts: &[Fact], root: &Path) -> Vec<String> {
@@ -643,8 +653,11 @@ mod linux {
                 })
                 .map(|fact| fact.at);
             let owned = path.starts_with(&fixture.home) && ignored;
+            let is_dir = path.is_dir();
             let hook_match = facts.iter().any(|fact| {
-                fact.process == key && fact.path.as_ref() == Some(&path) && op_matches(op, &fact.op)
+                fact.process == key
+                    && fact.path.as_ref() == Some(&path)
+                    && op_matches(op, &fact.op, is_dir)
             });
             let known = spec.observations.iter().any(|expected| {
                 expected
@@ -881,6 +894,92 @@ mod linux {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
+    /// Refuses two different raw paths that render to one label, so every
+    /// normalized row maps back to exactly one raw path.
+    fn unique_rendering(labelled: Vec<(String, PathBuf)>) -> Result<Vec<String>, String> {
+        let mut seen = HashMap::<String, PathBuf>::new();
+        let mut texts = Vec::with_capacity(labelled.len());
+        for (text, path) in labelled {
+            if seen
+                .insert(text.clone(), path.clone())
+                .is_some_and(|previous| previous != path)
+            {
+                return Err(format!("normalization collision for {text}"));
+            }
+            texts.push(text);
+        }
+        Ok(texts)
+    }
+
+    /// `/proc/<pid>/...` renders as `/proc/<role>/...` only when `<pid>` is a
+    /// traced process the oracle has given a role: the image that ran last under
+    /// that pid. Anything else, a thread id or an unmapped pid included, stays raw.
+    fn proc_normalized(path: &Path, processes: &[Process]) -> Option<String> {
+        let rest = path.to_str()?.strip_prefix("/proc/")?;
+        let (digits, tail) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, ""),
+        };
+        let pid: u64 = digits.parse().ok()?;
+        if pid.to_string() != digits {
+            return None;
+        }
+        let role = processes
+            .iter()
+            .filter(|process| process.pid == pid && process.role != "pre-exec")
+            .max_by_key(|process| (process.instance, process.image))?
+            .role
+            .as_str();
+        Some(format!("/proc/<{role}>{}", escaped(Path::new(tail))))
+    }
+
+    #[test]
+    fn proc_paths_render_only_for_traced_pids_and_collisions_are_refused() {
+        let process = |instance: u64, image: u64, pid: u64, role: &str| Process {
+            instance,
+            image,
+            pid,
+            role: role.into(),
+            hook: "hooked".into(),
+            executable_hex: None,
+        };
+        let processes = vec![
+            process(1, 1, 3241, "root"),
+            process(2, 0, 3248, "unhooked-1"),
+            process(2, 1, 3248, "child"),
+        ];
+        let rendered = |raw: &str| proc_normalized(Path::new(raw), &processes);
+        assert_eq!(
+            rendered("/proc/3241/stat").as_deref(),
+            Some("/proc/<root>/stat")
+        );
+        assert_eq!(rendered("/proc/3241").as_deref(), Some("/proc/<root>"));
+        assert_eq!(rendered("/proc/3248").as_deref(), Some("/proc/<child>"));
+        assert_eq!(rendered("/proc/3242/stat"), None);
+        assert_eq!(rendered("/proc/9999/stat"), None);
+        assert_eq!(rendered("/proc/03241/stat"), None);
+        let shared = vec![process(3, 1, 10, "root"), process(4, 1, 11, "root")];
+        let labelled = ["/proc/10/x", "/proc/11/x"].map(|raw| {
+            (
+                proc_normalized(Path::new(raw), &shared).unwrap(),
+                PathBuf::from(raw),
+            )
+        });
+        assert!(unique_rendering(labelled.to_vec()).is_err());
+    }
+
+    #[test]
+    fn unique_rendering_accepts_one_raw_path_twice() {
+        let repeat = vec![
+            ("x".to_owned(), PathBuf::from("/a")),
+            ("x".to_owned(), PathBuf::from("/a")),
+        ];
+        assert_eq!(
+            unique_rendering(repeat).unwrap(),
+            vec!["x".to_owned(), "x".to_owned()]
+        );
+    }
+
     fn table(
         runtime: &str,
         version: &str,
@@ -901,33 +1000,14 @@ mod linux {
             (runtime_dir, "<runtime-install>"),
             (root, "<fixture>"),
         ];
-        let mut seen = HashMap::<String, PathBuf>::new();
-        let mut paths = Vec::new();
+        let mut labelled = Vec::new();
         for row in &analysis.rows {
             let path = path_from_hex(&row.path_hex).expect("valid path");
-            let proc_prefix = PathBuf::from(format!("/proc/{}", row.tid));
-            let proc_role = if row.thread == 0 {
-                format!("/proc/<{}>", row.role)
-            } else {
-                format!("/proc/<{}-thread-{}>", row.role, row.thread)
-            };
-            let rendered = if let Ok(rest) = path.strip_prefix(&proc_prefix) {
-                if rest.as_os_str().is_empty() {
-                    proc_role
-                } else {
-                    format!("{proc_role}/{}", escaped(rest))
-                }
-            } else {
-                normalized(&path, &prefixes)
-            };
-            if seen
-                .insert(rendered.clone(), path.clone())
-                .is_some_and(|previous| previous != path)
-            {
-                return Err(format!("normalization collision for {rendered}"));
-            }
-            paths.push(rendered);
+            let text = proc_normalized(&path, &analysis.processes)
+                .unwrap_or_else(|| normalized(&path, &prefixes));
+            labelled.push((text, path));
         }
+        let paths = unique_rendering(labelled)?;
         let mut groups = BTreeMap::<&str, usize>::new();
         for row in &analysis.rows {
             *groups.entry(row.group.as_str()).or_default() += 1;

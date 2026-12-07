@@ -13,6 +13,8 @@ function run(command, args) {
   const result = childProcess.spawnSync(command, args, { stdio: 'inherit' });
   assert.equal(result.status, 0, `child exited ${result.status}`);
 }
+assert.ok(addon.initializeCpu() > 0);
+
 
 read(`data/active-${role}.txt`, `active-${role}`);
 read(`data/${role}.txt`, role);

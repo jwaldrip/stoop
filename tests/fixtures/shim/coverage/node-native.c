@@ -5,6 +5,21 @@
 #include <unistd.h>
 #include <stdlib.h>
 
+/* The pinned Node 26.7.0 exports this V8/Abseil initializer. Calling it before
+ * the fixture marker completes its one-time sysfs CPU-frequency read. */
+extern double node_nominal_cpu_frequency(void) __asm__("_ZN4absl13base_internal19NominalCPUFrequencyEv");
+
+static napi_value initialize_cpu(napi_env env, napi_callback_info info) {
+    (void)info;
+    double frequency = node_nominal_cpu_frequency();
+    napi_value result;
+    if (frequency <= 0 || napi_create_double(env, frequency, &result) != napi_ok) {
+        napi_throw_error(env, NULL, "cannot initialize CPU frequency");
+        return NULL;
+    }
+    return result;
+}
+
 static napi_value bytes(napi_env env, int fd, int mapped) {
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) {
@@ -63,11 +78,12 @@ static napi_value map_path(napi_env env, napi_callback_info info) {
 }
 static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
+        {"initializeCpu", NULL, initialize_cpu, NULL, NULL, NULL, napi_default, NULL},
         {"mapFd", NULL, map_fd, NULL, NULL, NULL, napi_default, NULL},
         {"readPath", NULL, read_path, NULL, NULL, NULL, napi_default, NULL},
         {"mapPath", NULL, map_path, NULL, NULL, NULL, napi_default, NULL},
     };
-    if (napi_define_properties(env, exports, 3, props) != napi_ok) return NULL;
+    if (napi_define_properties(env, exports, 4, props) != napi_ok) return NULL;
     return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME, init)

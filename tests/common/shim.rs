@@ -20,6 +20,7 @@ pub struct ShimFixture {
 
 pub struct ShimCapture {
     key: String,
+    tap: PathBuf,
     pub output: Output,
     pub streams: Vec<Vec<Value>>,
     pub trace: Option<Vec<Value>>,
@@ -244,21 +245,14 @@ impl ShimFixture {
 }
 
 impl ShimFixture {
-    /// Capture output, per-instance streams and the Linux tap from one launch.
-    /// Unlike `command`, this uses direct argv on macOS for untraced diagnostics.
-    pub fn capture(&self, argv: &[&str], env: &[(&str, &str)]) -> ShimCapture {
-        assert!(!argv.is_empty(), "fixture needs a command");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.base, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let key = format!("shim-capture-{sequence}");
-        let tap = self.base.join(format!("trace-{sequence}.ndjson"));
-        let mut before = Vec::new();
-        event_files(&self.home.join("runs"), &mut before);
-
+    fn direct_command(
+        &self,
+        subcommand: &str,
+        key: &str,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        tap: &Path,
+    ) -> std::process::Command {
         let mut command = crate::support::stoop();
         super::clear_env(&mut command);
         for (name, _) in std::env::vars_os() {
@@ -282,15 +276,39 @@ impl ShimFixture {
             .env_remove("PYTHONPATH")
             .env_remove("PYTHONHOME")
             .env_remove("PYTHONNOUSERSITE")
+            .env_remove("LD_LIBRARY_PATH")
             .env_remove("GITHUB_STOOP_PROBE")
-            .args(["run", "--root", ".", "--key", &key, "--"])
+            .args([subcommand, "--root", ".", "--key", key, "--"])
             .args(argv);
         #[cfg(all(target_os = "linux", feature = "fault-injection"))]
-        command.env("STOOP_TEST_TRACE_TAP", &tap);
+        command.env("STOOP_TEST_TRACE_TAP", tap);
+        #[cfg(not(all(target_os = "linux", feature = "fault-injection")))]
+        let _ = tap;
         for (name, value) in env {
             command.env(name, value);
         }
-        let output = command.output().expect("run captured fixture");
+        command
+    }
+
+    /// Capture output, per-instance streams and the Linux tap from one launch.
+    /// Unlike `command`, this uses direct argv on macOS for untraced diagnostics.
+    pub fn capture(&self, argv: &[&str], env: &[(&str, &str)]) -> ShimCapture {
+        assert!(!argv.is_empty(), "fixture needs a command");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.base, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key = format!("shim-capture-{sequence}");
+        let tap = self.base.join(format!("trace-{sequence}.ndjson"));
+        let mut before = Vec::new();
+        event_files(&self.home.join("runs"), &mut before);
+
+        let output = self
+            .direct_command("run", &key, argv, env, &tap)
+            .output()
+            .expect("run captured fixture");
 
         let mut paths = Vec::new();
         event_files(&self.home.join("runs"), &mut paths);
@@ -384,6 +402,7 @@ impl ShimFixture {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         ShimCapture {
             key,
+            tap,
             output,
             streams,
             trace,
@@ -398,7 +417,10 @@ impl ShimFixture {
         argv: &[&str],
         env: &[(&str, &str)],
     ) -> String {
-        let output = self.command("explain", &capture.key, &[], argv, env, None);
+        let output = self
+            .direct_command("explain", &capture.key, argv, env, &capture.tap)
+            .output()
+            .expect("explain captured fixture");
         format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
