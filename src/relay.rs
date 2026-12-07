@@ -170,10 +170,19 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let state = crate::journal::JobState::open()?;
-    let _directory = state.relay_directory()?;
+    let directory = state.relay_directory()?;
+    let stat = socket_stat(&directory)
+        .map_err(|_| "relay unavailable")?
+        .ok_or("relay unavailable")?;
+    if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
+        return Err("relay unavailable".into());
+    }
     let deadline = Instant::now() + timeout;
+    let mut stream =
+        pass::connect_until(&socket_path()?, deadline).map_err(|_| "relay unavailable")?;
+    pass::write_frame_until(&mut stream, &request, deadline).map_err(|_| "relay unavailable")?;
     let response =
-        pass::exchange(&socket_path()?, &request, deadline).map_err(|_| "relay unavailable")?;
+        pass::read_frame_until(&mut stream, deadline).map_err(|_| "relay unavailable")?;
     match (request, response) {
         (Request::Stop, Response::Ok) => Ok(()),
         (Request::Flush { .. }, Response::Flushed { snapshot }) if snapshot.valid() => {
@@ -188,7 +197,7 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
             if let Some(reason) = snapshot.failure_reason {
                 if snapshot.publish_failed > 0 {
                     eprintln!(
-                        "stoop: {} passes not shared: {}",
+                        "stoop: {} passes not shared; a delivery reported: {}",
                         snapshot.publish_failed,
                         reason.message()
                     );
@@ -308,9 +317,17 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
             cleanup_at = Instant::now() + Duration::from_secs(10);
         }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 if server.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
                     server.clients.fetch_sub(1, Ordering::AcqRel);
+                    if peer(&stream).is_some() {
+                        let response = failure("unavailable", "relay client limit exceeded (64)");
+                        let _ = pass::write_frame_until(
+                            &mut stream,
+                            &response,
+                            Instant::now() + Duration::from_millis(100),
+                        );
+                    }
                     continue;
                 }
                 let server = Arc::clone(&server);
@@ -322,7 +339,19 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10))
             }
-            Err(_) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    || error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                if let Ok(mut blobs) = server.blobs.lock() {
+                    blobs.retain(|_, blob| Arc::strong_count(blob) > 1);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                drain_after_listener_failure(&server.progress);
+                break;
+            }
         }
     }
     if let Ok(_guard) = state.lock() {
@@ -420,63 +449,9 @@ fn remove_stale_socket(directory: &File) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn peer(stream: &UnixStream) -> Option<i32> {
-    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the socket, output buffer and length are valid for getsockopt.
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            credentials.as_mut_ptr().cast(),
-            &mut length,
-        )
-    } != 0
-        || length as usize != std::mem::size_of::<libc::ucred>()
-    {
-        return None;
-    }
-    let credentials = unsafe { credentials.assume_init() };
-    if credentials.uid != unsafe { libc::geteuid() } {
-        return None;
-    }
-    Some(credentials.pid)
-}
-
-#[cfg(target_os = "macos")]
-fn peer(stream: &UnixStream) -> Option<i32> {
-    let mut uid = 0;
-    let mut gid = 0;
-    // SAFETY: the socket and output pointers are valid.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0
-        || uid != unsafe { libc::geteuid() }
-    {
-        return None;
-    }
-    let mut pid: libc::pid_t = 0;
-    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: the socket, PID buffer and length are valid for getsockopt.
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast(),
-            &mut length,
-        )
-    } != 0
-        || length as usize != std::mem::size_of::<libc::pid_t>()
-    {
-        return Some(0);
-    }
-    Some(pid)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer(_stream: &UnixStream) -> Option<i32> {
-    None
+    let credentials = pass::peer_credentials(stream).ok()?;
+    credentials.same_uid.then_some(credentials.pid.unwrap_or(0))
 }
 
 struct Service {
@@ -576,14 +551,23 @@ impl Service {
         if status != 200 {
             return Err(status_reason(status));
         }
-        if answer.get("exists").and_then(Value::as_bool) == Some(true) {
-            return Ok(());
+        match answer.get("exists").and_then(Value::as_bool) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err("unavailable"),
         }
         let url = answer
             .get("url")
             .and_then(Value::as_str)
             .ok_or("invalid upload response")?;
         let headers = signed_headers(&answer)?;
+        if !valid_upload_headers(&headers, size)
+            || !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+        {
+            return Err("refused");
+        }
         let borrowed: Vec<(&str, &str)> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -690,6 +674,24 @@ fn signed_headers(answer: &Value) -> Result<Vec<(String, String)>, &'static str>
         .collect()
 }
 
+fn valid_upload_headers(headers: &[(String, String)], size: u64) -> bool {
+    let mut length = None;
+    let mut precondition = None;
+    for (name, value) in headers {
+        let slot = if name.eq_ignore_ascii_case("content-length") {
+            &mut length
+        } else if name.eq_ignore_ascii_case("x-goog-if-generation-match") {
+            &mut precondition
+        } else {
+            continue;
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return false;
+        }
+    }
+    length == Some(size.to_string().as_str()) && precondition == Some("0")
+}
+
 #[derive(Default)]
 struct Budget {
     bytes: u64,
@@ -723,6 +725,7 @@ impl Drop for Lease {
 
 struct StoredBlob {
     file: File,
+    len: u64,
     _lease: Lease,
 }
 
@@ -826,6 +829,19 @@ struct Progress {
     changed: Condvar,
 }
 
+fn drain_after_listener_failure(progress: &Progress) {
+    let Ok(mut counts) = progress.counts.lock() else {
+        return;
+    };
+    counts.stopping = true;
+    while counts.done < counts.queued {
+        let Ok(next) = progress.changed.wait(counts) else {
+            return;
+        };
+        counts = next;
+    }
+}
+
 fn enqueue(server: &Server, work: Work) -> Response {
     let Ok(mut counts) = server.progress.counts.lock() else {
         return failure("unavailable", "publish queue unavailable");
@@ -856,6 +872,15 @@ fn publish_page(
 ) -> Response {
     let total = total as usize;
     let offset = offset as usize;
+    if total > pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES {
+        return failure(
+            "too_large",
+            "publication dependency limit exceeded (524288)",
+        );
+    }
+    if page.len() > pass::MAX_PUBLISH_HASHES_PER_PAGE {
+        return failure("too_large", "publication page limit exceeded (8192 hashes)");
+    }
     if !pass::valid_instance(&publication_id)
         || !envelope.pathset.valid()
         || !valid_hash(&envelope.proof_hash)
@@ -866,9 +891,7 @@ fn publish_page(
         || !envelope.content.strip_prefix("c-").is_some_and(valid_hash)
         || envelope.key.is_empty()
         || total == 0
-        || total > pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES
         || page.is_empty()
-        || page.len() > pass::MAX_PUBLISH_HASHES_PER_PAGE
         || offset.checked_add(page.len()).is_none_or(|end| end > total)
         || page.iter().any(|hash| !valid_hash(hash))
         || page.windows(2).any(|pair| pair[0] >= pair[1])
@@ -912,10 +935,13 @@ fn publish_page(
     let Some(stage) = stages.get_mut(&publication_id) else {
         return failure("invalid", "publication was not started");
     };
+    if stage.pages >= pass::MAX_PUBLISH_PAGES {
+        stages.remove(&publication_id);
+        return failure("too_large", "publication page limit exceeded (64 pages)");
+    }
     if stage.envelope != envelope
         || stage.total != total
         || stage.hashes.len() != offset
-        || stage.pages >= pass::MAX_PUBLISH_PAGES
         || stage
             .hashes
             .last()
@@ -1219,9 +1245,11 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
             let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
                 value.get("pathsets").cloned().unwrap_or(Value::Null),
             ) {
+                Ok(pathsets) if pathsets.len() > 16 => {
+                    return failure("unavailable", "pathset page limit exceeded (16)");
+                }
                 Ok(pathsets)
-                    if pathsets.len() <= 16
-                        && pathsets.iter().all(PathsetRef::valid)
+                    if pathsets.iter().all(PathsetRef::valid)
                         && pathsets.windows(2).all(|pair| pair[0].id < pair[1].id)
                         && cursor.as_ref().is_none_or(|before| {
                             pathsets.first().is_none_or(|first| &first.id > before)
@@ -1425,6 +1453,7 @@ fn blob_put(
     }
     let file = Arc::new(StoredBlob {
         file: upload.file,
+        len: total,
         _lease: upload.lease,
     });
     let Ok(mut states) = server.blob_states.lock() else {
@@ -1489,6 +1518,7 @@ fn blob_get(server: &Server, hash: &str, offset: u64, length: u32) -> Response {
             lease.shrink(size);
             let file = Arc::new(StoredBlob {
                 file,
+                len: size,
                 _lease: lease,
             });
             if let Ok(mut blobs) = server.blobs.lock() {
@@ -1497,9 +1527,7 @@ fn blob_get(server: &Server, hash: &str, offset: u64, length: u32) -> Response {
             file
         }
     };
-    let Ok(total) = file.file.metadata().map(|m| m.len()) else {
-        return failure("unavailable", "cannot inspect blob");
-    };
+    let total = file.len;
     if offset > total {
         return failure("invalid", "invalid blob offset");
     }
@@ -1766,6 +1794,39 @@ mod tests {
     }
 
     #[test]
+    fn publication_caps_return_explicit_reasons() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let id = "1".repeat(32);
+        let hash = "0".repeat(64);
+        assert!(matches!(
+            publish_page(&server, id.clone(), envelope(), 0, 524_289, vec![hash.clone()]),
+            Response::Error { code, message } if code == "too_large" && message.contains("524288")
+        ));
+        assert!(matches!(
+            publish_page(&server, id.clone(), envelope(), 0, 8193, vec![hash; 8193]),
+            Response::Error { code, message } if code == "too_large" && message.contains("8192")
+        ));
+        for offset in 0..64u32 {
+            assert_eq!(
+                publish_page(
+                    &server,
+                    id.clone(),
+                    envelope(),
+                    offset,
+                    65,
+                    vec![format!("{offset:064x}")]
+                ),
+                Response::Ok
+            );
+        }
+        assert!(matches!(
+            publish_page(&server, id, envelope(), 64, 65, vec![format!("{:064x}", 64)]),
+            Response::Error { code, message } if code == "too_large" && message.contains("64 pages")
+        ));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn publication_rejects_missing_required_blob() {
         let server = fixture("http://127.0.0.1:1".into());
         let response = publish_page(
@@ -1824,6 +1885,7 @@ mod tests {
         let lease = reserve_blob(&server, MAX_BLOB_CACHE_BYTES).unwrap();
         let active = Arc::new(StoredBlob {
             file: File::open(std::env::temp_dir()).unwrap(),
+            len: 0,
             _lease: lease,
         });
         server
@@ -1855,6 +1917,23 @@ mod tests {
     }
 
     #[test]
+    fn fatal_listener_error_drains_accepted_work_and_closes_admission() {
+        let (origin, service) = fake_service(204, Duration::from_millis(100));
+        let server = fixture(origin);
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        drain_after_listener_failure(&server.progress);
+        assert_eq!(flush(&server, 0), flushed(&server, 1, 1, 0, 0, 0));
+        assert!(matches!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            Response::Error { code, .. } if code == "unavailable"
+        ));
+        service.join().unwrap();
+    }
+
+    #[test]
     fn absent_pathsets_are_a_cache_miss() {
         let (origin, service) = fake_service(404, Duration::ZERO);
         let server = fixture(origin);
@@ -1866,6 +1945,43 @@ mod tests {
             }
         );
         service.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_requests_bypass_inherited_proxies() {
+        const MARKER: &str = "STOOP_PROXY_TEST_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            let (origin, service) = fake_service(204, Duration::ZERO);
+            let server = fixture(origin);
+            assert!(matches!(
+                server.service.api(
+                    "PUT",
+                    "/v1/passes",
+                    &json!({}),
+                    Instant::now() + CALL_TIMEOUT
+                ),
+                Ok((204, _))
+            ));
+            service.join().unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::tests::loopback_requests_bypass_inherited_proxies",
+            ])
+            .env(MARKER, "1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("no_proxy", "")
+            .env("NO_PROXY", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -2047,6 +2163,7 @@ mod tests {
                     size: payload.len() as u64,
                     file: Arc::new(StoredBlob {
                         file,
+                        len: payload.len() as u64,
                         _lease: reserve_blob(&server, payload.len() as u64).unwrap(),
                     })
                 }
@@ -2114,6 +2231,7 @@ mod tests {
                     size: 0,
                     file: Arc::new(StoredBlob {
                         file,
+                        len: 0,
                         _lease: reserve_blob(&server, 0).unwrap(),
                     })
                 }
@@ -2159,6 +2277,7 @@ mod tests {
                         size: 0,
                         file: Arc::new(StoredBlob {
                             file,
+                            len: 0,
                             _lease: reserve_blob(&server, 0).unwrap()
                         }),
                     }
@@ -2172,6 +2291,20 @@ mod tests {
             assert_eq!(snapshot.failure_reason, Some(expected));
             service.join().unwrap();
         }
+    }
+
+    #[test]
+    fn signed_upload_requires_exact_size_and_create_only_precondition() {
+        let headers = vec![
+            ("Content-Length".into(), "7".into()),
+            ("x-goog-if-generation-match".into(), "0".into()),
+        ];
+        assert!(valid_upload_headers(&headers, 7));
+        assert!(!valid_upload_headers(&headers, 8));
+        assert!(!valid_upload_headers(&headers[..1], 7));
+        let mut duplicate = headers;
+        duplicate.push(("content-length".into(), "7".into()));
+        assert!(!valid_upload_headers(&duplicate, 7));
     }
 
     #[test]
