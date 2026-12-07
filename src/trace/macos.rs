@@ -59,7 +59,7 @@ pub const DIAGNOSTIC_ONLY: &str =
 /// libraries live in a shared cache that only a new build changes.
 pub const TRACER: &str = "dtrace";
 /// Bumped when a change to the recording rules could make an older proof wrong.
-pub const TRACER_VERSION: u32 = 2;
+pub const TRACER_VERSION: u32 = 3;
 
 const DESCRIPTOR_UNKNOWN: &str =
     "a path relative to a directory descriptor the tracer did not see opened";
@@ -108,6 +108,7 @@ const O_CREAT: i32 = 0x200;
 const O_TRUNC: i32 = 0x400;
 const O_EXCL: i32 = 0x800;
 const O_NOFOLLOW: i32 = 0x100;
+const O_SYMLINK: i32 = 0x200000;
 const O_DIRECTORY: i32 = 0x100000;
 const POSIX_SPAWN_SETEXEC: i64 = 0x40;
 /// The script's strings are cut at this many bytes, so a path this long may be truncated.
@@ -183,6 +184,15 @@ struct SpawnInfo {
     actions: BTreeMap<u32, Action>,
 }
 
+#[derive(Clone, Copy)]
+enum FdWriteKind {
+    Metadata,
+    Truncate,
+    Sequential,
+    Positional,
+    ClearAppend,
+}
+
 /// One record the tracer printed, checked and decoded.
 enum Record {
     /// A process the tree started. `tid` is the spawning thread when a posix_spawn call made it.
@@ -225,7 +235,7 @@ enum Record {
     },
     FdWrite {
         fd: i32,
-        truncate: bool,
+        kind: FdWriteKind,
     },
     SpawnHeader {
         tid: u32,
@@ -256,6 +266,7 @@ struct Queued {
 struct Fd {
     path: PathBuf,
     writable: bool,
+    append: bool,
 }
 
 struct Member {
@@ -772,7 +783,17 @@ impl Observer {
                     pid,
                     Record::FdWrite {
                         fd: fd.parse().ok()?,
-                        truncate: *name == "ftruncate",
+                        kind: match *name {
+                            "ftruncate" => FdWriteKind::Truncate,
+                            "write" | "write_nocancel" | "writev" | "writev_nocancel" => {
+                                FdWriteKind::Sequential
+                            }
+                            "pwrite" | "pwrite_nocancel" | "pwritev" | "pwritev_nocancel" => {
+                                FdWriteKind::Positional
+                            }
+                            "clear-append" => FdWriteKind::ClearAppend,
+                            _ => FdWriteKind::Metadata,
+                        },
                     },
                 ))
             }
@@ -962,22 +983,34 @@ impl Observer {
                 self.pending_paths.remove(&(pid, entry));
                 self.pending_writes.remove(&(pid, entry));
                 let open = self.pending_opens.remove(&(pid, entry));
+                let source_fd = open
+                    .as_ref()
+                    .and_then(|open| descriptor_alias(&open.path, open.flags));
+                let source = source_fd.and_then(|old| {
+                    self.members
+                        .get(&pid)
+                        .and_then(|member| member.fds.get(&old))
+                        .cloned()
+                });
                 if let Some(open) = &open {
-                    self.shim_open(&open.path, open.flags);
+                    if source_fd.is_none() {
+                        self.shim_open(&open.path, open.flags);
+                    }
                 }
                 if let Some(member) = self.members.get_mut(&pid) {
-                    match open {
-                        Some(open) => {
-                            member.fds.insert(
-                                fd,
-                                Fd {
-                                    path: open.path,
-                                    writable: open.writable,
-                                },
-                            );
+                    let opened = match (open, source_fd) {
+                        (Some(_), Some(_)) => source,
+                        (Some(open), None) => Some(Fd {
+                            path: open.path,
+                            writable: open.writable,
+                            append: open.flags & O_APPEND != 0,
+                        }),
+                        (None, _) => None,
+                    };
+                    match opened {
+                        Some(entry) => {
+                            member.fds.insert(fd, entry);
                         }
-                        // A descriptor this tracer could not name replaces whatever the number
-                        // meant before.
                         None => {
                             member.fds.remove(&fd);
                         }
@@ -1016,22 +1049,37 @@ impl Observer {
                     None => self.flag(LIST_UNKNOWN),
                 }
             }
-            Record::FdWrite { fd, truncate } => {
+            Record::FdWrite { fd, kind } => {
                 let entry = self
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd))
                     .cloned();
-                match entry {
-                    Some(entry) => {
-                        if truncate {
-                            self.shim_destructive(&entry.path, true, None);
-                        }
+                match (entry, kind) {
+                    (Some(entry), FdWriteKind::Metadata) => {
                         if !entry.writable {
                             self.write(entry.path, false);
                         }
                     }
-                    None => self.flag(FD_WRITE_UNKNOWN),
+                    (Some(entry), FdWriteKind::Truncate) => {
+                        self.shim_destructive(&entry.path, true, None);
+                        if !entry.writable {
+                            self.write(entry.path, false);
+                        }
+                    }
+                    (Some(entry), FdWriteKind::Sequential) if !entry.append => {
+                        self.shim_stream_destructive(&entry.path);
+                    }
+                    (Some(entry), FdWriteKind::Positional | FdWriteKind::ClearAppend) => {
+                        self.shim_stream_destructive(&entry.path);
+                    }
+                    (
+                        None,
+                        FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional,
+                    ) => {
+                        self.flag(FD_WRITE_UNKNOWN);
+                    }
+                    _ => {}
                 }
             }
             Record::SpawnHeader {
@@ -1151,8 +1199,19 @@ impl Observer {
                     let flags = action.x;
                     match resolved {
                         Some(path) => {
-                            let writes =
-                                flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
+                            if let Some(old) = descriptor_alias(&path, flags) {
+                                match fds.get(&old).cloned() {
+                                    Some(entry) => {
+                                        fds.insert(action.fd, entry);
+                                    }
+                                    None => {
+                                        fds.remove(&action.fd);
+                                    }
+                                }
+                                continue;
+                            }
+                            let writable = open_writable(flags);
+                            let writes = writable || flags & (O_APPEND | O_CREAT | O_TRUNC) != 0;
                             self.shim_spawned_open(&path, flags);
                             if writes {
                                 self.write(path.clone(), open_follows(flags));
@@ -1163,7 +1222,8 @@ impl Observer {
                                 action.fd,
                                 Fd {
                                     path,
-                                    writable: flags & (O_WRONLY | O_RDWR | O_APPEND) != 0,
+                                    writable,
+                                    append: flags & O_APPEND != 0,
                                 },
                             );
                         }
@@ -1308,12 +1368,19 @@ impl Observer {
             }
             "open" | "openat" => {
                 let flags = value.unwrap_or(0);
-                let writes = flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
-                let writable = flags & (O_WRONLY | O_RDWR | O_APPEND) != 0;
-                if writes {
-                    self.write_at(key, resolved.clone(), open_follows(flags), false);
+                let writable = open_writable(flags);
+                let writes = writable || flags & (O_APPEND | O_CREAT | O_TRUNC) != 0;
+                let source = descriptor_alias(&resolved, flags).and_then(|old| {
+                    self.members
+                        .get(&pid)
+                        .and_then(|member| member.fds.get(&old))
+                        .cloned()
+                });
+                let observed = source.as_ref().map_or(&resolved, |entry| &entry.path);
+                if source.as_ref().map_or(writes, |entry| entry.writable) {
+                    self.write_at(key, observed.clone(), open_follows(flags), false);
                 } else {
-                    self.content(resolved.clone(), flags & O_DIRECTORY != 0);
+                    self.content(observed.clone(), flags & O_DIRECTORY != 0);
                 }
                 let previous = self.pending_opens.insert(
                     (pid, ts),
@@ -1384,32 +1451,34 @@ impl Observer {
         }
     }
 
-    /// A successful open that writes. A create starts a stream. Truncating a stream that exists
-    /// destroys it, but truncating a file that the same open created destroys nothing.
+    /// A successful exclusive create starts a stream; other writable opens must preserve it.
     fn shim_open(&mut self, path: &Path, flags: i32) {
-        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) == 0 {
+        let writable = open_writable(flags);
+        if !writable && flags & (O_CREAT | O_TRUNC) == 0 {
             return;
         }
         let Some(scope) = &self.shim_scope else {
             return;
         };
-        let location = scope.classify(path, true, &self.shim_links);
+        let location = scope.classify(path, open_follows(flags), &self.shim_links);
         let Some(activity) = &mut self.trace.shim_activity else {
             return;
         };
+        let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
         match location {
             Ok(ShimPath::Event(name)) => {
-                let created = flags & O_CREAT != 0;
                 let started = activity.event_writes.contains_key(&name);
-                if flags & O_TRUNC != 0 && (started || !created) {
+                if (exclusive && started)
+                    || (!exclusive && (flags & O_TRUNC != 0 || (writable && flags & O_APPEND == 0)))
+                {
                     activity.destructive_paths.insert(path.to_path_buf());
                 }
-                if created {
+                if exclusive {
                     activity.event_writes.entry(name).or_default();
                 }
             }
             Ok(ShimPath::Scratch) => {
-                if flags & O_TRUNC != 0 {
+                if flags & O_TRUNC != 0 && !exclusive {
                     activity.destructive_paths.insert(path.to_path_buf());
                 }
             }
@@ -1418,17 +1487,35 @@ impl Observer {
         }
     }
 
+    /// An in-place data write damages an event stream, but not an unrelated auxiliary file.
+    fn shim_stream_destructive(&mut self, path: &Path) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let placement = scope.classify(path, true, &self.shim_links);
+        let Some(activity) = &mut self.trace.shim_activity else {
+            return;
+        };
+        match placement {
+            Ok(ShimPath::Event(_)) => {
+                activity.destructive_paths.insert(path.to_path_buf());
+            }
+            Err(()) => activity.uncertain = true,
+            _ => {}
+        }
+    }
+
     /// A file action of a spawn opens its path in the child, and the spawn may fail before that
     /// open runs. No result reaches the tracer, so an open of scratch cannot be counted as done.
     fn shim_spawned_open(&mut self, path: &Path, flags: i32) {
-        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) == 0 {
+        if !open_writable(flags) && flags & (O_CREAT | O_TRUNC) == 0 {
             return;
         }
         let Some(scope) = &self.shim_scope else {
             return;
         };
         let inside = !matches!(
-            scope.classify(path, true, &self.shim_links),
+            scope.classify(path, open_follows(flags), &self.shim_links),
             Ok(ShimPath::Outside)
         );
         if inside {
@@ -1533,7 +1620,30 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
+        let unresolved_scratch = self.shim_scope.as_ref().is_some_and(|scope| {
+            self.pending_opens.iter().any(|((pid, _), open)| {
+                if !open_writable(open.flags) && open.flags & (O_CREAT | O_TRUNC) == 0 {
+                    return false;
+                }
+                let path = match descriptor_alias(&open.path, open.flags) {
+                    Some(old) => match self
+                        .members
+                        .get(pid)
+                        .and_then(|member| member.fds.get(&old))
+                    {
+                        Some(entry) => &entry.path,
+                        None => return true,
+                    },
+                    None => &open.path,
+                };
+                !matches!(
+                    scope.classify(path, open_follows(open.flags), &self.shim_links),
+                    Ok(ShimPath::Outside)
+                )
+            })
+        });
         if let Some(activity) = &mut self.trace.shim_activity {
+            activity.uncertain |= unresolved_scratch;
             for pending in std::mem::take(&mut self.shim_pending).into_values() {
                 match pending {
                     ShimPending::Destructive(path) => {
@@ -1717,8 +1827,28 @@ fn canonical_op(op: &str) -> String {
     script::op_of(name, slot).map_or_else(|| op.to_owned(), str::to_owned)
 }
 
+fn open_writable(flags: i32) -> bool {
+    matches!(flags & (O_WRONLY | O_RDWR), O_WRONLY | O_RDWR)
+}
+
 fn open_follows(flags: i32) -> bool {
-    flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0)
+    flags & (O_NOFOLLOW | O_SYMLINK) == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0)
+}
+
+fn descriptor_alias(path: &Path, flags: i32) -> Option<i32> {
+    if !open_follows(flags) {
+        return None;
+    }
+    match path.to_str()? {
+        "/dev/stdin" => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        name => name
+            .strip_prefix("/dev/fd/")?
+            .parse::<i32>()
+            .ok()
+            .filter(|fd| *fd >= 0),
+    }
 }
 
 /// A timestamp `seconds.nanoseconds` as nanoseconds, or `None` when it is not one.
@@ -2524,7 +2654,11 @@ fn record_inner(
             format!("this host's DTrace has no probe for {name}, so runtime hook scratch cannot be observed"),
         ));
     }
-    let program = script::build(&available);
+    let program = if events.is_some() {
+        script::build_with_shim(&available)
+    } else {
+        script::build(&available)
+    };
     dump_program(&program);
     let inherits_input = !stdin_is_empty();
     let mut diagnostic = run_controlled(
@@ -5216,6 +5350,118 @@ mod tests {
         let activity = observer.trace.shim_activity.as_ref().unwrap();
         assert!(activity.destructive_paths.contains(&event));
         assert!(!activity.uncertain);
+    }
+
+    #[test]
+    fn shim_stream_creation_requires_exclusive_creation() {
+        let (_tree, mut observer, events) = shim_observer("shim-exclusive-start");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_TRUNC);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.event_writes.is_empty());
+        assert!(activity.destructive_paths.contains(&event));
+    }
+
+    #[test]
+    fn shim_nonappend_reopen_can_overwrite_a_stream() {
+        let (_tree, mut observer, events) = shim_observer("shim-nonappend");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        observer.shim_open(&event, O_WRONLY);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_exclusive_auxiliary_create_does_not_truncate_scratch() {
+        let (_tree, mut observer, events) = shim_observer("shim-auxiliary-create");
+        let auxiliary = events.parent().unwrap().join("auxiliary");
+        observer.shim_open(&auxiliary, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .is_empty());
+    }
+
+    #[test]
+    fn shim_unresolved_writable_open_refuses_recording() {
+        let (_tree, mut observer, events) = shim_observer("shim-open-no-result");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_TRUNC).to_string();
+        feed(
+            &mut observer,
+            &[&ev_at(
+                10,
+                100,
+                "open",
+                "-",
+                &flags,
+                event.to_str().unwrap(),
+            )],
+        );
+        assert!(finished(observer).trace.shim_activity.unwrap().uncertain);
+    }
+
+    #[test]
+    fn shim_dev_fd_duplicate_retains_the_stream_identity() {
+        let (_tree, mut observer, events) = shim_observer("shim-dev-fd");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", "1", "/dev/fd/3"),
+                &ret(100, 13, 12, 4),
+                "CLOSE\t0.14\t100\t3",
+                "FDW\t0.15\t100\t4\tftruncate",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_positional_write_or_cleared_append_refuses() {
+        for operation in ["pwrite", "pwrite_nocancel", "clear-append"] {
+            let (_tree, mut observer, events) = shim_observer(operation);
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+            feed(
+                &mut observer,
+                &[
+                    &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                    &ret(100, 11, 10, 3),
+                    &format!("FDW\t0.12\t100\t3\t{operation}"),
+                ],
+            );
+            observer.settle();
+            assert!(
+                observer
+                    .trace
+                    .shim_activity
+                    .as_ref()
+                    .unwrap()
+                    .destructive_paths
+                    .contains(&event),
+                "{operation}"
+            );
+        }
     }
 
     #[test]

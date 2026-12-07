@@ -310,15 +310,19 @@ fn fake_bad_protocol_vectors_refuse_recording() {
         let fixture = ShimFixture::new(name);
         fixture.write("vector.ndjson", vector);
         fixture.write("driver.sh", r#"#!/bin/sh
+set -eu
 /bin/sh "$1" env get GITHUB_GOOD_CONTROL
 sync=true
 [ "$2" = async ] && sync=false
 file=$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson
+set -C
+: > "$file"
+set +C
 hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":'"$sync"',"seq":0}'
 if [ "$2" = truncated ]; then
-  printf '%s' "$hello" > "$file"
+  printf '%s' "$hello" >> "$file"
 else
-  printf '%s\n' "$hello" > "$file"
+  printf '%s\n' "$hello" >> "$file"
   tail -n +2 vector.ndjson >> "$file"
 fi
 printf 'VECTOR=%s\n' "$2"
@@ -580,7 +584,9 @@ fn fake_empty_stream_refuses_recording() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
+set -C
 : > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set +C
 echo "STREAM_PID=$$"
 "#,
     );
@@ -609,7 +615,11 @@ fn fake_hello_only_synchronous_stream_records_and_skips() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
-printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+file="$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set -C
+: > "$file"
+set +C
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" >> "$file"
 echo HELLO_ONLY_EXECUTED
 "#,
     );
@@ -1888,44 +1898,142 @@ set -eu
 file="$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson"
 hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}'
 case "$1" in
-  hello)
-    printf '%s\n' "$hello" >> "$file"
+  alias-*)
+    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
+    file=../events-alias/1-0123456789abcdef.ndjson
     ;;
-  deleted)
-    printf '%s\n' "$hello" >> "$file"
-    /bin/rm "$file"
-    ;;
+esac
+case "$1" in
   hard-link)
     printf '%s\n' "$hello" > outside-stream
     /bin/ln outside-stream "$file"
     /bin/rm outside-stream
     ;;
-  truncated)
-    printf '%s\n' "$hello" >> "$file"
+  *)
+    set -C
     : > "$file"
+    set +C
     printf '%s\n' "$hello" >> "$file"
-    ;;
-  alias-only)
-    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
-    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
-    ;;
-  alias-truncated)
-    # Outside the repository, so the run's refusal can only come from the truncation.
-    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
-    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
-    : > ../events-alias/1-0123456789abcdef.ndjson
-    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
-    ;;
-  external-alias)
-    printf '%s\n' "$hello" >> "$file"
-    /bin/ln "$file" external-stream
-    : > external-stream
-    printf '%s\n' "$hello" >> external-stream
+    case "$1" in
+      hello|alias-only)
+        ;;
+      deleted)
+        /bin/rm "$file"
+        ;;
+      truncated|alias-truncated)
+        : > "$file"
+        printf '%s\n' "$hello" >> "$file"
+        ;;
+      external-link)
+        /bin/ln "$file" external-stream
+        [ "$(/usr/bin/stat -f %l "$file")" -eq 2 ]
+        /bin/rm external-stream
+        [ ! -e external-stream ]
+        ;;
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite)
+        ./scratch-syscall "$1" "$file"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
     ;;
 esac
+if [ "$1" != deleted ]; then
+  [ "$(/usr/bin/stat -f %l "$file")" -eq 1 ]
+  if [ "$1" = fd-duplicate-append ]; then
+    [ "$(/bin/cat "$file")" = "$(printf '%s\n%s\n' "$hello" '{"t":"bye","seq":1}')" ]
+    [ "$(/usr/bin/wc -l < "$file")" -eq 2 ]
+  else
+    [ "$(/bin/cat "$file")" = "$hello" ]
+    [ "$(/usr/bin/wc -l < "$file")" -eq 1 ]
+  fi
+fi
 printf 'EXERCISED=%s\n' "$1"
 "#,
     );
+    if matches!(
+        case,
+        "fd-duplicate-append" | "fd-duplicate-ftruncate" | "append-pwrite"
+    ) {
+        fixture.write(
+            "scratch-syscall.c",
+            r#"#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void require(int condition, const char *operation) {
+    if (!condition) {
+        perror(operation);
+        exit(1);
+    }
+}
+
+int main(int argc, char **argv) {
+    require(argc == 3, "arguments");
+    int fd = open(argv[2], O_RDWR | O_APPEND);
+    require(fd >= 0, "open append descriptor");
+    int flags = fcntl(fd, F_GETFL);
+    require(flags >= 0 && (flags & O_APPEND), "append flag");
+
+    struct stat before, after;
+    require(fstat(fd, &before) == 0 && before.st_nlink == 1, "initial stat");
+    char original[4096], expected[4096], restored[4096];
+    require(before.st_size > 0 && before.st_size <= (off_t)sizeof(original), "stream size");
+    size_t size = (size_t)before.st_size;
+    require(pread(fd, original, size, 0) == (ssize_t)size, "read original stream");
+    memcpy(expected, original, size);
+
+    if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0 ||
+        strcmp(argv[1], "fd-duplicate-append") == 0) {
+        char path[64];
+        require(snprintf(path, sizeof(path), "/dev/fd/%d", fd) > 0, "descriptor path");
+        int duplicate = open(path, O_RDWR);
+        require(duplicate >= 0, "open descriptor alias");
+        struct stat alias;
+        require(fstat(duplicate, &alias) == 0 && alias.st_dev == before.st_dev &&
+                alias.st_ino == before.st_ino, "descriptor alias identity");
+        flags = fcntl(duplicate, F_GETFL);
+        require(flags >= 0 && (flags & O_APPEND), "descriptor alias append flag");
+        if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0) {
+            require(ftruncate(duplicate, 0) == 0, "ftruncate descriptor alias");
+            require(write(duplicate, original, size) == (ssize_t)size, "restore stream");
+        } else {
+            const char bye[] = "{\"t\":\"bye\",\"seq\":1}\n";
+            size_t extra = sizeof(bye) - 1;
+            require(size + extra <= sizeof(expected), "appended stream size");
+            require(write(duplicate, bye, extra) == (ssize_t)extra, "append through descriptor alias");
+            memcpy(expected + size, bye, extra);
+            size += extra;
+        }
+        require(close(duplicate) == 0, "close descriptor alias");
+    } else if (strcmp(argv[1], "append-pwrite") == 0) {
+        require(pwrite(fd, original, 1, 0) == 1, "pwrite append descriptor");
+    } else {
+        require(0, "unknown operation");
+    }
+
+    require(fstat(fd, &after) == 0 && after.st_nlink == 1 &&
+            after.st_size == (off_t)size, "final stat");
+    require(pread(fd, restored, size, 0) == (ssize_t)size &&
+            memcmp(expected, restored, size) == 0, "final stream contents");
+    require(close(fd) == 0, "close append descriptor");
+    printf("SYSCALL_OK=%s\n", argv[1]);
+    return 0;
+}
+"#,
+        );
+        let output = std::process::Command::new("cc")
+            .arg(fixture.root.join("scratch-syscall.c"))
+            .arg("-o")
+            .arg(fixture.root.join("scratch-syscall"))
+            .output()
+            .expect("compile scratch syscall helper");
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
     (fixture, vec!["driver.sh".into(), case.into()])
 }
 
@@ -1958,6 +2066,24 @@ fn macos_stream_through_directory_alias_records() {
         text.contains("EXERCISED=alias-only") && text.contains("stoop: recorded"),
         "{text}"
     );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_append_through_dev_fd_duplicate_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("fd-duplicate-append");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=fd-duplicate-append")
+            && text.contains("EXERCISED=fd-duplicate-append")
+            && text.contains("stoop: recorded")
+            && !text.contains("runtime hook evidence:"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
 #[cfg(target_os = "macos")]
@@ -1972,11 +2098,21 @@ fn macos_refuses_scratch_case(case: &str) {
             && text.contains("runtime hook evidence:"),
         "{case}: {text}"
     );
-    if case == "alias-truncated" {
+    if matches!(
+        case,
+        "truncated"
+            | "alias-truncated"
+            | "external-link"
+            | "fd-duplicate-ftruncate"
+            | "append-pwrite"
+    ) {
         assert!(
             text.contains("a command destructively changed runtime hook scratch"),
             "{text}"
         );
+    }
+    if matches!(case, "fd-duplicate-ftruncate" | "append-pwrite") {
+        assert!(text.contains(&format!("SYSCALL_OK={case}")), "{text}");
     }
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
@@ -2032,8 +2168,20 @@ fn macos_stream_truncated_through_directory_alias_is_not_recorded() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_stream_truncated_through_external_hard_link_is_not_recorded() {
-    macos_refuses_scratch_case("external-alias");
+fn macos_creating_external_hard_link_to_stream_is_not_recorded() {
+    macos_refuses_scratch_case("external-link");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ftruncate_through_dev_fd_duplicate_is_not_recorded() {
+    macos_refuses_scratch_case("fd-duplicate-ftruncate");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pwrite_through_append_descriptor_is_not_recorded() {
+    macos_refuses_scratch_case("append-pwrite");
 }
 
 #[cfg(unix)]
@@ -2071,7 +2219,11 @@ fn fake_start_beacon_precedes_unwritable_events_refusal() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
-printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+file="$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set -C
+: > "$file"
+set +C
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" >> "$file"
 chmod 0500 "$STOOP_SHIM_EVENTS"
 trap 'chmod 0700 "$STOOP_SHIM_EVENTS"' EXIT
 /bin/sh "$1" env get X

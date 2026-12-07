@@ -198,6 +198,16 @@ const FD_WRITE_CALLS: &[&str] = &[
     "fsetattrlist",
 ];
 
+/// Data writes need individual records only when protecting runtime hook scratch.
+const SHIM_WRITE_CALLS: &[&str] = &[
+    "write",
+    "write_nocancel",
+    "writev",
+    "writev_nocancel",
+    "pwrite",
+    "pwrite_nocancel",
+];
+
 /// Calls that make descriptors close, or copy one.
 const CLOSE_CALLS: &[&str] = &["close", "close_nocancel"];
 const DUP_CALLS: &[&str] = &["dup", "dup2", "fcntl", "fcntl_nocancel"];
@@ -415,8 +425,6 @@ const BENIGN: &[&str] = &[
     "writev_nocancel",
     "pwrite",
     "pwrite_nocancel",
-    "pwritev",
-    "pwritev_nocancel",
     "lseek",
     "fstat",
     "fstat64",
@@ -542,6 +550,8 @@ const REQUIRED_NAMES: &[&str] = &[
     "open_nocancel",
     "openat",
     "openat_nocancel",
+    "mkdir",
+    "mkdirat",
     "unlink",
     "unlinkat",
     "rmdir",
@@ -553,13 +563,28 @@ const REQUIRED_NAMES: &[&str] = &[
     "symlink",
     "symlinkat",
     "truncate",
-    "ftruncate",
+    "chmod",
+    "chown",
+    "chflags",
+    "utimes",
+    "setxattr",
+    "setattrlist",
+    "fchmodat",
+    "chdir",
+    "fchdir",
+    "__pthread_chdir",
+    "__pthread_fchdir",
+    "posix_spawn",
 ];
 
 /// The first required system call that the host's DTrace has no probe for.
 pub(super) fn missing_name(available: &BTreeSet<String>) -> Option<&'static str> {
     REQUIRED_NAMES
         .iter()
+        .chain(FD_WRITE_CALLS)
+        .chain(SHIM_WRITE_CALLS)
+        .chain(CLOSE_CALLS)
+        .chain(DUP_CALLS)
         .copied()
         .find(|name| !available.contains(*name))
 }
@@ -715,6 +740,15 @@ fn spawn_clauses() -> String {
 /// The whole program. `available` is the set of system calls this host can probe: a probe that
 /// does not exist makes the whole program fail to compile, so the clauses name only those.
 pub(super) fn build(available: &BTreeSet<String>) -> String {
+    build_program(available, false)
+}
+
+/// Include data-write and append-flag probes needed to protect runtime hook scratch.
+pub(super) fn build_with_shim(available: &BTreeSet<String>) -> String {
+    build_program(available, true)
+}
+
+fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     let mut out = String::new();
     out.push_str(
         "#pragma D option quiet\n#pragma D option dynvarsize=128m\n#pragma D option strsize=1024\n#pragma D option switchrate=10ms\n\nint tree[pid_t];\nint done;\nint idle;\nint seen_root;\n\n",
@@ -806,6 +840,22 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
         available,
         &pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc"),
     ));
+    if with_shim {
+        if let Some(header) = probes(SHIM_WRITE_CALLS, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg2 != 0/\n{{\n{TIME}{}}}\n\n",
+                pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc")
+            );
+        }
+        if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
+                pid_line("FDW", "%d\\t%s", "(int)arg0, \"clear-append\"")
+            );
+        }
+    }
     if let Some(header) = probes(&["dup", "dup2"], available, "entry") {
         let _ = write!(
             out,
@@ -858,6 +908,7 @@ mod tests {
         for list in [
             LIST_CALLS,
             FD_WRITE_CALLS,
+            SHIM_WRITE_CALLS,
             CLOSE_CALLS,
             DUP_CALLS,
             OTHER_MODELLED,
@@ -892,6 +943,82 @@ mod tests {
         assert_eq!(missing_name(&available), None);
         available.remove("unlinkat");
         assert_eq!(missing_name(&available), Some("unlinkat"));
+    }
+
+    #[test]
+    fn every_required_probe_is_needed_for_shim_scratch() {
+        let all = every_name();
+        for &name in REQUIRED_NAMES
+            .iter()
+            .chain(FD_WRITE_CALLS)
+            .chain(SHIM_WRITE_CALLS)
+            .chain(CLOSE_CALLS)
+            .chain(DUP_CALLS)
+        {
+            let mut available = all.clone();
+            assert!(available.remove(name), "{name} missing from test baseline");
+            assert_eq!(missing_name(&available), Some(name));
+        }
+    }
+
+    #[test]
+    fn shim_data_writes_are_counted_only_when_nonempty() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        let headers = SHIM_WRITE_CALLS
+            .iter()
+            .map(|name| format!("syscall::{name}:entry"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let clause = shim
+            .split(&headers)
+            .nth(1)
+            .expect("shim data-write probes")
+            .split("\n}\n\n")
+            .next()
+            .unwrap();
+        assert!(clause.starts_with("\n/tree[pid] && arg2 != 0/\n{\n"));
+        assert!(clause.contains(
+            "printf(\"FDW\\t%u.%u\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, probefunc);"
+        ));
+        for name in SHIM_WRITE_CALLS {
+            assert!(!unhooked.contains(&format!("syscall::{name}:entry")));
+            let mut missing = available.clone();
+            missing.remove(*name);
+            assert_eq!(missing_name(&missing), Some(*name));
+            assert!(!build_with_shim(&missing).contains(&format!("syscall::{name}:entry")));
+        }
+    }
+
+    #[test]
+    fn shim_reports_clearing_append_without_changing_dup_handling() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        let header = "syscall::fcntl:entry,\nsyscall::fcntl_nocancel:entry";
+        let clear = format!(
+            "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
+            pid_line("FDW", "%d\\t%s", "(int)arg0, \"clear-append\"")
+        );
+        assert!(shim.contains(&clear));
+        assert!(!unhooked.contains("clear-append"));
+        let dup = format!(
+            "{header}\n/tree[pid] && (arg1 == 0 || arg1 == 67)/\n{{\n\tself->dupold = (int)arg0;\n\tself->isdup = 1;\n}}\n\n"
+        );
+        assert!(shim.contains(&dup));
+        assert!(unhooked.contains(&dup));
+        for name in ["fcntl", "fcntl_nocancel"] {
+            let mut missing = available.clone();
+            missing.remove(name);
+            assert_eq!(missing_name(&missing), Some(name));
+        }
+    }
+
+    #[test]
+    fn positional_vector_writes_remain_unmodelled() {
+        assert_eq!(classify("pwritev"), Class::Unmodelled);
+        assert_eq!(classify("pwritev_nocancel"), Class::Unmodelled);
     }
 
     #[test]
@@ -965,7 +1092,7 @@ mod tests {
             return;
         }
         let path = std::env::temp_dir().join(format!("stoop-script-{}.d", std::process::id()));
-        let mut program = build(&every_name());
+        let mut program = build_with_shim(&every_name());
         if !privileged {
             // `args[]` of the proc provider is checked against the provider's own probes, which
             // an unprivileged compile does not have. The substitutes keep the types used.
