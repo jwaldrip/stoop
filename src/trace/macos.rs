@@ -305,6 +305,9 @@ pub struct Observer {
     fd_bases: HashSet<PathBuf>,
     census: BTreeMap<String, u64>,
     net_census: BTreeMap<String, u64>,
+    /// The first path each system call reported, one per call. A second path (":2") and an
+    /// exec line are not calls, so they are not counted.
+    reported: BTreeMap<String, u64>,
     network: Vec<String>,
     canonical: HashMap<PathBuf, Option<PathBuf>>,
     saw_agg_end: bool,
@@ -367,6 +370,7 @@ impl Observer {
             fd_bases: HashSet::new(),
             census: BTreeMap::new(),
             net_census: BTreeMap::new(),
+            reported: BTreeMap::new(),
             network: Vec::new(),
             canonical: HashMap::new(),
             saw_agg_end: false,
@@ -527,6 +531,11 @@ impl Observer {
                 if path.len() != len {
                     self.flag(LENGTH_MISMATCH);
                     return Some(None);
+                }
+                // A call reports its path once, in its first slot. A second path (":2") and
+                // an exec line are not calls, so neither is counted.
+                if !op.ends_with(":2") && *op != "exec" {
+                    *self.reported.entry((*op).to_owned()).or_default() += 1;
                 }
                 Some((
                     ts,
@@ -1318,6 +1327,42 @@ impl Observer {
                     self.spawns.len()
                 ));
             }
+            // Every call that reports a path reports exactly one. A call with no path is a NULL
+            // path or a return the tracer never saw, and a path with no call behind it is not
+            // trusted. The census counts calls by name with no argument test, so it sees both.
+            let names: BTreeSet<&str> = self
+                .census
+                .keys()
+                .chain(self.reported.keys())
+                .map(String::as_str)
+                .filter(|name| script::op_of(name, 0).is_some() || *name == "chdir")
+                .collect();
+            let (mut missing, mut extra) = (0u64, 0u64);
+            let mut unreported: Vec<&str> = Vec::new();
+            let mut unmatched: Vec<&str> = Vec::new();
+            for name in names {
+                let made = self.census.get(name).copied().unwrap_or(0);
+                let seen = self.reported.get(name).copied().unwrap_or(0);
+                if made > seen {
+                    missing += made - seen;
+                    unreported.push(name);
+                } else if seen > made {
+                    extra += seen - made;
+                    unmatched.push(name);
+                }
+            }
+            if missing > 0 {
+                reasons.push(format!(
+                    "it made {missing} call(s) to {} whose path the tracer did not report",
+                    Self::call_list(&unreported)
+                ));
+            }
+            if extra > 0 {
+                reasons.push(format!(
+                    "the tracer reported {extra} path(s) for {} that no call in the tree made",
+                    Self::call_list(&unmatched)
+                ));
+            }
             if !self.saw_root_exec {
                 reasons.push(NO_ROOT_EXEC.to_owned());
             }
@@ -1358,6 +1403,18 @@ impl Observer {
         for reason in reasons {
             self.push_reason(reason);
         }
+    }
+
+    /// The first few call names a reason lists, then how many more there are.
+    fn call_list(names: &[&str]) -> String {
+        let named: Vec<&str> = names.iter().take(MAX_NAMED_CALLS).copied().collect();
+        let more = names.len().saturating_sub(MAX_NAMED_CALLS);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        format!("{}{tail}", named.join(", "))
     }
 
     /// A lookup that failed for a reason other than absence depended on something a proof does
@@ -3727,13 +3784,20 @@ mod tests {
     /// The footer of a run whose calls account for every event it reported.
     fn end(observer: &mut Observer) {
         observer.settle();
-        let census = [
+        let mut census = vec![
             format!(
                 "AGG\tfork\t{}",
                 observer.spawns.len() + observer.pending.len()
             ),
             format!("AGG\texecve\t{}", observer.execs.len()),
         ];
+        // A reported path is a call the tree made, so the census of a synthetic run counts it.
+        census.extend(
+            observer
+                .reported
+                .iter()
+                .map(|(name, count)| format!("AGG\t{name}\t{count}")),
+        );
         for line in &census {
             observer.feed(line);
         }
@@ -3748,6 +3812,62 @@ mod tests {
     #[test]
     fn a_recording_run_has_no_standing_reason() {
         let d = finished(recorder());
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_path_call_that_reported_no_path_makes_the_run_unsound() {
+        // A NULL path: the call is in the census, and no record carries its path.
+        let mut o = recorder();
+        feed(&mut o, &["AGG\taccess\t1"]);
+        let d = finished(o);
+        assert!(reasons(&d)
+            .contains(&"it made 1 call(s) to access whose path the tracer did not report"));
+    }
+
+    #[test]
+    fn a_reported_path_with_no_call_behind_it_makes_the_run_unsound() {
+        let mut o = recorder();
+        feed(&mut o, &[&ev_at(10, 100, "access", "-", "-", "/work/x")]);
+        o.settle();
+        feed(
+            &mut o,
+            &[
+                "AGG\tfork\t0",
+                "AGG\texecve\t0",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        let d = o.finish(0);
+        assert!(reasons(&d)
+            .contains(&"the tracer reported 1 path(s) for access that no call in the tree made"));
+    }
+
+    #[test]
+    fn a_second_path_is_not_a_second_call() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ev_at(10, 100, "rename", "-", "-", "/work/a"),
+                &ev_at(10, 100, "rename:2", "-", "-", "/work/b"),
+            ],
+        );
+        o.settle();
+        feed(
+            &mut o,
+            &[
+                "AGG\tfork\t0",
+                "AGG\texecve\t0",
+                "AGG\trename\t1",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        let d = o.finish(0);
         assert_eq!(reasons(&d), Vec::<&str>::new());
     }
 
