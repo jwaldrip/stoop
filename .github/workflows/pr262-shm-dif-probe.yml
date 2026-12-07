@@ -1,0 +1,37 @@
+name: PR262 shared memory DTrace sizing
+on:
+  push:
+    branches: [probe/pr262-thread-dif-size]
+permissions:
+  contents: read
+jobs:
+  compile:
+    name: macOS DTrace thread safety compile
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and enable the generated shim tracer
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n /usr/sbin/dtrace -l -P syscall > "$RUNNER_TEMP/syscalls.txt"
+          cat > "$RUNNER_TEMP/generate.rs" <<EOF
+          mod macos {
+              const O_TRUNC: i32 = 0x400;
+              #[path = "$GITHUB_WORKSPACE/src/trace/macos/script.rs"]
+              mod script;
+              pub fn generate() {
+                  let listing = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+                  let available = script::parse_available(&listing);
+                  assert!(available.contains("shm_open"));
+                  print!("{}", script::build_with_shim(&available));
+              }
+          }
+          fn main() { macos::generate(); }
+          EOF
+          rustc --edition=2021 -A warnings "$RUNNER_TEMP/generate.rs" -o "$RUNNER_TEMP/generate"
+          "$RUNNER_TEMP/generate" "$RUNNER_TEMP/syscalls.txt" > "$RUNNER_TEMP/stoop.d"
+          wc -c "$RUNNER_TEMP/stoop.d"
+          sudo -n /usr/sbin/dtrace -q -s "$RUNNER_TEMP/stoop.d" -c /usr/bin/true "$$" 2>&1 | tee "$RUNNER_TEMP/dtrace-compile.log"
+          grep -qx READY "$RUNNER_TEMP/dtrace-compile.log"
