@@ -27,6 +27,12 @@ assert.equal(process.env['COVERAGE_' + 'PROBE'], 'present');
 
 if (role === 'root') {
   assert.equal(addon.readPath('data/root.txt').toString(), 'root');
+  assert.deepEqual(fs.readdirSync('data/list-repeat'), ['member']);
+  assert.deepEqual(fs.readdirSync('data/list-repeat'), ['member']);
+  addon.listPath('data/list-native');
+  assert.deepEqual(fs.readdirSync('data/list-mixed'), ['member']);
+  addon.listPath('data/list-mixed');
+  assert.deepEqual(fs.readdirSync('data/list-cross'), ['member']);
   assert.deepEqual(fs.readdirSync('data/listing'), ['member']);
   assert.throws(() => fs.statSync('data/missing.txt'), { code: 'ENOENT' });
   const fd = fs.openSync('data/map-api.txt', 'r');
@@ -44,4 +50,5 @@ if (role === 'root') {
     assert.equal(addon.readPath('data/undeclared.txt').toString(), 'undeclared');
   }
 }
+if (role === 'child') addon.listPath('data/list-cross');
 console.log(`coverage ${role} ok`);

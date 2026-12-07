@@ -35,6 +35,19 @@ ssize_t coverage_map_path(const char *path, void *buffer, size_t size) {
     return (ssize_t)length;
 }
 
+/* Use syscalls directly so the runtime hook does not see this directory read. */
+int coverage_list(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return -1;
+    char buffer[4096];
+    long count;
+    do {
+        count = syscall(SYS_getdents64, fd, buffer, sizeof(buffer));
+    } while (count > 0);
+    int closed = close(fd);
+    return count == 0 && closed == 0 ? 0 : -1;
+}
+
 #ifndef COVERAGE_SHARED
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--untraced")) {

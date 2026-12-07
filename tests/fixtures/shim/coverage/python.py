@@ -10,6 +10,8 @@ native.coverage_read.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size
 native.coverage_read.restype = ctypes.c_ssize_t
 native.coverage_map_path.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t]
 native.coverage_map_path.restype = ctypes.c_ssize_t
+native.coverage_list.argtypes = [ctypes.c_char_p]
+native.coverage_list.restype = ctypes.c_int
 
 
 def read(path, expected):
@@ -32,6 +34,12 @@ assert os.environ['COVERAGE_' + 'PROBE'] == 'present'
 
 if role == 'root':
     native_read(native.coverage_read, 'data/root.txt', b'root')
+    assert os.listdir('data/list-repeat') == ['member']
+    assert os.listdir('data/list-repeat') == ['member']
+    assert native.coverage_list(os.fsencode('data/list-native')) == 0
+    assert os.listdir('data/list-mixed') == ['member']
+    assert native.coverage_list(os.fsencode('data/list-mixed')) == 0
+    assert os.listdir('data/list-cross') == ['member']
     assert os.listdir('data/listing') == ['member']
     try:
         os.stat('data/missing.txt')
@@ -51,4 +59,6 @@ if role == 'root':
                     'coverage', './coverage-native', 'data/raw-child.txt'], check=True)
     if os.environ.get('COVERAGE_UNDECLARED') == '1':
         native_read(native.coverage_read, 'data/undeclared.txt', b'undeclared')
+if role == 'child':
+    assert native.coverage_list(os.fsencode('data/list-cross')) == 0
 print('coverage %s ok' % role)

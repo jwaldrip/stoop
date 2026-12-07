@@ -333,6 +333,7 @@ mod classify {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Class {
         Matched,
+        Repeat,
         /// Never assigned in C0a; it exists for a named auxiliary method.
         #[allow(dead_code)]
         Auxiliary,
@@ -345,8 +346,9 @@ mod classify {
 
     impl Class {
         /// Every class, in the order the table prints its counts.
-        pub(super) const ALL: [Class; 7] = [
+        pub(super) const ALL: [Class; 8] = [
             Class::Matched,
+            Class::Repeat,
             Class::Auxiliary,
             Class::HookOwned,
             Class::PreHook,
@@ -358,6 +360,7 @@ mod classify {
         pub(super) fn name(self) -> &'static str {
             match self {
                 Class::Matched => "matched",
+                Class::Repeat => "repeat",
                 Class::Auxiliary => "auxiliary",
                 Class::HookOwned => "hook-owned",
                 Class::PreHook => "pre-hook",
@@ -371,13 +374,18 @@ mod classify {
         pub(super) fn is_missed(self) -> bool {
             matches!(
                 self,
-                Class::PreHook | Class::Unhooked | Class::Bypass | Class::Unexplained
+                Class::Repeat
+                    | Class::PreHook
+                    | Class::Unhooked
+                    | Class::Bypass
+                    | Class::Unexplained
             )
         }
 
         fn meaning(self) -> &'static str {
             match self {
                 Class::Matched => "The hook recorded the same path with a compatible operation at or after its hook start. Covered.",
+                Class::Repeat => "The v1 hook deduplicates by process image and operation/path key (including outcome in Python), so a repeat may be hooked or a native bypass and is unproven for the verdict.",
                 Class::Auxiliary => "Covered by a named auxiliary method with its own receipt. No C0a row takes this class.",
                 Class::HookOwned => "Ignored shim-home I/O from an image with a verified hook start. Listed, not a miss.",
                 Class::PreHook => "Read by the runtime or loader before the image's first thread and its hook start, or in the root launch image. A miss.",
@@ -407,6 +415,7 @@ mod classify {
         pub first_thread: Option<usize>,
         /// A verified record of the image, at or after its hook start, has this path and a compatible operation.
         pub recorded_after_start: bool,
+        pub repeat_after_start: bool,
         /// The manifest declares this path, role and operation with `hook: false`.
         pub declared_bypass: bool,
     }
@@ -444,6 +453,8 @@ mod classify {
             Class::Unhooked
         } else if read.recorded_after_start && read.after_hook_start() {
             Class::Matched
+        } else if read.repeat_after_start && read.after_hook_start() {
+            Class::Repeat
         } else if read.declared_bypass {
             Class::Bypass
         } else {
@@ -464,11 +475,10 @@ mod classify {
         }
     }
 
-    /// An `openat` of a directory starts a listing, which the hook reports as
-    /// `readdir`. A file open never matches a listing.
-    pub(super) fn op_matches(trace_op: &str, hook_op: &str, is_dir: bool) -> bool {
+    /// A directory read needs a readdir fact; an open needs an open fact.
+    pub(super) fn op_matches(trace_op: &str, hook_op: &str) -> bool {
         match trace_op {
-            "open" => hook_op == "open" || (hook_op == "readdir" && is_dir),
+            "open" => hook_op == "open",
             "list" => hook_op == "readdir",
             "lookup" => matches!(
                 hook_op,
@@ -478,13 +488,65 @@ mod classify {
         }
     }
 
-    /// Claims one unused hook fact for one compatible tracer observation.
-    pub(super) fn claim_fact(used: &mut [bool], mut predicate: impl FnMut(usize) -> bool) -> bool {
-        if let Some(index) = (0..used.len()).find(|&index| !used[index] && predicate(index)) {
-            used[index] = true;
-            true
-        } else {
-            false
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Claim {
+        Matched,
+        Repeat,
+        None,
+        Ambiguous,
+    }
+
+    /// Claim one fact from one hook dedup key. If coarse trace operations cannot
+    /// distinguish the candidate keys, none may be claimed.
+    pub(super) fn claim_fact<'a>(
+        used: &mut [bool],
+        mut key: impl FnMut(usize) -> Option<(&'a str, Option<bool>)>,
+    ) -> Claim {
+        let mut found = None;
+        let mut available = None;
+        for (index, was_used) in used.iter().copied().enumerate() {
+            if let Some(candidate) = key(index) {
+                if found.is_some_and(|first| first != candidate) {
+                    return Claim::Ambiguous;
+                }
+                found = Some(candidate);
+                if !was_used && available.is_none() {
+                    available = Some(index);
+                }
+            }
+        }
+        match (found, available) {
+            (_, Some(index)) => {
+                used[index] = true;
+                Claim::Matched
+            }
+            (Some(_), None) => Claim::Repeat,
+            (None, None) => Claim::None,
+        }
+    }
+
+    /// The tap has no directory fd lifecycle. Count consecutive list reads per image,
+    /// thread and path as one listing; another read on that thread ends the run.
+    #[derive(Default)]
+    pub(super) struct ListingRuns<'a> {
+        last: std::collections::HashMap<(u64, u64, u64), &'a str>,
+    }
+
+    impl<'a> ListingRuns<'a> {
+        pub(super) fn continuation(
+            &mut self,
+            image: (u64, u64),
+            tid: u64,
+            op: &str,
+            path: &'a str,
+        ) -> bool {
+            let thread = (image.0, image.1, tid);
+            if op == "list" {
+                self.last.insert(thread, path) == Some(path)
+            } else {
+                self.last.remove(&thread);
+                false
+            }
         }
     }
 
@@ -687,6 +749,8 @@ mod classify {
         for class in Class::ALL {
             let _ = writeln!(text, "| {} | {} |", class.name(), class.meaning());
         }
+        text.push_str("\nA listing is a run of list reads for the same image, thread and path, ending at another read on that thread; the tap lacks descriptor boundaries and cannot link the directory open to the run.\n");
+        text.push_str("A coarse tracer read that could match multiple hook operation or Python outcome keys stays unexplained.\n");
         text.push_str("<!-- coverage:legend:end -->\n");
         text
     }
@@ -704,6 +768,7 @@ mod classify {
             hook_start: Some(8),
             first_thread: Some(4),
             recorded_after_start: false,
+            repeat_after_start: false,
             declared_bypass: false,
         };
         // hook-owned: ignored and inside the shim home, and nothing else
@@ -825,6 +890,20 @@ mod classify {
             Class::Matched,
             "recorded after hook start"
         );
+        let repeated = Read {
+            repeat_after_start: true,
+            ..synthetic(9)
+        };
+        assert_eq!(
+            classify(&repeated),
+            Class::Repeat,
+            "deduplicated observation"
+        );
+        assert_eq!(
+            verdict(&[Class::Repeat], &[Proof::Hooked], 0),
+            "no",
+            "repeat cannot prove standalone coverage"
+        );
         let before = Read {
             recorded_after_start: true,
             ..synthetic(6)
@@ -835,18 +914,51 @@ mod classify {
             "record before hook start"
         );
         assert!(
-            !op_matches("open", "readdir", false),
-            "file open against readdir"
+            !op_matches("open", "readdir"),
+            "directory open is not a listing without fd evidence"
         );
-        assert!(
-            op_matches("open", "readdir", true),
-            "directory open against readdir"
-        );
+        assert!(op_matches("list", "readdir"));
         let mut used = [false];
-        assert!(claim_fact(&mut used, |i| i == 0), "first open has a fact");
+        assert_eq!(
+            claim_fact(&mut used, |i| (i == 0).then_some(("open", Some(true)))),
+            Claim::Matched,
+            "first open"
+        );
+        assert_eq!(
+            claim_fact(&mut used, |i| (i == 0).then_some(("open", Some(true)))),
+            Claim::Repeat,
+            "second open"
+        );
+        assert_eq!(
+            claim_fact(&mut used, |_| None),
+            Claim::None,
+            "no matching process or path"
+        );
+        let mut different_outcomes = [false, false];
+        assert_eq!(
+            claim_fact(&mut different_outcomes, |i| Some(("open", Some(i == 0)))),
+            Claim::Ambiguous,
+            "unknown syscall outcome must not merge Python dedup keys"
+        );
+        assert_eq!(
+            different_outcomes,
+            [false, false],
+            "ambiguous candidates remain unclaimed"
+        );
+        let mut runs = ListingRuns::default();
+        assert!(!runs.continuation((1, 1), 10, "list", "P"));
         assert!(
-            !claim_fact(&mut used, |i| i == 0),
-            "second open cannot reuse the fact"
+            runs.continuation((1, 1), 10, "list", "P"),
+            "second getdents chunk"
+        );
+        assert!(!runs.continuation((1, 1), 10, "open", "P"));
+        assert!(
+            !runs.continuation((1, 1), 10, "list", "P"),
+            "second listing"
+        );
+        assert!(
+            !runs.continuation((2, 1), 20, "list", "P"),
+            "different process"
         );
         let unproven = Read {
             proof: Proof::Unproven,
@@ -992,6 +1104,7 @@ mod classify {
         assert_eq!(verdict(&clean, &[Proof::Hooked], 0), "yes");
         for missed in [
             Class::PreHook,
+            Class::Repeat,
             Class::Unhooked,
             Class::Bypass,
             Class::Unexplained,
@@ -1794,13 +1907,18 @@ mod linux {
         let mut rows: BTreeMap<(u64, u64, String, String, String), Row> = BTreeMap::new();
         let mut classes = Vec::new();
         let mut used_facts = vec![false; facts.len()];
+        let mut listing_runs = classify::ListingRuns::default();
         for (index, event) in trace
             .iter()
             .enumerate()
             .filter(|(_, event)| event["t"] == "read")
         {
             let key = image(event);
-            let Some(path) = event["path_hex"].as_str().and_then(path_from_hex) else {
+            let Some(encoded_path) = event["path_hex"].as_str() else {
+                faults.push("invalid trace path".into());
+                continue;
+            };
+            let Some(path) = path_from_hex(encoded_path) else {
                 faults.push("invalid trace path".into());
                 continue;
             };
@@ -1815,6 +1933,9 @@ mod linux {
                 0
             };
             let op = event["op"].as_str().unwrap_or("unknown");
+            if listing_runs.continuation(key, tid, op, encoded_path) {
+                continue;
+            }
             let ignored = event["ignored"].as_bool().unwrap_or(false);
             let process = by_key.get(&key).copied();
             let role = process.map_or("pre-exec", |process| process.role.as_str());
@@ -1825,11 +1946,36 @@ mod linux {
                 Some("unproven") => classify::Proof::Unproven,
                 _ => classify::Proof::Unhooked,
             };
-            let is_dir = path.is_dir();
             let relative = path
                 .strip_prefix(&fixture.root)
                 .ok()
                 .and_then(|rel| rel.to_str());
+            let claim = hook_start.map_or(classify::Claim::None, |start| {
+                if proof != classify::Proof::Hooked
+                    || index < start
+                    || (ignored && path.starts_with(&fixture.home))
+                {
+                    return classify::Claim::None;
+                }
+                classify::claim_fact(&mut used_facts, |index| {
+                    let fact = &facts[index];
+                    (fact.process == key
+                        && fact.at >= start
+                        && fact.path.as_ref() == Some(&path)
+                        && fact.ok.is_some()
+                        && classify::op_matches(op, &fact.op))
+                    .then(|| {
+                        (
+                            fact.op.as_str(),
+                            if spec.runtime == "python" {
+                                fact.ok
+                            } else {
+                                None
+                            },
+                        )
+                    })
+                })
+            });
             let read = classify::Read {
                 index,
                 root_launch,
@@ -1838,18 +1984,8 @@ mod linux {
                 proof,
                 hook_start,
                 first_thread: thread_starts.get(&key).copied(),
-                recorded_after_start: hook_start.is_some_and(|start| {
-                    proof == classify::Proof::Hooked
-                        && index >= start
-                        && !(ignored && path.starts_with(&fixture.home))
-                        && classify::claim_fact(&mut used_facts, |index| {
-                            let fact = &facts[index];
-                            fact.process == key
-                                && fact.at >= start
-                                && fact.path.as_ref() == Some(&path)
-                                && classify::op_matches(op, &fact.op, is_dir)
-                        })
-                }),
+                recorded_after_start: claim == classify::Claim::Matched,
+                repeat_after_start: claim == classify::Claim::Repeat,
                 declared_bypass: relative
                     .is_some_and(|rel| classify::declares_bypass(&bypasses, rel, role, op)),
             };
@@ -1938,6 +2074,10 @@ mod linux {
         }
         for (path, content) in [
             ("data/listing/member", "member"),
+            ("data/list-repeat/member", "member"),
+            ("data/list-native/member", "member"),
+            ("data/list-mixed/member", "member"),
+            ("data/list-cross/member", "member"),
             ("data/map-api.txt", "api-map"),
             ("data/native.txt", "native"),
             ("data/map-native.txt", "native-map"),
@@ -2503,7 +2643,7 @@ mod linux {
             discrepancies.push("root launch image missing from process receipt".into());
         }
         let same_path = path_hex(&fixture.root.join("data/root.txt"));
-        for expected_class in ["matched", "unexplained"] {
+        for expected_class in ["matched", "repeat"] {
             if !result.rows.iter().any(|row| {
                 row.role == "root"
                     && row.path_hex == same_path
@@ -2512,6 +2652,31 @@ mod linux {
             }) {
                 discrepancies.push(format!(
                     "hooked and native opens of data/root.txt must include {expected_class}"
+                ));
+            }
+        }
+        type ListingCase = (&'static str, &'static str, &'static [(&'static str, u64)]);
+        let listing_cases: &[ListingCase] = &[
+            ("data/list-repeat", "root", &[("matched", 1), ("repeat", 1)]),
+            ("data/list-mixed", "root", &[("matched", 1), ("repeat", 1)]),
+            ("data/list-native", "root", &[("unexplained", 1)]),
+            ("data/list-cross", "root", &[("matched", 1)]),
+            ("data/list-cross", "child", &[("unexplained", 1)]),
+        ];
+        for (path, role, expected) in listing_cases {
+            let hex = path_hex(&fixture.root.join(path));
+            let mut actual = BTreeMap::<&str, u64>::new();
+            for row in result
+                .rows
+                .iter()
+                .filter(|row| row.role == *role && row.path_hex == hex && row.op == "list")
+            {
+                *actual.entry(row.group.as_str()).or_default() += row.observations;
+            }
+            let expected: BTreeMap<&str, u64> = expected.iter().copied().collect();
+            if actual != expected {
+                discrepancies.push(format!(
+                    "{role} listing {path}: expected {expected:?}, got {actual:?}"
                 ));
             }
         }
