@@ -21,6 +21,7 @@ struct FakeService {
     stop: Arc<AtomicBool>,
     corrupt: Arc<Mutex<Option<String>>>,
     reservation_status: Arc<AtomicU16>,
+    find_status: Arc<AtomicU16>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -36,6 +37,8 @@ impl FakeService {
         let server_corrupt = Arc::clone(&corrupt);
         let reservation_status = Arc::new(AtomicU16::new(0));
         let server_reservation_status = Arc::clone(&reservation_status);
+        let find_status = Arc::new(AtomicU16::new(0));
+        let server_find_status = Arc::clone(&find_status);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -126,17 +129,18 @@ impl FakeService {
                         }
                     }
                     ("POST", "/v1/passes:find") => {
-                        let request = parsed();
-                        let key = request["key"].as_str().unwrap();
-                        let probes = request["probes"].as_array().unwrap();
-                        let found: Vec<Value> = passes.iter().filter(|pass| {
-                            pass["key"].as_str() == Some(key) && probes.iter().any(|probe| {
-                                probe["pathset"] == pass["pathset"]["id"] && probe["content"] == pass["content"]
-                            })
-                        }).map(|pass| json!({"signature":pass["signature"],"proof_hash":pass["proof_hash"],"origin":{"run_id":"42","run_attempt":1},"contested_by":null})).collect();
-                        if found.is_empty() {
-                            (404, Vec::new())
+                        let status = server_find_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            (status, Vec::new())
                         } else {
+                            let request = parsed();
+                            let key = request["key"].as_str().unwrap();
+                            let probes = request["probes"].as_array().unwrap();
+                            let found: Vec<Value> = passes.iter().filter(|pass| {
+                                pass["key"].as_str() == Some(key) && probes.iter().any(|probe| {
+                                    probe["pathset"] == pass["pathset"]["id"] && probe["content"] == pass["content"]
+                                })
+                            }).map(|pass| json!({"signature":pass["signature"],"proof_hash":pass["proof_hash"],"origin":{"run_id":"42","run_attempt":1},"contested_by":null})).collect();
                             (200, serde_json::to_vec(&json!({"passes":found})).unwrap())
                         }
                     }
@@ -188,6 +192,7 @@ impl FakeService {
             stop,
             corrupt,
             reservation_status,
+            find_status,
             thread: Some(thread),
         }
     }
@@ -427,6 +432,23 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
     assert_eq!(blob["type"], "blob");
     assert_eq!(blob["data"], "cHJvb2Y");
+}
+
+#[test]
+fn real_relay_find_distinguishes_an_admitted_miss_from_denial() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let request = json!({"op":"find","key":"key","probes":[]});
+    let missing = fixture.request(request.clone());
+    assert_eq!(missing["type"], "found");
+    assert_eq!(missing["passes"], json!([]));
+
+    for status in [403, 404, 500] {
+        service.find_status.store(status, Ordering::Release);
+        let denied = fixture.request(request.clone());
+        assert_eq!(denied["type"], "error", "HTTP {status}: {denied}");
+        assert_eq!(denied["code"], "unavailable", "HTTP {status}: {denied}");
+    }
 }
 
 #[test]

@@ -1229,7 +1229,6 @@ fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
             Ok(passes) if passes.iter().all(pass::Pass::valid) => Response::Found { passes },
             _ => failure("unavailable", "invalid service response"),
         },
-        Ok((404, _)) => Response::Found { passes: Vec::new() },
         Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
         Ok((503, Value::String(reason))) => failure("unavailable", &reason),
         _ => failure("unavailable", "pass service unavailable"),
