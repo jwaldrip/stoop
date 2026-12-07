@@ -416,6 +416,16 @@ fn c13_unchanged_git_slot_values_take_the_unit_path() {
         bundle["guard"]["env"]["GIT_CONFIG_VALUE_0"].as_str(),
         Some(expected.as_str())
     );
+    s.write("tests/c.t", "src/c.src\n\n");
+    s.clear_log();
+    let changed = split(&s, &env);
+    success(&changed);
+    assert!(
+        !stderr(&changed).contains("the environment changed since the last full run"),
+        "{}",
+        stderr(&changed)
+    );
+    assert_eq!(launched(&s), ["tests/c.t"], "{}", stderr(&changed));
     for (name, value) in [
         ("GIT_CONFIG_KEY_1", "maintenance.auto"),
         ("GIT_CONFIG_VALUE_1", "false"),
@@ -429,16 +439,6 @@ fn c13_unchanged_git_slot_values_take_the_unit_path() {
             "{name}"
         );
     }
-    s.write("tests/c.t", "src/c.src\n\n");
-    s.clear_log();
-    let changed = split(&s, &env);
-    success(&changed);
-    assert!(
-        !stderr(&changed).contains("the environment changed since the last full run"),
-        "{}",
-        stderr(&changed)
-    );
-    assert_eq!(launched(&s), ["tests/c.t"], "{}", stderr(&changed));
 }
 
 /// C14: changing one counted Git slot value prevents the same changed-unit path.
