@@ -4115,6 +4115,57 @@ mod tests {
     }
 
     #[test]
+    fn spawn_actions_seen_before_their_header_still_describe_the_child() {
+        let mut o = recorder();
+        let a = action(0, 5, 0, 0, "/work/elsewhere");
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        feed(
+            &mut o,
+            &[
+                &a,
+                &header,
+                "SPAWNX\t0.20\t100\t200\t7",
+                &ev_at(21, 200, "stat", "-", "-", "rel"),
+                "EXIT\t0.23\t200",
+            ],
+        );
+        let d = finished(o);
+        assert!(d
+            .trace
+            .touched
+            .contains_key(Path::new("/work/elsewhere/rel")));
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_spawn_path_at_the_string_limit_is_refused_as_cut_off() {
+        let long = format!("/work/{}", "a".repeat(STRSIZE - 1 - "/work/".len()));
+        let a = action(0, 5, 0, 0, &long);
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let d = spawn_with(&[&a], &header);
+        assert!(reasons(&d).contains(&CUT_OFF));
+    }
+
+    #[test]
+    fn a_spawn_path_just_under_the_string_limit_is_kept() {
+        let long = format!("/work/{}", "a".repeat(STRSIZE - 2 - "/work/".len()));
+        let a = action(0, 5, 0, 0, &long);
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let d = spawn_with(&[&a], &header);
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+        assert!(d
+            .trace
+            .touched
+            .contains_key(Path::new(&format!("{long}/rel"))));
+    }
+
+    #[test]
+    fn the_script_reads_strings_at_the_decoders_limit() {
+        let program = script::build(&std::collections::BTreeSet::new());
+        assert!(program.contains(&format!("#pragma D option strsize={STRSIZE}\n")));
+    }
+
+    #[test]
     fn a_spawn_with_a_chdir_action_changes_the_childs_directory() {
         let size = 8 + script::ACTION_SIZE;
         let a = action(0, 5, 0, 0, "/work/elsewhere");
