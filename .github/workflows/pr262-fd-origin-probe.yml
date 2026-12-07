@@ -32,44 +32,44 @@ jobs:
           #pragma D option switchrate=10ms
           BEGIN
           {
-              printf("START\t%llu\t%d\n", timestamp, $target);
+              printf("START\t%llu\t%d\n", (uint64_t)timestamp, (int)$target);
           }
           proc:::create
           /(pid == $target || progenyof($target)) && arg0 != 0/
           {
-              printf("BIRTH\t%llu\t%d\t%d\t%s\n", timestamp, pid, args[0]->pr_pid, execname);
+              printf("BIRTH\t%llu\t%d\t%d\t%s\n", (uint64_t)timestamp, (int)pid, (int)args[0]->pr_pid, execname);
           }
           syscall::shm_open:entry
           /(pid == $target || progenyof($target)) && arg0 != 0/
           {
-              printf("SHM_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", timestamp, pid, tid, execname, copyinstr(arg0));
+              printf("SHM_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, copyinstr(arg0));
           }
           syscall::shm_open:return
           /(pid == $target || progenyof($target))/
           {
-              printf("SHM_RETURN\t%llu\t%d\t%d\t%s\t%d\t%d\n", timestamp, pid, tid, execname, (int)arg1, (int)errno);
+              printf("SHM_RETURN\t%llu\t%d\t%d\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, (int)arg1, (int)errno);
           }
           syscall::mmap:entry
           /(pid == $target || progenyof($target))/
           {
-              printf("MMAP\t%llu\t%d\t%d\t%s\t%d\t%d\t%d\t%llu\n", timestamp, pid, tid, execname, (int)arg4, (int)arg2, (int)arg3, arg1);
+              printf("MMAP\t%llu\t%d\t%d\t%s\t%d\t%d\t%d\t%llu\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, (int)arg4, (int)arg2, (int)arg3, (uint64_t)arg1);
           }
           syscall::close:entry, syscall::close_nocancel:entry
           /(pid == $target || progenyof($target)) && (int)arg0 == 3/
           {
               self->close3 = 1;
-              printf("CLOSE_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", timestamp, pid, tid, execname, probefunc);
+              printf("CLOSE_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, probefunc);
           }
           syscall::close:return, syscall::close_nocancel:return
           /self->close3/
           {
-              printf("CLOSE_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", timestamp, pid, tid, execname, probefunc, (int)arg1, (int)errno);
+              printf("CLOSE_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, probefunc, (int)arg1, (int)errno);
               self->close3 = 0;
           }
           syscall::openbyid_np:return, syscall::guarded_kqueue_np:return, syscall::necp_open:return
           /(pid == $target || progenyof($target))/
           {
-              printf("OTHER_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", timestamp, pid, tid, execname, probefunc, (int)arg1, (int)errno);
+              printf("OTHER_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", (uint64_t)timestamp, (int)pid, (int)tid, execname, probefunc, (int)arg1, (int)errno);
           }
           DTRACE
           cat > "$RUNNER_TEMP/pr262-target.sh" <<'SCRIPT'
