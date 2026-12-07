@@ -907,6 +907,85 @@ pub(super) fn build_with_shim(available: &BTreeSet<String>) -> String {
     build_program(available, true)
 }
 
+fn descriptor_probe(available: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for (names, path, flags) in [
+        (&["shm_open"][..], 0, 1),
+        (&["open_extended", "open_dprotected_np"][..], 0, 1),
+        (&["openat_dprotected_np", "openat_nocancel"][..], 1, 2),
+        (&["guarded_open_np", "guarded_open_dprotected_np"][..], 0, 3),
+    ] {
+        if let Some(header) = probes(names, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid]/\n{{\n\tself->p262path = arg{path};\n\tself->p262flags = (int)arg{flags};\n\tself->p262active = 1;\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\tentry\\tflags=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, self->p262flags);\n}}\n\n"
+            );
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg{path} != 0 && (arg{flags} & 0x400) != 0/\n{{\n\tthis->p262name = copyinstr(arg{path});\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\tentry-path\\tname=%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, this->p262name);\n}}\n\n"
+            );
+        }
+        if let Some(header) = probes(names, available, "return") {
+            let _ = write!(
+                out,
+                "{header}\n/self->p262active && (int)arg0 >= 0 && self->p262path != 0 && (self->p262flags & 0x400) == 0/\n{{\n\tthis->p262name = copyinstr(self->p262path);\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\treturn-path\\tfd=%d\\tname=%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, (int)arg0, this->p262name);\n}}\n\n"
+            );
+            let _ = write!(
+                out,
+                "{header}\n/self->p262active/\n{{\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\treturn\\tfd=%d\\terrno=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, (int)arg0, (int)errno);\n\tself->p262active = 0;\n\tself->p262path = 0;\n\tself->p262flags = 0;\n}}\n\n"
+            );
+        }
+    }
+
+    for (names, predicate) in [
+        (
+            &[
+                "fileport_makefd",
+                "socket",
+                "kqueue",
+                "accept",
+                "accept_nocancel",
+                "dup",
+                "dup2",
+            ][..],
+            "tree[pid]",
+        ),
+        (
+            &["fcntl", "fcntl_nocancel"][..],
+            "tree[pid] && (arg1 == 0 || arg1 == 67)",
+        ),
+        (&["pipe"][..], "tree[pid]"),
+        (&["socketpair"][..], "tree[pid]"),
+        (&["close", "close_nocancel"][..], "tree[pid]"),
+    ] {
+        if let Some(header) = probes(names, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/{predicate}/\n{{\n\tself->p262other = 1;\n\tself->p262arg0 = arg0;\n\tself->p262arg1 = arg1;\n\tself->p262pair = arg3;\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\tentry\\targ0=%d\\targ1=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, (int)arg0, (int)arg1);\n}}\n\n"
+            );
+        }
+        if let Some(header) = probes(names, available, "return") {
+            if names == ["socketpair"] {
+                let _ = write!(
+                    out,
+                    "{header}\n/self->p262other && (int)arg0 == 0 && self->p262pair != 0/\n{{\n\tthis->p262fds = (int *)copyin(self->p262pair, 2 * sizeof(int));\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\treturn-pair\\tfd0=%d\\tfd1=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, this->p262fds[0], this->p262fds[1]);\n}}\n\n"
+                );
+            }
+            if names == ["pipe"] {
+                let _ = write!(
+                    out,
+                    "{header}\n/self->p262other && (int)arg0 >= 0/\n{{\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\treturn-pair\\tfd0=%d\\tfd1=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, (int)arg0, (int)arg2);\n}}\n\n"
+                );
+            }
+            let _ = write!(
+                out,
+                "{header}\n/self->p262other/\n{{\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\t%s\\treturn\\targ0=%d\\targ1=%d\\tresult=%d\\terrno=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, probefunc, (int)self->p262arg0, (int)self->p262arg1, (int)arg0, (int)errno);\n\tself->p262other = 0;\n\tself->p262arg0 = 0;\n\tself->p262arg1 = 0;\n\tself->p262pair = 0;\n}}\n\n"
+            );
+        }
+    }
+    out
+}
+
 fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     let mut out = String::new();
     out.push_str(
@@ -960,6 +1039,7 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
         }
     }
     out.push_str(&return_clauses(available));
+    out.push_str(&descriptor_probe(available));
 
     // An ERROR probe adds context without reading user memory. The observer still refuses every
     // fault, even if DTrace's separate error stream is lost.
@@ -1027,7 +1107,7 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
         if let Some(header) = probes(SHIM_MAP_CALLS, available, "entry") {
             let _ = write!(
                 out,
-                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n{TIME}{}}}\n\n",
+                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n{TIME}\tprintf(\"FDP\\t%u.%u\\t%d\\t%d\\t%s\\tmmap\\tentry\\tfd=%d\\tprot=%d\\tflags=%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, execname, (int)arg4, (int)arg2, (int)arg3);\n{}}}\n\n",
                 pid_line("FDW", "%d\\t%s\\t%s", "(int)arg4, \"mmap-shared\", execname")
             );
         }

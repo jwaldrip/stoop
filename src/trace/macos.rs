@@ -644,6 +644,12 @@ impl Observer {
             }
             return;
         }
+        if line.starts_with("FDP\t") {
+            if self.fd_debug {
+                eprintln!("PR262_FD_SYSCALL root={} {line}", self.root);
+            }
+            return;
+        }
         let kind = line.split('\t').next().unwrap_or("");
         let limit = match kind {
             "EV" => 8,

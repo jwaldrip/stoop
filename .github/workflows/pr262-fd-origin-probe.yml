@@ -22,6 +22,11 @@ jobs:
         shell: bash
         run: |
           set +e
+          echo '=== SYSCALL PROBE AVAILABILITY ==='
+          sudo -n /usr/sbin/dtrace -l -P syscall > "$RUNNER_TEMP/pr262-syscalls.log" 2>&1
+          for syscall in shm_open open_extended open_dprotected_np openat_dprotected_np guarded_open_np guarded_open_dprotected_np openat_nocancel fileport_makefd socket socketpair pipe kqueue accept accept_nocancel dup dup2 fcntl fcntl_nocancel close close_nocancel; do
+            awk -v name="$syscall" '$(NF-1) == name && ($NF == "entry" || $NF == "return") { print name, $NF; seen++ } END { if (!seen) print name, "unavailable" }' "$RUNNER_TEMP/pr262-syscalls.log"
+          done
           cargo test --locked --features fault-injection --test shim_core enabling_runtime_hooks_requires_a_hooked_proof -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-failing.log" 2>&1
           failing=$?
           cargo test --locked --features fault-injection --test shim_core macos_stream_truncated_through_directory_alias_is_not_recorded -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-control.log" 2>&1
