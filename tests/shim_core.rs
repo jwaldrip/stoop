@@ -1930,7 +1930,7 @@ case "$1" in
         /bin/rm external-stream
         [ ! -e external-stream ]
         ;;
-      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap)
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|linkat-nofollow|linkat-follow)
         ./scratch-syscall "$1" "$file"
         ;;
       *)
@@ -1954,7 +1954,12 @@ printf 'EXERCISED=%s\n' "$1"
     );
     if matches!(
         case,
-        "fd-duplicate-append" | "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap"
+        "fd-duplicate-append"
+            | "fd-duplicate-ftruncate"
+            | "append-pwrite"
+            | "append-mmap"
+            | "linkat-nofollow"
+            | "linkat-follow"
     ) {
         fixture.write(
             "scratch-syscall.c",
@@ -2020,6 +2025,20 @@ int main(int argc, char **argv) {
         ((char *)mapping)[0] = original[0];
         require(msync(mapping, size, MS_SYNC) == 0, "sync mapped stream");
         require(munmap(mapping, size) == 0, "unmap stream");
+    } else if (strcmp(argv[1], "linkat-nofollow") == 0 ||
+               strcmp(argv[1], "linkat-follow") == 0) {
+        int follow = strcmp(argv[1], "linkat-follow") == 0;
+        require(symlink(argv[2], "stream-symlink") == 0, "create source symlink");
+        require(linkat(AT_FDCWD, "stream-symlink", AT_FDCWD, "linked-copy",
+                       follow ? AT_SYMLINK_FOLLOW : 0) == 0, "linkat source");
+        struct stat linked;
+        require(lstat("linked-copy", &linked) == 0, "stat linked source");
+        if (follow) {
+            require(S_ISREG(linked.st_mode) && linked.st_ino == before.st_ino, "followed source");
+            require(unlink("linked-copy") == 0, "remove hard link");
+        } else {
+            require(S_ISLNK(linked.st_mode), "unfollowed source");
+        }
     } else {
         require(0, "unknown operation");
     }
@@ -2114,6 +2133,7 @@ fn macos_refuses_scratch_case(case: &str) {
             | "fd-duplicate-ftruncate"
             | "append-pwrite"
             | "append-mmap"
+            | "linkat-follow"
     ) {
         assert!(
             text.contains("a command destructively changed runtime hook scratch"),
@@ -2122,7 +2142,7 @@ fn macos_refuses_scratch_case(case: &str) {
     }
     if matches!(
         case,
-        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap"
+        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap" | "linkat-follow"
     ) {
         assert!(text.contains(&format!("SYSCALL_OK={case}")), "{text}");
     }
@@ -2200,6 +2220,27 @@ fn macos_pwrite_through_append_descriptor_is_not_recorded() {
 #[test]
 fn macos_shared_mapping_of_stream_is_not_recorded() {
     macos_refuses_scratch_case("append-mmap");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_linkat_without_follow_keeps_external_symlink_safe() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("linkat-nofollow");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=linkat-nofollow")
+            && text.contains("EXERCISED=linkat-nofollow")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_linkat_following_stream_is_not_recorded() {
+    macos_refuses_scratch_case("linkat-follow");
 }
 
 #[cfg(unix)]
