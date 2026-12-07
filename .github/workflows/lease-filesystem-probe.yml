@@ -55,3 +55,34 @@ jobs:
               mapping.close()
           print('LEASE_FILESYSTEM_PROBE_OK')
           PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the baseline binary
+        run: cargo build --locked --bin stoop
+      - name: Negative control for tmpfs refusal
+        shell: bash
+        run: |
+          set -eu
+          root=$(mktemp -d "$RUNNER_TEMP/stoop-fs-control.XXXXXX")
+          home=$(mktemp -d /dev/shm/stoop-fs-control.XXXXXX)
+          trap 'chmod -R u+w "$home"; rm -rf -- "$home" "$root" "$root.out"' EXIT
+          cat > "$root/recv.py" <<'PY'
+          import array, os, socket
+          left, right = socket.socketpair()
+          fd = os.open(__file__, os.O_RDONLY)
+          left.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+          _, ancillary, _, _ = right.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+          for _, _, data in ancillary:
+              received = array.array("i")
+              received.frombytes(data[:received.itemsize])
+              for item in received:
+                  os.close(item)
+          os.close(fd)
+          print("RECEIVED_DESCRIPTOR")
+          PY
+          set +e
+          STOOP_SHIMS=fake STOOP_SHIM_HOME="$home" "$GITHUB_WORKSPACE/target/debug/stoop" run --root "$root" --key tmpfs-control -- python3 "$root/recv.py" > "$root.out" 2>&1
+          status=$?
+          set -e
+          cat "$root.out"
+          test "$status" -eq 0
+          grep -F "runtime hook files were on tmpfs" "$root.out"
