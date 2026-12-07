@@ -158,7 +158,7 @@ pub(crate) fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> i
 /// Encode one chunk using the unpadded URL-safe alphabet.
 pub(crate) fn encode_chunk(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut text = String::with_capacity((bytes.len() * 4 + 2) / 3);
+    let mut text = String::with_capacity((bytes.len() * 4).div_ceil(3));
     for chunk in bytes.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
             | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
@@ -178,7 +178,7 @@ pub(crate) fn encode_chunk(bytes: &[u8]) -> String {
 /// Reject padding, noncanonical trailing bits and oversized chunks.
 pub(crate) fn decode_chunk(text: &str) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid blob chunk encoding");
-    if text.len() % 4 == 1 || text.len() > (MAX_BLOB_CHUNK * 4 + 2) / 3 {
+    if text.len() % 4 == 1 || text.len() > (MAX_BLOB_CHUNK * 4).div_ceil(3) {
         return Err(invalid());
     }
     let mut result = Vec::with_capacity(text.len() * 3 / 4);
