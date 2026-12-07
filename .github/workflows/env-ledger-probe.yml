@@ -11,7 +11,6 @@ jobs:
       STOOP_REPORT: "off"
       STOOP_REQUIRE_SHIM_PYTHON: "1"
       PYTHONDONTWRITEBYTECODE: "1"
-      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/stoop-python-probe-cache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,9 +20,13 @@ jobs:
           python-version: "3.14"
       - run: python -m pip install 'pytest<9'
       - name: Verify cache isolation
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/stoop-python-probe-cache
         run: |
           python -c 'import importlib.util, os, sys; p = os.environ["PYTHONPYCACHEPREFIX"]; assert sys.dont_write_bytecode; assert sys.pycache_prefix == p; assert importlib.util.cache_from_source("/tmp/example.py").startswith(p + "/"); print("Python bytecode reads use the isolated prefix and writes are disabled")'
       - name: Test affected pytest fixtures
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/stoop-python-probe-cache
         run: |
           cargo test --locked --features fault-injection --test shim_python python_pytest_records_and_ignores_new_runner_values -- --exact
           cargo test --locked --features fault-injection --test shim_python python_pytest_tmpfile_diagnostic -- --exact
