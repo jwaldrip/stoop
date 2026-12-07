@@ -1061,7 +1061,7 @@ mod env_diagnostics_tests {
         let literal = r"NODE_\xFF".to_owned();
         let raw = env_key(OsStr::from_bytes(b"NODE_\xff"));
         assert_eq!(environment_label(&literal), environment_label(&raw));
-        let comparison = EnvComparison {
+        let mut comparison = EnvComparison {
             saved: BTreeMap::from([(literal.clone(), "old".into())]),
             current: BTreeMap::from([
                 (literal.clone(), "new".into()),
@@ -1069,7 +1069,10 @@ mod env_diagnostics_tests {
             ]),
             reasons: BTreeMap::from([
                 (literal.clone(), "allowlisted".into()),
-                (raw, "input scan incomplete; counted conservatively".into()),
+                (
+                    raw.clone(),
+                    "input scan incomplete; counted conservatively".into(),
+                ),
             ]),
             excluded: vec![],
             learned: vec![],
@@ -1089,6 +1092,13 @@ mod env_diagnostics_tests {
                 (environment_label(&literal), "changed"),
                 ("input watched".into(), "changed")
             ]
+        );
+        let label = environment_label(&literal);
+        assert!(unique_environment_key_for_label(&comparison, &label).is_none());
+        comparison.current.remove(&raw);
+        assert_eq!(
+            unique_environment_key_for_label(&comparison, &label),
+            Some(literal.as_str())
         );
     }
 
@@ -4102,6 +4112,28 @@ pub(crate) struct EnvComparison {
     pub(crate) excluded: Vec<String>,
     pub(crate) learned: Vec<String>,
 }
+
+fn unique_environment_key_for_label<'a>(env: &'a EnvComparison, label: &str) -> Option<&'a str> {
+    let name = label.strip_prefix("env `")?.strip_suffix('`')?;
+    if !name.contains('\\') {
+        return env
+            .saved
+            .get_key_value(name)
+            .or_else(|| env.current.get_key_value(name))
+            .map(|(name, _)| name.as_str());
+    }
+    let mut names = env
+        .saved
+        .keys()
+        .chain(env.current.keys())
+        .filter(|name| environment_label(name) == label);
+    let first = names.next()?;
+    if names.any(|name| name != first) {
+        None
+    } else {
+        Some(first)
+    }
+}
 fn environment_input_differences(
     env: &EnvComparison,
     input_diffs: Vec<crate::input::Mismatch>,
@@ -4906,21 +4938,16 @@ fn lookup_worker(
                     }
                     for (path, w) in &diffs {
                         let reason = environment.as_ref().and_then(|env| {
+                            let name = unique_environment_key_for_label(env, path)?;
                             env.reasons
-                                .iter()
-                                .find(|(name, _)| environment_label(name) == *path)
-                                .map(|(_, why)| why.as_str())
+                                .get(name)
+                                .map(String::as_str)
                                 .or_else(|| {
                                     let saved = p.env_relevance.as_ref()?;
-                                    saved
-                                        .ignored
-                                        .iter()
-                                        .find(|name| {
-                                            p.env.contains_key(*name)
-                                                && volatile::marker_gated(name)
-                                                && environment_label(name) == *path
-                                        })
-                                        .map(|_| volatile::UNVOUCHED)
+                                    (p.env.contains_key(name)
+                                        && volatile::marker_gated(name)
+                                        && saved.ignored.iter().any(|ignored| ignored == name))
+                                    .then_some(volatile::UNVOUCHED)
                                 })
                                 .map(|why| {
                                     if why.starts_with("named in file ") && redact_paths() {
