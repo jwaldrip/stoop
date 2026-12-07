@@ -1040,6 +1040,10 @@ mod tests {
                     Err(error) => panic!("relay accept: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             assert!(matches!(
                 read_frame::<Request>(&mut stream).unwrap(),
                 Request::Stop

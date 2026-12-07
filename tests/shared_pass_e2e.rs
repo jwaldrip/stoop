@@ -100,6 +100,10 @@ impl Relay {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
                         let server_state = Arc::clone(&server_state);
                         let gate = gate.clone();
                         thread::spawn(move || {
