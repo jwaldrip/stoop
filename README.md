@@ -220,7 +220,7 @@ Environment relevance is a heuristic, not complete observation of `getenv`. Unna
 
 Changed-unit hooks conservatively count their inherited environment, including runner variables. An explicit `--ignore-env` remains an exemption chosen by the caller.
 
-Unreleased source builds from main have opt-in Node.js and CPython runtime hooks; they are not in 0.6.1. Set `STOOP_SHIMS=node,python` to select both, or name just one. The hooks add observations to the file tracer and do not replace it. They do not yet implement the beacon and write-ahead contract for incomplete observations. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
+Since 0.7.0, stoop has opt-in Node.js and CPython runtime hooks. Set `STOOP_SHIMS=node,python` to select both, or name just one. The hooks add observations to the file tracer and do not replace it. They do not yet implement the beacon and write-ahead contract for incomplete observations. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
 
 Decision diagnostics print changed paths by default. Paths can contain sensitive data. Set `STOOP_REDACT_PATHS=1` to show input and output categories without their paths. Environment values are never printed in environment-change diagnostics.
 

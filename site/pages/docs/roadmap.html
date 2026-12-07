@@ -18,7 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.6.1</h2>
+<h2 id="shipped">Released in 0.7.0</h2>
+<ul>
+  <li>Environment names count when commands or qualifying inputs name them, runtime hooks observe them, or the names are implicit runtime settings. Incomplete scans count conservatively.</li>
+  <li>Opt-in Node.js and CPython hooks add runtime observations to the file tracer. See their <a href="https://github.com/jwaldrip/stoop/blob/main/shims/README.md">controls and limits</a>.</li>
+  <li>Proof format 9 makes existing proofs go cold once. Versions 0.6.x and 0.7.0 replace one another's proofs when they share a store.</li>
+</ul>
+
+<h2 id="release-0-6-1">Released in 0.6.1</h2>
 <ul>
   <li>On supported macOS hosts, set <code>STOOP_MACOS_TRACE=dtrace</code> to record and skip with DTrace. Without it, commands run untraced.</li>
   <li>Proof reuse handles missing GitHub file-command destinations in sandboxes when they do not alias recorded writes.</li>
