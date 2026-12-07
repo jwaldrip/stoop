@@ -210,6 +210,8 @@ pub(super) struct Judged<'a> {
     guard: String,
     unit_env: &'a BTreeMap<String, String>,
     unit_env_digest: Option<String>,
+    whole_hooks: Vec<&'static str>,
+    unit_hooks: Vec<&'static str>,
     max_age: u64,
     now: u64,
     /// Only the unlocked decision may reuse identities from this invocation's lookup.
@@ -225,6 +227,12 @@ impl<'a> Judged<'a> {
         proofs: &'a [Proof],
         max_age: u64,
     ) -> Judged<'a> {
+        let whole_hooks = cx.runtime_hooks(&BTreeMap::new());
+        let unit_hooks = if pending.unit_env().is_empty() {
+            whole_hooks.clone()
+        } else {
+            cx.runtime_hooks(pending.unit_env())
+        };
         Judged {
             root: cx.root.as_path(),
             suite: pending.suite(),
@@ -233,6 +241,8 @@ impl<'a> Judged<'a> {
             guard: guard_now(cx, pending, proofs),
             unit_env: pending.unit_env(),
             unit_env_digest: pending.unit_env_digest(),
+            whole_hooks,
+            unit_hooks,
             max_age,
             now: now(),
             seed: None,
@@ -624,6 +634,15 @@ fn judge(cx: &Judged<'_>, view: &View) -> Verdict {
             Decision::Full(Some("options changed".to_owned())),
             None,
             false,
+        );
+    }
+    if let Some(id) = crate::proof::missing_runtime_hook(proof, &cx.whole_hooks) {
+        return verdict(
+            Decision::Full(Some(format!(
+                "runtime hook {id} was off when the full command was recorded"
+            ))),
+            None,
+            clean,
         );
     }
     if let Some(mismatch) = crate::input::socket_root_mismatch(cx.root, proof.inputs.iter()) {
@@ -1782,6 +1801,11 @@ impl<'v, 'seed> Known<'v, 'seed> {
                     .map(|version| {
                         !(cx.max_age > 0 && cx.now.saturating_sub(version.created) > cx.max_age)
                             && version.guard == cx.guard
+                            && crate::proof::missing_hook(
+                                version.runtime_hooks.as_ref(),
+                                &cx.unit_hooks,
+                            )
+                            .is_none()
                             && version_socket_root_mismatch(cx.root, view, version).is_none()
                             && version
                                 .inputs
@@ -1855,6 +1879,9 @@ fn version_reasons(
     }
     if version.guard != cx.guard {
         reasons.push("the environment changed".to_owned());
+    }
+    if let Some(id) = crate::proof::missing_hook(version.runtime_hooks.as_ref(), &cx.unit_hooks) {
+        reasons.push(format!("runtime hook {id} was off when it was recorded"));
     }
     if let Some(mismatch) = version_socket_root_mismatch(cx.root, view, version) {
         reasons.push(format!("{} {}", safe(&mismatch.path), mismatch.why));
@@ -2512,6 +2539,7 @@ mod tests {
             inputs,
             outputs: Vec::new(),
             misses: Vec::new(),
+            runtime_hooks: None,
         }
     }
 
@@ -2526,6 +2554,8 @@ mod tests {
             guard: "g".to_owned(),
             unit_env: &EMPTY,
             unit_env_digest: None,
+            whole_hooks: Vec::new(),
+            unit_hooks: Vec::new(),
             max_age,
             now: 1_000,
             seed: None,
@@ -2562,6 +2592,29 @@ mod tests {
         assert!(Known::new(&cx, &view).valid[0][0]);
         cx.guard = guard("new overlay");
         assert!(!Known::new(&cx, &view).valid[0][0]);
+    }
+
+    #[test]
+    fn a_unit_version_requires_the_active_runtime_hooks() {
+        let roster = vec!["unit".to_owned()];
+        let mut cx = judged(&roster, 0);
+        let (mut view, current) =
+            view_of(vec![("unit", vec![version(1_000, Vec::new())])], Vec::new());
+        assert!(Known::new(&cx, &view).valid[0][0]);
+        cx.unit_hooks = vec!["fake"];
+        assert!(!Known::new(&cx, &view).valid[0][0]);
+        assert_eq!(
+            version_reasons(&cx, &view, &current, &view.units["unit"][0]).0,
+            ["runtime hook fake was off when it was recorded"]
+        );
+        view.units.get_mut("unit").unwrap()[0].runtime_hooks =
+            Some(BTreeSet::from(["fake".into(), "node".into()]));
+        assert!(Known::new(&cx, &view).valid[0][0]);
+        cx.unit_hooks.push("python");
+        assert!(!Known::new(&cx, &view).valid[0][0]);
+        cx.unit_hooks.clear();
+        view.units.get_mut("unit").unwrap()[0].runtime_hooks = None;
+        assert!(Known::new(&cx, &view).valid[0][0]);
     }
 
     fn inexact_version(inputs: Vec<u32>) -> Version {
@@ -2764,6 +2817,37 @@ mod tests {
             env_learned: None,
             env_relevance: None,
         }
+    }
+
+    #[test]
+    fn a_unit_decision_requires_a_compatible_whole_proof() {
+        let mut plain = test_proof(Vec::new());
+        let (mut view, _) = view_of(vec![("unit", vec![version(1_000, Vec::new())])], Vec::new());
+        view.whole = plain.digest();
+        view.residue = Some((0, Vec::new()));
+        let roster = vec!["unit".to_owned()];
+        let proofs = [plain.clone()];
+        let mut cx = Judged {
+            proofs: &proofs,
+            whole_hooks: vec!["fake"],
+            ..judged(&roster, 0)
+        };
+        assert!(matches!(
+            judge(&cx, &view).decision,
+            Decision::Full(Some(reason)) if reason.contains("runtime hook fake")
+        ));
+
+        plain.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            active_runtime_hooks: Some(BTreeSet::from(["fake".into()])),
+            ..Default::default()
+        });
+        view.whole = plain.digest();
+        let proofs = [plain];
+        cx.proofs = &proofs;
+        assert!(!matches!(
+            judge(&cx, &view).decision,
+            Decision::Full(Some(reason)) if reason.contains("runtime hook fake")
+        ));
     }
 
     #[test]

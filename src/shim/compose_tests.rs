@@ -211,6 +211,76 @@ fn writes_into_install_or_failed_verification_refuse_even_when_ignored() {
         .any(|why| why.contains("changed stoop's runtime hooks")));
 }
 
+#[test]
+fn received_descriptors_require_intact_install_leases() {
+    let fixture = Fixture::new();
+    fixture.file("install/hook");
+    let install = fixture.0.join("install");
+    let inodes = install_inodes(&install).unwrap();
+    for (received, unknown, leases, expected) in [
+        (true, false, Leases::Trusted, None),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Failed),
+            Some("could not lease"),
+        ),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Unidentified),
+            Some("could not identify the filesystem"),
+        ),
+        (
+            true,
+            false,
+            Leases::Unproven(Unleased::Filesystem("overlay".into())),
+            Some("were on overlay"),
+        ),
+        (
+            false,
+            false,
+            Leases::Unproven(Unleased::Filesystem("overlay".into())),
+            None,
+        ),
+        (false, false, Leases::Unproven(Unleased::Unidentified), None),
+        (true, false, Leases::Broken, Some("opened for writing")),
+        (false, false, Leases::Broken, Some("opened for writing")),
+        (
+            true,
+            true,
+            Leases::Trusted,
+            Some("changed stoop's runtime hooks"),
+        ),
+    ] {
+        let mut trace = Trace::default();
+        trace.footprint.received_descriptors = received;
+        trace.footprint.unknown = unknown;
+        apply_pinned(
+            &mut trace,
+            Collected::default(),
+            &ignore(),
+            &fixture.0,
+            &fixture.0,
+            InstallCheck {
+                path: Some(&install),
+                intact: true,
+                inodes: Some(&inodes),
+                leases: leases.clone(),
+            },
+            None,
+        );
+        match expected {
+            Some(reason) => assert!(
+                trace.unsound.iter().any(|item| item.contains(reason)),
+                "{received} {unknown} {leases:?}: {:?}",
+                trace.unsound
+            ),
+            None => assert!(trace.unsound.is_empty(), "{:?}", trace.unsound),
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn physical_aliases_and_same_parent_inodes_are_covered_but_other_parents_are_not() {

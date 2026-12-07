@@ -105,6 +105,8 @@ struct UnitVersion {
     outputs: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     misses: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_hooks: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1504,13 +1506,18 @@ pub(crate) struct Pass {
 
 impl Pass {
     /// Check the bundle's own whole proof while holding its suite lock.
-    pub(crate) fn admit_attribution(&mut self, proofs: &[Proof], root: &Path) -> bool {
-        let allowed = attribution_admissible(&self.bundle, proofs, root);
-        if !allowed {
+    pub(crate) fn admit_attribution(
+        &mut self,
+        proofs: &[Proof],
+        root: &Path,
+        hooks: &[&'static str],
+    ) -> Result<(), Refusal> {
+        let result = attribution_admissible(&self.bundle, proofs, root, hooks);
+        if result.is_err() {
             // `start` has only reset this in memory; a refused pass must not write it.
             self.dirty = false;
         }
-        allowed
+        result
     }
 
     /// A new launch directory for one launch's list files, made under the suite lock (spec 3.7).
@@ -1520,12 +1527,25 @@ impl Pass {
 
     /// Replaces every member's version as one record. A singleton is exact; a shared launch is inexact.
     /// A refused record restores every member and the table before any write is made.
-    pub(crate) fn record(
+    #[cfg(all(test, unix))]
+    fn record(
         &mut self,
         members: &[String],
         inputs: &[Input],
         outputs: &[Input],
         misses: &[String],
+        created: u64,
+    ) -> Stored {
+        self.record_with_hooks(members, inputs, outputs, misses, &[], created)
+    }
+
+    pub(crate) fn record_with_hooks(
+        &mut self,
+        members: &[String],
+        inputs: &[Input],
+        outputs: &[Input],
+        misses: &[String],
+        hooks: &[&'static str],
         created: u64,
     ) -> Stored {
         let Some((last, others)) = members.split_last() else {
@@ -1567,6 +1587,8 @@ impl Pass {
             inputs: delta(&inputs),
             outputs: delta(&outputs),
             misses: delta(&misses),
+            runtime_hooks: (!hooks.is_empty())
+                .then(|| hooks.iter().map(|id| (*id).to_owned()).collect()),
         };
         let removed = bundle_readers(
             &self.bundle.table,
@@ -2097,32 +2119,40 @@ fn recorded(bundle: &SuiteBundleV1, digest: &str) -> bool {
         && bundle.whole_key_digest == digest
 }
 
-fn attribution_admissible(bundle: &SuiteBundleV1, proofs: &[Proof], root: &Path) -> bool {
-    let Some(proof) = bundle
+fn attribution_admissible(
+    bundle: &SuiteBundleV1,
+    proofs: &[Proof],
+    root: &Path,
+    hooks: &[&'static str],
+) -> Result<(), Refusal> {
+    let proof = bundle
         .whole
         .as_deref()
         .and_then(|whole| proofs.iter().find(|proof| proof.digest() == whole))
-    else {
-        return false;
-    };
+        .ok_or(Refusal::SocketProof)?;
+    if crate::proof::missing_runtime_hook(proof, hooks).is_some() {
+        return Err(Refusal::Environment);
+    }
     if proof.provenance.as_ref() != Some(&bundle.provenance)
         || proof
             .inputs
             .iter()
             .any(|input| input.id == crate::input::SOCKET_ABSENT)
     {
-        return false;
+        return Err(Refusal::SocketProof);
     }
     let mut markers = proof
         .inputs
         .iter()
         .filter(|input| input.id == crate::input::SOCKET_ROOT);
     let Some(first) = markers.next() else {
-        return true;
+        return Ok(());
     };
     let current = fs::canonicalize(root).ok();
-    current.as_deref() == Some(Path::new(&first.path))
-        && markers.all(|marker| current.as_deref() == Some(Path::new(&marker.path)))
+    (current.as_deref() == Some(Path::new(&first.path))
+        && markers.all(|marker| current.as_deref() == Some(Path::new(&marker.path))))
+    .then_some(())
+    .ok_or(Refusal::SocketProof)
 }
 
 /// The bundle as a pass needs it: current, recorded for this command, not disabled, and with no unit proof for any
@@ -2159,14 +2189,13 @@ pub(crate) fn probe_attribution(
     key: &str,
     proofs: &[Proof],
     root: &Path,
+    hooks: &[&'static str],
 ) -> Result<(), Refusal> {
     let Ok(Some(area)) = Area::open(store, false) else {
         return Err(Refusal::NoBundle);
     };
     let bundle = ready(&area, pending, &digest_text("stoop whole key v1", key))?;
-    if !attribution_admissible(&bundle, proofs, root) {
-        return Err(Refusal::SocketProof);
-    }
+    attribution_admissible(&bundle, proofs, root, hooks)?;
     area.writable_dir().then_some(()).ok_or(Refusal::Unwritable)
 }
 
@@ -2261,6 +2290,7 @@ pub(crate) struct Version {
     pub(crate) inputs: Vec<u32>,
     pub(crate) outputs: Vec<u32>,
     pub(crate) misses: Vec<u32>,
+    pub(crate) runtime_hooks: Option<BTreeSet<String>>,
 }
 
 /// A suite's bundle as one decision reads it (spec 3.9 and 3.10). A decision reads it without the suite lock, and
@@ -2309,6 +2339,7 @@ impl View {
                         misses: undelta(&version.misses, len)?,
                         guard: version.guard,
                         unit_env: version.unit_env,
+                        runtime_hooks: version.runtime_hooks,
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -2882,6 +2913,7 @@ mod tests {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 misses: Vec::new(),
+                runtime_hooks: None,
             })
             .collect();
         bounded.units.insert("tests/a.t".into(), versions);
@@ -3111,6 +3143,7 @@ mod pass_tests {
             inputs,
             outputs: Vec::new(),
             misses: Vec::new(),
+            runtime_hooks: None,
         }
     }
 
@@ -3317,6 +3350,7 @@ mod pass_tests {
                                 inputs: version.inputs.clone(),
                                 outputs: version.outputs.clone(),
                                 misses: version.misses.clone(),
+                                runtime_hooks: version.runtime_hooks.clone(),
                             })
                             .collect();
                         (unit.clone(), copies)
@@ -3358,6 +3392,40 @@ mod pass_tests {
         assert_eq!(version.guard, bundle.guard.digest());
         assert_ne!(version.unit_env, pending.unit_env_digest());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unit_versions_store_only_the_hooks_injected_for_their_launch() {
+        let roster = ["tests/a.t"];
+        for (name, hooks) in [
+            ("unit-no-runtime", &[][..]),
+            ("unit-fake-runtime", &["fake"][..]),
+        ] {
+            let pending = pending_for(&roster);
+            let dir = seed(name, &bundle_for(pending_for(&roster), "key"));
+            let mut pass = pass_of(start(&dir, &pending, "key", guard()));
+            assert!(matches!(
+                pass.record_with_hooks(
+                    &[roster[0].into()],
+                    &[input("src/shared")],
+                    &[],
+                    &[],
+                    hooks,
+                    1
+                ),
+                Stored::Stored
+            ));
+            drop(pass);
+            let bundle = stored(&dir, pending.suite());
+            let version = &bundle.units[roster[0]][0];
+            let encoded = serde_json::to_value(version).unwrap();
+            if hooks.is_empty() {
+                assert!(encoded.get("runtime_hooks").is_none(), "{encoded}");
+            } else {
+                assert_eq!(encoded["runtime_hooks"], serde_json::json!(["fake"]));
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     fn with_inexact_engine_fixture(
@@ -4204,18 +4272,14 @@ mod pass_tests {
         let clean = whole_proof(&[]);
         bundle.whole = Some(clean.digest());
         let dir = seed("attribution-socket-admission", &bundle);
-        assert!(attribution_admissible(
-            &bundle,
-            std::slice::from_ref(&clean),
-            &dir
+        assert!(attribution_admissible(&bundle, std::slice::from_ref(&clean), &dir, &[]).is_ok());
+        assert!(attribution_admissible(&bundle, &[], &dir, &[]).is_err());
+        assert!(matches!(
+            attribution_admissible(&bundle, std::slice::from_ref(&clean), &dir, &["fake"]),
+            Err(Refusal::Environment)
         ));
-        assert!(!attribution_admissible(&bundle, &[], &dir));
         bundle.whole = Some("a-different-proof".into());
-        assert!(!attribution_admissible(
-            &bundle,
-            std::slice::from_ref(&clean),
-            &dir
-        ));
+        assert!(attribution_admissible(&bundle, std::slice::from_ref(&clean), &dir, &[]).is_err());
         let mut foreign = clean.clone();
         foreign.inputs.push(Input {
             path: "/different-checkout".into(),
@@ -4224,11 +4288,9 @@ mod pass_tests {
             oid_basis: None,
         });
         bundle.whole = Some(foreign.digest());
-        assert!(!attribution_admissible(
-            &bundle,
-            std::slice::from_ref(&foreign),
-            &dir
-        ));
+        assert!(
+            attribution_admissible(&bundle, std::slice::from_ref(&foreign), &dir, &[]).is_err()
+        );
         let mut socket = clean;
         socket.inputs.push(Input {
             path: "/outside/missing.sock".into(),
@@ -4237,11 +4299,7 @@ mod pass_tests {
             oid_basis: None,
         });
         bundle.whole = Some(socket.digest());
-        assert!(!attribution_admissible(
-            &bundle,
-            std::slice::from_ref(&socket),
-            &dir
-        ));
+        assert!(attribution_admissible(&bundle, std::slice::from_ref(&socket), &dir, &[]).is_err());
         bundle.residue = Residue {
             state: ResidueState::Provisional,
             paths: vec!["previous".into()],
@@ -4251,7 +4309,7 @@ mod pass_tests {
         fs::write(bundle_file(&dir, pending.suite()), encode(&bundle).unwrap()).unwrap();
         let before = fs::read(bundle_file(&dir, pending.suite())).unwrap();
         let mut pass = pass_of(start(&dir, &pending, "key", guard()));
-        assert!(!pass.admit_attribution(&[socket], &dir));
+        assert!(pass.admit_attribution(&[socket], &dir, &[]).is_err());
         drop(pass);
         assert_eq!(
             fs::read(bundle_file(&dir, pending.suite())).unwrap(),
@@ -4774,6 +4832,7 @@ mod cost_tests {
                     inputs: delta(&pair),
                     outputs: Vec::new(),
                     misses: Vec::new(),
+                    runtime_hooks: None,
                 };
                 (unit.clone(), vec![version])
             })
@@ -4924,6 +4983,7 @@ mod settle_tests {
             inputs: delta(&[index]),
             outputs: Vec::new(),
             misses: Vec::new(),
+            runtime_hooks: None,
         }
     }
 
@@ -5543,6 +5603,7 @@ mod keep_tests {
             inputs,
             outputs: Vec::new(),
             misses: Vec::new(),
+            runtime_hooks: None,
         }
     }
 

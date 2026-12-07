@@ -295,6 +295,10 @@ enum Op {
     },
     /// The operation may change attribute sources without a known pathname.
     UncertainOidState,
+    /// A received descriptor can name a file without a traced open.
+    ReceivedDescriptors,
+    /// A nested seccomp filter can outrank tracer stops.
+    ShimSeccomp,
     /// Something this tracer cannot see through.
     Unsound(&'static str),
     /// clone-family calls are unsound only when they create a namespace.
@@ -436,8 +440,8 @@ fn table(observe_reads: bool, unit_floor: bool) -> Vec<(i64, Vec<Op>)> {
             ],
         ),
         (s(libc::SYS_truncate), vec![Truncate { path: 0 }]),
-        (s(libc::SYS_recvmsg), vec![UncertainOidState]),
-        (s(libc::SYS_recvmmsg), vec![UncertainOidState]),
+        (s(libc::SYS_recvmsg), vec![ReceivedDescriptors]),
+        (s(libc::SYS_recvmmsg), vec![ReceivedDescriptors]),
         (s(libc::SYS_pidfd_getfd), vec![UncertainOidState]),
         (
             s(libc::SYS_process_vm_writev),
@@ -941,6 +945,7 @@ struct Tracer<'a> {
     pending_shim_open: HashMap<i32, OsString>,
     shim_scope: Option<ShimScope>,
     pending_accept: HashSet<i32>,
+    pending_listener: HashSet<i32>,
     consumption_fds: HashMap<(i32, i32), identity::FileStat>,
     observe_consumption: bool,
     consumption_candidates: Option<&'a HashSet<String>>,
@@ -999,6 +1004,7 @@ fn run_inner<'a>(
     let observe_reads = scope.is_some_and(|s| s.observe_reads);
     let mut tbl = table(observe_reads, scope.is_some_and(|s| s.unit_floor));
     if events.is_some() {
+        tbl.push((libc::SYS_seccomp, vec![Op::ShimSeccomp]));
         tbl.push((libc::SYS_ftruncate, vec![Op::Ftruncate { fd: 0 }]));
     }
     let shim_scope = events.and_then(|events| ShimScope::capture(events).ok());
@@ -1067,6 +1073,7 @@ fn run_inner<'a>(
         pending_shim_open: HashMap::new(),
         shim_scope,
         pending_accept: HashSet::new(),
+        pending_listener: HashSet::new(),
         consumption_fds: HashMap::new(),
         observe_consumption: observe_reads,
         consumption_candidates: scope.and_then(|scope| scope.consumption_candidates),
@@ -1219,6 +1226,9 @@ fn run_inner<'a>(
         if tr.pending_accept.remove(&p) {
             tr.finish_accept(syscall_exit_result_if_stopped(p, st));
         }
+        if tr.pending_listener.remove(&p) {
+            tr.finish_listener(syscall_exit_result_if_stopped(p, st));
+        }
         if tr.pending_shim_open.contains_key(&p) {
             tr.finish_shim_open(p, syscall_exit_result_if_stopped(p, st));
         }
@@ -1300,7 +1310,8 @@ fn run_inner<'a>(
                         || tr.pending_connect.contains_key(&p)
                         || tr.pending_openat2.contains_key(&p)
                         || tr.pending_shim_open.contains_key(&p)
-                        || tr.pending_accept.contains(&p),
+                        || tr.pending_accept.contains(&p)
+                        || tr.pending_listener.contains(&p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
@@ -1314,7 +1325,8 @@ fn run_inner<'a>(
                         || tr.pending_connect.contains_key(&p)
                         || tr.pending_openat2.contains_key(&p)
                         || tr.pending_shim_open.contains_key(&p)
-                        || tr.pending_accept.contains(&p),
+                        || tr.pending_accept.contains(&p)
+                        || tr.pending_listener.contains(&p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
@@ -3028,7 +3040,7 @@ impl Tracer<'_> {
             PendingWitness::Rename(candidate) => {
                 if !successful_rename(result)
                     || self.live_tasks.len() != 1
-                    || self.t.footprint.unknown
+                    || self.t.footprint.writes_unknown()
                     || identity::link_route_unknown(&self.t.footprint)
                 {
                     return;
@@ -4030,6 +4042,9 @@ impl Tracer<'_> {
         if !self.pending_accept.is_empty() {
             self.flag("it accepted a connection whose peer could not be inspected");
         }
+        if !self.pending_listener.is_empty() {
+            self.flag("a seccomp notification listener could not be inspected");
+        }
         self.t.execs = self.execs.and_then(ExecObserver::finish);
         self.t
     }
@@ -4037,6 +4052,14 @@ impl Tracer<'_> {
     fn drain_pending_connect(&mut self) {
         for (_, pending) in std::mem::take(&mut self.pending_connect) {
             self.refuse_local_connect(&pending.what);
+        }
+    }
+
+    fn finish_listener(&mut self, result: Option<i64>) {
+        if result.is_none_or(|value| value >= 0) {
+            self.flag(
+                "it installed a seccomp notification listener, which can run system calls the tracer never sees",
+            );
         }
     }
 
@@ -4694,7 +4717,7 @@ impl Tracer<'_> {
             binding.as_ref().is_some_and(|binding| binding.verified)
                 && kb.as_deref() == Some(candidate.key.as_str())
                 && self.t.priors.contains_key(&candidate.key)
-                && !self.t.footprint.unknown
+                && !self.t.footprint.writes_unknown()
         }) {
             self.pending_witness
                 .insert(pid, PendingWitness::Rename(candidate));
@@ -5180,6 +5203,19 @@ impl Tracer<'_> {
                         self.t.oid_attrs_changed = true;
                     }
                 }
+                Op::ReceivedDescriptors => {
+                    if self.rec.is_some() {
+                        self.t.footprint.received_descriptors = true;
+                        self.t.oid_attrs_changed = true;
+                    }
+                }
+                Op::ShimSeccomp => {
+                    const SET_MODE_FILTER: u32 = 1;
+                    const NEW_LISTENER: u32 = 1 << 3;
+                    if args[0] as u32 == SET_MODE_FILTER && args[1] as u32 & NEW_LISTENER != 0 {
+                        self.pending_listener.insert(pid);
+                    }
+                }
                 Op::Unsound(why) => self.flag(why),
                 Op::Clone { modern } => {
                     let flags = if modern {
@@ -5377,6 +5413,11 @@ mod tests {
                 .contains(nr)
             });
             for (_, ops) in &mut baseline {
+                for op in ops.iter_mut() {
+                    if *op == Op::ReceivedDescriptors {
+                        *op = Op::UncertainOidState;
+                    }
+                }
                 ops.retain(|op| *op != Op::UserfaultfdIoctl);
             }
             baseline.retain(|(_, ops)| !ops.is_empty());
@@ -6171,6 +6212,7 @@ for path in sys.argv[1:]:
             pending_shim_open: HashMap::new(),
             shim_scope: None,
             pending_accept: HashSet::new(),
+            pending_listener: HashSet::new(),
             consumption_fds: HashMap::new(),
             observe_consumption: false,
             consumption_candidates: None,

@@ -109,7 +109,16 @@ pub struct Footprint {
     pub link_with_live_task: bool,
     /// A directory was exchanged or renamed, or a rename could not be classified.
     pub dir_swap_seen: bool,
+    /// Unclassified write paths, excluding descriptor reception.
     pub unknown: bool,
+    /// A received descriptor may alias a file the tracer cannot identify.
+    pub received_descriptors: bool,
+}
+
+impl Footprint {
+    pub fn writes_unknown(&self) -> bool {
+        self.unknown || self.received_descriptors
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -421,7 +430,7 @@ pub fn skip(
     if !observation.route_physical {
         return Some(Skip::Route);
     }
-    if footprint.unknown || link_route_unknown(footprint) {
+    if footprint.writes_unknown() || link_route_unknown(footprint) {
         return Some(Skip::Unknown);
     }
     if path
@@ -737,6 +746,12 @@ mod tests {
             Some(Skip::Unknown)
         );
         footprint.unknown = false;
+        footprint.received_descriptors = true;
+        assert_eq!(
+            skip(&footprint, Some(&first), path, false, &post),
+            Some(Skip::Unknown)
+        );
+        footprint.received_descriptors = false;
         footprint.entries.insert(PathBuf::from("/root/d"));
         assert_eq!(
             skip(&footprint, Some(&first), path, false, &post),
