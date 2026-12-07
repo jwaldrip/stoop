@@ -5865,6 +5865,18 @@ mod tests {
     }
 
     #[test]
+    fn shim_unseen_file_backed_mapping_remains_unsound() {
+        let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
+        feed(&mut observer, &["FDW\t0.10\t100\t77\tmmap-shared"]);
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason == FD_WRITE_UNKNOWN));
+    }
+
+    #[test]
     fn shim_outside_symlink_is_not_scratch_but_its_child_is() {
         let (tree, mut observer, events) = shim_observer("shim-outside-link");
         let alias = tree.root.join("alias");

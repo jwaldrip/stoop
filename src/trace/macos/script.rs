@@ -1027,7 +1027,7 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
         if let Some(header) = probes(SHIM_MAP_CALLS, available, "entry") {
             let _ = write!(
                 out,
-                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (int)arg4 >= 0/\n{{\n{TIME}{}}}\n\n",
+                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n{TIME}{}}}\n\n",
                 pid_line("FDW", "%d\\t%s", "(int)arg4, \"mmap-shared\"")
             );
         }
@@ -1217,7 +1217,7 @@ mod tests {
         let shim = build_with_shim(&available);
         let unhooked = build(&available);
         assert!(shim.contains(
-            "syscall::mmap:entry\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (int)arg4 >= 0/"
+            "syscall::mmap:entry\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/"
         ));
         assert!(shim.contains("(int)arg4, \"mmap-shared\""));
         assert!(!unhooked.contains("mmap-shared"));

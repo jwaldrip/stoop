@@ -1930,7 +1930,7 @@ case "$1" in
         /bin/rm external-stream
         [ ! -e external-stream ]
         ;;
-      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|linkat-nofollow|linkat-follow)
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow)
         ./scratch-syscall "$1" "$file"
         ;;
       *)
@@ -1958,6 +1958,8 @@ printf 'EXERCISED=%s\n' "$1"
             | "fd-duplicate-ftruncate"
             | "append-pwrite"
             | "append-mmap"
+            | "anonymous-mmap"
+            | "unknown-file-mmap"
             | "linkat-nofollow"
             | "linkat-follow"
     ) {
@@ -2025,6 +2027,16 @@ int main(int argc, char **argv) {
         ((char *)mapping)[0] = original[0];
         require(msync(mapping, size, MS_SYNC) == 0, "sync mapped stream");
         require(munmap(mapping, size) == 0, "unmap stream");
+    } else if (strcmp(argv[1], "anonymous-mmap") == 0 ||
+               strcmp(argv[1], "unknown-file-mmap") == 0) {
+        int anonymous = strcmp(argv[1], "anonymous-mmap") == 0;
+        int flags = MAP_SHARED | (anonymous ? MAP_ANON : 0);
+        void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, 0, 0);
+        require(mapping != MAP_FAILED, "map inherited descriptor");
+        volatile char *bytes = (volatile char *)mapping;
+        char first = bytes[0];
+        bytes[0] = first;
+        require(munmap(mapping, size) == 0, "unmap inherited descriptor");
     } else if (strcmp(argv[1], "linkat-nofollow") == 0 ||
                strcmp(argv[1], "linkat-follow") == 0) {
         int follow = strcmp(argv[1], "linkat-follow") == 0;
@@ -2220,6 +2232,71 @@ fn macos_pwrite_through_append_descriptor_is_not_recorded() {
 #[test]
 fn macos_shared_mapping_of_stream_is_not_recorded() {
     macos_refuses_scratch_case("append-mmap");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_anonymous_shared_mapping_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("anonymous-mmap");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=anonymous-mmap")
+            && text.contains("EXERCISED=anonymous-mmap")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_unseen_file_backed_shared_mapping_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("unknown-file-mmap");
+    let input = fixture.root.join("mapped-stdin");
+    std::fs::write(&input, vec![0u8; 4096]).unwrap();
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(input)
+        .unwrap();
+    let mut command = crate::support::stoop();
+    common::clear_env(&mut command);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("STOOP_SHIM") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .current_dir(&fixture.root)
+        .stdin(std::process::Stdio::from(input))
+        .env("STOOP_STORE", &fixture.store)
+        .env("STOOP_SHIM_HOME", &fixture.home)
+        .env("STOOP_SHIMS", "fake")
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .env_remove("GITHUB_STOOP_PROBE")
+        .env_remove("STOOP_TEST_TRACE_DROP")
+        .args(["run", "--root", ".", "--key", "shim", "--"])
+        .args([
+            "/bin/sh",
+            "-c",
+            "\"$@\"; status=$?; exit \"$status\"",
+            "shim-test",
+        ])
+        .arg(shell)
+        .args([args[0].as_str(), args[1].as_str()])
+        .output()
+        .expect("run inherited mapping fixture");
+    let text = success(&output);
+    assert!(
+        text.contains("SYSCALL_OK=unknown-file-mmap")
+            && text.contains("EXERCISED=unknown-file-mmap")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
 }
 
 #[cfg(target_os = "macos")]
