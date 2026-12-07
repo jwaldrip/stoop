@@ -155,3 +155,19 @@ run "reject_fractional_repository_quota" {
   }
   expect_failures = [var.passes_repositories]
 }
+
+run "reject_empty_repository_allowlist" {
+  command = plan
+  variables {
+    passes_repositories = {}
+  }
+  expect_failures = [var.passes_repositories]
+}
+
+run "reject_repository_quota_outside_int64" {
+  command = plan
+  variables {
+    passes_repositories = { "123" = { quota_bytes = 9223372036854775808 } }
+  }
+  expect_failures = [var.passes_repositories]
+}
