@@ -25,7 +25,8 @@ jobs:
           python-version: '3.12'
       - name: Install pinned pytest
         # stoop: unwrapped -- installs test dependencies
-        run: python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
       - name: Prove the Python hook tmpfile regression
         # stoop: unwrapped -- test launches the tracer
         run: cargo test --features fault-injection --test shim_python python_pytest_tmpfile_diagnostic -- --nocapture
