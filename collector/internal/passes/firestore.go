@@ -213,10 +213,14 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 				total += v
 			}
 		}
-		if total > RepoQuota-size {
+		charge := size
+		if charge < 64<<10 {
+			charge = 64 << 10
+		}
+		if total > RepoQuota-charge {
 			return ErrQuota
 		}
-		q.Days[strconv.FormatInt(day, 10)] += size
+		q.Days[strconv.FormatInt(day, 10)] += charge
 		if err := tx.Set(quotaRef, q); err != nil {
 			return err
 		}

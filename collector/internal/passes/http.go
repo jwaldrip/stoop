@@ -25,14 +25,15 @@ var (
 
 // Handler exposes only data belonging to the verified token's repository ID.
 type Handler struct {
-	Enabled   bool
-	Verifier  Verifier
-	Index     Index
-	Blobs     Blobs
-	Allowlist map[string]bool
-	Now       func() time.Time
-	mu        sync.Mutex
-	buckets   map[string]rateBucket
+	Enabled    bool
+	Verifier   Verifier
+	Index      Index
+	Blobs      Blobs
+	Allowlist  map[string]bool
+	Now        func() time.Time
+	mu         sync.Mutex
+	buckets    map[string]rateBucket
+	proofSlots chan struct{}
 }
 type rateBucket struct {
 	tokens float64
@@ -186,6 +187,34 @@ func validPathset(p Pathset) bool {
 	return true
 }
 
+// Verify one proof at a time so 64 MiB objects cannot multiply the service's
+// memory use by its HTTP concurrency. A timed-out caller fails wide.
+func (h *Handler) verifyProof(ctx context.Context, repo string, env Envelope) error {
+	h.mu.Lock()
+	if h.proofSlots == nil {
+		h.proofSlots = make(chan struct{}, 1)
+	}
+	slots := h.proofSlots
+	h.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, MaxBlobSize)
+	if err != nil {
+		return err
+	}
+	var info struct {
+		Created uint64 `json:"created"`
+	}
+	if json.Unmarshal(proof, &info) != nil || info.Created != env.Created {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, origin Origin, now time.Time) {
 	method := http.MethodPost
 	if r.URL.Path == "/v1/passes" {
@@ -250,19 +279,11 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			bad(w)
 			return
 		}
-		proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, 8<<20)
-		if err != nil {
+		if err := h.verifyProof(ctx, repo, env); err != nil {
 			replyError(w, err)
 			return
 		}
-		var info struct {
-			Created uint64 `json:"created"`
-		}
-		if json.Unmarshal(proof, &info) != nil || info.Created != env.Created {
-			replyError(w, ErrInvalid)
-			return
-		}
-		if err = h.Index.Publish(ctx, repo, env, origin, now); err != nil {
+		if err := h.Index.Publish(ctx, repo, env, origin, now); err != nil {
 			replyError(w, err)
 			return
 		}

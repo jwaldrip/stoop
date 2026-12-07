@@ -186,6 +186,8 @@ verify_passes() {
 
 setup_passes() {
   check_cloud_trust preflight
+  capture "$tmp/passes-token-role.json" gcloud iam roles describe roles/iam.serviceAccountTokenCreator --format=json
+  run python3 "$checker" passes-token-role "$tmp/passes-token-role.json"
   capture "$tmp/passes-accounts.json" gcloud iam service-accounts list --project="$project" --format=json
   run jq -e 'type == "array" and all(.[]; (.email | type) == "string") and ([.[].email] | length == (unique | length))' "$tmp/passes-accounts.json"
   local account_present=false bucket_present=false

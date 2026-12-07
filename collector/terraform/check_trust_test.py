@@ -1268,6 +1268,9 @@ class PassesTrustTest(unittest.TestCase):
             bad["ancestors"][0]["policy"] = bad["project_policy"]
             with self.subTest(role=role_name), self.assertRaises(trust.Invalid):
                 trust.check_gcp(**bad)
+        for permissions in (set(), {"iam.serviceAccounts.signBlob", "iam.serviceAccounts.setIamPolicy"}):
+            with self.assertRaises(trust.Invalid):
+                trust.check_passes_token_permissions(permissions)
 
     def test_bucket_policy_and_retention_fail_closed(self):
         metadata = {

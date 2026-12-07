@@ -84,12 +84,9 @@ func TestSharedPassEmulators(t *testing.T) {
 	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: &Firestore{Client: db}, Blobs: blobs, Allowlist: map[string]bool{"100": true, "200": true}, Now: func() time.Time { return now }}
 	call := func(repo, run, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
-		var b []byte
-		if body != nil {
-			b, err = json.Marshal(body)
-			if err != nil {
-				t.Fatal(err)
-			}
+		b, marshalErr := json.Marshal(body)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
 		}
 		r := httptest.NewRequest(method, path, bytes.NewReader(b))
 		r.Header.Set("Authorization", "Bearer "+repo+":"+run)
@@ -163,6 +160,25 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	a := makeEnv("a-command", "A", "100", "11")
 	put("100", "11", a)
+	raceA := makeEnv("race-command", "race-a", "100", "51")
+	raceB := makeEnv("race-command", "race-b", "100", "52")
+	results := make(chan int, 2)
+	go func() { results <- call("100", "51", "PUT", "/v1/passes", raceA).Code }()
+	go func() { results <- call("100", "52", "PUT", "/v1/passes", raceB).Code }()
+	if first, second := <-results, <-results; first != 204 || second != 204 {
+		t.Fatalf("concurrent publishes: %d, %d", first, second)
+	}
+	raceDoc, err := db.Collection("repos").Doc("100").Collection("keys").Doc("race-command").Collection("passes").Doc(raceA.Signature).Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raced storedPass
+	if err := raceDoc.DataTo(&raced); err != nil {
+		t.Fatal(err)
+	}
+	if raced.Pass.ProofHash != raceA.ProofHash && raced.Pass.ProofHash != raceB.ProofHash {
+		t.Fatalf("unexpected race winner: %+v", raced.Pass)
+	}
 	if w := call("200", "22", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 404 {
 		t.Fatalf("B reading A pathsets: %d", w.Code)
 	}

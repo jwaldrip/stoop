@@ -160,6 +160,14 @@ def dangerous_permissions(permissions):
     return (set(permissions) & DANGEROUS_PERMISSIONS) | authority | unclassified
 
 
+def check_passes_token_permissions(permissions):
+    permitted = {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken",
+                 "iam.serviceAccounts.implicitDelegation", "iam.serviceAccounts.signBlob",
+                 "iam.serviceAccounts.signJwt"}
+    require("iam.serviceAccounts.signBlob" in permissions and dangerous_permissions(permissions) <= permitted,
+            "passes token creator role differs")
+
+
 def check_bucket_metadata(number, bucket, metadata):
     require(isinstance(number, str) and re.fullmatch(r"[0-9]+", number) is not None,
             "invalid project number")
@@ -687,11 +695,8 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             require(actual == expected if complete else actual <= expected, "passes account policy bindings differ")
             if any(role == "roles/iam.serviceAccountTokenCreator" for role, _, _ in actual):
                 role = "roles/iam.serviceAccountTokenCreator"
-                permitted = {"iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken",
-                             "iam.serviceAccounts.implicitDelegation", "iam.serviceAccounts.signBlob",
-                             "iam.serviceAccounts.signJwt"}
-                require(role in roles and dangerous_permissions(roles[role]) <= permitted,
-                        "passes token creator role has unexpected permissions")
+                require(role in roles, "passes token creator role is unavailable")
+                check_passes_token_permissions(roles[role])
         else:
             require(not any(member.casefold() in {"allusers", "allauthenticatedusers"} or is_pool_principal(member)
                             for _, member, _ in actual), "non-collector account has public or pool binding")
@@ -1010,6 +1015,8 @@ def main():
     bucket.add_argument("--project-number", required=True)
     bucket.add_argument("--bucket", required=True)
     bucket.add_argument("metadata")
+    passes_role = sub.add_parser("passes-token-role")
+    passes_role.add_argument("role")
     passes_bucket = sub.add_parser("passes-bucket")
     passes_bucket.add_argument("--project-id", required=True)
     passes_bucket.add_argument("--project-number", required=True)
@@ -1044,6 +1051,11 @@ def main():
             check_proof_role(args.project_id, load(args.role), args.project_number)
         elif args.command == "bucket":
             check_bucket_metadata(args.project_number, args.bucket, load(args.metadata))
+        elif args.command == "passes-token-role":
+            role = obj(load(args.role), "passes token creator role")
+            require(role.get("name") == "roles/iam.serviceAccountTokenCreator", "unexpected passes token creator role")
+            permissions = array(role.get("includedPermissions"), "passes token creator permissions")
+            check_passes_token_permissions(permissions)
         elif args.command == "passes-bucket":
             check_passes_bucket(args.project_id, args.project_number, load(args.metadata), load(args.policy), args.allow_missing)
         else:
