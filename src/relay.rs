@@ -3,10 +3,10 @@
 
 use crate::http::{self, Body};
 use crate::metrics::send::{self, Credentials};
-use crate::pass::{self, Envelope, Pathset, Request, Response};
+use crate::pass::{self, Envelope, PathsetRef, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(test)]
@@ -32,6 +32,9 @@ const MAX_CLIENTS: usize = 64;
 const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_CACHE_FILES: usize = 128;
 const PARTIAL_IDLE: Duration = Duration::from_secs(60);
+const MAX_STAGED_PUBLICATIONS: usize = 16;
+const MAX_DEPENDENCY_SLOTS: usize = pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES * 2;
+const MAX_TRACKED_BLOBS: usize = MAX_DEPENDENCY_SLOTS;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
@@ -169,21 +172,34 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let state = crate::journal::JobState::open()?;
     let _directory = state.relay_directory()?;
     let deadline = Instant::now() + timeout;
-    match pass::exchange(&socket_path()?, &request, deadline)
-        .map_err(|error| format!("relay unavailable: {error}"))?
-    {
-        Response::Ok => Ok(()),
-        Response::Flushed {
-            published,
-            failed: 0,
-        } => {
-            println!("stoop: relay: published {published} passes");
-            Ok(())
+    let response =
+        pass::exchange(&socket_path()?, &request, deadline).map_err(|_| "relay unavailable")?;
+    match (request, response) {
+        (Request::Stop, Response::Ok) => Ok(()),
+        (Request::Flush { .. }, Response::Flushed { snapshot }) if snapshot.valid() => {
+            crate::ledger::append_relay_flush(&snapshot);
+            println!(
+                "stoop: relay: queued {}, published {}, failed {}, pending {}",
+                snapshot.publish_queued,
+                snapshot.published,
+                snapshot.publish_failed,
+                snapshot.pending
+            );
+            if snapshot.pending > 0 {
+                Err("publish queue did not flush before the deadline".into())
+            } else if snapshot.failed > 0 {
+                Err(format!("{} deliveries failed", snapshot.failed))
+            } else {
+                Ok(())
+            }
         }
-        Response::Flushed { published, failed } => Err(format!(
-            "published {published} passes; {failed} deliveries failed"
-        )),
-        Response::Error { message, .. } => Err(message),
+        (_, Response::Error { code, .. })
+            if !code.is_empty()
+                && code.len() <= 40
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            Err(format!("relay operation failed ({code})"))
+        }
         _ => Err("invalid relay response".into()),
     }
 }
@@ -251,16 +267,23 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     });
     let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
     let progress = Arc::new(Progress::default());
+    let blob_states = Arc::new(Mutex::new(HashMap::new()));
     let worker_service = Arc::clone(&service);
     let worker_progress = Arc::clone(&progress);
-    std::thread::spawn(move || work_queue(rx, worker_service, worker_progress));
+    let worker_blobs = Arc::clone(&blob_states);
+    std::thread::spawn(move || work_queue(rx, worker_service, worker_progress, worker_blobs));
+    let instance_id = new_instance_id()?;
     let server = Arc::new(Server {
         service,
         queue: tx,
         directory,
+        instance_id,
         progress,
         pathsets: Mutex::new(HashMap::new()),
         uploads: Mutex::new(HashMap::new()),
+        publications: Mutex::new(HashMap::new()),
+        dependency_slots: Arc::new(AtomicUsize::new(0)),
+        blob_states,
         budget: Arc::new(Mutex::new(Budget::default())),
         blobs: Mutex::new(HashMap::new()),
         stopped: AtomicBool::new(false),
@@ -506,6 +529,16 @@ impl Service {
             if status == 204 {
                 return Ok((status, Value::Null));
             }
+            if status == 503
+                && endpoint == "/v1/passes:find"
+                && std::str::from_utf8(&response)
+                    .is_ok_and(|text| text.trim() == "pass candidate limit exceeded")
+            {
+                return Ok((
+                    status,
+                    Value::String("pass candidate limit exceeded".into()),
+                ));
+            }
             if !(200..300).contains(&status) {
                 return Ok((status, Value::Null));
             }
@@ -678,13 +711,52 @@ struct Upload {
     hasher: blake3::Hasher,
     touched: Instant,
 }
+fn new_instance_id() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "cannot create relay instance ID")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(32);
+    for byte in bytes {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 15) as usize] as char);
+    }
+    Ok(id)
+}
+
+struct DependencyLease {
+    slots: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Drop for DependencyLease {
+    fn drop(&mut self) {
+        self.slots.fetch_sub(self.count, Ordering::AcqRel);
+    }
+}
+
+struct PublicationStage {
+    envelope: Envelope,
+    total: usize,
+    hashes: Vec<String>,
+    pages: usize,
+    touched: Instant,
+    lease: DependencyLease,
+}
+
 struct Server {
+    instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
     progress: Arc<Progress>,
     directory: File,
-    pathsets: Mutex<HashMap<String, (Instant, Vec<Pathset>)>>,
+    pathsets: Mutex<HashMap<(String, Option<String>), (Instant, Vec<PathsetRef>, Option<String>)>>,
     uploads: Mutex<HashMap<(i32, String), Upload>>,
+    publications: Mutex<HashMap<String, PublicationStage>>,
+    dependency_slots: Arc<AtomicUsize>,
+    blob_states: Arc<Mutex<HashMap<String, bool>>>,
     blobs: Mutex<HashMap<String, Blob>>,
     budget: Arc<Mutex<Budget>>,
     stopped: AtomicBool,
@@ -693,13 +765,13 @@ struct Server {
 
 enum Work {
     Blob {
-        owner: i32,
         hash: String,
         size: u64,
         file: Blob,
     },
     Publish {
-        owner: i32,
+        required_blobs: Vec<String>,
+        _lease: DependencyLease,
         envelope: Envelope,
     },
     Contradict {
@@ -711,7 +783,9 @@ enum Work {
 struct Counts {
     queued: u64,
     done: u64,
+    publish_queued: u64,
     published: u64,
+    publish_failed: u64,
     failed: u64,
     stopping: bool,
 }
@@ -728,41 +802,172 @@ fn enqueue(server: &Server, work: Work) -> Response {
     if counts.stopping {
         return failure("unavailable", "relay is stopping");
     }
+    let is_publish = matches!(&work, Work::Publish { .. });
     match server.queue.try_send(work) {
         Ok(()) => {
             counts.queued += 1;
-            Response::Queued
+            counts.publish_queued += u64::from(is_publish);
+            Response::Queued {
+                instance_id: server.instance_id.clone(),
+            }
         }
         Err(_) => failure("unavailable", "publish queue is full or unavailable"),
     }
 }
 
-fn work_queue(rx: mpsc::Receiver<Work>, service: Arc<Service>, progress: Arc<Progress>) {
-    let mut failed_blobs: HashMap<i32, HashSet<String>> = HashMap::new();
+fn publish_page(
+    server: &Server,
+    publication_id: String,
+    envelope: Envelope,
+    offset: u32,
+    total: u32,
+    page: Vec<String>,
+) -> Response {
+    let total = total as usize;
+    let offset = offset as usize;
+    if !pass::valid_instance(&publication_id)
+        || !envelope.pathset.valid()
+        || !valid_hash(&envelope.proof_hash)
+        || !envelope
+            .signature
+            .strip_prefix("s-")
+            .is_some_and(valid_hash)
+        || !envelope.content.strip_prefix("c-").is_some_and(valid_hash)
+        || envelope.key.is_empty()
+        || total == 0
+        || total > pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES
+        || page.is_empty()
+        || page.len() > pass::MAX_PUBLISH_HASHES_PER_PAGE
+        || offset.checked_add(page.len()).is_none_or(|end| end > total)
+        || page.iter().any(|hash| !valid_hash(hash))
+        || page.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return failure("invalid", "invalid publication page");
+    }
+    let Ok(mut stages) = server.publications.lock() else {
+        return failure("unavailable", "publication staging unavailable");
+    };
+    stages.retain(|_, stage| stage.touched.elapsed() < PARTIAL_IDLE);
+    if offset == 0 {
+        stages.remove(&publication_id);
+        if stages.len() >= MAX_STAGED_PUBLICATIONS {
+            return failure("unavailable", "too many staged publications");
+        }
+        let reserved =
+            server
+                .dependency_slots
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(total)
+                        .filter(|next| *next <= MAX_DEPENDENCY_SLOTS)
+                });
+        if reserved.is_err() {
+            return failure("unavailable", "publication dependency budget exceeded");
+        }
+        stages.insert(
+            publication_id.clone(),
+            PublicationStage {
+                envelope: envelope.clone(),
+                total,
+                hashes: Vec::with_capacity(total),
+                pages: 0,
+                touched: Instant::now(),
+                lease: DependencyLease {
+                    slots: Arc::clone(&server.dependency_slots),
+                    count: total,
+                },
+            },
+        );
+    }
+    let Some(stage) = stages.get_mut(&publication_id) else {
+        return failure("invalid", "publication was not started");
+    };
+    if stage.envelope != envelope
+        || stage.total != total
+        || stage.hashes.len() != offset
+        || stage.pages >= pass::MAX_PUBLISH_PAGES
+        || stage
+            .hashes
+            .last()
+            .zip(page.first())
+            .is_some_and(|(last, first)| last >= first)
+    {
+        stages.remove(&publication_id);
+        return failure("invalid", "publication pages are inconsistent");
+    }
+    stage.hashes.extend(page);
+    stage.pages += 1;
+    stage.touched = Instant::now();
+    if stage.hashes.len() != total {
+        return Response::Ok;
+    }
+    let Some(stage) = stages.remove(&publication_id) else {
+        return failure("unavailable", "publication staging disappeared");
+    };
+    if stage
+        .hashes
+        .binary_search(&stage.envelope.proof_hash)
+        .is_err()
+        || stage
+            .hashes
+            .binary_search(&stage.envelope.pathset.blob_hash)
+            .is_err()
+    {
+        return failure(
+            "invalid",
+            "publication omits a required proof or pathset blob",
+        );
+    }
+    let known = server
+        .blob_states
+        .lock()
+        .ok()
+        .is_some_and(|states| stage.hashes.iter().all(|hash| states.contains_key(hash)));
+    if !known {
+        return failure(
+            "invalid",
+            "publication references a blob that was not queued",
+        );
+    }
+    if let Ok(mut cache) = server.pathsets.lock() {
+        cache.retain(|(key, _), _| key != &stage.envelope.key);
+    }
+    enqueue(
+        server,
+        Work::Publish {
+            envelope: stage.envelope,
+            required_blobs: stage.hashes,
+            _lease: stage.lease,
+        },
+    )
+}
+
+fn work_queue(
+    rx: mpsc::Receiver<Work>,
+    service: Arc<Service>,
+    progress: Arc<Progress>,
+    blob_states: Arc<Mutex<HashMap<String, bool>>>,
+) {
     while let Ok(work) = rx.recv() {
+        let is_publish = matches!(&work, Work::Publish { .. });
         let mut published = false;
         let result = match work {
-            Work::Blob {
-                owner,
-                hash,
-                size,
-                file,
-            } => {
+            Work::Blob { hash, size, file } => {
                 let result = service.upload(&hash, size, &file.file);
-                if result.is_ok() {
-                    if let Some(failed) = failed_blobs.get_mut(&owner) {
-                        failed.remove(&hash);
-                    }
-                } else {
-                    failed_blobs.entry(owner).or_default().insert(hash);
+                if let Ok(mut states) = blob_states.lock() {
+                    states.insert(hash, result.is_ok());
                 }
                 result
             }
-            Work::Publish { owner, envelope } => {
-                if failed_blobs
-                    .remove(&owner)
-                    .is_some_and(|failed| !failed.is_empty())
-                {
+            Work::Publish {
+                envelope,
+                required_blobs,
+                _lease,
+            } => {
+                if !blob_states.lock().ok().is_some_and(|states| {
+                    required_blobs
+                        .iter()
+                        .all(|hash| states.get(hash) == Some(&true))
+                }) {
                     Err("an earlier blob failed")
                 } else {
                     let result = service.api(
@@ -793,6 +998,7 @@ fn work_queue(rx: mpsc::Receiver<Work>, service: Arc<Service>, progress: Arc<Pro
         if let Ok(mut counts) = progress.counts.lock() {
             counts.done += 1;
             counts.published += u64::from(published);
+            counts.publish_failed += u64::from(is_publish && result.is_err());
             counts.failed += u64::from(result.is_err());
             progress.changed.notify_all();
         }
@@ -811,7 +1017,7 @@ fn flush(server: &Server, ms: u64) -> Response {
     while counts.done < target {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return failure("timeout", "publish queue did not flush before the deadline");
+            break;
         }
         let Ok((next, _)) = server.progress.changed.wait_timeout(counts, remaining) else {
             return failure("unavailable", "publish queue unavailable");
@@ -819,8 +1025,14 @@ fn flush(server: &Server, ms: u64) -> Response {
         counts = next;
     }
     Response::Flushed {
-        published: counts.published,
-        failed: counts.failed,
+        snapshot: pass::FlushSnapshot {
+            instance_id: server.instance_id.clone(),
+            publish_queued: counts.publish_queued,
+            published: counts.published,
+            publish_failed: counts.publish_failed,
+            failed: counts.failed,
+            pending: counts.queued - counts.done,
+        },
     }
 }
 
@@ -828,12 +1040,11 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     let Some(owner) = peer(&stream) else {
         return;
     };
-    let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CALL_TIMEOUT));
-    let request = match pass::read_frame::<Request>(&mut stream) {
-        Ok(request) => request,
-        Err(_) => return,
-    };
+    let request =
+        match pass::read_frame_until::<Request>(&mut stream, Instant::now() + CALL_TIMEOUT) {
+            Ok(request) => request,
+            Err(_) => return,
+        };
     let mut stop_after_reply = false;
     let response = match request {
         Request::Flush { deadline_ms } => flush(server, deadline_ms),
@@ -849,24 +1060,23 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
         _ if server.service.credentials.is_none() => {
             failure("unauthenticated", "no OIDC request credentials")
         }
-        Request::Publish { envelope } => {
-            if !server
-                .blobs
-                .lock()
-                .ok()
-                .is_some_and(|blobs| blobs.contains_key(&envelope.proof_hash))
-            {
-                failure("invalid", "proof blob is not present")
-            } else {
-                if let Ok(mut cache) = server.pathsets.lock() {
-                    cache.remove(&envelope.key);
-                }
-                enqueue(server, Work::Publish { owner, envelope })
-            }
-        }
+        Request::Publish {
+            publication_id,
+            envelope,
+            offset,
+            total,
+            required_blobs,
+        } => publish_page(
+            server,
+            publication_id,
+            envelope,
+            offset,
+            total,
+            required_blobs,
+        ),
         Request::Contradict { key, signature } => {
             if let Ok(mut cache) = server.pathsets.lock() {
-                cache.remove(&key);
+                cache.retain(|(cached, _), _| cached != &key);
             }
             enqueue(server, Work::Contradict { key, signature })
         }
@@ -881,7 +1091,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             offset,
             length,
         } => blob_get(server, &hash, offset, length),
-        Request::Pathsets { key } => pathsets(server, key),
+        Request::Pathsets { key, cursor } => pathsets(server, key, cursor),
         Request::Find { key, probes } => {
             match server.service.api(
                 "POST",
@@ -889,13 +1099,16 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
                 &json!({"key":key,"probes":probes}),
                 Instant::now() + CALL_TIMEOUT,
             ) {
-                Ok((200, value)) => match serde_json::from_value(
+                Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
                     value.get("passes").cloned().unwrap_or(Value::Null),
                 ) {
-                    Ok(passes) => Response::Found { passes },
+                    Ok(passes) if passes.iter().all(pass::Pass::valid) => {
+                        Response::Found { passes }
+                    }
                     _ => failure("unavailable", "invalid service response"),
                 },
                 Ok((404, _)) => Response::Found { passes: Vec::new() },
+                Ok((503, Value::String(reason))) => failure("unavailable", &reason),
                 _ => failure("unavailable", "pass service unavailable"),
             }
         }
@@ -903,50 +1116,84 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             failure("unsupported", "watch is not available")
         }
     };
-    let _ = pass::write_frame(&mut stream, &response);
+    let _ = pass::write_frame_until(&mut stream, &response, Instant::now() + CALL_TIMEOUT);
     if stop_after_reply {
         server.stopped.store(true, Ordering::Release);
     }
 }
 
-fn pathsets(server: &Server, key: String) -> Response {
+fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
+    if cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_cursor(cursor))
+    {
+        return failure("invalid", "invalid pathset cursor");
+    }
+    let cache_key = (key.clone(), cursor.clone());
     if let Ok(cache) = server.pathsets.lock() {
-        if let Some((expires, pathsets)) = cache.get(&key) {
+        if let Some((expires, pathsets, next_cursor)) = cache.get(&cache_key) {
             if *expires > Instant::now() {
                 return Response::Pathsets {
                     pathsets: pathsets.clone(),
+                    next_cursor: next_cursor.clone(),
                 };
             }
         }
     }
-    match server.service.api(
-        "POST",
-        "/v1/pathsets",
-        &json!({"key":key}),
-        Instant::now() + CALL_TIMEOUT,
-    ) {
-        Ok((200, value)) => match serde_json::from_value::<Vec<Pathset>>(
-            value.get("pathsets").cloned().unwrap_or(Value::Null),
-        ) {
-            Ok(pathsets) if pathsets.len() <= 16 => {
-                if let Ok(mut cache) = server.pathsets.lock() {
-                    if cache.len() >= 256 {
-                        cache.clear();
-                    }
-                    cache.insert(
-                        key,
-                        (Instant::now() + Duration::from_secs(1), pathsets.clone()),
-                    );
+    let body = match &cursor {
+        Some(cursor) => json!({"key":key,"cursor":cursor}),
+        None => json!({"key":key}),
+    };
+    match server
+        .service
+        .api("POST", "/v1/pathsets", &body, Instant::now() + CALL_TIMEOUT)
+    {
+        Ok((200, value)) => {
+            let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
+                value.get("pathsets").cloned().unwrap_or(Value::Null),
+            ) {
+                Ok(pathsets) if pathsets.len() <= 16 && pathsets.iter().all(PathsetRef::valid) => {
+                    pathsets
                 }
-                Response::Pathsets { pathsets }
+                _ => return failure("unavailable", "invalid service response"),
+            };
+            let next_cursor = match value.get("next_cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(next))
+                    if valid_cursor(next) && cursor.as_ref() != Some(next) =>
+                {
+                    Some(next.clone())
+                }
+                _ => return failure("unavailable", "invalid service cursor"),
+            };
+            if let Ok(mut cache) = server.pathsets.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key,
+                    (
+                        Instant::now() + Duration::from_secs(1),
+                        pathsets.clone(),
+                        next_cursor.clone(),
+                    ),
+                );
             }
-            _ => failure("unavailable", "invalid service response"),
-        },
+            Response::Pathsets {
+                pathsets,
+                next_cursor,
+            }
+        }
         Ok((404, _)) => Response::Pathsets {
             pathsets: Vec::new(),
+            next_cursor: None,
         },
         _ => failure("unavailable", "pass service unavailable"),
     }
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    cursor.strip_prefix("ps-").is_some_and(valid_hash)
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -1019,6 +1266,9 @@ fn reserve_blob(server: &Server, bytes: u64) -> Option<Lease> {
 fn expire_uploads(server: &Server) {
     if let Ok(mut uploads) = server.uploads.lock() {
         uploads.retain(|_, upload| upload.touched.elapsed() < PARTIAL_IDLE);
+    }
+    if let Ok(mut publications) = server.publications.lock() {
+        publications.retain(|_, stage| stage.touched.elapsed() < PARTIAL_IDLE);
     }
 }
 
@@ -1099,18 +1349,33 @@ fn blob_put(
         file: upload.file,
         _lease: upload.lease,
     });
+    let Ok(mut states) = server.blob_states.lock() else {
+        return failure("unavailable", "blob status unavailable");
+    };
+    if !states.contains_key(&hash) && states.len() >= MAX_TRACKED_BLOBS {
+        return failure("unavailable", "blob status budget exceeded");
+    }
+    let previous = states.insert(hash.clone(), false);
     let result = enqueue(
         server,
         Work::Blob {
-            owner,
             hash: hash.clone(),
             size: total,
             file: Arc::clone(&file),
         },
     );
-    if !matches!(result, Response::Queued) {
+    if !matches!(result, Response::Queued { .. }) {
+        match previous {
+            Some(previous) => {
+                states.insert(hash, previous);
+            }
+            None => {
+                states.remove(&hash);
+            }
+        }
         return result;
     }
+    drop(states);
     if let Ok(mut blobs) = server.blobs.lock() {
         blobs.insert(hash, file);
         Response::Ok
@@ -1235,6 +1500,22 @@ mod tests {
         (origin, thread)
     }
 
+    fn fake_body(status: u16, body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (origin, thread)
+    }
+
     fn fixture(origin: String) -> Server {
         let service = Arc::new(Service {
             origin,
@@ -1250,18 +1531,24 @@ mod tests {
         });
         let (queue, rx) = mpsc::sync_channel(QUEUE_LIMIT);
         let progress = Arc::new(Progress::default());
+        let blob_states = Arc::new(Mutex::new(HashMap::new()));
         std::thread::spawn({
             let service = Arc::clone(&service);
             let progress = Arc::clone(&progress);
-            move || work_queue(rx, service, progress)
+            let blob_states = Arc::clone(&blob_states);
+            move || work_queue(rx, service, progress, blob_states)
         });
         Server {
+            instance_id: "0".repeat(32),
             service,
             queue,
             progress,
             directory: File::open(std::env::temp_dir()).unwrap(),
             pathsets: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
+            publications: Mutex::new(HashMap::new()),
+            dependency_slots: Arc::new(AtomicUsize::new(0)),
+            blob_states,
             budget: Arc::new(Mutex::new(Budget::default())),
             blobs: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
@@ -1272,16 +1559,131 @@ mod tests {
     fn envelope() -> Envelope {
         Envelope {
             key: "key".into(),
-            signature: "s-signature".into(),
-            pathset: Pathset {
-                id: "ps-pathset".into(),
-                paths: Vec::new(),
+            signature: format!("s-{}", "2".repeat(64)),
+            pathset: PathsetRef {
+                id: format!("ps-{}", "0".repeat(64)),
+                blob_hash: "0".repeat(64),
             },
-            content: "c-content".into(),
-            proof_hash: "0".repeat(64),
+            content: format!("c-{}", "3".repeat(64)),
+            proof_hash: "1".repeat(64),
             created: 1,
             duration_ms: None,
         }
+    }
+
+    fn queued(server: &Server) -> Response {
+        Response::Queued {
+            instance_id: server.instance_id.clone(),
+        }
+    }
+
+    fn publication(server: &Server, envelope: Envelope, required_blobs: Vec<String>) -> Work {
+        let count = required_blobs.len();
+        server.dependency_slots.fetch_add(count, Ordering::Relaxed);
+        Work::Publish {
+            envelope,
+            required_blobs,
+            _lease: DependencyLease {
+                slots: Arc::clone(&server.dependency_slots),
+                count,
+            },
+        }
+    }
+
+    fn flushed(
+        server: &Server,
+        queued: u64,
+        published: u64,
+        publish_failed: u64,
+        failed: u64,
+        pending: u64,
+    ) -> Response {
+        Response::Flushed {
+            snapshot: pass::FlushSnapshot {
+                instance_id: server.instance_id.clone(),
+                publish_queued: queued,
+                published,
+                publish_failed,
+                failed,
+                pending,
+            },
+        }
+    }
+
+    #[test]
+    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+        let (origin, service) = fake_service(204, Duration::ZERO);
+        let server = fixture(origin);
+        let hashes: Vec<String> = (0..131_073u32)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
+        {
+            let mut states = server.blob_states.lock().unwrap();
+            for hash in &hashes {
+                states.insert(hash.clone(), true);
+            }
+        }
+        let mut envelope = envelope();
+        envelope.proof_hash = hashes[1].clone();
+        let publication_id = "1".repeat(32);
+        let total = hashes.len() as u32;
+        for (index, page) in hashes.chunks(pass::MAX_PUBLISH_HASHES_PER_PAGE).enumerate() {
+            let offset = index * pass::MAX_PUBLISH_HASHES_PER_PAGE;
+            let result = publish_page(
+                &server,
+                publication_id.clone(),
+                envelope.clone(),
+                offset as u32,
+                total,
+                page.to_vec(),
+            );
+            if offset + page.len() == hashes.len() {
+                assert_eq!(result, queued(&server));
+            } else {
+                assert_eq!(result, Response::Ok);
+            }
+        }
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+        assert!(service.join().unwrap().starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn publication_pages_reject_gaps_and_release_abandoned_budget() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let publication_id = "1".repeat(32);
+        let hash = "0".repeat(64);
+        assert_eq!(
+            publish_page(
+                &server,
+                publication_id.clone(),
+                envelope(),
+                0,
+                2,
+                vec![hash]
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            publish_page(
+                &server,
+                publication_id.clone(),
+                envelope(),
+                2,
+                2,
+                vec!["1".repeat(64)]
+            ),
+            Response::Error { .. }
+        ));
+        {
+            let mut stages = server.publications.lock().unwrap();
+            stages.get_mut(&publication_id).unwrap().touched =
+                Instant::now() - PARTIAL_IDLE - Duration::from_secs(1);
+        }
+        expire_uploads(&server);
+        assert!(server.publications.lock().unwrap().is_empty());
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1339,23 +1741,11 @@ mod tests {
         let (origin, service) = fake_service(204, Duration::from_millis(250));
         let server = fixture(origin);
         assert_eq!(
-            enqueue(
-                &server,
-                Work::Publish {
-                    owner: 1,
-                    envelope: envelope()
-                }
-            ),
-            Response::Queued
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
         );
-        assert!(matches!(flush(&server, 20), Response::Error { code, .. } if code == "timeout"));
-        assert_eq!(
-            flush(&server, 3000),
-            Response::Flushed {
-                published: 1,
-                failed: 0
-            }
-        );
+        assert_eq!(flush(&server, 20), flushed(&server, 1, 0, 0, 0, 1));
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
         let request = service.join().unwrap();
         assert!(request.starts_with(b"PUT /v1/passes HTTP/1.1\r\n"));
     }
@@ -1365,12 +1755,98 @@ mod tests {
         let (origin, service) = fake_service(404, Duration::ZERO);
         let server = fixture(origin);
         assert_eq!(
-            pathsets(&server, "key".into()),
+            pathsets(&server, "key".into(), None),
             Response::Pathsets {
-                pathsets: Vec::new()
+                pathsets: Vec::new(),
+                next_cursor: None,
             }
         );
         service.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_pathset_reference_is_rejected() {
+        let (origin, service) = fake_body(
+            200,
+            json!({"pathsets":[{"id":"ps-invalid","blob_hash":"0".repeat(64)}]}).to_string(),
+        );
+        let server = fixture(origin);
+        assert!(
+            matches!(pathsets(&server, "key".into(), None), Response::Error { code, .. } if code == "unavailable")
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn candidate_limit_reason_survives_service_error() {
+        let (origin, service) = fake_body(503, "pass candidate limit exceeded\n".into());
+        let server = fixture(origin);
+        let (status, body) = server
+            .service
+            .api(
+                "POST",
+                "/v1/passes:find",
+                &json!({"key":"key","probes":[]}),
+                Instant::now() + CALL_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(body, Value::String("pass candidate limit exceeded".into()));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn pathset_pages_preserve_empty_pages_and_opaque_cursors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let cursor = format!("ps-{}", "1".repeat(64));
+        let next = cursor.clone();
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stage in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request(&mut stream));
+                let body = if stage == 0 {
+                    json!({"pathsets": [], "next_cursor": next}).to_string()
+                } else {
+                    json!({"pathsets": [{"id": format!("ps-{}", "2".repeat(64)), "blob_hash": "2".repeat(64)}]}).to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let server = fixture(origin);
+        assert_eq!(
+            pathsets(&server, "key".into(), None),
+            Response::Pathsets {
+                pathsets: Vec::new(),
+                next_cursor: Some(cursor.clone())
+            }
+        );
+        assert_eq!(
+            pathsets(&server, "key".into(), Some(cursor.clone())),
+            Response::Pathsets {
+                pathsets: vec![PathsetRef {
+                    id: format!("ps-{}", "2".repeat(64)),
+                    blob_hash: "2".repeat(64)
+                }],
+                next_cursor: None,
+            }
+        );
+        let requests = service.join().unwrap();
+        assert!(String::from_utf8_lossy(&requests[1]).contains(&cursor));
+        assert_eq!(
+            pathsets(&server, "key".into(), None),
+            Response::Pathsets {
+                pathsets: Vec::new(),
+                next_cursor: Some(cursor)
+            }
+        );
     }
 
     #[test]
@@ -1422,11 +1898,15 @@ mod tests {
             .unwrap();
         fs::remove_file(path).unwrap();
         file.write_all(payload).unwrap();
+        server
+            .blob_states
+            .lock()
+            .unwrap()
+            .insert(hash.clone(), false);
         assert_eq!(
             enqueue(
                 &server,
                 Work::Blob {
-                    owner: 1,
                     hash: hash.clone(),
                     size: payload.len() as u64,
                     file: Arc::new(StoredBlob {
@@ -1435,27 +1915,15 @@ mod tests {
                     })
                 }
             ),
-            Response::Queued
+            queued(&server)
         );
         let mut proof = envelope();
-        proof.proof_hash = hash;
+        proof.proof_hash = hash.clone();
         assert_eq!(
-            enqueue(
-                &server,
-                Work::Publish {
-                    owner: 1,
-                    envelope: proof
-                }
-            ),
-            Response::Queued
+            enqueue(&server, publication(&server, proof, vec![hash])),
+            queued(&server)
         );
-        assert_eq!(
-            flush(&server, 3000),
-            Response::Flushed {
-                published: 1,
-                failed: 0
-            }
-        );
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
         let requests = service.join().unwrap();
         assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
         assert!(requests[1].starts_with(b"PUT /signed-upload "));
@@ -1497,11 +1965,15 @@ mod tests {
             .open(&path)
             .unwrap();
         fs::remove_file(path).unwrap();
+        server
+            .blob_states
+            .lock()
+            .unwrap()
+            .insert("0".repeat(64), false);
         assert_eq!(
             enqueue(
                 &server,
                 Work::Blob {
-                    owner: 1,
                     hash: "0".repeat(64),
                     size: 0,
                     file: Arc::new(StoredBlob {
@@ -1510,35 +1982,20 @@ mod tests {
                     })
                 }
             ),
-            Response::Queued
+            queued(&server)
         );
         assert_eq!(
             enqueue(
                 &server,
-                Work::Publish {
-                    owner: 1,
-                    envelope: envelope()
-                }
+                publication(&server, envelope(), vec!["0".repeat(64)])
             ),
-            Response::Queued
+            queued(&server)
         );
         assert_eq!(
-            enqueue(
-                &server,
-                Work::Publish {
-                    owner: 2,
-                    envelope: envelope()
-                }
-            ),
-            Response::Queued
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
         );
-        assert_eq!(
-            flush(&server, 3000),
-            Response::Flushed {
-                published: 1,
-                failed: 2
-            }
-        );
+        assert_eq!(flush(&server, 3000), flushed(&server, 2, 1, 1, 2, 0));
         let requests = service.join().unwrap();
         assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
         assert!(requests[1].starts_with(b"PUT /v1/passes "));

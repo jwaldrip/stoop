@@ -143,12 +143,43 @@ fn occupied_socket_symlink_does_not_change_its_target() {
 }
 
 #[test]
+fn relay_start_fails_when_curl_is_missing() {
+    let root = std::env::temp_dir().join(format!(
+        "stoop-relay-no-curl-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args(["relay", "start", "--url", SERVICE_URL])
+        .env("RUNNER_TEMP", &root)
+        .env("PATH", &root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot find curl"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn another_binary_can_reach_the_same_uid_relay() {
     let fixture = Fixture::new(true);
-    let reply = fixture.request(json!({"op":"publish", "envelope":{
-        "key":"key", "signature":"s-test", "pathset":{"id":"ps-test","paths":[]},
-        "content":"c-test", "proof_hash":"0".repeat(64), "created":1, "duration_ms":null
-    }}));
+    let reply = fixture.request(json!({
+        "op":"publish",
+        "publication_id":"1".repeat(32),
+        "offset":0,
+        "total":2,
+        "required_blobs":["0".repeat(64),"1".repeat(64)],
+        "envelope":{
+            "key":"key",
+            "signature":format!("s-{}", "2".repeat(64)),
+            "pathset":{"id":format!("ps-{}", "0".repeat(64)),"blob_hash":"0".repeat(64)},
+            "content":format!("c-{}", "3".repeat(64)),
+            "proof_hash":"1".repeat(64),
+            "created":1,
+            "duration_ms":null
+        }
+    }));
     assert_eq!(reply["type"], "error");
     assert_eq!(reply["code"], "invalid");
 }
