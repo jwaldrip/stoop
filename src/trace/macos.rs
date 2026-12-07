@@ -1094,7 +1094,6 @@ impl Observer {
                 q.record,
                 Record::Spawn { .. }
                     | Record::ExecSuccess
-                    | Record::Thread { .. }
                     | Record::ShmOpen { .. }
                     | Record::ShmForget { .. }
                     | Record::Ret { .. }
@@ -1324,6 +1323,11 @@ impl Observer {
                                 || member.multiple_threads
                                 || member.ambiguous =>
                         {
+                            if self.trace.unsound.len() < MAX_REASONS {
+                                self.trace.unsound.push(format!(
+                                    "{FD_WRITE_UNKNOWN} (fd {new}; guard: ambiguous duplication)"
+                                ));
+                            }
                             member.fds.remove(&new);
                             member.forgotten_shared.insert(new, "ambiguous duplication");
                         }
@@ -6347,6 +6351,26 @@ mod tests {
             .iter()
             .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         assert!(observer.shared_pending.is_empty());
+    }
+
+    #[test]
+    fn first_thread_record_at_mapping_entry_is_not_a_descriptor_tie() {
+        let (_tree, mut observer, _events) = shim_observer("shared-thread-tie");
+        feed(
+            &mut observer,
+            &[
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t10",
+                "FDW\t0.11\t100\t3\tmmap-shared-read-only\t10",
+                "FDEND\t0.12\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("equal timestamps")));
     }
 
     #[test]
