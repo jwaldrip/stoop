@@ -120,6 +120,35 @@ fn a_command_is_recorded_and_the_second_run_is_skipped() {
 }
 
 #[test]
+fn an_ignored_device_that_changes_during_the_run_does_not_stop_recording() {
+    if skip("an_ignored_device_that_changes_during_the_run_does_not_stop_recording") {
+        return;
+    }
+    let w = Work::new("ignored-device");
+    // The shell reads /dev/null by name, then writes to inherited stdout.
+    let script = ": < /dev/null; cat in.txt > out.txt; echo noise";
+    let run = || {
+        let out = w
+            .command(&[
+                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .stdout(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, first) = run();
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first), "{first}");
+    let (code, second) = run();
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
 fn changing_an_input_runs_the_command_again() {
     if skip("changing_an_input_runs_the_command_again") {
         return;
