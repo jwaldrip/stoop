@@ -1,0 +1,46 @@
+name: Changed-slot regression control
+on:
+  push:
+    branches: [probe/env-slot-06]
+permissions:
+  contents: read
+jobs:
+  fixed:
+    name: c14 with guard repair
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run changed-slot control
+        run: cargo test --locked --test units_completion c14_changed_git_slot_value_misses_the_whole_guard -- --exact --nocapture
+  before:
+    name: c14 with guard repair reverted
+    runs-on: ubuntu-latest
+    env:
+      STOOP_REPORT: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Restore source before guard repair
+        run: |
+          git checkout c9feaa30446c21be8559d7b2eb2c75fad707f51a -- src
+          git diff --quiet HEAD -- tests
+      - name: Verify changed-slot control fails before guard repair
+        run: |
+          test=c14_changed_git_slot_value_misses_the_whole_guard
+          set +e
+          cargo test --locked --test units_completion "$test" -- --exact --nocapture > "$RUNNER_TEMP/$test.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/$test.log"
+          if [ "$status" -ne 101 ] || ! grep -Fq "test $test ... FAILED" "$RUNNER_TEMP/$test.log" || ! grep -Fq 'the environment changed since the last full run' "$RUNNER_TEMP/$test.log"; then
+            echo "PRE-REPAIR C14 REGRESSION NOT REPRODUCED (exit $status)"
+            exit 1
+          fi
+          echo 'PRE-REPAIR C14 REGRESSION REPRODUCED'
