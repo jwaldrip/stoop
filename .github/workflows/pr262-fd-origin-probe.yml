@@ -1,12 +1,12 @@
-name: PR262 descriptor origin probe
+name: PR262 descriptor sidecar probe
 on:
   push:
-    branches: [probe/pr262-fd-origin-67bac]
+    branches: [probe/pr262-fd-sidecar-67bac]
 permissions:
   contents: read
 jobs:
   macos:
-    name: MacOS Core descriptor origin
+    name: MacOS Core descriptor sidecar
     runs-on: macos-latest
     env:
       STOOP_MACOS_TRACE: dtrace
@@ -17,21 +17,94 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Compare failing and passing fixtures
+      - name: Compile fixture
+        # stoop: unwrapped -- this job diagnoses stoop's own tracer
+        run: cargo test --locked --features fault-injection --test shim_core --no-run
+      - name: Capture descriptor origins
         # stoop: unwrapped -- these tests start the tracer being diagnosed
         shell: bash
         run: |
           set +e
+          cat > "$RUNNER_TEMP/pr262-sidecar.d" <<'DTRACE'
+          #pragma D option quiet
+          #pragma D option strsize=1024
+          #pragma D option bufsize=16m
+          #pragma D option switchrate=10ms
+          BEGIN
+          {
+              printf("START\t%llu\t%d\n", timestamp, $target);
+          }
+          proc:::create
+          /(pid == $target || progenyof($target)) && arg0 != 0/
+          {
+              printf("BIRTH\t%llu\t%d\t%d\t%s\n", timestamp, pid, args[0]->pr_pid, execname);
+          }
+          syscall::shm_open:entry
+          /(pid == $target || progenyof($target)) && arg0 != 0/
+          {
+              printf("SHM_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", timestamp, pid, tid, execname, copyinstr(arg0));
+          }
+          syscall::shm_open:return
+          /(pid == $target || progenyof($target))/
+          {
+              printf("SHM_RETURN\t%llu\t%d\t%d\t%s\t%d\t%d\n", timestamp, pid, tid, execname, (int)arg1, (int)errno);
+          }
+          syscall::mmap:entry
+          /(pid == $target || progenyof($target))/
+          {
+              printf("MMAP\t%llu\t%d\t%d\t%s\t%d\t%d\t%d\t%llu\n", timestamp, pid, tid, execname, (int)arg4, (int)arg2, (int)arg3, arg1);
+          }
+          syscall::close:entry, syscall::close_nocancel:entry
+          /(pid == $target || progenyof($target)) && (int)arg0 == 3/
+          {
+              self->close3 = 1;
+              printf("CLOSE_ENTRY\t%llu\t%d\t%d\t%s\t%s\n", timestamp, pid, tid, execname, probefunc);
+          }
+          syscall::close:return, syscall::close_nocancel:return
+          /self->close3/
+          {
+              printf("CLOSE_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", timestamp, pid, tid, execname, probefunc, (int)arg1, (int)errno);
+              self->close3 = 0;
+          }
+          syscall::openbyid_np:return, syscall::guarded_kqueue_np:return, syscall::necp_open:return
+          /(pid == $target || progenyof($target))/
+          {
+              printf("OTHER_RETURN\t%llu\t%d\t%d\t%s\t%s\t%d\t%d\n", timestamp, pid, tid, execname, probefunc, (int)arg1, (int)errno);
+          }
+          DTRACE
+          cat > "$RUNNER_TEMP/pr262-target.sh" <<'SCRIPT'
+          #!/bin/bash
+          set +e
           cargo test --locked --features fault-injection --test shim_core enabling_runtime_hooks_requires_a_hooked_proof -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-failing.log" 2>&1
-          failing=$?
+          echo "$?" > "$RUNNER_TEMP/pr262-failing.status"
           cargo test --locked --features fault-injection --test shim_core macos_stream_truncated_through_directory_alias_is_not_recorded -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/pr262-control.log" 2>&1
-          control=$?
+          echo "$?" > "$RUNNER_TEMP/pr262-control.status"
+          SCRIPT
+          target="sudo -n -u $(id -un) env HOME=$HOME PATH=$PATH RUNNER_TEMP=$RUNNER_TEMP STOOP_MACOS_TRACE=dtrace STOOP_REQUIRE_DTRACE=1 STOOP_REQUIRE_SHIM_FAKE=1 STOOP_PR262_FD_DIAGNOSTIC=1 /bin/bash $RUNNER_TEMP/pr262-target.sh"
+          sudo -n /usr/sbin/dtrace -q -o "$RUNNER_TEMP/pr262-sidecar.log" -s "$RUNNER_TEMP/pr262-sidecar.d" -c "$target"
+          tracer_status=$?
           echo '=== FAILING FIXTURE ==='
           cat "$RUNNER_TEMP/pr262-failing.log"
           echo '=== PASSING CONTROL ==='
           cat "$RUNNER_TEMP/pr262-control.log"
-          printf 'failing_status=%s control_status=%s\n' "$failing" "$control"
-          if [ "$failing" -eq 0 ] || [ "$control" -ne 0 ]; then exit 1; fi
-          grep -Fq 'a file was changed through a descriptor the tracer did not see opened' "$RUNNER_TEMP/pr262-failing.log" || exit 1
+          echo '=== SIDECAR DESCRIPTOR EVENTS ==='
+          awk -F '\t' '$1 != "MMAP" || $6 == 3' "$RUNNER_TEMP/pr262-sidecar.log"
+          printf 'tracer_status=%s failing_status=%s control_status=%s\n' "$tracer_status" "$(cat "$RUNNER_TEMP/pr262-failing.status")" "$(cat "$RUNNER_TEMP/pr262-control.status")"
+          [ "$tracer_status" -eq 0 ] || exit 1
+          [ "$(cat "$RUNNER_TEMP/pr262-failing.status")" -ne 0 ] || exit 1
+          [ "$(cat "$RUNNER_TEMP/pr262-control.status")" -eq 0 ] || exit 1
           grep -Fq 'PR262_FD_UNKNOWN' "$RUNNER_TEMP/pr262-failing.log" || exit 1
-          grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr262-control.log" || exit 1
+      - name: Save sidecar evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr262-descriptor-sidecar
+          path: |
+            ${{ runner.temp }}/pr262-sidecar.d
+            ${{ runner.temp }}/pr262-sidecar.log
+            ${{ runner.temp }}/pr262-target.sh
+            ${{ runner.temp }}/pr262-failing.log
+            ${{ runner.temp }}/pr262-control.log
+            ${{ runner.temp }}/pr262-failing.status
+            ${{ runner.temp }}/pr262-control.status
+          if-no-files-found: warn
