@@ -109,6 +109,10 @@ pub(crate) struct Credentials {
     token: String,
 }
 impl Credentials {
+    pub(crate) fn from_parts(url: String, token: String) -> Self {
+        Self { url, token }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Response> {
         if !valid_token_url(&self.url) {
             return Err(Response::Invalid("invalid token request URL"));
