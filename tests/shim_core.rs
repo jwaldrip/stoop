@@ -1930,7 +1930,7 @@ case "$1" in
         /bin/rm external-stream
         [ ! -e external-stream ]
         ;;
-      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite)
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap)
         ./scratch-syscall "$1" "$file"
         ;;
       *)
@@ -1954,7 +1954,7 @@ printf 'EXERCISED=%s\n' "$1"
     );
     if matches!(
         case,
-        "fd-duplicate-append" | "fd-duplicate-ftruncate" | "append-pwrite"
+        "fd-duplicate-append" | "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap"
     ) {
         fixture.write(
             "scratch-syscall.c",
@@ -1962,6 +1962,7 @@ printf 'EXERCISED=%s\n' "$1"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2012,6 +2013,13 @@ int main(int argc, char **argv) {
         require(close(duplicate) == 0, "close descriptor alias");
     } else if (strcmp(argv[1], "append-pwrite") == 0) {
         require(pwrite(fd, original, 1, 0) == 1, "pwrite append descriptor");
+    } else if (strcmp(argv[1], "append-mmap") == 0) {
+        void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+        require(mapping != MAP_FAILED, "map shared stream");
+        require(mprotect(mapping, size, PROT_READ | PROT_WRITE) == 0, "make mapping writable");
+        ((char *)mapping)[0] = original[0];
+        require(msync(mapping, size, MS_SYNC) == 0, "sync mapped stream");
+        require(munmap(mapping, size) == 0, "unmap stream");
     } else {
         require(0, "unknown operation");
     }
@@ -2105,13 +2113,17 @@ fn macos_refuses_scratch_case(case: &str) {
             | "external-link"
             | "fd-duplicate-ftruncate"
             | "append-pwrite"
+            | "append-mmap"
     ) {
         assert!(
             text.contains("a command destructively changed runtime hook scratch"),
             "{text}"
         );
     }
-    if matches!(case, "fd-duplicate-ftruncate" | "append-pwrite") {
+    if matches!(
+        case,
+        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap"
+    ) {
         assert!(text.contains(&format!("SYSCALL_OK={case}")), "{text}");
     }
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
@@ -2182,6 +2194,12 @@ fn macos_ftruncate_through_dev_fd_duplicate_is_not_recorded() {
 #[test]
 fn macos_pwrite_through_append_descriptor_is_not_recorded() {
     macos_refuses_scratch_case("append-pwrite");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shared_mapping_of_stream_is_not_recorded() {
+    macos_refuses_scratch_case("append-mmap");
 }
 
 #[cfg(unix)]

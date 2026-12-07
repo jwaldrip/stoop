@@ -208,6 +208,9 @@ const SHIM_WRITE_CALLS: &[&str] = &[
     "pwrite_nocancel",
 ];
 
+/// A shared mapping can later become writable without another file write syscall.
+const SHIM_MAP_CALLS: &[&str] = &["mmap"];
+
 /// Calls that make descriptors close, or copy one.
 const CLOSE_CALLS: &[&str] = &["close", "close_nocancel"];
 const DUP_CALLS: &[&str] = &["dup", "dup2", "fcntl", "fcntl_nocancel"];
@@ -583,6 +586,7 @@ pub(super) fn missing_name(available: &BTreeSet<String>) -> Option<&'static str>
         .iter()
         .chain(FD_WRITE_CALLS)
         .chain(SHIM_WRITE_CALLS)
+        .chain(SHIM_MAP_CALLS)
         .chain(CLOSE_CALLS)
         .chain(DUP_CALLS)
         .copied()
@@ -848,6 +852,13 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
                 pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc")
             );
         }
+        if let Some(header) = probes(SHIM_MAP_CALLS, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (int)arg4 >= 0/\n{{\n{TIME}{}}}\n\n",
+                pid_line("FDW", "%d\\t%s", "(int)arg4, \"mmap-shared\"")
+            );
+        }
         if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
             let _ = write!(
                 out,
@@ -909,6 +920,7 @@ mod tests {
             LIST_CALLS,
             FD_WRITE_CALLS,
             SHIM_WRITE_CALLS,
+            SHIM_MAP_CALLS,
             CLOSE_CALLS,
             DUP_CALLS,
             OTHER_MODELLED,
@@ -952,6 +964,7 @@ mod tests {
             .iter()
             .chain(FD_WRITE_CALLS)
             .chain(SHIM_WRITE_CALLS)
+            .chain(SHIM_MAP_CALLS)
             .chain(CLOSE_CALLS)
             .chain(DUP_CALLS)
         {
@@ -1013,6 +1026,21 @@ mod tests {
             missing.remove(name);
             assert_eq!(missing_name(&missing), Some(name));
         }
+    }
+
+    #[test]
+    fn shim_reports_shared_file_mappings() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        assert!(shim.contains(
+            "syscall::mmap:entry\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (int)arg4 >= 0/"
+        ));
+        assert!(shim.contains("(int)arg4, \"mmap-shared\""));
+        assert!(!unhooked.contains("mmap-shared"));
+        let mut missing = available;
+        missing.remove("mmap");
+        assert_eq!(missing_name(&missing), Some("mmap"));
     }
 
     #[test]
