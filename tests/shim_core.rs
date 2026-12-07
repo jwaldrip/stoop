@@ -571,32 +571,58 @@ echo truncated
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-fn linux_traced_empty_and_synchronous_streams_without_bye_record() {
+fn fake_empty_stream_refuses_recording() {
     let Some(shell) = shell() else { return };
-    let fixture = ShimFixture::new("traced-empty-and-sync-streams");
+    let fixture = ShimFixture::new("empty-stream");
     fixture.write(
         "driver.sh",
         r#"#!/bin/sh
 set -eu
-: > "$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson"
-printf '{"t":"hello","v":1,"run":"%s","rt":"fake","rtv":"1","pid":2,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" > "$STOOP_SHIM_EVENTS/2-0123456789abcdef.ndjson"
-echo streams-created
+: > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+echo "STREAM_PID=$$"
 "#,
     );
     let argv = [shell.to_str().unwrap(), "driver.sh"];
     let text = success(&fixture.run(&argv, &[]));
+    let pid = text
+        .lines()
+        .find_map(|line| line.strip_prefix("STREAM_PID="))
+        .unwrap();
     assert!(
-        text.contains("streams-created") && text.contains("stoop: recorded"),
+        text.contains("not recorded")
+            && text.contains(&format!(
+                "the event stream of process {pid} has no opening record"
+            )),
         "{text}"
     );
-    let proof: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture.store.join("proofs/shim.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        proof["proofs"][0]["env_relevance"]["runtime_hooks"]["fake"],
-        1
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_hello_only_synchronous_stream_records_and_skips() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("hello-only-stream");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+echo HELLO_ONLY_EXECUTED
+"#,
+    );
+    let argv = [shell.to_str().unwrap(), "driver.sh"];
+    let first = success(&fixture.run(&argv, &[]));
+    assert!(
+        first.contains("HELLO_ONLY_EXECUTED") && first.contains("stoop: recorded"),
+        "{first}"
+    );
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("HELLO_ONLY_EXECUTED"),
+        "{second}"
     );
 }
 
@@ -1850,4 +1876,133 @@ print("LINKED=unresolvable")
     // SAFETY: a successful fstatat initialized the entire stat structure.
     let metadata = unsafe { metadata.assume_init() };
     assert_eq!(metadata.st_size, 1, "unexpected linked file size");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_lost_beacon_refuses_recording() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("fake-lost-beacon");
+    fixture.write(
+        "driver.sh",
+        "/bin/sh \"$1\" env get GITHUB_STOOP_PROBE\necho BEACON_EXECUTED\n",
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let text = success(&fixture.run(&argv, &[("STOOP_SHIM_FAULT", "fake-beacon")]));
+    assert!(
+        text.contains("BEACON_EXECUTED")
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence: the fake hook reported lost evidence"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_missing_controls_beacon_refuses_recording() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("fake-missing-controls-beacon");
+    fixture.write(
+        "driver.sh",
+        "/usr/bin/env -u STOOP_SHIM_EVENTS -u STOOP_SHIM_RUN /bin/sh \"$1\" env get X\necho CONTROLS_EXECUTED\n",
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("CONTROLS_EXECUTED")
+            && text.contains("not recorded")
+            && text
+                .contains("runtime hook evidence: the fake hook started without its run controls"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_start_beacon_precedes_unwritable_events_refusal() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("fake-unwritable-events-beacon");
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+chmod 0500 "$STOOP_SHIM_EVENTS"
+trap 'chmod 0700 "$STOOP_SHIM_EVENTS"' EXIT
+/bin/sh "$1" env get X
+chmod 0700 "$STOOP_SHIM_EVENTS"
+trap - EXIT
+echo RESTORED
+"#,
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("RESTORED")
+            && text.contains("not recorded")
+            && text
+                .contains("runtime hook evidence: the fake hook could not start its event stream"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_record_after_bye_refuses_recording() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("fake-after-bye");
+    fixture.write(
+        "driver.sh",
+        "/bin/sh \"$1\" env get X\necho AFTER_BYE_EXECUTED\n",
+    );
+    let emitter = emitter();
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let text = success(&fixture.run(&argv, &[("STOOP_SHIM_FAULT", "fake-after-bye")]));
+    assert!(
+        text.contains("AFTER_BYE_EXECUTED")
+            && text.contains("not recorded")
+            && text.contains("continues after bye"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_selected_without_runtime_records_and_skips() {
+    let Some(shell) = shell() else { return };
+    let fixture = ShimFixture::new("fake-no-runtime");
+    let argv = [shell.to_str().unwrap(), "-c", "echo NO_RUNTIME_EXECUTED"];
+    let first = success(&fixture.run(&argv, &[]));
+    assert!(
+        first.contains("NO_RUNTIME_EXECUTED") && first.contains("stoop: recorded"),
+        "{first}"
+    );
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("NO_RUNTIME_EXECUTED"),
+        "{second}"
+    );
 }
