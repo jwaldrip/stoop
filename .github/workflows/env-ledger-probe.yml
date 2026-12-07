@@ -17,5 +17,7 @@ jobs:
         run: |
           cargo test --locked --bin stoop run::env_diagnostics_tests::input_reason_does_not_change_the_conservative_environment_decision -- --exact
           cargo test --locked --bin stoop run::lookup_seen_tests::changed_input_preserves_witness_but_incomplete_scan_alone_still_misses -- --exact
+          cargo test --locked --test stale_cache an_unchecked_changed_input_refuses_even_if_read_and_keeps_status -- --exact
+          cargo test --locked --test stale_cache an_unchecked_same_second_rewrite_refuses_until_its_mtime_changes -- --exact
           cargo test --locked --test ledger_e2e a_changed_package_filename_produces_input_reason_code -- --exact
           cargo test --locked --test ledger_e2e git_overrides_are_not_inputs_and_skips_report_saved_time -- --exact
