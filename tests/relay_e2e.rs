@@ -34,6 +34,7 @@ impl Fixture {
         let fixture = Self { root, socket };
         let mut command = fixture.command();
         command.args(["relay", "start", "--url", SERVICE_URL]);
+        command.env("INPUT_PASS_URL", SERVICE_URL);
         if authenticated {
             command
                 .env("ACTIONS_ID_TOKEN_REQUEST_URL", REQUEST_URL)
@@ -108,14 +109,48 @@ fn fork_is_unauthenticated_and_runs_the_command() {
 }
 
 #[test]
-fn another_binary_cannot_publish() {
+fn occupied_socket_symlink_does_not_change_its_target() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!(
+        "stoop-relay-symlink-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = root.join("stoop");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = root.join("target");
+    fs::write(&target, b"preserved").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&target, directory.join("relay.sock")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args(["relay", "start", "--url", SERVICE_URL])
+        .env("RUNNER_TEMP", &root)
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&target).unwrap(), b"preserved");
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
+    assert!(fs::symlink_metadata(directory.join("relay.sock"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn another_binary_can_reach_the_same_uid_relay() {
     let fixture = Fixture::new(true);
     let reply = fixture.request(json!({"op":"publish", "envelope":{
         "key":"key", "signature":"s-test", "pathset":{"id":"ps-test","paths":[]},
         "content":"c-test", "proof_hash":"0".repeat(64), "created":1, "duration_ms":null
     }}));
     assert_eq!(reply["type"], "error");
-    assert_eq!(reply["code"], "forbidden");
+    assert_eq!(reply["code"], "invalid");
 }
 
 #[cfg(target_os = "linux")]
@@ -174,4 +209,33 @@ fn stopped_relay_fails_open_without_changing_exit_status() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("relay down ran"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn traced_child_does_not_inherit_relay_credentials_or_url() {
+    let fixture = Fixture::new(false);
+    let output = fixture
+        .command()
+        .env("STOOP_PASS_MODE", "off")
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", REQUEST_URL)
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", TOKEN)
+        .args(["run", "--key", "env-check", "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("recorded"),
+        "the child was not proven traced and recorded"
+    );
+    for secret in [TOKEN, REQUEST_URL, SERVICE_URL] {
+        assert!(!output
+            .stdout
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes()));
+    }
 }

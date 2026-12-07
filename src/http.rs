@@ -24,6 +24,7 @@ pub(crate) enum Body<'a> {
 
 #[cfg(unix)]
 pub(crate) struct Request<'a> {
+    pub executable: &'a std::path::Path,
     pub method: &'a str,
     pub url: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
@@ -76,7 +77,10 @@ pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u
         Body::File(_) => config.push_str("upload-file = \"/dev/fd/3\"\n"),
     }
 
-    let mut command = Command::new("curl");
+    if !request.executable.is_absolute() {
+        return Err("invalid HTTP transport");
+    }
+    let mut command = Command::new(request.executable);
     crate::journal::configure_locked_helper(&mut command);
     command.process_group(0);
     command
@@ -106,6 +110,9 @@ pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if is_loopback_http(request.url) {
+        command.args(["--noproxy", "*"]);
+    }
     let upload_fd = if let Body::File(file) = request.body {
         use std::os::fd::{FromRawFd, OwnedFd};
         // SAFETY: F_DUPFD_CLOEXEC returns a fresh descriptor above the standard
@@ -131,62 +138,138 @@ pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u
     };
     let mut child = command.spawn().map_err(|_| "cannot start HTTP transport")?;
     drop(upload_fd);
-    let Some(mut input) = child.stdin.take() else {
+    let Some(input) = child.stdin.take() else {
         terminate(&mut child);
+        let _ = child.wait();
         return Err("cannot start HTTP transport");
     };
     let Some(mut stdout) = child.stdout.take() else {
         terminate(&mut child);
+        let _ = child.wait();
         return Err("cannot start HTTP transport");
     };
-    // The server may respond before reading the complete request. Writing in a
-    // separate thread prevents a full response pipe from deadlocking stdin.
-    let writer = std::thread::spawn(move || input.write_all(config.as_bytes()));
-    let mut tail = Vec::with_capacity(4);
+    for fd in [input.as_raw_fd(), stdout.as_raw_fd()] {
+        // SAFETY: each descriptor belongs to a live child pipe.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            terminate(&mut child);
+            let _ = child.wait();
+            return Err("cannot prepare HTTP transport");
+        }
+    }
+    let mut input = Some(input);
+    let mut written = 0;
+    let mut tail = [0u8; 4];
+    let mut tail_len = 0;
     let mut total = 0u64;
     let mut buffer = [0u8; 16384];
-    let read_result = loop {
-        match stdout.read(&mut buffer) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                let mut chunk = &buffer[..n];
-                if tail.len() < 4 {
-                    let take = (4 - tail.len()).min(chunk.len());
-                    tail.extend_from_slice(&chunk[..take]);
-                    chunk = &chunk[take..];
+    let mut eof = false;
+    let mut exit = None;
+    let result = loop {
+        let mut progressed = false;
+        if let Some(writer) = input.as_mut() {
+            match writer.write(&config.as_bytes()[written..]) {
+                Ok(0) => break Err("HTTP transport closed its input"),
+                Ok(n) => {
+                    written += n;
+                    progressed = true;
+                    if written == config.len() {
+                        input.take();
+                    }
                 }
-                if chunk.is_empty() {
-                    continue;
-                }
-                let count = chunk.len();
-                total = match total.checked_add(count as u64) {
-                    Some(total) if total <= request.max_response => total,
-                    _ => break Err("HTTP response exceeds limit"),
-                };
-                let from_tail = count.min(4);
-                if output.write_all(&tail[..from_tail]).is_err()
-                    || output.write_all(&chunk[..count - from_tail]).is_err()
-                {
-                    break Err("cannot write HTTP response");
-                }
-                tail.rotate_left(from_tail);
-                tail[4 - from_tail..].copy_from_slice(&chunk[count - from_tail..]);
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break Err("cannot write HTTP request"),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break Err("cannot read HTTP response"),
+        }
+        if !eof {
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    progressed = true;
+                }
+                Ok(n) => {
+                    progressed = true;
+                    let mut chunk = &buffer[..n];
+                    if tail_len < 4 {
+                        let take = (4 - tail_len).min(chunk.len());
+                        tail[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
+                        tail_len += take;
+                        chunk = &chunk[take..];
+                    }
+                    if !chunk.is_empty() {
+                        let count = chunk.len();
+                        total = match total.checked_add(count as u64) {
+                            Some(total) if total <= request.max_response => total,
+                            _ => break Err("HTTP response exceeds limit"),
+                        };
+                        let from_tail = count.min(4);
+                        if output.write_all(&tail[..from_tail]).is_err()
+                            || output.write_all(&chunk[..count - from_tail]).is_err()
+                        {
+                            break Err("cannot write HTTP response");
+                        }
+                        tail.rotate_left(from_tail);
+                        tail[4 - from_tail..].copy_from_slice(&chunk[count - from_tail..]);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break Err("cannot read HTTP response"),
+            }
+        }
+        if exit.is_none() {
+            match child.try_wait() {
+                Ok(status) => exit = status,
+                Err(_) => break Err("HTTP transport failed"),
+            }
+        }
+        if let Some(status) = exit {
+            if !status.success() {
+                break Err("HTTP transport failed");
+            }
+            if eof && input.is_none() {
+                break Ok(());
+            }
+        }
+        let remaining = request.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Err("HTTP request timed out");
+        }
+        if !progressed {
+            let mut descriptors = [
+                libc::pollfd {
+                    fd: if eof { -1 } else { stdout.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: input.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+            ];
+            let timeout = remaining.as_millis().saturating_add(1).min(50) as i32;
+            // SAFETY: descriptors is a valid two-element array for the duration of poll.
+            if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) } < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break Err("HTTP transport poll failed");
+            }
         }
     };
-    if read_result.is_err() {
+    if result.is_err() {
         terminate(&mut child);
     }
-    let status = child.wait().map_err(|_| "HTTP transport failed");
-    let written = writer.join().map_err(|_| "HTTP transport failed")?;
-    read_result?;
-    written.map_err(|_| "HTTP transport failed")?;
-    if !status?.success() {
-        return Err("HTTP transport failed");
-    }
-    if tail.len() != 4 || tail[0] != b'\n' || !tail[1..].iter().all(u8::is_ascii_digit) {
+    let _ = child.wait();
+    result?;
+    if tail_len != 4 || tail[0] != b'\n' || !tail[1..].iter().all(u8::is_ascii_digit) {
         return Err("invalid HTTP response");
     }
     Ok(
@@ -245,4 +328,36 @@ pub(crate) fn service_origin(url: &str) -> Option<&str> {
         return None;
     }
     Some(url)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    #[test]
+    fn a_stalled_helper_is_terminated_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("stoop-http-timeout-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let executable = dir.join("curl");
+        std::fs::write(&executable, "#!/bin/sh\n/bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        let result = request(
+            Request {
+                executable: &executable,
+                method: "GET",
+                url: "http://127.0.0.1:1",
+                headers: &[],
+                body: Body::Empty,
+                max_response: 128,
+                deadline: started + Duration::from_millis(100),
+            },
+            &mut std::io::sink(),
+        );
+        assert_eq!(result, Err("HTTP request timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

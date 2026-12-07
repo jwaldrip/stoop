@@ -5,6 +5,10 @@
 <div class="note">
   <p><strong>Choose who can write.</strong> A proof lets a later run skip a check. Limit proof writers to trusted jobs, and check the trust limits of the sharing method before using its proofs.</p>
 </div>
+<h3 id="shared-pass-trust">Shared pass service trust</h3>
+<p>When the shared pass service is enabled, any process running as the job's user can publish passes for that repository. The relay socket is in an owner-only directory with mode 0600; it is not a boundary between processes belonging to that user.</p>
+<p>The service admits only allowlisted repositories and separates their passes by the repository identity in the verified GitHub token. Fork jobs without a token run their commands without reading or publishing passes. A failing full run can contest a matching pass, and passes expire. Configure a nightly <code>STOOP_FULL=1</code> run to execute checks without skipping against shared passes.</p>
+<p class="note">Trust the code in each job that can reach the relay. Code in one job could publish a false pass for another job's check on the same commit.</p>
 <p>Prebuilt binaries support Linux x86-64 and arm64, and macOS x86-64 and arm64. On macOS stoop runs commands untraced and records nothing unless <code>STOOP_MACOS_TRACE=dtrace</code> is set; GitHub-hosted macOS runners have the passwordless <code>sudo</code> and DTrace access it needs, and <code>stoop doctor</code> in a step says whether it will work. With it set, stoop traces and records through DTrace, with the limits listed under <a href="blind-spots.html#platform">Platforms</a>, notably that Mach IPC is not seen. To see what a command does under DTrace without recording, set <code>STOOP_DTRACE_DIAGNOSTIC=1</code>: stoop runs the command once, prints a report of what it read, what failed, what it wrote and the processes it started, and records nothing. Under DTrace a command that starts many processes runs noticeably slower, and this version's cost is not measured.</p>
 
 <h2 id="hook-verification">Full verification for explicit hooks</h2>

@@ -141,6 +141,14 @@ impl JobState {
         self.acquire_lock(true)
     }
 
+    /// Clone the verified job directory for descriptor-relative relay operations.
+    pub(crate) fn relay_directory(&self) -> Result<std::fs::File, String> {
+        self.ensure_directory()?;
+        self.directory
+            .try_clone()
+            .map_err(|_| "cannot clone job state directory".into())
+    }
+
     #[allow(clippy::unnecessary_cast)] // Unix stat field widths differ across targets.
     fn ensure_directory(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
@@ -1234,6 +1242,23 @@ mod security_tests {
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path is NUL-terminated and points inside the test directory.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn relay_directory_refuses_a_replaced_job_directory() {
+        let fixture = Fixture::new();
+        let pinned = fixture.state.relay_directory().unwrap();
+        assert_eq!(
+            pinned.metadata().unwrap().ino(),
+            fs::metadata(fixture.dir()).unwrap().ino()
+        );
+        fs::rename(fixture.dir(), fixture.temp.join("original")).unwrap();
+        fs::create_dir(fixture.dir()).unwrap();
+        assert!(fixture.state.relay_directory().is_err());
+        assert_eq!(
+            pinned.metadata().unwrap().ino(),
+            fs::metadata(fixture.temp.join("original")).unwrap().ino()
+        );
     }
 
     #[test]

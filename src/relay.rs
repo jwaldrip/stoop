@@ -8,13 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -25,11 +29,15 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FLUSH_MS: u64 = 120_000;
 const QUEUE_LIMIT: usize = 256;
 const MAX_CLIENTS: usize = 64;
+const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BLOB_CACHE_FILES: usize = 128;
+const PARTIAL_IDLE: Duration = Duration::from_secs(60);
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
 struct Startup {
     service_url: String,
+    curl: PathBuf,
     request_url: Option<String>,
     request_token: Option<String>,
 }
@@ -81,6 +89,7 @@ fn start(url: &OsStr) -> Result<(), String> {
     http::service_origin(url).ok_or("invalid service origin")?;
     let startup = Startup {
         service_url: url.to_owned(),
+        curl: resolve_curl()?,
         request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
         request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
     };
@@ -132,6 +141,23 @@ fn start(url: &OsStr) -> Result<(), String> {
     result
 }
 
+fn resolve_curl() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let search = std::env::var_os("PATH").ok_or("cannot find curl")?;
+    for directory in std::env::split_paths(&search) {
+        let Ok(path) = directory.join("curl").canonicalize() else {
+            continue;
+        };
+        if path.is_absolute()
+            && std::fs::metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(path);
+        }
+    }
+    Err("cannot find curl".into())
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && haystack
@@ -140,6 +166,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
+    let state = crate::journal::JobState::open()?;
+    let _directory = state.relay_directory()?;
     let deadline = Instant::now() + timeout;
     match pass::exchange(&socket_path()?, &request, deadline)
         .map_err(|error| format!("relay unavailable: {error}"))?
@@ -197,20 +225,19 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     let origin = http::service_origin(&startup.service_url)
         .ok_or("invalid service origin")?
         .to_owned();
+    if !startup.curl.is_absolute()
+        || !std::fs::metadata(&startup.curl).is_ok_and(|meta| meta.is_file())
+    {
+        return Err("curl is unavailable".into());
+    }
     let credentials = match (startup.request_url, startup.request_token) {
         (Some(url), Some(token)) => Some(Credentials::from_parts(url, token)),
         _ => None,
     };
     let state = crate::journal::JobState::open()?;
     let guard = state.lock()?;
-    let path = socket_path()?;
-    let executable = executable_identity()?;
-    remove_stale_socket(&path)?;
-    let listener = UnixListener::bind(&path).map_err(|_| "cannot bind relay socket")?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|_| "cannot secure relay socket")?;
-    let socket_id =
-        identity(&fs::symlink_metadata(&path).map_err(|_| "cannot inspect relay socket")?);
+    let directory = state.relay_directory()?;
+    let (listener, socket_id) = bind_socket(&directory)?;
     listener
         .set_nonblocking(true)
         .map_err(|_| "cannot start relay socket")?;
@@ -218,6 +245,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
 
     let service = Arc::new(Service {
         origin,
+        curl: startup.curl,
         credentials,
         token: Mutex::new(None),
     });
@@ -229,16 +257,22 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     let server = Arc::new(Server {
         service,
         queue: tx,
+        directory,
         progress,
-        executable,
         pathsets: Mutex::new(HashMap::new()),
         uploads: Mutex::new(HashMap::new()),
+        budget: Arc::new(Mutex::new(Budget::default())),
         blobs: Mutex::new(HashMap::new()),
         stopped: AtomicBool::new(false),
         clients: AtomicUsize::new(0),
     });
     ready.send(Ok(())).map_err(|_| "startup receiver closed")?;
+    let mut cleanup_at = Instant::now() + Duration::from_secs(10);
     while !server.stopped.load(Ordering::Acquire) {
+        if Instant::now() >= cleanup_at {
+            expire_uploads(&server);
+            cleanup_at = Instant::now() + Duration::from_secs(10);
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if server.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
@@ -258,61 +292,102 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         }
     }
     if let Ok(_guard) = state.lock() {
-        if fs::symlink_metadata(&path)
+        if socket_stat(&server.directory)
             .ok()
-            .is_some_and(|meta| meta.file_type().is_socket() && identity(&meta) == socket_id)
+            .flatten()
+            .is_some_and(|stat| socket_identity(&stat) == socket_id && is_owned_socket(&stat))
         {
-            let _ = fs::remove_file(&path);
+            // SAFETY: the directory descriptor and NUL-terminated name are valid.
+            unsafe { libc::unlinkat(server.directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) };
         }
     }
     Ok(())
 }
 
-fn remove_stale_socket(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("cannot inspect relay socket".into()),
-        Ok(meta) => {
-            if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
-                return Err("relay socket path is occupied".into());
-            }
-            match UnixStream::connect(path) {
-                Ok(_) => Err("relay is already running".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    fs::remove_file(path).map_err(|_| "cannot remove stale relay socket".into())
-                }
-                Err(_) => Err("cannot check existing relay socket".into()),
-            }
+fn bind_socket(directory: &File) -> Result<(UnixListener, (u64, u64)), String> {
+    let original = File::open(".").map_err(|_| "cannot preserve relay working directory")?;
+    // Startup occurs before the listener or worker threads exist in this daemon.
+    // SAFETY: both descriptors refer to open directories.
+    if unsafe { libc::fchdir(directory.as_raw_fd()) } != 0 {
+        return Err("cannot enter job state directory".into());
+    }
+    let result = (|| {
+        remove_stale_socket(directory)?;
+        // This fresh daemon has not started workers; no other thread creates files here.
+        // SAFETY: umask changes only this process's file creation mask.
+        let previous = unsafe { libc::umask(0o177) };
+        let listener = UnixListener::bind("relay.sock");
+        unsafe { libc::umask(previous) };
+        let listener = listener.map_err(|_| "cannot bind relay socket")?;
+        let stat = socket_stat(directory)
+            .map_err(|_| "cannot inspect relay socket")?
+            .ok_or("relay socket disappeared")?;
+        if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
+            return Err("relay socket is not private".into());
         }
+        Ok((listener, socket_identity(&stat)))
+    })();
+    // SAFETY: original remains open and points to the startup working directory.
+    if unsafe { libc::fchdir(original.as_raw_fd()) } != 0 {
+        return Err("cannot restore relay working directory".into());
+    }
+    result
+}
+
+fn socket_stat(directory: &File) -> std::io::Result<Option<libc::stat>> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the directory descriptor, name and output storage are valid.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            c"relay.sock".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(Some(unsafe { stat.assume_init() }));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(error)
     }
 }
 
-fn identity(metadata: &fs::Metadata) -> (u64, u64) {
-    (metadata.dev(), metadata.ino())
+fn is_owned_socket(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFSOCK && stat.st_uid == unsafe { libc::geteuid() }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn socket_identity(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn remove_stale_socket(directory: &File) -> Result<(), String> {
+    let Some(stat) = socket_stat(directory).map_err(|_| "cannot inspect relay socket")? else {
+        return Ok(());
+    };
+    if !is_owned_socket(&stat) {
+        return Err("relay socket path is occupied".into());
+    }
+    match UnixStream::connect("relay.sock") {
+        Ok(_) => Err("relay is already running".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // SAFETY: the directory descriptor and NUL-terminated name are valid.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) } == 0 {
+                Ok(())
+            } else {
+                Err("cannot remove stale relay socket".into())
+            }
+        }
+        Err(_) => Err("cannot check existing relay socket".into()),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn executable_identity() -> Result<(u64, u64), String> {
-    fs::metadata("/proc/self/exe")
-        .map(|meta| identity(&meta))
-        .map_err(|_| "cannot identify relay executable".into())
-}
-
-#[cfg(target_os = "macos")]
-fn executable_identity() -> Result<(u64, u64), String> {
-    std::env::current_exe()
-        .and_then(fs::metadata)
-        .map(|meta| identity(&meta))
-        .map_err(|_| "cannot identify relay executable".into())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn executable_identity() -> Result<(u64, u64), String> {
-    Err("relay peer identity is not supported on this platform".into())
-}
-
-#[cfg(target_os = "linux")]
-fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
+fn peer(stream: &UnixStream) -> Option<i32> {
     let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the socket, output buffer and length are valid for getsockopt.
@@ -333,12 +408,11 @@ fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
     if credentials.uid != unsafe { libc::geteuid() } || credentials.pid <= 0 {
         return None;
     }
-    let executable = fs::metadata(format!("/proc/{}/exe", credentials.pid)).ok()?;
-    Some((identity(&executable) == expected, credentials.pid))
+    Some(credentials.pid)
 }
 
 #[cfg(target_os = "macos")]
-fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
+fn peer(stream: &UnixStream) -> Option<i32> {
     let mut uid = 0;
     let mut gid = 0;
     // SAFETY: the socket and output pointers are valid.
@@ -364,24 +438,17 @@ fn peer(stream: &UnixStream, expected: (u64, u64)) -> Option<(bool, i32)> {
     {
         return None;
     }
-    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: path is a writable buffer of the supplied size.
-    let count = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if count <= 0 {
-        return None;
-    }
-    let path = OsStr::from_bytes(&path[..count as usize]);
-    let metadata = fs::metadata(path).ok()?;
-    Some((identity(&metadata) == expected, pid))
+    Some(pid)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer(_stream: &UnixStream, _expected: (u64, u64)) -> Option<(bool, i32)> {
+fn peer(_stream: &UnixStream) -> Option<i32> {
     None
 }
 
 struct Service {
     origin: String,
+    curl: PathBuf,
     credentials: Option<Credentials>,
     token: Mutex<Option<(String, Instant)>>,
 }
@@ -397,7 +464,8 @@ impl Service {
                 }
             }
         }
-        let value = send::token(credentials, &self.origin, deadline).map_err(|_| "unavailable")?;
+        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+            .map_err(|_| "unavailable")?;
         *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
     }
@@ -421,6 +489,7 @@ impl Service {
             let mut response = Vec::new();
             let status = http::request(
                 http::Request {
+                    executable: &self.curl,
                     method,
                     url: &url,
                     headers: &headers,
@@ -447,7 +516,7 @@ impl Service {
         Err("unauthenticated")
     }
 
-    fn upload(&self, hash: &str, size: u64, file: &mut File) -> Result<(), &'static str> {
+    fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         let (status, answer) = self.api(
             "POST",
@@ -470,14 +539,16 @@ impl Service {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        let mut file = file.try_clone().map_err(|_| "cannot read blob")?;
         file.seek(SeekFrom::Start(0))
             .map_err(|_| "cannot read blob")?;
         let status = http::request(
             http::Request {
+                executable: &self.curl,
                 method: "PUT",
                 url,
                 headers: &borrowed,
-                body: Body::File(file),
+                body: Body::File(&file),
                 max_response: 4096,
                 deadline,
             },
@@ -518,6 +589,7 @@ impl Service {
             .collect();
         let status = http::request(
             http::Request {
+                executable: &self.curl,
                 method: "GET",
                 url,
                 headers: &borrowed,
@@ -561,21 +633,60 @@ fn signed_headers(answer: &Value) -> Result<Vec<(String, String)>, &'static str>
         .collect()
 }
 
-type Blob = Arc<Mutex<File>>;
+#[derive(Default)]
+struct Budget {
+    bytes: u64,
+    files: usize,
+}
+
+struct Lease {
+    budget: Arc<Mutex<Budget>>,
+    bytes: u64,
+}
+
+impl Lease {
+    fn shrink(&mut self, bytes: u64) {
+        if bytes < self.bytes {
+            if let Ok(mut budget) = self.budget.lock() {
+                budget.bytes -= self.bytes - bytes;
+                self.bytes = bytes;
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.bytes -= self.bytes;
+            budget.files -= 1;
+        }
+    }
+}
+
+struct StoredBlob {
+    file: File,
+    _lease: Lease,
+}
+
+type Blob = Arc<StoredBlob>;
 struct Upload {
     file: File,
+    lease: Lease,
     expected: u64,
     received: u64,
     hasher: blake3::Hasher,
+    touched: Instant,
 }
 struct Server {
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
     progress: Arc<Progress>,
-    executable: (u64, u64),
+    directory: File,
     pathsets: Mutex<HashMap<String, (Instant, Vec<Pathset>)>>,
     uploads: Mutex<HashMap<(i32, String), Upload>>,
     blobs: Mutex<HashMap<String, Blob>>,
+    budget: Arc<Mutex<Budget>>,
     stopped: AtomicBool,
     clients: AtomicUsize,
 }
@@ -637,10 +748,7 @@ fn work_queue(rx: mpsc::Receiver<Work>, service: Arc<Service>, progress: Arc<Pro
                 size,
                 file,
             } => {
-                let result = file
-                    .lock()
-                    .map_err(|_| "blob unavailable")
-                    .and_then(|mut file| service.upload(&hash, size, &mut file));
+                let result = service.upload(&hash, size, &file.file);
                 if result.is_ok() {
                     if let Some(failed) = failed_blobs.get_mut(&owner) {
                         failed.remove(&hash);
@@ -717,7 +825,7 @@ fn flush(server: &Server, ms: u64) -> Response {
 }
 
 fn handle(mut stream: UnixStream, server: &Arc<Server>) {
-    let Some((trusted, owner)) = peer(&stream, server.executable) else {
+    let Some(owner) = peer(&stream) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
@@ -728,35 +836,21 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     };
     let mut stop_after_reply = false;
     let response = match request {
-        Request::Flush { deadline_ms } => {
-            if !trusted {
-                failure("forbidden", "untrusted peer")
-            } else {
-                flush(server, deadline_ms)
+        Request::Flush { deadline_ms } => flush(server, deadline_ms),
+        Request::Stop => match server.progress.counts.lock() {
+            Ok(mut counts) if counts.done == counts.queued => {
+                counts.stopping = true;
+                stop_after_reply = true;
+                Response::Ok
             }
-        }
-        Request::Stop => {
-            if !trusted {
-                failure("forbidden", "untrusted peer")
-            } else {
-                match server.progress.counts.lock() {
-                    Ok(mut counts) if counts.done == counts.queued => {
-                        counts.stopping = true;
-                        stop_after_reply = true;
-                        Response::Ok
-                    }
-                    Ok(_) => failure("unavailable", "flush the publish queue before stopping"),
-                    Err(_) => failure("unavailable", "publish queue unavailable"),
-                }
-            }
-        }
+            Ok(_) => failure("unavailable", "flush the publish queue before stopping"),
+            Err(_) => failure("unavailable", "publish queue unavailable"),
+        },
         _ if server.service.credentials.is_none() => {
             failure("unauthenticated", "no OIDC request credentials")
         }
         Request::Publish { envelope } => {
-            if !trusted {
-                failure("forbidden", "untrusted peer")
-            } else if !server
+            if !server
                 .blobs
                 .lock()
                 .ok()
@@ -771,27 +865,17 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             }
         }
         Request::Contradict { key, signature } => {
-            if !trusted {
-                failure("forbidden", "untrusted peer")
-            } else {
-                if let Ok(mut cache) = server.pathsets.lock() {
-                    cache.remove(&key);
-                }
-                enqueue(server, Work::Contradict { key, signature })
+            if let Ok(mut cache) = server.pathsets.lock() {
+                cache.remove(&key);
             }
+            enqueue(server, Work::Contradict { key, signature })
         }
         Request::BlobPut {
             hash,
             offset,
             total,
             data,
-        } => {
-            if !trusted {
-                failure("forbidden", "untrusted peer")
-            } else {
-                blob_put(server, owner, hash, offset, total, &data)
-            }
-        }
+        } => blob_put(server, owner, hash, offset, total, &data),
         Request::BlobGet {
             hash,
             offset,
@@ -872,36 +956,70 @@ fn valid_hash(hash: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn temporary_file() -> Result<File, &'static str> {
-    let directory = socket_path()
-        .map_err(|_| "missing runner directory")?
-        .parent()
-        .ok_or("missing runner directory")?
-        .to_path_buf();
+fn temporary_file(directory: &File) -> Result<File, &'static str> {
+    use std::os::fd::FromRawFd;
     for _ in 0..16 {
-        let name = format!(
+        let name = std::ffi::CString::new(format!(
             ".relay-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = directory.join(name);
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-        {
-            Ok(file) => {
-                fs::remove_file(path).map_err(|_| "cannot unlink temporary blob")?;
-                return Ok(file);
+        ))
+        .map_err(|_| "cannot name temporary blob")?;
+        // SAFETY: the descriptor and name are valid; O_EXCL and O_NOFOLLOW
+        // prevent a pre-existing path from redirecting this creation.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: fd is a new descriptor and is owned by this File.
+            let file = unsafe { File::from_raw_fd(fd) };
+            // SAFETY: unlinkat operates relative to the pinned directory.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err("cannot unlink temporary blob");
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err("cannot create temporary blob"),
+            return Ok(file);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+            return Err("cannot create temporary blob");
         }
     }
     Err("cannot create temporary blob")
+}
+
+fn reserve_blob(server: &Server, bytes: u64) -> Option<Lease> {
+    if bytes > MAX_BLOB_CACHE_BYTES {
+        return None;
+    }
+    loop {
+        {
+            let mut budget = server.budget.lock().ok()?;
+            if budget.files < MAX_BLOB_CACHE_FILES && budget.bytes <= MAX_BLOB_CACHE_BYTES - bytes {
+                budget.files += 1;
+                budget.bytes += bytes;
+                return Some(Lease {
+                    budget: Arc::clone(&server.budget),
+                    bytes,
+                });
+            }
+        }
+        let mut blobs = server.blobs.lock().ok()?;
+        let key = blobs
+            .iter()
+            .find(|(_, blob)| Arc::strong_count(blob) == 1)
+            .map(|(key, _)| key.clone())?;
+        blobs.remove(&key);
+    }
+}
+
+fn expire_uploads(server: &Server) {
+    if let Ok(mut uploads) = server.uploads.lock() {
+        uploads.retain(|_, upload| upload.touched.elapsed() < PARTIAL_IDLE);
+    }
 }
 
 fn blob_put(
@@ -929,25 +1047,29 @@ fn blob_put(
     let Ok(mut uploads) = server.uploads.lock() else {
         return failure("unavailable", "blob cache unavailable");
     };
+    uploads.retain(|_, upload| upload.touched.elapsed() < PARTIAL_IDLE);
     let upload_key = (owner, hash.clone());
     if offset == 0 {
+        uploads.remove(&upload_key);
         if uploads.len() >= 256 {
             return failure("unavailable", "too many in-progress blobs");
         }
-        let file = match temporary_file() {
+        let Some(lease) = reserve_blob(server, total) else {
+            return failure("unavailable", "blob cache is full");
+        };
+        let file = match temporary_file(&server.directory) {
             Ok(file) => file,
             Err(message) => return failure("unavailable", message),
         };
-        if uploads.contains_key(&upload_key) {
-            return failure("invalid", "blob upload already in progress");
-        }
         uploads.insert(
             upload_key.clone(),
             Upload {
                 file,
+                lease,
                 expected: total,
                 received: 0,
                 hasher: blake3::Hasher::new(),
+                touched: Instant::now(),
             },
         );
     }
@@ -957,6 +1079,7 @@ fn blob_put(
     if upload.received != offset || upload.expected != total {
         return failure("invalid", "blob chunks are out of order");
     }
+    upload.touched = Instant::now();
     if upload.file.write_all(&data).is_err() {
         uploads.remove(&upload_key);
         return failure("unavailable", "cannot store blob");
@@ -972,7 +1095,10 @@ fn blob_put(
     if upload.hasher.finalize().to_hex().as_str() != hash {
         return failure("invalid", "blob hash mismatch");
     }
-    let file = Arc::new(Mutex::new(upload.file));
+    let file = Arc::new(StoredBlob {
+        file: upload.file,
+        _lease: upload.lease,
+    });
     let result = enqueue(
         server,
         Work::Blob {
@@ -1005,20 +1131,30 @@ fn blob_get(server: &Server, hash: &str, offset: u64, length: u32) -> Response {
     let file = match existing {
         Some(file) => file,
         None => {
-            let file = match temporary_file().and_then(|file| server.service.download(hash, file)) {
-                Ok(file) => Arc::new(Mutex::new(file)),
+            let Some(mut lease) = reserve_blob(server, pass::MAX_BLOB_SIZE) else {
+                return failure("unavailable", "blob cache is full");
+            };
+            let file = match temporary_file(&server.directory)
+                .and_then(|file| server.service.download(hash, file))
+            {
+                Ok(file) => file,
                 Err(message) => return failure("unavailable", message),
             };
+            let Ok(size) = file.metadata().map(|m| m.len()) else {
+                return failure("unavailable", "cannot inspect blob");
+            };
+            lease.shrink(size);
+            let file = Arc::new(StoredBlob {
+                file,
+                _lease: lease,
+            });
             if let Ok(mut blobs) = server.blobs.lock() {
                 blobs.insert(hash.to_owned(), Arc::clone(&file));
             }
             file
         }
     };
-    let Ok(mut file) = file.lock() else {
-        return failure("unavailable", "blob cache unavailable");
-    };
-    let Ok(total) = file.metadata().map(|m| m.len()) else {
+    let Ok(total) = file.file.metadata().map(|m| m.len()) else {
         return failure("unavailable", "cannot inspect blob");
     };
     if offset > total {
@@ -1026,11 +1162,7 @@ fn blob_get(server: &Server, hash: &str, offset: u64, length: u32) -> Response {
     }
     let size = (total - offset).min(u64::from(length)) as usize;
     let mut data = vec![0; size];
-    if file
-        .seek(SeekFrom::Start(offset))
-        .and_then(|_| file.read_exact(&mut data))
-        .is_err()
-    {
+    if file.file.read_exact_at(&mut data, offset).is_err() {
         return failure("unavailable", "cannot read blob");
     }
     Response::Blob {
@@ -1106,6 +1238,7 @@ mod tests {
     fn fixture(origin: String) -> Server {
         let service = Arc::new(Service {
             origin,
+            curl: resolve_curl().unwrap(),
             credentials: Some(Credentials::from_parts(
                 "fixture-url".into(),
                 "fixture-token".into(),
@@ -1126,9 +1259,10 @@ mod tests {
             service,
             queue,
             progress,
-            executable: (0, 0),
+            directory: File::open(std::env::temp_dir()).unwrap(),
             pathsets: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
+            budget: Arc::new(Mutex::new(Budget::default())),
             blobs: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
@@ -1148,6 +1282,56 @@ mod tests {
             created: 1,
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn partial_upload_restarts_and_expires_without_leaking_budget() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let hash = "0".repeat(64);
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 0, 10, &pass::encode_chunk(b"abc")),
+            Response::Ok
+        );
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 3, 10, &pass::encode_chunk(b"de")),
+            Response::Ok
+        );
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 0, 10, &pass::encode_chunk(b"x")),
+            Response::Ok
+        );
+        {
+            let mut uploads = server.uploads.lock().unwrap();
+            assert_eq!(uploads.len(), 1);
+            uploads.get_mut(&(1, hash)).unwrap().touched =
+                Instant::now() - PARTIAL_IDLE - Duration::from_secs(1);
+        }
+        expire_uploads(&server);
+        assert!(server.uploads.lock().unwrap().is_empty());
+        let budget = server.budget.lock().unwrap();
+        assert_eq!((budget.bytes, budget.files), (0, 0));
+    }
+
+    #[test]
+    fn cache_budget_evicts_idle_blobs_but_not_active_ones() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let lease = reserve_blob(&server, MAX_BLOB_CACHE_BYTES).unwrap();
+        let active = Arc::new(StoredBlob {
+            file: File::open(std::env::temp_dir()).unwrap(),
+            _lease: lease,
+        });
+        server
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("held".into(), Arc::clone(&active));
+        assert!(reserve_blob(&server, 1).is_none());
+        drop(active);
+        let replacement = reserve_blob(&server, 1).unwrap();
+        assert!(server.blobs.lock().unwrap().is_empty());
+        assert_eq!(server.budget.lock().unwrap().bytes, 1);
+        drop(replacement);
+        assert_eq!(server.budget.lock().unwrap().bytes, 0);
     }
 
     #[test]
@@ -1245,7 +1429,10 @@ mod tests {
                     owner: 1,
                     hash: hash.clone(),
                     size: payload.len() as u64,
-                    file: Arc::new(Mutex::new(file))
+                    file: Arc::new(StoredBlob {
+                        file,
+                        _lease: reserve_blob(&server, payload.len() as u64).unwrap(),
+                    })
                 }
             ),
             Response::Queued
@@ -1317,7 +1504,10 @@ mod tests {
                     owner: 1,
                     hash: "0".repeat(64),
                     size: 0,
-                    file: Arc::new(Mutex::new(file))
+                    file: Arc::new(StoredBlob {
+                        file,
+                        _lease: reserve_blob(&server, 0).unwrap(),
+                    })
                 }
             ),
             Response::Queued
@@ -1379,6 +1569,7 @@ mod tests {
         ];
         let code = http::request(
             http::Request {
+                executable: &resolve_curl().unwrap(),
                 method: "PUT",
                 url: &origin,
                 headers: &headers,

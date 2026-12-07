@@ -165,6 +165,20 @@ pub(crate) fn token(
     audience: &str,
     deadline: Instant,
 ) -> Result<String, Response> {
+    token_with_curl(
+        credentials,
+        audience,
+        deadline,
+        std::path::Path::new("curl"),
+    )
+}
+
+pub(crate) fn token_with_curl(
+    credentials: &Credentials,
+    audience: &str,
+    deadline: Instant,
+    executable: &std::path::Path,
+) -> Result<String, Response> {
     credentials.validate()?;
     let separator = if credentials.url.contains('?') {
         '&'
@@ -181,7 +195,7 @@ pub(crate) fn token(
         crate::http::quote(&url),
         crate::http::quote(&format!("Authorization: Bearer {}", credentials.token))
     );
-    let (response, output) = curl(&config, false, deadline, true);
+    let (response, output) = curl(&config, false, deadline, true, executable);
     match response {
         Response::Http(200..=299) => {
             let value = serde_json::from_slice::<serde_json::Value>(&output)
@@ -210,7 +224,14 @@ pub(crate) fn post(
         crate::http::quote(url),
         crate::http::quote(&format!("Authorization: Bearer {token}")),
         crate::http::quote(body));
-    curl(&config, loopback_http, deadline, false).0
+    curl(
+        &config,
+        loopback_http,
+        deadline,
+        false,
+        std::path::Path::new("curl"),
+    )
+    .0
 }
 
 fn curl(
@@ -218,6 +239,7 @@ fn curl(
     loopback_http: bool,
     deadline: Instant,
     capture_body: bool,
+    executable: &std::path::Path,
 ) -> (Response, Vec<u8>) {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -228,7 +250,7 @@ fn curl(
     if remaining <= 0.0 {
         return (Response::Timeout, Vec::new());
     }
-    let mut command = Command::new("curl");
+    let mut command = Command::new(executable);
     crate::journal::configure_locked_helper(&mut command);
     command.process_group(0);
     command.args([
