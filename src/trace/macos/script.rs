@@ -265,6 +265,7 @@ const OTHER_MODELLED: &[&str] = &[
     "execve",
     "connect",
     "connect_nocancel",
+    "shm_open",
 ];
 
 /// Calls that reach other hosts or local services. A run that makes one is not recorded unless
@@ -490,7 +491,6 @@ const BENIGN: &[&str] = &[
     "getdtablesize",
     "pipe",
     "socketpair",
-    "shm_open",
     "shm_unlink",
     "sem_open",
     "sem_close",
@@ -620,6 +620,7 @@ const REQUIRED_NAMES: &[&str] = &[
     "__pthread_chdir",
     "__pthread_fchdir",
     "posix_spawn",
+    "shm_open",
 ];
 
 /// The first required system call that the host's DTrace has no probe for.
@@ -1001,6 +1002,22 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     ));
 
     // Descriptors.
+    if let Some(header) = probes(&["shm_open"], available, "entry") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid]/\n{{\n\tself->shmp = arg0;\n}}\n\n"
+        );
+    }
+    if let Some(header) = probes(&["shm_open"], available, "return") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid] && self->shmp != 0 && (int)arg0 >= 0/\n{{\n\tthis->p = copyinstr(self->shmp);\n{TIME}\tprintf(\"SHM\\t%u.%u\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, strlen(this->p), this->p);\n}}\n\n"
+        );
+        let _ = write!(
+            out,
+            "{header}\n/self->shmp != 0/\n{{\n\tself->shmp = 0;\n}}\n\n"
+        );
+    }
     out.push_str(&simple_clause(
         CLOSE_CALLS,
         available,
