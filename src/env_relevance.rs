@@ -492,6 +492,8 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_RESTORE"
                 | "STOOP_SYNC"
                 | "STOOP_SYNC_WRITE"
+                | "STOOP_PASS"
+                | "STOOP_PASS_MODE"
                 | "STOOP_REPORT"
                 | "STOOP_DTRACE_DIAGNOSTIC"
                 | "STOOP_LEARN_VOLATILE"
@@ -889,6 +891,54 @@ mod tests {
         ] {
             assert!(requires_mention(name), "{name}");
             assert_unmentioned_variable_is_irrelevant(name);
+        }
+    }
+
+    #[test]
+    fn pass_controls_count_only_when_named_forced_or_observed() {
+        if std::env::var_os("STOOP_PASS_CONTROL_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "env_relevance::tests::pass_controls_count_only_when_named_forced_or_observed",
+                    "--nocapture",
+                ])
+                .env("STOOP_PASS_CONTROL_TEST_CHILD", "1")
+                .env("STOOP_ENV_COUNT_ALL", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        assert!(count_all());
+        let fixture = Fixture::new();
+        for name in ["STOOP_PASS", "STOOP_PASS_MODE"] {
+            let candidates = names(&[name]);
+            let unnamed = fixture.file("unnamed", b"ordinary input");
+            let proof = record(&fixture.0, &[unnamed], &candidates, "run", &[]);
+            assert!(!proof.reasons.contains_key(name), "{name}");
+            let named = fixture.file("named", name.as_bytes());
+            assert!(record(&fixture.0, &[named], &candidates, "run", &[])
+                .reasons
+                .contains_key(name));
+            assert_eq!(
+                direct_reason(name, name, &[], None, None),
+                Some("named in command")
+            );
+            assert_eq!(
+                direct_reason(name, "run", &candidates, None, None),
+                Some("forced by --env")
+            );
+            let observed = BTreeMap::from([(name.to_owned(), "read through a hook")]);
+            assert_eq!(
+                direct_reason(name, "run", &[], Some(&observed), None),
+                Some("read through a hook")
+            );
         }
     }
 
