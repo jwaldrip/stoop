@@ -4517,7 +4517,6 @@ fn lookup_worker(
         for (i, p) in proofs.iter().enumerate() {
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
-            let mut checked_env_inputs = false;
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
@@ -4559,9 +4558,7 @@ fn lookup_worker(
                 } else {
                     verify(root, &p.inputs, true)
                 };
-                checked_env_inputs = true;
-                let (mut diffs, first, environment_changed) =
-                    environment_input_differences(env, input_diffs);
+                let (mut diffs, first, _) = environment_input_differences(env, input_diffs);
                 if i == 0 {
                     first_changed_input = first;
                 }
@@ -4571,18 +4568,13 @@ fn lookup_worker(
                         .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set);
                 if options_changed {
                     diffs.insert(0, ("options".to_owned(), "changed"));
-                    candidate_reason = "options";
-                } else if !environment_changed {
-                    candidate_reason = "input";
                 }
-                if candidate_reason != "input" {
-                    diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                        (
-                            format!("output {}", m.path),
-                            if m.why == "removed" { "missing" } else { m.why },
-                        )
-                    }));
-                }
+                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
+                    (
+                        format!("output {}", m.path),
+                        if m.why == "removed" { "missing" } else { m.why },
+                    )
+                }));
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -4684,7 +4676,10 @@ fn lookup_worker(
             }
             if !diffs.is_empty()
                 && !matches!(candidate_reason, "input" | "output")
-                && !checked_env_inputs
+                && !(candidate_reason == "environment"
+                    && environment
+                        .as_ref()
+                        .is_some_and(|env| env.saved != env.current))
             {
                 if let Some(env) = &environment {
                     diffs.extend(environment_differences(&env.saved, &env.current, usize::MAX).0);

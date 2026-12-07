@@ -68,21 +68,18 @@ fn skipped(s: &str) -> bool {
 fn option_miss_also_reports_all_changed_files() {
     let w = Ws::new("mixed-options-and-files");
     let script = "cat in.txt > out.txt";
-    assert!(w.sh(script).1.contains("recorded"));
+    let first = env_case_script(&w, "GITHUB_CONTEXT_FIXTURE", "fixture", &[], "run", script);
+    assert!(first.contains("recorded"), "{first}");
     fs::remove_file(w.root.join("in.txt")).unwrap();
     fs::remove_file(w.root.join("out.txt")).unwrap();
-    let (_, output) = w.stoop(&[
+    let output = env_case_script(
+        &w,
+        "GITHUB_CONTEXT_FIXTURE",
+        "fixture",
+        &["--allow-network"],
         "explain",
-        "--root",
-        ".",
-        "--key",
-        "t",
-        "--allow-network",
-        "--",
-        "sh",
-        "-c",
         script,
-    ]);
+    );
     assert!(output.contains("options changed"), "{output}");
     assert!(
         output.contains("input in.txt") && output.contains("output out.txt"),
