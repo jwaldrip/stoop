@@ -966,7 +966,9 @@ int main(void) {
         .find(|line| line.contains("dtrace raw DFAULT") && line.contains("exec=invalid-pointer"))
         .unwrap_or_else(|| panic!("invalid pointer fault context missing:\n{report}"));
     assert!(
-        context.contains("errno=14") && context.contains("address=0x8"),
+        context.contains("errno=14")
+            && context.contains("address=0x8")
+            && context.contains("saved=0x8"),
         "{context}"
     );
     eprintln!(

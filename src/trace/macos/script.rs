@@ -884,7 +884,14 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
 
     // An ERROR probe adds context without reading user memory. The observer still refuses every
     // fault, even if DTrace's separate error stream is lost.
-    out.push_str("dtrace:::ERROR\n{\n\tprintf(\"DFAULT\\tpid=%d\\ttid=%d\\terrno=%d\\tepid=%d\\taction=%d\\toffset=%d\\tfault=%d\\taddress=0x%llx\\texec=%s\\n\", pid, tid, (int)errno, (int)arg1, (int)arg2, (int)arg3, (int)arg4, arg5, execname);\n}\n\n");
+    if OPEN_CALLS
+        .iter()
+        .any(|call| call.names.iter().any(|name| available.contains(*name)))
+    {
+        out.push_str("dtrace:::ERROR\n{\n\tprintf(\"DFAULT\\tpid=%d\\ttid=%d\\terrno=%d\\tepid=%d\\taction=%d\\toffset=%d\\tfault=%d\\taddress=0x%llx\\tsaved=0x%llx\\tentry=%llu\\texec=%s\\n\", pid, tid, (int)errno, (int)arg1, (int)arg2, (int)arg3, (int)arg4, arg5, self->ep0, self->ets, execname);\n}\n\n");
+    } else {
+        out.push_str("dtrace:::ERROR\n{\n\tprintf(\"DFAULT\\tpid=%d\\ttid=%d\\terrno=%d\\tepid=%d\\taction=%d\\toffset=%d\\tfault=%d\\taddress=0x%llx\\texec=%s\\n\", pid, tid, (int)errno, (int)arg1, (int)arg2, (int)arg3, (int)arg4, arg5, execname);\n}\n\n");
+    }
 
     // chdir saves its path at entry and reads it at its return, with the result.
     if let Some(header) = probes(&["chdir"], available, "entry") {
@@ -1494,6 +1501,7 @@ mod tests {
         assert_eq!(clauses.len(), 1);
         assert!(clauses[0].contains("DFAULT\\t"));
         assert!(clauses[0].contains("errno=%d"));
+        assert!(clauses[0].contains("saved=0x%llx") && clauses[0].contains("self->ep0"));
         assert!(!clauses[0].contains("copyin"));
     }
 
