@@ -24,13 +24,21 @@ struct Arg {
     flags: Option<u8>,
 }
 
+/// When the tracer reads a call's path.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReadAt {
+    /// Before a call that writes user memory or can change a file holding the path.
+    Entry,
+    /// Before an open with O_TRUNC, otherwise after it.
+    EntryIfTruncating,
+    /// After the call, once the kernel has read the path.
+    Return,
+}
+
 struct PathCall {
     names: &'static [&'static str],
     args: &'static [Arg],
-    /// Whether the call writes user memory. Such a call can overwrite a path it was given
-    /// (`readlink(buf, buf, n)` writes the link's target over its name), so its path is read at
-    /// entry. Every other call reads its path at return, after the kernel has read it.
-    writes_user_memory: bool,
+    read_at: ReadAt,
 }
 
 const fn rd(path: u8, op: &'static str) -> Arg {
@@ -61,7 +69,7 @@ static OPEN_CALLS: &[PathCall] = &[
             op: "open",
             flags: Some(1),
         }],
-        writes_user_memory: false,
+        read_at: ReadAt::EntryIfTruncating,
     },
     PathCall {
         names: &["openat", "openat_nocancel"],
@@ -71,7 +79,7 @@ static OPEN_CALLS: &[PathCall] = &[
             op: "openat",
             flags: Some(2),
         }],
-        writes_user_memory: false,
+        read_at: ReadAt::EntryIfTruncating,
     },
 ];
 
@@ -80,125 +88,122 @@ static PATH_CALLS: &[PathCall] = &[
     PathCall {
         names: &["stat", "stat64"],
         args: &[rd(0, "stat")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["lstat", "lstat64"],
         args: &[rd(0, "lstat")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["access"],
         args: &[rd(0, "access")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["readlink"],
         args: &[rd(0, "readlink")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["getattrlist"],
         args: &[rd(0, "getattrlist")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["listxattr", "getxattr", "statfs", "statfs64"],
         args: &[rd(0, "rd")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["pathconf"],
         args: &[rd(0, "rd")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["fstatat", "fstatat64"],
         args: &[rd_at(0, 1, "stat")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["faccessat"],
         args: &[rd_at(0, 1, "access")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["readlinkat"],
         args: &[rd_at(0, 1, "readlink")],
-        writes_user_memory: true,
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["mkdir"],
         args: &[rd(0, "mkdir")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["rmdir"],
         args: &[rd(0, "rmdir")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["unlink"],
         args: &[rd(0, "unlink")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
-        names: &[
-            "chmod",
-            "chown",
-            "chflags",
-            "truncate",
-            "utimes",
-            "setxattr",
-            "setattrlist",
-        ],
+        names: &["chmod", "chown", "utimes"],
         args: &[rd(0, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
+    },
+    PathCall {
+        names: &["chflags", "truncate", "setxattr", "setattrlist"],
+        args: &[rd(0, "wr")],
+        read_at: ReadAt::Entry,
     },
     PathCall {
         names: &["mkdirat"],
         args: &[rd_at(0, 1, "mkdir")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["unlinkat"],
         args: &[rd_at(0, 1, "unlink")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["fchmodat"],
         args: &[rd_at(0, 1, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["symlink"],
         args: &[rd(1, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["symlinkat"],
         args: &[rd_at(1, 2, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["rename"],
         args: &[rd(0, "renamefrom"), rd(1, "renameto")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["renameat", "renameatx_np"],
         args: &[rd_at(0, 1, "renamefrom"), rd_at(2, 3, "renameto")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["link"],
         args: &[rd(0, "rd"), rd(1, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
     PathCall {
         names: &["linkat"],
         args: &[rd_at(0, 1, "rd"), rd_at(2, 3, "wr")],
-        writes_user_memory: false,
+        read_at: ReadAt::Return,
     },
 ];
 
@@ -607,13 +612,26 @@ fn shape(args: &[Arg]) -> String {
         .join("/")
 }
 
-fn entry_clause(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> Option<String> {
+/// Read paths before calls that can change their own path memory.
+fn read_at_entry(
+    names: &[&str],
+    args: &[Arg],
+    available: &BTreeSet<String>,
+    truncating: bool,
+) -> Option<String> {
     let header = probes(names, available, "entry")?;
     let mut predicate = String::from("tree[pid]");
     for arg in args {
         let _ = write!(predicate, " && arg{} != 0", arg.path);
     }
-    let mut out = format!("{header}\n/{predicate}/\n{{\n\tself->ets = timestamp;\n");
+    if truncating {
+        let flags = args.iter().find_map(|arg| arg.flags).expect("open flags");
+        let _ = write!(predicate, " && (arg{flags} & {:#x}) != 0", super::O_TRUNC);
+    }
+    let mut out = format!("{header}\n/{predicate}/\n{{\n");
+    if !truncating {
+        out.push_str("\tself->ets = timestamp;\n");
+    }
     for (index, arg) in args.iter().enumerate() {
         let _ = writeln!(out, "\tthis->p{index} = copyinstr(arg{});", arg.path);
     }
@@ -624,73 +642,93 @@ fn entry_clause(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> O
     Some(out)
 }
 
-/// The entry clause of a call that writes no user memory. It saves the pointers and integers the
-/// return clause needs. The path itself is read at return, after the kernel has read it.
+/// Thread-local values saved at entry for a path read at return.
+fn saved(args: &[Arg]) -> Vec<(String, String)> {
+    let mut saves = vec![(String::from("ets"), String::from("timestamp"))];
+    for (slot, arg) in args.iter().enumerate() {
+        saves.push((format!("ep{slot}"), format!("arg{}", arg.path)));
+        if let Some(dirfd) = arg.dirfd {
+            saves.push((format!("ed{slot}"), format!("(int)arg{dirfd}")));
+        }
+    }
+    if let Some(flags) = args.iter().find_map(|arg| arg.flags) {
+        saves.push((String::from("efl"), format!("(int)arg{flags}")));
+    }
+    saves
+}
+
+/// Save pointers and integers for the return clause without reading user memory.
 fn save_clause(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> Option<String> {
     let header = probes(names, available, "entry")?;
     let mut predicate = String::from("tree[pid]");
     for arg in args {
         let _ = write!(predicate, " && arg{} != 0", arg.path);
     }
-    let mut saves = vec![String::from("self->ets = timestamp")];
-    for (slot, arg) in args.iter().enumerate() {
-        saves.push(format!("self->ep{slot} = arg{}", arg.path));
-        if let Some(dirfd) = arg.dirfd {
-            saves.push(format!("self->ed{slot} = (int)arg{dirfd}"));
-        }
-    }
-    if let Some(flags) = args.iter().find_map(|arg| arg.flags) {
-        saves.push(format!("self->efl = (int)arg{flags}"));
-    }
-    Some(format!(
-        "{header}\n/{predicate}/\n{{\n\t{};\n}}\n\n",
-        saves.join(", ")
-    ))
+    let saves = saved(args)
+        .into_iter()
+        .map(|(name, value)| format!("self->{name} = {value}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("{header}\n/{predicate}/\n{{\n\t{saves};\n}}\n\n"))
 }
 
-/// The return clause of the calls `save_clause` saved. It reads each path from its saved pointer,
-/// prints the EV lines, and clears the entry stamp.
-fn read_at_return(names: &[&str], args: &[Arg], available: &BTreeSet<String>) -> Option<String> {
+/// Read each saved path and print its EV line. Cleanup is a separate, non-faulting clause.
+fn read_at_return(
+    names: &[&str],
+    args: &[Arg],
+    available: &BTreeSet<String>,
+    condition: &str,
+) -> Option<String> {
     let header = probes(names, available, "return")?;
-    let mut out = format!("{header}\n/self->ets != 0/\n{{\n");
+    let mut out = format!("{header}\n/self->ets != 0{condition}/\n{{\n");
     for slot in 0..args.len() {
         let _ = writeln!(out, "\tthis->p{slot} = copyinstr(self->ep{slot});");
     }
     for (slot, arg) in args.iter().enumerate() {
         out.push_str(&ev_line(arg, slot, &format!("this->p{slot}"), false));
     }
-    out.push_str("\tself->ets = 0;\n}\n\n");
+    out.push_str("}\n\n");
     Some(out)
 }
 
-/// The calls of one kind of entry (whether they write user memory) and one shape. The calls of a
-/// group share a clause, so the size of the program is the number of groups.
-type CallGroup = (bool, Vec<&'static str>, &'static [Arg]);
+/// Clear saved values even when the preceding path read faults.
+fn clear_at_return(
+    names: &[&str],
+    args: &[Arg],
+    read_at: ReadAt,
+    available: &BTreeSet<String>,
+) -> Option<String> {
+    let header = probes(names, available, "return")?;
+    let mut out = format!("{header}\n/self->ets != 0/\n{{\n\tself->ets = 0;\n");
+    if read_at != ReadAt::Entry {
+        for (name, _) in saved(args).into_iter().skip(1) {
+            let _ = writeln!(out, "\tself->{name} = 0;");
+        }
+    }
+    out.push_str("}\n\n");
+    Some(out)
+}
+
+/// Calls with the same read time and argument shape share clauses.
+type CallGroup = (ReadAt, Vec<&'static str>, &'static [Arg]);
 
 fn call_groups() -> std::collections::BTreeMap<String, CallGroup> {
     let mut groups = std::collections::BTreeMap::new();
     for call in OPEN_CALLS.iter().chain(PATH_CALLS) {
-        let key = format!("{}:{}", call.writes_user_memory, shape(call.args));
+        let key = format!("{:?}:{}", call.read_at, shape(call.args));
         let group = groups
             .entry(key)
-            .or_insert_with(|| (call.writes_user_memory, Vec::new(), call.args));
+            .or_insert_with(|| (call.read_at, Vec::new(), call.args));
         group.1.extend(call.names.iter().copied());
     }
     groups
 }
 
-/// The clauses at return, in the order they must run: FAIL for each failed path call, RET for a
-/// successful open, the path read of each call that writes no user memory (which prints its EV
-/// line and clears the entry stamp), and last the clear for the calls that write user memory,
-/// whose entry clause already printed their EV line.
+/// At return, report FAIL and RET before reading paths, then clear all saved state separately.
 fn return_clauses(available: &BTreeSet<String>) -> String {
     let mut path = Vec::new();
-    let mut output = Vec::new();
     for call in PATH_CALLS {
         path.extend(call.names.iter().copied());
-        if call.writes_user_memory {
-            output.extend(call.names.iter().copied());
-        }
     }
     let opens: Vec<&str> = OPEN_CALLS
         .iter()
@@ -713,18 +751,20 @@ fn return_clauses(available: &BTreeSet<String>) -> String {
             "{header}\n/self->ets != 0 && (int)arg0 != -1/\n{{\n\tprintf(\"RET\\t%d\\t%d\\t%d\\t%d\\n\", timestamp, pid, self->ets, (int)arg0);\n}}\n\n"
         );
     }
-    for (writes, names, args) in call_groups().values() {
-        if !*writes {
-            if let Some(clause) = read_at_return(names, args, available) {
-                out.push_str(&clause);
-            }
+    for (read_at, names, args) in call_groups().values() {
+        let condition = match read_at {
+            ReadAt::Entry => continue,
+            ReadAt::EntryIfTruncating => format!(" && (self->efl & {:#x}) == 0", super::O_TRUNC),
+            ReadAt::Return => String::new(),
+        };
+        if let Some(clause) = read_at_return(names, args, available, &condition) {
+            out.push_str(&clause);
         }
     }
-    if let Some(header) = probes(&output, available, "return") {
-        let _ = write!(
-            out,
-            "{header}\n/self->ets != 0/\n{{\n\tself->ets = 0;\n}}\n\n"
-        );
+    for (read_at, names, args) in call_groups().values() {
+        if let Some(clause) = clear_at_return(names, args, *read_at, available) {
+            out.push_str(&clause);
+        }
     }
     out
 }
@@ -782,7 +822,7 @@ fn spawn_clauses() -> String {
             "proc:::create\n/tree[pid] && arg0 != 0 && self->spawning && self->fas != 0 && self->fcount > {index} && self->fcount <= {MAX_ACTIONS}/\n{{\n\tthis->a = (char *)copyin(self->fa + 8 + {index} * {ACTION_SIZE}, {ACTION_SIZE});\n\tthis->t = *(int *)this->a;\n\tthis->pp = (this->t == 0 || this->t == 5) ? stringof(this->a + (this->t == 0 ? 14 : 8)) : \"\";\n\tthis->s = (self->sts + 1) / 1000000000;\n\tthis->n = (self->sts + 1) % 1000000000;\n\tprintf(\"SFA\\t%u.%u\\t%d\\t%d\\t{index}\\t%d\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, tid, this->t, *(int *)(this->a + 4), *(int *)(this->a + 8), strlen(this->pp), this->pp);\n}}\n\n"
         );
     }
-    out.push_str("syscall::posix_spawn:return\n/self->spawning/\n{\n\tself->spawning = 0;\n}\n\n");
+    out.push_str("syscall::posix_spawn:return\n/self->spawning/\n{\n\tself->spawning = 0;\n\tself->sts = 0;\n\tself->fas = 0;\n\tself->fa = 0;\n\tself->fcount = 0;\n\tself->fother = 0;\n\tself->aflags = 0;\n\tself->aptr = 0;\n}\n\n");
     out
 }
 
@@ -817,16 +857,27 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     out.push_str("tick-1s\n/done == 0 && seen_root == 0/\n{\n\tidle = idle + 1;\n}\n\n");
     out.push_str("tick-1s\n/idle > 30 && done == 0/\n{\n\tprintf(\"STOP\\n\");\n\texit(0);\n}\n\n");
 
-    // Calls of one kind and one shape share a clause: the size of the program is the number of
-    // clauses.
-    for (writes, names, args) in call_groups().values() {
-        let clause = if *writes {
-            entry_clause(names, args, available)
-        } else {
-            save_clause(names, args, available)
-        };
-        if let Some(clause) = clause {
-            out.push_str(&clause);
+    // Calls with one read time and argument shape share clauses.
+    for (read_at, names, args) in call_groups().values() {
+        match read_at {
+            ReadAt::Entry => {
+                if let Some(clause) = read_at_entry(names, args, available, false) {
+                    out.push_str(&clause);
+                }
+            }
+            ReadAt::Return => {
+                if let Some(clause) = save_clause(names, args, available) {
+                    out.push_str(&clause);
+                }
+            }
+            ReadAt::EntryIfTruncating => {
+                if let Some(clause) = save_clause(names, args, available) {
+                    out.push_str(&clause);
+                }
+                if let Some(clause) = read_at_entry(names, args, available, true) {
+                    out.push_str(&clause);
+                }
+            }
         }
     }
     out.push_str(&return_clauses(available));
@@ -845,7 +896,11 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     if let Some(header) = probes(&["chdir"], available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->cdset/\n{{\n\tthis->cd = copyinstr(self->cdp);\n{TIME}\tprintf(\"EV\\t%u.%u\\t%d\\tchdir\\t-\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, strlen(this->cd), this->cd);\n\tself->cdset = 0;\n}}\n\n"
+            "{header}\n/self->cdset/\n{{\n\tthis->cd = copyinstr(self->cdp);\n{TIME}\tprintf(\"EV\\t%u.%u\\t%d\\tchdir\\t-\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, strlen(this->cd), this->cd);\n}}\n\n"
+        );
+        let _ = write!(
+            out,
+            "{header}\n/self->cdset/\n{{\n\tself->cdset = 0;\n\tself->cdp = 0;\n}}\n\n"
         );
     }
     if let Some(header) = probes(&["fchdir"], available, "entry") {
@@ -857,7 +912,7 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     if let Some(header) = probes(&["fchdir"], available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->fchset/\n{{\n{TIME}\tprintf(\"FCHDIR\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->fchfd, (int)arg0);\n\tself->fchset = 0;\n}}\n\n"
+            "{header}\n/self->fchset/\n{{\n{TIME}\tprintf(\"FCHDIR\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->fchfd, (int)arg0);\n\tself->fchset = 0;\n\tself->fchfd = 0;\n}}\n\n"
         );
     }
     out.push_str(&simple_clause(
@@ -897,7 +952,7 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     if let Some(header) = probes(DUP_CALLS, available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0);\n\tself->isdup = 0;\n}}\n\n"
+            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0);\n\tself->isdup = 0;\n\tself->dupold = 0;\n}}\n\n"
         );
     }
 
@@ -916,7 +971,7 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
         );
         let _ = write!(
             out,
-            "{header}\n/self->cnset/\n{{\n\tself->cnset = 0;\n}}\n\n"
+            "{header}\n/self->cnset/\n{{\n\tself->cnset = 0;\n\tself->cnp = 0;\n\tself->cnl = 0;\n}}\n\n"
         );
     }
     if available.contains("socket") {
@@ -1096,22 +1151,24 @@ mod tests {
         program.split("\n\n").collect()
     }
 
-    /// The names of the calls that write user memory, in table order.
-    fn output_names() -> Vec<&'static str> {
-        PATH_CALLS
+    /// Calls whose paths are always read at entry, in table order.
+    fn entry_names() -> Vec<&'static str> {
+        OPEN_CALLS
             .iter()
-            .filter(|call| call.writes_user_memory)
+            .chain(PATH_CALLS)
+            .filter(|call| call.read_at == ReadAt::Entry)
             .flat_map(|call| call.names.iter().copied())
             .collect()
     }
 
     #[test]
-    fn exactly_thirteen_calls_write_user_memory_and_keep_their_path_at_entry() {
-        let mut names = output_names();
+    fn path_read_times_cover_the_mutating_calls_and_truncating_opens() {
+        let mut names = entry_names();
         names.sort_unstable();
         assert_eq!(
             names,
             [
+                "chflags",
                 "fstatat",
                 "fstatat64",
                 "getattrlist",
@@ -1121,18 +1178,32 @@ mod tests {
                 "lstat64",
                 "readlink",
                 "readlinkat",
+                "setattrlist",
+                "setxattr",
                 "stat",
                 "stat64",
                 "statfs",
                 "statfs64",
+                "truncate",
             ]
+        );
+        let mut truncating: Vec<_> = OPEN_CALLS
+            .iter()
+            .chain(PATH_CALLS)
+            .filter(|call| call.read_at == ReadAt::EntryIfTruncating)
+            .flat_map(|call| call.names.iter().copied())
+            .collect();
+        truncating.sort_unstable();
+        assert_eq!(
+            truncating,
+            ["open", "open_nocancel", "openat", "openat_nocancel"]
         );
     }
 
     #[test]
-    fn the_only_entry_copies_are_the_output_calls_and_the_spawn_header() {
+    fn entry_copies_are_limited_to_mutating_calls_truncating_opens_and_spawn() {
         let program = build(&every_name());
-        let output = output_names();
+        let entry = entry_names();
         for clause in clauses_of(&program) {
             if !clause.contains("copyin") {
                 continue;
@@ -1142,9 +1213,24 @@ mod tests {
                     .strip_prefix("syscall::")
                     .and_then(|rest| rest.strip_suffix(":entry"));
                 if let Some(name) = name {
+                    if name == "posix_spawn" || entry.contains(&name) {
+                        continue;
+                    }
+                    let flag = match name {
+                        "open" | "open_nocancel" => 1,
+                        "openat" | "openat_nocancel" => 2,
+                        _ => panic!("{probe} copies at entry:\n{clause}"),
+                    };
+                    let predicate = clause
+                        .split("\n/")
+                        .nth(1)
+                        .unwrap()
+                        .split("/\n")
+                        .next()
+                        .unwrap();
                     assert!(
-                        name == "posix_spawn" || output.contains(&name),
-                        "{probe} copies at entry:\n{clause}"
+                        predicate.contains(&format!("(arg{flag} & 0x400) != 0")),
+                        "{probe} copies without an O_TRUNC predicate:\n{clause}"
                     );
                 }
             }
@@ -1152,9 +1238,9 @@ mod tests {
     }
 
     #[test]
-    fn no_call_that_writes_user_memory_reads_a_path_at_return() {
+    fn no_entry_path_call_reads_a_path_at_return() {
         let program = build(&every_name());
-        for name in output_names() {
+        for name in entry_names() {
             let probe = format!("syscall::{name}:return");
             for clause in clauses_of(&program) {
                 if clause_probes(clause).contains(&probe) {
@@ -1177,17 +1263,20 @@ mod tests {
         for call in OPEN_CALLS
             .iter()
             .chain(PATH_CALLS)
-            .filter(|call| !call.writes_user_memory)
+            .filter(|call| call.read_at != ReadAt::Entry)
         {
             for name in call.names.iter().copied() {
-                let read = clauses
+                let reads: Vec<_> = clauses
                     .iter()
-                    .position(|clause| {
+                    .enumerate()
+                    .filter(|(_, clause)| {
                         fires_on(clause, name, "return")
                             && clause.contains("EV\\t")
                             && clause.contains("copyinstr(self->ep")
                     })
-                    .unwrap_or_else(|| panic!("{name} has no return clause that reads its path"));
+                    .collect();
+                assert_eq!(reads.len(), 1, "{name} must have exactly one return read");
+                let (read, read_clause) = reads[0];
                 let fail = clauses
                     .iter()
                     .position(|clause| {
@@ -1206,8 +1295,165 @@ mod tests {
                         })
                         .unwrap_or_else(|| panic!("{name} has no RET clause"));
                     assert!(ret < read, "{name}: its path is read before its RET clause");
+                    let predicate = read_clause
+                        .split("\n/")
+                        .nth(1)
+                        .unwrap()
+                        .split("/\n")
+                        .next()
+                        .unwrap();
+                    assert!(
+                        predicate.contains("(self->efl & 0x400) == 0"),
+                        "{name} reads at return without excluding O_TRUNC:\n{read_clause}"
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn each_path_call_has_one_slot_zero_event_per_read_branch() {
+        let program = build(&every_name());
+        let clauses = clauses_of(&program);
+        for call in OPEN_CALLS.iter().chain(PATH_CALLS) {
+            for name in call.names.iter().copied() {
+                for kind in ["entry", "return"] {
+                    let probe = format!("syscall::{name}:{kind}");
+                    let reads: Vec<_> = clauses
+                        .iter()
+                        .filter(|clause| {
+                            clause_probes(clause).contains(&probe)
+                                && clause.contains("copyinstr(")
+                                && clause.contains("EV\\t")
+                        })
+                        .collect();
+                    let expected = match (call.read_at, kind) {
+                        (ReadAt::Entry, "entry")
+                        | (ReadAt::Return, "return")
+                        | (ReadAt::EntryIfTruncating, _) => 1,
+                        _ => 0,
+                    };
+                    assert_eq!(reads.len(), expected, "{name}:{kind}");
+                    for clause in reads {
+                        assert_eq!(
+                            clause.matches("printf(\"EV\\t%d\\t%d\\t%s\\t").count(),
+                            1,
+                            "{name}:{kind} must report slot zero once:\n{clause}"
+                        );
+                        assert_eq!(
+                            clause.matches("printf(\"EV\\t%d\\t%d\\t%s:2\\t").count(),
+                            call.args.len() - 1,
+                            "{name}:{kind} must report the remaining path slot:\n{clause}"
+                        );
+                        assert!(clause.contains("self->ets, pid, probefunc"));
+                        if call.read_at == ReadAt::EntryIfTruncating {
+                            let predicate = clause
+                                .split("\n/")
+                                .nth(1)
+                                .unwrap()
+                                .split("/\n")
+                                .next()
+                                .unwrap();
+                            let expected = if kind == "entry" {
+                                let flags = call.args[0].flags.unwrap();
+                                format!(
+                                    "tree[pid] && arg{} != 0 && (arg{flags} & 0x400) != 0",
+                                    call.args[0].path
+                                )
+                            } else {
+                                String::from("self->ets != 0 && (self->efl & 0x400) == 0")
+                            };
+                            assert_eq!(predicate, expected, "{name}:{kind}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_truncating_open_is_read_once_at_entry_after_its_stamp() {
+        let program = build(&every_name());
+        let clauses = clauses_of(&program);
+        for (name, flags) in [
+            ("open", 1),
+            ("open_nocancel", 1),
+            ("openat", 2),
+            ("openat_nocancel", 2),
+        ] {
+            let probe = format!("syscall::{name}:entry");
+            let on_entry = |clause: &str| clause_probes(clause).contains(&probe);
+            let stamps: Vec<_> = clauses
+                .iter()
+                .enumerate()
+                .filter(|(_, clause)| on_entry(clause) && clause.contains("self->ets = timestamp"))
+                .collect();
+            let reads: Vec<_> = clauses
+                .iter()
+                .enumerate()
+                .filter(|(_, clause)| on_entry(clause) && clause.contains("copyinstr("))
+                .collect();
+            assert_eq!(stamps.len(), 1, "{name} must be stamped once");
+            assert_eq!(reads.len(), 1, "{name} must have one entry read");
+            let (stamp_index, _) = stamps[0];
+            let (read_index, read_clause) = reads[0];
+            assert!(stamp_index < read_index, "{name} reads before its stamp");
+            assert!(!read_clause.contains("self->ets ="), "{read_clause}");
+            let predicate = read_clause
+                .split("\n/")
+                .nth(1)
+                .unwrap()
+                .split("/\n")
+                .next()
+                .unwrap();
+            assert!(
+                predicate.contains(&format!("(arg{flags} & 0x400) != 0")),
+                "{name} reads without O_TRUNC:\n{read_clause}"
+            );
+            assert_eq!(read_clause.matches("printf(\"EV\\t").count(), 1);
+            assert!(!read_clause.contains("%s:2"), "{read_clause}");
+        }
+    }
+
+    #[test]
+    fn every_thread_local_is_zeroed_at_return_by_a_clause_that_cannot_fault() {
+        let program = build(&every_name());
+        let clauses = clauses_of(&program);
+        let assignment = regex::Regex::new(r"self->(\w+) = ([^,;]+)").unwrap();
+        let mut saved = BTreeSet::new();
+        for clause in &clauses {
+            for probe in clause_probes(clause) {
+                let Some(name) = probe
+                    .strip_prefix("syscall::")
+                    .and_then(|rest| rest.strip_suffix(":entry"))
+                else {
+                    continue;
+                };
+                for capture in assignment.captures_iter(clause) {
+                    let value = capture[2].trim();
+                    if value != "0" && value != "(uint64_t)0" {
+                        saved.insert((name.to_owned(), capture[1].to_owned()));
+                    }
+                }
+            }
+        }
+        assert!(!saved.is_empty());
+        for (name, variable) in saved {
+            let probe = format!("syscall::{name}:return");
+            let reference = regex::Regex::new(&format!(r"self->{}\b", variable)).unwrap();
+            let last = clauses
+                .iter()
+                .rev()
+                .find(|clause| clause_probes(clause).contains(&probe) && reference.is_match(clause))
+                .unwrap_or_else(|| panic!("{name} never clears self->{variable}"));
+            assert!(
+                last.contains(&format!("self->{variable} = 0;")),
+                "{name} leaves self->{variable} set:\n{last}"
+            );
+            assert!(
+                !last.contains("copyin"),
+                "{name} clears self->{variable} in a faulting clause:\n{last}"
+            );
         }
     }
 
@@ -1256,6 +1502,11 @@ mod tests {
         let program = build(&every_name());
         assert!(program.contains("self->cdset = 1, self->cdp = arg0;"));
         assert!(program.contains("this->cd = copyinstr(self->cdp);"));
+        let read = clauses_of(&program)
+            .into_iter()
+            .find(|clause| clause.contains("this->cd = copyinstr(self->cdp);"))
+            .unwrap();
+        assert!(!read.contains("self->cdset = 0;"));
         assert!(!program.contains("self->cd = copyinstr(arg0)"));
         assert!(program.contains("self->cnset = 1, self->cnp = arg1, self->cnl = (int)arg2;"));
         assert!(program.contains("copyin(self->cnp, 8)"));

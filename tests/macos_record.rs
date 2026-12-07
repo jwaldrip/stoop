@@ -83,16 +83,24 @@ impl Work {
         )
     }
 
-    /// Report every DTrace reason, including the probe behind an unreadable argument.
-    fn diagnose(&self, script: &str) -> String {
+    /// Run the command under DTrace without recording, returning its status and report.
+    fn diagnostic(&self, mode: &str, script: &str) -> (i32, String) {
         let out = self
             .command(&[
                 "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
             ])
-            .env("STOOP_DTRACE_DIAGNOSTIC", "1")
+            .env("STOOP_DTRACE_DIAGNOSTIC", mode)
             .output()
             .unwrap();
-        String::from_utf8_lossy(&out.stderr).into_owned()
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Report every DTrace reason, including the probe behind an unreadable argument.
+    fn diagnose(&self, script: &str) -> String {
+        self.diagnostic("1", script).1
     }
 
     fn assert_recorded(&self, script: &str, stderr: &str) {
@@ -137,6 +145,63 @@ fn skipped(stderr: &str) -> bool {
     stderr.contains("stoop: skip")
 }
 
+fn wrote(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter_map(|line| line.strip_prefix("stoop: dtrace wrote "))
+        .collect()
+}
+
+/// The file itself holds the pathname used to mutate it through a shared mapping.
+fn mapped_path_fixture(w: &Work) {
+    let mut file = vec![0; 64 * 1024];
+    file[100..111].copy_from_slice(b"mapped.bin\0");
+    fs::write(w.dir.join("mapped.bin"), file).unwrap();
+    w.write(
+        "mapped-path.c",
+        r#"#include <fcntl.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 1;
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0 || page_size > 65536 / 2) return 2;
+  int fd = open("mapped.bin", O_RDONLY);
+  if (fd < 0) return 3;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size != 65536) return 4;
+  size_t length = (size_t)page_size * 2;
+  const char *map = mmap(NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) return 5;
+  if (strcmp(map + 100, "mapped.bin") != 0) return 6;
+
+  const char *result;
+  if (strcmp(argv[1], "truncate") == 0) {
+    if (truncate(map + 100, 106) != 0) return 7;
+    if (fstat(fd, &st) != 0 || st.st_size != 106) return 8;
+    result = strcmp(map + 100, "mapped") == 0 ? "zeroed\n" : "intact\n";
+  } else if (strcmp(argv[1], "open") == 0) {
+    int out = open(map + 100, O_WRONLY | O_TRUNC);
+    if (out < 0) return 9;
+    if (fstat(out, &st) != 0 || st.st_size != 0) return 10;
+    if (close(out) != 0) return 11;
+    result = "emptied\n";
+  } else {
+    return 12;
+  }
+  /* The mapping may no longer be readable after O_TRUNC. */
+  if (munmap((void *)map, length) != 0 || close(fd) != 0) return 13;
+  size_t result_length = strlen(result);
+  return write(STDOUT_FILENO, result, result_length) == (ssize_t)result_length ? 0 : 14;
+}
+"#,
+    );
+    w.compile_c("mapped-path");
+}
+
 #[test]
 fn a_command_is_recorded_and_the_second_run_is_skipped() {
     if skip("a_command_is_recorded_and_the_second_run_is_skipped") {
@@ -150,6 +215,45 @@ fn a_command_is_recorded_and_the_second_run_is_skipped() {
     let (code, second) = w.sh("cat in.txt > out.txt; /usr/bin/true; mkdir -p built/sub");
     assert_eq!(code, 0, "{second}");
     assert!(skipped(&second), "{second}");
+}
+
+#[test]
+fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
+    if skip("a_proof_from_the_tracer_before_the_path_census_is_recorded_again") {
+        return;
+    }
+    let w = Work::new("old-tracer-proof");
+    let script = "cat in.txt > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    w.assert_recorded(script, &first);
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    let path = w.dir.join("store/proofs/t.json");
+    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(proof["proofs"].as_array().unwrap().len(), 1, "{proof}");
+    let provenance = &proof["proofs"][0]["provenance"];
+    assert!(
+        provenance["tracer"]
+            .as_str()
+            .is_some_and(|tracer| tracer.starts_with("dtrace-")),
+        "{proof}"
+    );
+    let version = provenance["version"].as_u64().unwrap();
+    assert!(
+        version > 1,
+        "expected a current macOS tracer, got {version}: {proof}"
+    );
+    proof["proofs"][0]["provenance"]["version"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+
+    let (code, third) = w.sh(script);
+    assert_eq!(code, 0, "{third}");
+    w.assert_recorded(script, &third);
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "in");
 }
 
 #[test]
@@ -545,8 +649,11 @@ int main(void) {
         );
     } else {
         assert!(
-            first.contains("the tracer could not read a syscall argument from user memory"),
-            "{first}"
+            first.contains("the tracer could not read a syscall argument from user memory")
+                && first.contains("stat64:entry")
+                && first.contains("invalid address"),
+            "{first}\n--- DTrace diagnostic ---\n{}",
+            w.diagnose(script)
         );
         let (code, second) = w.sh(script);
         assert_eq!(code, 0, "{second}");
@@ -554,15 +661,6 @@ int main(void) {
         assert_eq!(
             fs::read_to_string(w.dir.join("out.txt")).unwrap(),
             "missing\n"
-        );
-        let diagnostic = w.diagnose(script);
-        eprintln!(
-            "cold stat path on {}: refused\n{diagnostic}",
-            std::env::consts::ARCH
-        );
-        assert!(
-            diagnostic.contains("stat64:entry") && diagnostic.contains("invalid address"),
-            "{diagnostic}"
         );
     }
 }
@@ -861,6 +959,106 @@ int main(void) {
             "EFAULT\n"
         );
     }
+}
+
+#[test]
+fn a_path_read_that_faults_leaves_nothing_for_the_next_call() {
+    if skip("a_path_read_that_faults_leaves_nothing_for_the_next_call") {
+        return;
+    }
+    let w = Work::new("fault-then-null");
+    w.write(
+        "fault-then-null.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+
+int main(void) {
+  errno = 0;
+  if (open((const char *)(uintptr_t)8, O_RDONLY) >= 0 || errno != EFAULT) return 1;
+  errno = 0;
+  if (open(NULL, O_RDONLY) >= 0 || errno != EFAULT) return 2;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("fault-then-null");
+    let (code, report) = w.diagnostic("raw", "./fault-then-null > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "EFAULT\n"
+    );
+    let faults = report
+        .lines()
+        .filter(|line| line.starts_with("stoop: dtrace raw DFAULT"))
+        .count();
+    assert_eq!(faults, 1, "{report}");
+}
+
+#[test]
+fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
+    if skip("truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it") {
+        return;
+    }
+    let w = Work::new("mapped-truncate");
+    mapped_path_fixture(&w);
+    let (code, report) = w.diagnostic("list", "./mapped-path truncate > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "zeroed\n"
+    );
+    let paths = wrote(&report);
+    assert!(
+        paths.iter().any(|path| path.ends_with("/mapped.bin")),
+        "{report}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("/mapped")),
+        "{report}"
+    );
+    assert!(
+        !report.contains("could not read a syscall argument"),
+        "{report}"
+    );
+    assert!(
+        report.contains("DTrace diagnostic verdict: no loss announced"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it() {
+    if skip("a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it") {
+        return;
+    }
+    let w = Work::new("mapped-open-truncate");
+    mapped_path_fixture(&w);
+    let (code, report) = w.diagnostic("list", "./mapped-path open > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "emptied\n"
+    );
+    let paths = wrote(&report);
+    assert!(
+        paths.iter().any(|path| path.ends_with("/mapped.bin")),
+        "{report}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("/mapped")),
+        "{report}"
+    );
+    assert!(
+        !report.contains("could not read a syscall argument"),
+        "{report}"
+    );
+    assert!(
+        report.contains("DTrace diagnostic verdict: no loss announced"),
+        "{report}"
+    );
 }
 
 #[test]

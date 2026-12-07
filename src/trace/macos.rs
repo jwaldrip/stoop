@@ -58,8 +58,9 @@ pub const DIAGNOSTIC_ONLY: &str =
 /// The tracer name in a proof's provenance. The OS build is appended, because the system
 /// libraries live in a shared cache that only a new build changes.
 pub const TRACER: &str = "dtrace";
-/// Bumped when a change to the recording rules could make an older proof wrong.
-pub const TRACER_VERSION: u32 = 1;
+/// Bumped when a change to the recording rules could make an older proof wrong. Version 2 reads
+/// paths before calls that can mutate them and clears saved arguments after faults.
+pub const TRACER_VERSION: u32 = 2;
 
 const DESCRIPTOR_UNKNOWN: &str =
     "a path relative to a directory descriptor the tracer did not see opened";
