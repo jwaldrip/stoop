@@ -16,4 +16,7 @@ jobs:
       - name: Exercise relevance and cache regressions
         # stoop: unwrapped -- these targeted regressions start their own tracer
         run: |
-          cargo test --locked --test ledger_e2e forced_appended_git_slot_overrides_explicit_ignore -- --exact
+          cargo test --locked --bin stoop run::env_diagnostics_tests::inferred_non_utf8_name_does_not_hide_a_distinct_changed_key -- --exact
+          cargo test --locked --test e2e unnamed_ordinary_name_skips_and_a_repository_mention_runs -- --exact
+          cargo test --locked --test units_decide explain_before_any_unit_proof_prints_what_the_switch_off_prints -- --exact
+          cargo test --locked --test units_decide explain_of_a_disabled_suite_prints_what_the_switch_off_prints -- --exact
