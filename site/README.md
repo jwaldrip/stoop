@@ -33,6 +33,8 @@ The build also prepares markup for reading: each table cell gets a `data-label` 
 
 `.github/workflows/pages.yml` builds the site and runs the tests on pull requests that touch it, and deploys it to GitHub Pages from `main`.
 
+Each release version bump in `Cargo.toml` must add a matching `Released in <version>` section to `pages/docs/roadmap.html` in the same PR. The roadmap test checks the current package version.
+
 Every terminal transcript on the site is output captured from a real run. Keep it that way: when behavior changes, capture again rather than editing numbers by hand. Images are generated, then resized into `static/images/` as `NAME.webp` (1536 wide) and `NAME-800.webp`.
 
 Fonts: Bodoni Moda, IBM Plex Sans and IBM Plex Mono, all under the SIL Open Font License (`static/fonts/OFL.txt`).

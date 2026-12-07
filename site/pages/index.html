@@ -357,7 +357,7 @@
       <li><span class="n">vii</span><a href="docs/blind-spots.html">Blind spots</a><p>The network, the clock, randomness, and the knobs that cover them.</p></li>
       <li><span class="n">viii</span><a href="docs/faq.html">FAQ</a><p>Short answers to the questions people ask first.</p></li>
       <li><span class="n">ix</span><a href="docs/privacy.html">Metrics privacy</a><p>What optional CI metrics contain, how the collector authenticates them, and what stays off.</p></li>
-      <li><span class="n">x</span><a href="docs/roadmap.html">Roadmap</a><p>Where it is going. Not shipped.</p></li>
+      <li><span class="n">x</span><a href="docs/roadmap.html">Roadmap</a><p>Where it is going and what has shipped.</p></li>
     </ol>
     <p class="agents">Every page is also served as Markdown at the same path with <code>.md</code>, with <a href="llms.txt">llms.txt</a> and an <a href="AGENTS.md">agent guide</a> beside them.</p>
   </div>
@@ -366,9 +366,9 @@
 <section class="ahead" id="ahead">
   <div>
     <h2>Still learning to fly.</h2>
-    <p>Today a skip needs byte-equal inputs. The roadmap loosens that one careful step at a time. None of this is built yet.</p>
+    <p>Today a skip needs byte-equal inputs. The roadmap loosens that one careful step at a time.</p>
     <ol>
-      <li><strong>Equal build artifacts.</strong> Skip downstream steps when a rebuild produced the same bytes, and hash executables without build ids and timestamps.</li>
+      <li><strong>Executable hashing.</strong> Hash executables by what loads, ignoring build ids, timestamps and debug sections.</li>
       <li><strong>Normalized source.</strong> Ignore comment and whitespace edits, per language, keeping directives that change behavior.</li>
       <li><strong>Finer grain.</strong> Use coverage to tie a test to the code it actually ran.</li>
       <li><strong>A determinism check.</strong> Run twice at record time and refuse to record a step that disagrees with itself.</li>
