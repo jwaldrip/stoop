@@ -379,12 +379,16 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     let proof_path = store.join("proofs/git.json");
     let mut proof: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
     let env = proof["proofs"][0]["env"].as_object().unwrap();
-    for name in [
-        "GIT_CONFIG_KEY_1",
-        "GIT_CONFIG_VALUE_1",
-        "GIT_CONFIG_KEY_2",
-        "GIT_CONFIG_VALUE_2",
+    for (name, value) in [
+        ("GIT_CONFIG_KEY_1", "maintenance.auto"),
+        ("GIT_CONFIG_VALUE_2", "0"),
     ] {
+        assert_eq!(
+            env[name],
+            blake3::hash(value.as_bytes()).to_hex().to_string()
+        );
+    }
+    for name in ["GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2"] {
         assert!(!env.contains_key(name), "{name} was counted as an input");
     }
     for name in [
@@ -414,18 +418,29 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
         text(&changed_caller)
     );
 
-    // A proof that counts an injected value cannot match the caller's environment.
+    // A proof of the caller's overwritten value cannot match the supplied value.
     proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"] =
-        json!(blake3::hash(b"maintenance.auto").to_hex().to_string());
+        json!(blake3::hash(b"stale-second").to_hex().to_string());
     fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
     let negative = command("stale-second", "preserved", true);
     success(&negative);
     assert!(
-        text(&negative).contains("env `GIT_CONFIG_KEY_1` changed (removed)"),
+        text(&negative).contains("env `GIT_CONFIG_KEY_1` changed"),
         "{}",
         text(&negative)
     );
     assert_eq!(fixture.ledger()[3]["decision"], "ran");
+
+    // A stored unset sentinel cannot match a slot supplied by stoop either.
+    proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"] = json!("u");
+    fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let negative_unset = command("stale-second", "preserved", true);
+    success(&negative_unset);
+    assert!(
+        text(&negative_unset).contains("env `GIT_CONFIG_KEY_1` changed (added)"),
+        "{}",
+        text(&negative_unset)
+    );
 
     let output = run(fixture
         .cmd()
@@ -439,6 +454,187 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     assert_eq!(totals["saved_ms"], rows[1]["saved_ms"]);
     assert_eq!(totals["scope"], "quality");
     assert_eq!(totals["event"], "pull_request");
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum SlotCase {
+    Forced,
+    ForcedIgnored,
+    Command,
+    File,
+    ForcedDynamic,
+    Dump,
+    Unmentioned,
+    IgnoredNamed,
+}
+
+#[cfg(target_os = "linux")]
+fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("root");
+    let store = fixture.0.join("store");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "input").unwrap();
+    fs::write(root.join(".stoopignore"), ".git\n").unwrap();
+    let named_script = "cat input >/dev/null; printf '%s\\n' \"$GIT_CONFIG_KEY_1\"";
+    if matches!(case, SlotCase::File) {
+        fs::write(root.join("read.sh"), named_script).unwrap();
+    }
+    let script = match case {
+        SlotCase::Forced | SlotCase::ForcedIgnored | SlotCase::Command | SlotCase::IgnoredNamed => {
+            named_script
+        }
+        SlotCase::File => "sh read.sh",
+        SlotCase::ForcedDynamic => {
+            r#"cat input >/dev/null; prefix=GIT_CONFIG_KEY_; slot=1; eval "printf '%s\n' \"\${$prefix$slot}\"""#
+        }
+        SlotCase::Dump => "cat input >/dev/null; env",
+        SlotCase::Unmentioned => "cat input >/dev/null",
+    };
+    let command = |with_count: bool, check: bool| {
+        let mut cmd = support::stoop();
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &fixture.0)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_REPORT", "off")
+            .current_dir(&root)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--key",
+                "slot",
+                "--ignore-env",
+                "GIT_CONFIG_COUNT",
+                "--ignore-env",
+                "GIT_CONFIG_KEY_0",
+                "--ignore-env",
+                "GIT_CONFIG_VALUE_0",
+            ]);
+        if matches!(
+            case,
+            SlotCase::Forced | SlotCase::ForcedIgnored | SlotCase::ForcedDynamic
+        ) {
+            cmd.args(["--env", "GIT_CONFIG_KEY_1"]);
+        }
+        if matches!(case, SlotCase::ForcedIgnored | SlotCase::IgnoredNamed) {
+            cmd.args(["--ignore-env", "GIT_CONFIG_KEY_1"]);
+        }
+        if with_count {
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "fixture.value")
+                .env("GIT_CONFIG_VALUE_0", "caller");
+        }
+        if check {
+            cmd.arg("--no-record");
+        }
+        cmd.args(["--", "sh", "-c", script]);
+        cmd.output().unwrap()
+    };
+    let first = command(false, false);
+    success(&first);
+    if matches!(case, SlotCase::Unmentioned) {
+        assert!(first.stdout.is_empty(), "{}", text(&first));
+    } else if matches!(case, SlotCase::Dump) {
+        assert!(String::from_utf8_lossy(&first.stdout).contains("GIT_CONFIG_KEY_1=gc.auto"));
+    } else {
+        assert_eq!(first.stdout, b"gc.auto\n", "{}", text(&first));
+    }
+    assert!(text(&first).contains("stoop: recorded"), "{}", text(&first));
+    let same = command(false, true);
+    success(&same);
+    assert!(same.stdout.is_empty(), "{}", text(&same));
+    assert!(text(&same).contains("stoop: skip"), "{}", text(&same));
+    let changed = command(true, true);
+    success(&changed);
+    if matches!(case, SlotCase::Unmentioned | SlotCase::IgnoredNamed) {
+        assert!(text(&changed).contains("stoop: skip"), "{}", text(&changed));
+        let proof: Value =
+            serde_json::from_slice(&fs::read(store.join("proofs/slot.json")).unwrap()).unwrap();
+        let saved = proof["proofs"][0]["env"].as_object().unwrap();
+        for name in [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+        ] {
+            assert!(!saved.contains_key(name), "{name} should not count");
+        }
+        return;
+    }
+    if matches!(case, SlotCase::Dump) {
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("GIT_CONFIG_KEY_1=maintenance.auto"),
+            "{}",
+            text(&changed)
+        );
+    } else {
+        assert_eq!(changed.stdout, b"maintenance.auto\n", "{}", text(&changed));
+    }
+    assert!(
+        text(&changed).contains("env `GIT_CONFIG_KEY_1` changed"),
+        "{}",
+        text(&changed)
+    );
+    let proof: Value =
+        serde_json::from_slice(&fs::read(store.join("proofs/slot.json")).unwrap()).unwrap();
+    assert_eq!(
+        proof["proofs"][0]["env"]["GIT_CONFIG_KEY_1"],
+        blake3::hash(b"gc.auto").to_hex().to_string()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(SlotCase::Forced);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(SlotCase::Command);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_named_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(SlotCase::File);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_dynamic_appended_git_slot_tracks_the_supplied_value() {
+    appended_git_slot_tracks_supplied_value(SlotCase::ForcedDynamic);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_appended_git_slot_overrides_explicit_ignore() {
+    appended_git_slot_tracks_supplied_value(SlotCase::ForcedIgnored);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn environment_dump_binds_generated_git_slots() {
+    appended_git_slot_tracks_supplied_value(SlotCase::Dump);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unmentioned_generated_git_slots_remain_skippable() {
+    appended_git_slot_tracks_supplied_value(SlotCase::Unmentioned);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicitly_ignored_generated_git_slot_remains_exempt() {
+    appended_git_slot_tracks_supplied_value(SlotCase::IgnoredNamed);
 }
 
 #[cfg(target_os = "linux")]

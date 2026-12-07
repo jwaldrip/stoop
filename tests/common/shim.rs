@@ -113,10 +113,19 @@ impl ShimFixture {
         options: &[&str],
         argv: &[&str],
         env: &[(&str, &str)],
-        inherited_fd: Option<i32>,
+        launch: (Option<i32>, bool),
     ) -> Output {
         assert!(!argv.is_empty(), "fixture needs a command");
+        let (inherited_fd, isolated_env) = launch;
         let mut command = crate::support::stoop();
+        if isolated_env {
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &self.root);
+            #[cfg(target_os = "macos")]
+            command.env("STOOP_MACOS_TRACE", "dtrace");
+        }
         #[cfg(target_os = "linux")]
         if let Some(fd) = inherited_fd {
             use std::os::unix::process::CommandExt;
@@ -170,12 +179,16 @@ impl ShimFixture {
     }
 
     pub fn run(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {
-        self.command("run", "shim", &[], argv, env, None)
+        self.command("run", "shim", &[], argv, env, (None, false))
+    }
+
+    pub fn run_isolated(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command("run", "shim", &[], argv, env, (None, true))
     }
 
     #[cfg(target_os = "linux")]
     pub fn run_with_fd(&self, argv: &[&str], env: &[(&str, &str)], fd: i32) -> Output {
-        self.command("run", "shim", &[], argv, env, Some(fd))
+        self.command("run", "shim", &[], argv, env, (Some(fd), false))
     }
 
     pub fn run_with_options(
@@ -184,7 +197,7 @@ impl ShimFixture {
         argv: &[&str],
         env: &[(&str, &str)],
     ) -> Output {
-        self.command("run", "shim", options, argv, env, None)
+        self.command("run", "shim", options, argv, env, (None, false))
     }
 
     pub fn explain(&self, argv: &[&str], env: &[(&str, &str)]) -> String {
@@ -197,7 +210,7 @@ impl ShimFixture {
         argv: &[&str],
         env: &[(&str, &str)],
     ) -> String {
-        let output = self.command("explain", "shim", options, argv, env, None);
+        let output = self.command("explain", "shim", options, argv, env, (None, false));
         format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -211,7 +224,7 @@ impl ShimFixture {
         let mut env = env.to_vec();
         env.push(("STOOP_SHIM_KEEP_EVENTS", "1"));
         let key = format!("shim-events-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let output = self.command("run", &key, &[], argv, &env, None);
+        let output = self.command("run", &key, &[], argv, &env, (None, false));
         assert!(
             output.status.success(),
             "{}",
