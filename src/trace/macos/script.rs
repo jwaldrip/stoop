@@ -165,7 +165,15 @@ static PATH_CALLS: &[PathCall] = &[
     },
     PathCall {
         names: &["linkat"],
-        args: &[rd_at(0, 1, "rd"), rd_at(2, 3, "wr")],
+        args: &[
+            Arg {
+                path: 1,
+                dirfd: Some(0),
+                op: "rd",
+                flags: Some(4),
+            },
+            rd_at(2, 3, "wr"),
+        ],
     },
 ];
 
@@ -922,6 +930,7 @@ mod tests {
         assert_eq!(op_of("stat64", 0), Some("stat"));
         assert_eq!(op_of("symlink", 0), Some("wr"));
         assert!(program.contains("syscall::renameat:entry"));
+        assert!(program.contains("pid, probefunc, (int)arg0, (int)arg4, strlen(this->p0)"));
     }
 
     #[test]

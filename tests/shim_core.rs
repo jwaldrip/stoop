@@ -1905,6 +1905,10 @@ case "$1" in
     : > "$file"
     printf '%s\n' "$hello" >> "$file"
     ;;
+  alias-only)
+    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
+    printf '%s\n' "$hello" >> ../events-alias/1-0123456789abcdef.ndjson
+    ;;
   alias-truncated)
     # Outside the repository, so the run's refusal can only come from the truncation.
     /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
@@ -1944,6 +1948,19 @@ fn macos_hello_only_stream_records_then_skips() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_through_directory_alias_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("alias-only");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("EXERCISED=alias-only") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
 fn macos_refuses_scratch_case(case: &str) {
     let Some(shell) = shell() else { return };
     let (fixture, args) = macos_reconciliation_fixture(case);
@@ -1955,6 +1972,12 @@ fn macos_refuses_scratch_case(case: &str) {
             && text.contains("runtime hook evidence:"),
         "{case}: {text}"
     );
+    if case == "alias-truncated" {
+        assert!(
+            text.contains("a command destructively changed runtime hook scratch"),
+            "{text}"
+        );
+    }
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 

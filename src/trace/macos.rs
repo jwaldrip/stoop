@@ -100,6 +100,7 @@ const SPAWN_OTHER: &str = "a spawn used attributes this tracer does not follow";
 
 /// `AT_FDCWD` on macOS.
 const AT_FDCWD: i32 = -2;
+const AT_SYMLINK_FOLLOW: i32 = 0x40;
 const O_WRONLY: i32 = 0x1;
 const O_RDWR: i32 = 0x2;
 const O_APPEND: i32 = 0x8;
@@ -338,9 +339,15 @@ impl ShimScope {
 
     /// Places a path by the identity of the directories around it. A firmlink names the same
     /// directory through another spelling, which the canonical paths above do not match.
-    fn place_by_identity(&self, location: &Path) -> ShimPath {
+    fn place_by_identity(&self, location: &Path, follows: bool) -> ShimPath {
+        use std::os::unix::fs::MetadataExt;
         let on_scope = |id: (u64, u64)| id == self.events_id || id == self.run_id;
-        if identity_of(location).is_ok_and(on_scope) {
+        let leaf = if follows {
+            identity_of(location)
+        } else {
+            std::fs::symlink_metadata(location).map(|metadata| (metadata.dev(), metadata.ino()))
+        };
+        if leaf.is_ok_and(on_scope) {
             return ShimPath::Scratch;
         }
         for (depth, ancestor) in location.ancestors().skip(1).enumerate() {
@@ -407,7 +414,7 @@ impl ShimScope {
         }
         let placed = location.join(name);
         match self.known_path(&placed) {
-            ShimPath::Outside => Ok(self.place_by_identity(&placed)),
+            ShimPath::Outside => Ok(self.place_by_identity(&placed, follows)),
             inside => Ok(inside),
         }
     }
@@ -1268,10 +1275,22 @@ impl Observer {
                 | "symlink"
                 | "symlinkat"
         ) {
-            // Darwin's link follows a symbolic link named as its source, so the source is placed
-            // through that link.
+            let source = !op.ends_with(":2");
             let follows = syscall == "truncate"
-                || (matches!(syscall, "link" | "linkat") && !op.ends_with(":2"));
+                || (source
+                    && match syscall {
+                        "link" => true,
+                        "linkat" => match value {
+                            Some(flags) => flags & AT_SYMLINK_FOLLOW != 0,
+                            None => {
+                                if let Some(activity) = &mut self.trace.shim_activity {
+                                    activity.uncertain = true;
+                                }
+                                false
+                            }
+                        },
+                        _ => false,
+                    });
             self.shim_destructive(&resolved, follows, Some(key));
         }
         let op = canonical_op(op);
@@ -5112,7 +5131,7 @@ mod tests {
         ] {
             let (_tree, mut observer, events) = shim_observer("shim-destructive");
             let event = events.join("1-0123456789abcdef.ndjson");
-            observer.path_event(100, 10, syscall, None, None, event.to_str().unwrap());
+            observer.path_event(100, 10, syscall, None, Some(0), event.to_str().unwrap());
             assert!(
                 observer.shim_pending.values().any(|pending| matches!(
                     pending,
@@ -5200,6 +5219,37 @@ mod tests {
     }
 
     #[test]
+    fn shim_outside_symlink_is_not_scratch_but_its_child_is() {
+        let (tree, mut observer, events) = shim_observer("shim-outside-link");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        observer.path_event(100, 10, "symlink", None, None, alias.to_str().unwrap());
+        assert!(observer.shim_pending.is_empty());
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        let scope = observer.shim_scope.as_ref().unwrap();
+        assert!(matches!(
+            scope.classify(&stream, true, &observer.shim_links),
+            Ok(ShimPath::Event(name)) if name == "1-0123456789abcdef.ndjson"
+        ));
+    }
+
+    #[test]
+    fn shim_linkat_follows_its_source_only_when_requested() {
+        let (tree, mut observer, events) = shim_observer("shim-linkat-follow");
+        let stream = events.join("1-0123456789abcdef.ndjson");
+        std::fs::write(&stream, b"{}\n").unwrap();
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&stream, &alias).unwrap();
+        observer.path_event(100, 10, "linkat", None, Some(0), alias.to_str().unwrap());
+        assert!(observer.shim_pending.is_empty());
+        observer.path_event(100, 20, "linkat", None, Some(0x40), alias.to_str().unwrap());
+        assert!(matches!(
+            observer.shim_pending.get(&(100, 20)),
+            Some(ShimPending::Destructive(path)) if *path == alias
+        ));
+    }
+
+    #[test]
     fn a_directory_reached_through_a_symbolic_link_is_placed_by_identity() {
         let (tree, observer, events) = shim_observer("shim-identity");
         let alias = tree.root.join("alias");
@@ -5207,11 +5257,11 @@ mod tests {
         let scope = observer.shim_scope.as_ref().unwrap();
         let stream = alias.join("1-0123456789abcdef.ndjson");
         assert!(matches!(
-            scope.place_by_identity(&stream),
+            scope.place_by_identity(&stream, true),
             ShimPath::Event(name) if name.to_str() == Some("1-0123456789abcdef.ndjson")
         ));
         assert!(matches!(
-            scope.place_by_identity(&alias.join("sub/1-0123456789abcdef.ndjson")),
+            scope.place_by_identity(&alias.join("sub/1-0123456789abcdef.ndjson"), true),
             ShimPath::Scratch
         ));
     }
