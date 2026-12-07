@@ -1107,18 +1107,12 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
         explain.contains("ignored env `SHLVL`: not named by the command or its qualifying files"),
         "{explain}"
     );
-    assert!(
-        !explain.contains("ignored env `STOOP_SPLIT`"),
-        "{explain}"
-    );
+    assert!(!explain.contains("ignored env `STOOP_SPLIT`"), "{explain}");
     assert!(
         explain.contains("ignored env `STOOP_USER_NOTE`"),
         "{explain}"
     );
-    assert!(
-        explain.contains("ignored env `GITHUB_RUN_ID`"),
-        "{explain}"
-    );
+    assert!(explain.contains("ignored env `GITHUB_RUN_ID`"), "{explain}");
     assert!(skipped(&env_direct(
         &unnamed,
         "run",
