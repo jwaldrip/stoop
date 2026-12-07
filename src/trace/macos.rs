@@ -5246,6 +5246,32 @@ mod tests {
     }
 
     #[test]
+    fn shim_open_result_arriving_before_path_is_ordered_by_entry_time() {
+        for succeeded in [false, true] {
+            let (_tree, mut observer, events) = shim_observer("shim-return-first");
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let flags = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+            let path_record = ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap());
+            let result = if succeeded {
+                ret(100, 11, 10, 3)
+            } else {
+                fail_with(100, 2, 10, "")
+            };
+            feed(&mut observer, &[&result, &path_record]);
+            let diagnostic = finished(observer);
+            let activity = diagnostic.trace.shim_activity.unwrap();
+            assert_eq!(
+                activity
+                    .event_writes
+                    .contains_key(event.file_name().unwrap()),
+                succeeded
+            );
+            assert!(!activity.uncertain);
+            assert!(activity.destructive_paths.is_empty());
+        }
+    }
+
+    #[test]
     fn shim_records_each_destructive_syscall_path() {
         for syscall in [
             "unlink",
