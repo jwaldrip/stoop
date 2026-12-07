@@ -30,9 +30,9 @@ pub(crate) struct Row {
     #[serde(default)]
     pub origin: Option<crate::pass::Origin>,
     #[serde(default)]
-    pub published: bool,
+    pub queued_instance: Option<String>,
     #[serde(default)]
-    pub publish_failed: bool,
+    pub queue_failed: bool,
     #[serde(default)]
     pub contested: bool,
     #[serde(default)]
@@ -191,8 +191,8 @@ fn row_for(
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
         origin: outcome.report.origin.clone(),
-        published: outcome.report.published,
-        publish_failed: outcome.report.publish_failed,
+        queued_instance: outcome.report.queued_instance.clone(),
+        queue_failed: outcome.report.queue_failed,
         contested: outcome.report.contested,
         would_exit_early: false,
         dir: if relative.is_empty() {
