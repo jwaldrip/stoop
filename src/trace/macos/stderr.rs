@@ -28,6 +28,13 @@ pub(super) struct Fault {
     pub count: u64,
 }
 
+struct ParsedFault<'a> {
+    probe_id: u32,
+    module: &'a str,
+    syscall: &'a str,
+    side: Side,
+}
+
 /// Every complete line must be an understood fault. Unknown or incomplete bytes are retained as
 /// an invalid state, and the input is drained even after a limit is reached.
 #[derive(Default)]
@@ -51,7 +58,7 @@ fn identifier(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn parse(line: &[u8]) -> Option<(Signature, Fault)> {
+fn parse(line: &[u8]) -> Option<(Signature, ParsedFault<'_>)> {
     let text = std::str::from_utf8(line).ok()?;
     let text = text.strip_prefix("dtrace: error on enabled probe ID ")?;
     let (epid, text) = text.split_once(" (ID ")?;
@@ -91,12 +98,11 @@ fn parse(line: &[u8]) -> Option<(Signature, Fault)> {
             action: decimal(action)?,
             offset: decimal(offset)?,
         },
-        Fault {
+        ParsedFault {
             probe_id,
-            module: module.to_owned(),
-            syscall: syscall.to_owned(),
+            module,
+            syscall,
             side,
-            count: 1,
         },
     ))
 }
@@ -167,7 +173,16 @@ impl Faults {
         } else if self.faults.len() == MAX_SIGNATURES {
             self.invalid = true;
         } else {
-            self.faults.insert(signature, fault);
+            self.faults.insert(
+                signature,
+                Fault {
+                    probe_id: fault.probe_id,
+                    module: fault.module.to_owned(),
+                    syscall: fault.syscall.to_owned(),
+                    side: fault.side,
+                    count: 1,
+                },
+            );
         }
     }
 
