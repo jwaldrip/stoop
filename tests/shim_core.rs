@@ -1851,3 +1851,112 @@ print("LINKED=unresolvable")
     let metadata = unsafe { metadata.assume_init() };
     assert_eq!(metadata.st_size, 1, "unexpected linked file size");
 }
+
+#[cfg(target_os = "macos")]
+fn macos_reconciliation_fixture(case: &str) -> (ShimFixture, Vec<String>) {
+    let fixture = ShimFixture::new(case);
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+file="$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson"
+hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}'
+case "$1" in
+  hello)
+    printf '%s\n' "$hello" >> "$file"
+    ;;
+  deleted)
+    printf '%s\n' "$hello" >> "$file"
+    /bin/rm "$file"
+    ;;
+  hard-link)
+    printf '%s\n' "$hello" > outside-stream
+    /bin/ln outside-stream "$file"
+    /bin/rm outside-stream
+    ;;
+  truncated)
+    printf '%s\n' "$hello" >> "$file"
+    : > "$file"
+    printf '%s\n' "$hello" >> "$file"
+    ;;
+  alias-truncated)
+    /bin/ln -s "$STOOP_SHIM_EVENTS" events-alias
+    printf '%s\n' "$hello" >> events-alias/1-0123456789abcdef.ndjson
+    : > events-alias/1-0123456789abcdef.ndjson
+    printf '%s\n' "$hello" >> events-alias/1-0123456789abcdef.ndjson
+    ;;
+  external-alias)
+    printf '%s\n' "$hello" >> "$file"
+    /bin/ln "$file" external-stream
+    : > external-stream
+    printf '%s\n' "$hello" >> external-stream
+    ;;
+esac
+printf 'EXERCISED=%s\n' "$1"
+"#,
+    );
+    (fixture, vec!["driver.sh".into(), case.into()])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hello_only_stream_records_then_skips() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("hello");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let first = success(&fixture.run(&argv, &[]));
+    assert!(
+        first.contains("EXERCISED=hello") && first.contains("stoop: recorded"),
+        "{first}"
+    );
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("EXERCISED=hello"),
+        "{second}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn macos_refuses_scratch_case(case: &str) {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture(case);
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains(&format!("EXERCISED={case}"))
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence:"),
+        "{case}: {text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_deleted_stream_is_not_recorded() {
+    macos_refuses_scratch_case("deleted");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_hard_linked_into_events_is_not_recorded() {
+    macos_refuses_scratch_case("hard-link");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_truncated_and_restored_stream_is_not_recorded() {
+    macos_refuses_scratch_case("truncated");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_truncated_through_directory_alias_is_not_recorded() {
+    macos_refuses_scratch_case("alias-truncated");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_truncated_through_external_hard_link_is_not_recorded() {
+    macos_refuses_scratch_case("external-alias");
+}

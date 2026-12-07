@@ -580,14 +580,17 @@ impl LaunchShims {
                 }
             }
             if let Some(activity) = &trace.shim_activity {
-                let known_inodes = streams
-                    .values()
-                    .copied()
-                    .chain([self.run_id, self.events_id])
-                    .collect::<std::collections::HashSet<_>>();
-                if !activity.destructive_paths.is_empty()
-                    || !activity.destructive_inodes.is_disjoint(&known_inodes)
-                {
+                let destructive = !activity.destructive_paths.is_empty();
+                #[cfg(target_os = "linux")]
+                let destructive = {
+                    let known_inodes = streams
+                        .values()
+                        .copied()
+                        .chain([self.run_id, self.events_id])
+                        .collect::<std::collections::HashSet<_>>();
+                    destructive || !activity.destructive_inodes.is_disjoint(&known_inodes)
+                };
+                if destructive {
                     events.problems.insert(
                         0,
                         "a command destructively changed runtime hook scratch".into(),
@@ -598,22 +601,39 @@ impl LaunchShims {
                         .problems
                         .push("runtime hook scratch activity could not be inspected".into());
                 }
-                if cfg!(target_os = "linux") && streams.len() != activity.event_writes.len() {
-                    events
-                        .problems
-                        .push("a collected event file lacks a traced identity".into());
-                }
-                for (name, identities) in &activity.event_writes {
-                    if !streams.get(name).is_some_and(|identity| {
-                        identities.len() == 1 && identities.contains(identity)
-                    }) {
+                #[cfg(target_os = "linux")]
+                {
+                    if streams.len() != activity.event_writes.len() {
                         events
                             .problems
-                            .push("a traced event file identity did not reconcile".into());
+                            .push("a collected event file lacks a traced identity".into());
+                    }
+                    for (name, identities) in &activity.event_writes {
+                        if !streams.get(name).is_some_and(|identity| {
+                            identities.len() == 1 && identities.contains(identity)
+                        }) {
+                            events
+                                .problems
+                                .push("a traced event file identity did not reconcile".into());
+                        }
+                    }
+                    scratch_verified = events.problems.is_empty();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    // Identities are not captured on this platform, so the stream names must match.
+                    if streams.len() != activity.event_writes.len()
+                        || activity
+                            .event_writes
+                            .keys()
+                            .any(|name| !streams.contains_key(name))
+                    {
+                        events
+                            .problems
+                            .push("traced event file names did not reconcile".into());
                     }
                 }
-                scratch_verified = cfg!(target_os = "linux") && events.problems.is_empty();
-            } else if cfg!(target_os = "linux") {
+            } else if cfg!(any(target_os = "linux", target_os = "macos")) {
                 events
                     .problems
                     .push("runtime hook scratch activity is unavailable".into());

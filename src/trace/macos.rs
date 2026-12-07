@@ -40,7 +40,7 @@
 
 mod script;
 
-use super::{Scope, Touch, Trace};
+use super::{Scope, ShimActivity, Touch, Trace};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -59,7 +59,7 @@ pub const DIAGNOSTIC_ONLY: &str =
 /// libraries live in a shared cache that only a new build changes.
 pub const TRACER: &str = "dtrace";
 /// Bumped when a change to the recording rules could make an older proof wrong.
-pub const TRACER_VERSION: u32 = 1;
+pub const TRACER_VERSION: u32 = 2;
 
 const DESCRIPTOR_UNKNOWN: &str =
     "a path relative to a directory descriptor the tracer did not see opened";
@@ -224,6 +224,7 @@ enum Record {
     },
     FdWrite {
         fd: i32,
+        truncate: bool,
     },
     SpawnHeader {
         tid: u32,
@@ -267,6 +268,116 @@ struct Member {
 struct PendingOpen {
     path: PathBuf,
     writable: bool,
+    flags: i32,
+}
+
+/// Both spellings are captured before the command starts; DTrace applies its records later.
+#[derive(Clone)]
+struct ShimScope {
+    run: PathBuf,
+    events: PathBuf,
+    real_run: PathBuf,
+    real_events: PathBuf,
+}
+
+enum ShimPath {
+    Outside,
+    Scratch,
+    Event(OsString),
+}
+
+/// A call whose effect on runtime hook scratch waits for its result, or that could not be placed.
+enum ShimPending {
+    Destructive(PathBuf),
+    Unknown,
+}
+
+impl ShimScope {
+    fn capture(events: &Path) -> io::Result<Self> {
+        let run = events
+            .parent()
+            .ok_or_else(|| io::Error::other("runtime hook events have no run directory"))?;
+        let real_run = std::fs::canonicalize(run)?;
+        let real_events = std::fs::canonicalize(events)?;
+        if real_events.parent() != Some(real_run.as_path()) {
+            return Err(io::Error::other("runtime hook events directory changed"));
+        }
+        Ok(Self {
+            run: run.to_path_buf(),
+            events: events.to_path_buf(),
+            real_run,
+            real_events,
+        })
+    }
+
+    fn known_path(&self, path: &Path) -> ShimPath {
+        if let Some(relative) = path
+            .strip_prefix(&self.events)
+            .ok()
+            .or_else(|| path.strip_prefix(&self.real_events).ok())
+        {
+            let mut parts = relative.components();
+            if let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) {
+                return ShimPath::Event(name.to_os_string());
+            }
+            return ShimPath::Scratch;
+        }
+        if path.starts_with(&self.run) || path.starts_with(&self.real_run) {
+            ShimPath::Scratch
+        } else {
+            ShimPath::Outside
+        }
+    }
+
+    /// Where a path names after the run, or `Err` when it cannot be placed.
+    ///
+    /// DTrace reports a path at its call, but the file system is read only after the run. A path
+    /// whose names still exist resolves exactly. A directory missing on the way was removed during
+    /// the run: a removed directory was a real one, since only a symbolic link can redirect a path,
+    /// so its name still places the path. A missing name that the command made into a symbolic
+    /// link may have redirected the path when it was used, so that path cannot be placed.
+    fn classify(
+        &self,
+        path: &Path,
+        follows: bool,
+        links: &HashSet<PathBuf>,
+    ) -> Result<ShimPath, ()> {
+        let direct = self.known_path(path);
+        if !matches!(direct, ShimPath::Outside) {
+            return Ok(direct);
+        }
+        if follows {
+            if let Ok(real) = std::fs::canonicalize(path) {
+                let resolved = self.known_path(&real);
+                if !matches!(resolved, ShimPath::Outside) {
+                    return Ok(resolved);
+                }
+            }
+        }
+        let name = path.file_name().ok_or(())?;
+        let mut missing = Vec::new();
+        let mut existing = path.parent().ok_or(())?;
+        let canonical = loop {
+            match std::fs::canonicalize(existing) {
+                Ok(real) => break real,
+                Err(_) => {
+                    missing.push(existing);
+                    existing = existing.parent().ok_or(())?;
+                }
+            }
+        };
+        let redirected = missing.iter().any(|gone| {
+            links.contains(*gone) || gone.components().any(|part| part == Component::ParentDir)
+        });
+        if redirected {
+            return Err(());
+        }
+        let mut location = canonical;
+        for gone in missing.iter().rev() {
+            location.push(gone.file_name().ok_or(())?);
+        }
+        Ok(self.known_path(&location.join(name)))
+    }
 }
 
 /// Turns the tracer's lines into a `Trace`. Records are held until `settle`, then applied in
@@ -305,6 +416,12 @@ pub struct Observer {
     net_census: BTreeMap<String, u64>,
     network: Vec<String>,
     canonical: HashMap<PathBuf, Option<PathBuf>>,
+    shim_scope: Option<ShimScope>,
+    /// Calls whose effect on runtime hook scratch waits for their results.
+    shim_pending: HashMap<(u32, u64), ShimPending>,
+    /// Names the tree made into symbolic links, or renamed to. A path through one of them that is
+    /// missing after the run may have been redirected when it was used.
+    shim_links: HashSet<PathBuf>,
     saw_agg_end: bool,
     saw_root_exec: bool,
     saw_root_exit: bool,
@@ -323,6 +440,21 @@ impl Observer {
     pub fn recording(root: u32, cwd: &Path, allow_network: bool) -> Self {
         let mut observer = Self::with_mode(root, cwd, true);
         observer.allow_network = allow_network;
+        observer
+    }
+
+    fn recording_with_shim(
+        root: u32,
+        cwd: &Path,
+        allow_network: bool,
+        scope: Option<ShimScope>,
+    ) -> Self {
+        let mut observer = Self::recording(root, cwd, allow_network);
+        observer.trace.shim_activity = Some(ShimActivity {
+            uncertain: scope.is_none(),
+            ..ShimActivity::default()
+        });
+        observer.shim_scope = scope;
         observer
     }
 
@@ -367,6 +499,9 @@ impl Observer {
             net_census: BTreeMap::new(),
             network: Vec::new(),
             canonical: HashMap::new(),
+            shim_scope: None,
+            shim_pending: HashMap::new(),
+            shim_links: HashSet::new(),
             saw_agg_end: false,
             saw_root_exec: false,
             saw_root_exit: false,
@@ -590,13 +725,14 @@ impl Observer {
                     },
                 ))
             }
-            ("FDW", [_, _, fd, _name]) => {
+            ("FDW", [_, _, fd, name]) => {
                 let (ts, pid) = head(rest)?;
                 Some((
                     ts,
                     pid,
                     Record::FdWrite {
                         fd: fd.parse().ok()?,
+                        truncate: *name == "ftruncate",
                     },
                 ))
             }
@@ -747,6 +883,7 @@ impl Observer {
                 path,
             } => self.path_event(pid, ts, &op, dirfd, value, &path),
             Record::Fail { errno, entry } => {
+                self.shim_pending.remove(&(pid, entry));
                 self.pending_opens.remove(&(pid, entry));
                 // A call that failed did not write or create anything: the paths it named were
                 // only looked at, so they are inputs again.
@@ -785,6 +922,9 @@ impl Observer {
                 self.pending_paths.remove(&(pid, entry));
                 self.pending_writes.remove(&(pid, entry));
                 let open = self.pending_opens.remove(&(pid, entry));
+                if let Some(open) = &open {
+                    self.shim_open(&open.path, open.flags);
+                }
                 if let Some(member) = self.members.get_mut(&pid) {
                     match open {
                         Some(open) => {
@@ -836,15 +976,21 @@ impl Observer {
                     None => self.flag(LIST_UNKNOWN),
                 }
             }
-            Record::FdWrite { fd } => {
+            Record::FdWrite { fd, truncate } => {
                 let entry = self
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd))
                     .cloned();
                 match entry {
-                    Some(entry) if entry.writable => {}
-                    Some(entry) => self.write(entry.path, false),
+                    Some(entry) => {
+                        if truncate {
+                            self.shim_destructive(&entry.path, true, None);
+                        }
+                        if !entry.writable {
+                            self.write(entry.path, false);
+                        }
+                    }
                     None => self.flag(FD_WRITE_UNKNOWN),
                 }
             }
@@ -967,6 +1113,7 @@ impl Observer {
                         Some(path) => {
                             let writes =
                                 flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
+                            self.shim_open(&path, flags);
                             if writes {
                                 self.write(path.clone(), open_follows(flags));
                             } else {
@@ -1068,6 +1215,28 @@ impl Observer {
             .or_default()
             .push(resolved.clone());
         let key = (pid, ts);
+        let syscall = op.strip_suffix(":2").unwrap_or(op);
+        if matches!(syscall, "symlink" | "symlinkat")
+            || (op.ends_with(":2") && matches!(syscall, "rename" | "renameat" | "renameatx_np"))
+        {
+            self.shim_links.insert(resolved.clone());
+        }
+        if matches!(
+            syscall,
+            "unlink"
+                | "unlinkat"
+                | "rmdir"
+                | "rename"
+                | "renameat"
+                | "renameatx_np"
+                | "truncate"
+                | "link"
+                | "linkat"
+                | "symlink"
+                | "symlinkat"
+        ) {
+            self.shim_destructive(&resolved, syscall == "truncate", Some(key));
+        }
         let op = canonical_op(op);
         let op = op.as_str();
         match op {
@@ -1094,6 +1263,7 @@ impl Observer {
                     (pid, ts),
                     PendingOpen {
                         path: resolved,
+                        flags,
                         writable,
                     },
                 );
@@ -1124,6 +1294,71 @@ impl Observer {
                 "the tracer printed an operation this parser does not know: {}",
                 shown_text(op)
             )),
+        }
+    }
+
+    /// A call that may destroy runtime hook scratch. A call that has a result waits for it: the
+    /// call may have failed, and a failed call destroyed nothing.
+    fn shim_destructive(&mut self, path: &Path, follows: bool, key: Option<(u32, u64)>) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let pending = match scope.classify(path, follows, &self.shim_links) {
+            Ok(ShimPath::Scratch | ShimPath::Event(_)) => {
+                ShimPending::Destructive(path.to_path_buf())
+            }
+            Ok(ShimPath::Outside) => return,
+            Err(()) => ShimPending::Unknown,
+        };
+        match key {
+            Some(key) => {
+                self.shim_pending.insert(key, pending);
+            }
+            None => {
+                let Some(activity) = &mut self.trace.shim_activity else {
+                    return;
+                };
+                match pending {
+                    ShimPending::Destructive(path) => {
+                        activity.destructive_paths.insert(path);
+                    }
+                    ShimPending::Unknown => activity.uncertain = true,
+                }
+            }
+        }
+    }
+
+    /// A successful open that writes. A create starts a stream. Truncating a stream that exists
+    /// destroys it, but truncating a file that the same open created destroys nothing.
+    fn shim_open(&mut self, path: &Path, flags: i32) {
+        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) == 0 {
+            return;
+        }
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let location = scope.classify(path, true, &self.shim_links);
+        let Some(activity) = &mut self.trace.shim_activity else {
+            return;
+        };
+        match location {
+            Ok(ShimPath::Event(name)) => {
+                let created = flags & O_CREAT != 0;
+                let started = activity.event_writes.contains_key(&name);
+                if flags & O_TRUNC != 0 && (started || !created) {
+                    activity.destructive_paths.insert(path.to_path_buf());
+                }
+                if created {
+                    activity.event_writes.entry(name).or_default();
+                }
+            }
+            Ok(ShimPath::Scratch) => {
+                if flags & O_TRUNC != 0 {
+                    activity.destructive_paths.insert(path.to_path_buf());
+                }
+            }
+            Ok(ShimPath::Outside) => {}
+            Err(()) => activity.uncertain = true,
         }
     }
 
@@ -1222,6 +1457,16 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
+        if let Some(activity) = &mut self.trace.shim_activity {
+            for pending in std::mem::take(&mut self.shim_pending).into_values() {
+                match pending {
+                    ShimPending::Destructive(path) => {
+                        activity.destructive_paths.insert(path);
+                    }
+                    ShimPending::Unknown => activity.uncertain = true,
+                }
+            }
+        }
         if !self.saw_root_exit {
             self.push_reason(ROOT_EXIT_UNSEEN);
         }
@@ -1561,10 +1806,29 @@ fn dump_program(program: &str) {
 }
 
 /// How a run's observation is judged.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Mode {
     Diagnostic,
-    Record { allow_network: bool },
+    Record {
+        allow_network: bool,
+    },
+    ShimRecord {
+        allow_network: bool,
+        scope: Option<ShimScope>,
+    },
+}
+
+impl Mode {
+    fn observer(&self, root: u32, cwd: &Path) -> Observer {
+        match self {
+            Self::Diagnostic => Observer::new(root, cwd),
+            Self::Record { allow_network } => Observer::recording(root, cwd, *allow_network),
+            Self::ShimRecord {
+                allow_network,
+                scope,
+            } => Observer::recording_with_shim(root, cwd, *allow_network, scope.clone()),
+        }
+    }
 }
 
 /// Whether the child has exited within `timeout`.
@@ -1926,11 +2190,9 @@ fn run_controlled(
     let (done_tx, done_rx) = mpsc::channel::<Observer>();
     let (err_tx, err_rx) = mpsc::channel::<StderrSeen>();
     let start_cwd = cwd.to_owned();
+    let start_mode = mode.clone();
     std::thread::spawn(move || {
-        let mut observer = match mode {
-            Mode::Diagnostic => Observer::new(root, &start_cwd),
-            Mode::Record { allow_network } => Observer::recording(root, &start_cwd, allow_network),
-        };
+        let mut observer = start_mode.observer(root, &start_cwd);
         let mut ready = Some(ready_tx);
         let mut pid = Some(pid_tx);
         read_lines(stdout, &mut observer, &mut ready, &mut pid, keep_raw);
@@ -2003,12 +2265,7 @@ fn run_controlled(
                     observer
                 }
                 Err(_) => {
-                    let mut observer = match mode {
-                        Mode::Diagnostic => Observer::new(root, cwd),
-                        Mode::Record { allow_network } => {
-                            Observer::recording(root, cwd, allow_network)
-                        }
-                    };
+                    let mut observer = mode.observer(root, cwd);
                     observer.push_reason(DID_NOT_STOP);
                     observer
                 }
@@ -2144,6 +2401,26 @@ pub fn record(
     allow_network: bool,
     scope: Option<&Scope<'_>>,
 ) -> io::Result<Trace> {
+    record_inner(argv, cwd, allow_network, scope, None)
+}
+
+pub(crate) fn record_with_shim(
+    argv: &[OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    events: &Path,
+) -> io::Result<Trace> {
+    record_inner(argv, cwd, allow_network, scope, Some(events))
+}
+
+fn record_inner(
+    argv: &[OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    events: Option<&Path>,
+) -> io::Result<Trace> {
     let Some(scope) = scope else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -2157,7 +2434,15 @@ pub fn record(
         ));
     }
     capability().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
-    let program = script::build(&available_syscalls()?);
+    let available = available_syscalls()?;
+    let missing = script::missing_family(&available).filter(|_| events.is_some());
+    if let Some(family) = missing {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("this host's DTrace has no probe for {family}, so runtime hook scratch cannot be observed"),
+        ));
+    }
+    let program = script::build(&available);
     dump_program(&program);
     let inherits_input = !stdin_is_empty();
     let mut diagnostic = run_controlled(
@@ -2169,7 +2454,13 @@ pub fn record(
         STOP_TIMEOUT,
         false,
         Control::for_run(),
-        Mode::Record { allow_network },
+        match events {
+            Some(events) => Mode::ShimRecord {
+                allow_network,
+                scope: ShimScope::capture(events).ok(),
+            },
+            None => Mode::Record { allow_network },
+        },
     )?;
     if inherits_input {
         diagnostic.trace.unsound.push(
@@ -4682,5 +4973,190 @@ mod tests {
             .unsound
             .iter()
             .any(|r| r.contains("start of the run")));
+    }
+
+    fn shim_observer(name: &str) -> (Tree, Observer, PathBuf) {
+        let tree = Tree::new(name);
+        let events = tree.root.join("run/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let scope = ShimScope::capture(&events).unwrap();
+        let observer = Observer::recording_with_shim(100, &tree.root, false, Some(scope));
+        (tree, observer, events)
+    }
+
+    #[test]
+    fn shim_stream_starts_require_a_successful_create_and_do_not_count_reopens() {
+        let (_tree, mut observer, events) = shim_observer("shim-starts");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let path = event.to_str().unwrap();
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_TRUNC).to_string();
+        let append = (O_WRONLY | O_CREAT | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, path),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", &append, path),
+                &ret(100, 13, 12, 4),
+                &ev_at(
+                    14,
+                    100,
+                    "open",
+                    "-",
+                    &create,
+                    events.join("failed").to_str().unwrap(),
+                ),
+                &fail_with(100, 17, 14, ""),
+                &ev_at(
+                    16,
+                    999,
+                    "open",
+                    "-",
+                    &create,
+                    events.join("outsider").to_str().unwrap(),
+                ),
+            ],
+        );
+        observer.settle();
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert_eq!(activity.event_writes.len(), 1);
+        assert!(activity
+            .event_writes
+            .contains_key(event.file_name().unwrap()));
+        assert!(activity.destructive_paths.is_empty());
+        assert!(!activity.uncertain);
+    }
+
+    #[test]
+    fn shim_records_each_destructive_syscall_path() {
+        for syscall in [
+            "unlink",
+            "unlinkat",
+            "rmdir",
+            "rename",
+            "rename:2",
+            "renameat",
+            "renameat:2",
+            "renameatx_np",
+            "renameatx_np:2",
+            "truncate",
+            "link",
+            "link:2",
+            "linkat",
+            "linkat:2",
+            "symlink",
+            "symlinkat",
+        ] {
+            let (_tree, mut observer, events) = shim_observer("shim-destructive");
+            let event = events.join("1-0123456789abcdef.ndjson");
+            observer.path_event(100, 10, syscall, None, None, event.to_str().unwrap());
+            assert!(
+                observer.shim_pending.values().any(|pending| matches!(
+                    pending,
+                    ShimPending::Destructive(path) if *path == event
+                )),
+                "{syscall}"
+            );
+        }
+    }
+
+    #[test]
+    fn shim_detects_truncation_through_open_and_a_known_descriptor() {
+        let (_tree, mut observer, events) = shim_observer("shim-truncations");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_CREAT | O_EXCL).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                "FDW\t0.12\t100\t3\tftruncate",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+
+        let (_tree, mut observer, events) = shim_observer("shim-open-truncation");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_TRUNC).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_refuses_a_stream_reached_through_an_alias_that_was_removed() {
+        let (tree, mut observer, events) = shim_observer("shim-alias");
+        let alias = tree.root.join("alias");
+        observer.path_event(100, 10, "symlink", None, None, alias.to_str().unwrap());
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let event = alias.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .event_writes
+            .contains_key(event.file_name().unwrap()));
+        std::fs::remove_file(&alias).unwrap();
+        observer.shim_open(&event, O_WRONLY | O_TRUNC);
+        assert!(observer.trace.shim_activity.as_ref().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_removed_real_directory_still_places_what_was_removed_from_it() {
+        let (tree, mut observer, _events) = shim_observer("shim-removed-directory");
+        let scratch = tree.root.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let object = scratch.join("object.o");
+        std::fs::write(&object, b"x").unwrap();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "unlink", "-", "-", object.to_str().unwrap()),
+                &ev_at(11, 100, "rmdir", "-", "-", scratch.to_str().unwrap()),
+            ],
+        );
+        std::fs::remove_file(&object).unwrap();
+        std::fs::remove_dir(&scratch).unwrap();
+        let d = finished(observer);
+        let activity = d.trace.shim_activity.as_ref().unwrap();
+        assert!(!activity.uncertain);
+        assert!(activity.destructive_paths.is_empty());
+    }
+
+    #[test]
+    fn an_unlink_through_a_symbolic_link_the_command_removed_is_unplaceable() {
+        let (tree, mut observer, _events) = shim_observer("shim-removed-alias");
+        let alias = tree.root.join("alias");
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "symlink", "-", "-", alias.to_str().unwrap()),
+                &ev_at(11, 100, "unlink", "-", "-", stream.to_str().unwrap()),
+            ],
+        );
+        let d = finished(observer);
+        assert!(d.trace.shim_activity.as_ref().unwrap().uncertain);
     }
 }

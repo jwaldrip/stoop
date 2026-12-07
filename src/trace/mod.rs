@@ -164,11 +164,12 @@ impl SocketRootSnapshot {
     }
 }
 
-/// Evidence captured only while a Linux runtime-hook session is active.
+/// Evidence captured while a Unix runtime-hook session is active.
 #[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct ShimActivity {
     pub destructive_paths: HashSet<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub destructive_inodes: HashSet<(u64, u64)>,
     pub event_writes: HashMap<OsString, HashSet<(u64, u64)>>,
     pub uncertain: bool,
@@ -293,9 +294,30 @@ pub fn run(
     ))
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(target_os = "macos")]
+pub(crate) fn run_with_shim(
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    _observe_execs: bool,
+    events: &Path,
+) -> std::io::Result<Trace> {
+    if macos::requested() {
+        return macos::record_with_shim(argv, cwd, allow_network, scope, events);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        UNAVAILABLE,
+    ))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 )))]
 pub(crate) fn run_with_shim(
     argv: &[std::ffi::OsString],
