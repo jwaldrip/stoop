@@ -30,6 +30,8 @@ jobs:
           cargo test --locked --test units_decide t13_explain_and_the_run_agree_in_every_state -- --exact
           cargo test --locked --test units_completion c12_explain_with_a_bundle_and_no_unit_proof_names_the_full_form -- --exact
           cargo test --locked --test e2e unnamed_ordinary_name_skips_and_a_repository_mention_runs -- --exact
+      - name: Full Linux suite on the fixed code
+        run: cargo test --locked --no-fail-fast
   baseline:
     name: baseline source with fixed-code regression tests
     runs-on: ubuntu-latest
