@@ -16,7 +16,7 @@
 
 <h2 id="node">Does it work with Node, Python, Go, Java?</h2>
 <p>It works with programs, not languages: anything that reads files through ordinary system calls on Linux, or on macOS with the DTrace opt-in available since 0.6.1. Node's <code>io_uring</code> file access is refused with <code>ENOSYS</code>, so Node falls back to calls the tracer sees. 32-bit programs on a 64-bit Linux kernel use a syscall ABI the tracer doesn't follow; those runs aren't recorded.</p>
-<p>Unreleased source builds from main also have opt-in Node.js and CPython runtime hooks. They are not in 0.6.1. Set <code>STOOP_SHIMS=node,python</code> to select both, or name just one. Hooks add observations to the file tracer; they do not replace it. The Node and Python hooks do not yet implement the beacon and write-ahead contract for incomplete observations. See the <a href="https://github.com/jwaldrip/stoop/blob/main/shims/README.md">hook controls and limits</a>.</p>
+<p>Since 0.7.0, stoop also has opt-in Node.js and CPython runtime hooks. Set <code>STOOP_SHIMS=node,python</code> to select both, or name just one. Hooks add observations to the file tracer; they do not replace it. The Node and Python hooks do not yet implement the beacon and write-ahead contract for incomplete observations. See the <a href="https://github.com/jwaldrip/stoop/blob/main/shims/README.md">hook controls and limits</a>.</p>
 
 <h2 id="monorepo">Monorepos?</h2>
 <p>Yes, and that's where it shines: wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>
