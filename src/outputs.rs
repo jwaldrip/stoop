@@ -4093,6 +4093,99 @@ mod unix {
         }
 
         #[test]
+        fn shared_restore_downloads_and_installs_on_a_clean_consumer() {
+            use std::collections::HashMap;
+            use std::os::unix::net::UnixListener;
+            use std::time::{Duration, Instant};
+
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            let restore = proof.restore.as_ref().unwrap();
+            let manifest_hash = restore.manifest.strip_prefix("m-").unwrap().to_owned();
+            let object_hash = blake3::hash(b"payload").to_hex().to_string();
+            let blobs = HashMap::from([
+                (
+                    manifest_hash,
+                    fs::read(manifest_path(&producer, restore)).unwrap(),
+                ),
+                (object_hash, b"payload".to_vec()),
+            ]);
+            let socket = consumer.0.join("pass.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut served = 0;
+                while served < 2 && Instant::now() < until {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(1)))
+                                .unwrap();
+                            let request =
+                                crate::pass::read_frame::<crate::pass::Request>(&mut stream)
+                                    .unwrap();
+                            let crate::pass::Request::BlobGet {
+                                hash,
+                                offset,
+                                length,
+                            } = request
+                            else {
+                                panic!("unexpected relay request");
+                            };
+                            let bytes = blobs.get(&hash).expect("unexpected blob");
+                            let start = offset as usize;
+                            let end = (start + length as usize).min(bytes.len());
+                            crate::pass::write_frame(
+                                &mut stream,
+                                &crate::pass::Response::Blob {
+                                    hash,
+                                    offset,
+                                    total: bytes.len() as u64,
+                                    data: crate::pass::encode_chunk(&bytes[start..end]),
+                                },
+                            )
+                            .unwrap();
+                            served += 1;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("relay accept: {error}"),
+                    }
+                }
+                served
+            });
+            let proof_store = consumer.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let client = crate::pass::Client::for_test(socket);
+            let deadline = Some(Instant::now() + Duration::from_secs(3));
+            let transfer = transfer_shared(
+                RestoreRequest {
+                    root: &consumer.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                false,
+                deadline,
+            );
+            let served = server.join().unwrap();
+            assert_eq!(served, 2, "manifest and object were not both fetched");
+            transfer.unwrap();
+            assert!(!consumer.0.join("out").exists());
+            plan_until(&consumer, &proof, deadline)
+                .unwrap()
+                .restore(deadline)
+                .unwrap();
+            assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+        }
+
+        #[test]
         fn shared_restore_deadline_stops_a_delayed_blob_without_installing() {
             use std::os::unix::net::UnixListener;
             use std::sync::mpsc;
