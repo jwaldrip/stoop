@@ -10,21 +10,25 @@ Every measured standalone verdict is `no`. Reads before a hook can start, includ
 | Class | Meaning |
 |---|---|
 | matched | The hook recorded the same path with a compatible operation at or after its hook start. Covered. |
+| repeat | The v1 hook deduplicates by process image and operation/path key (including outcome in Python), so a repeat may be hooked or a native bypass and is unproven for the verdict. |
 | auxiliary | Covered by a named auxiliary method with its own receipt. No C0a row takes this class. |
-| hook-owned | The hook's own I/O inside the shim home, which the product ignores. Listed, not a miss. |
+| hook-owned | Ignored shim-home I/O from an image with a verified hook start. Listed, not a miss. |
 | pre-hook | Read by the runtime or loader before the image's first thread and its hook start, or in the root launch image. A miss. |
 | bypass | A declared read the hook does not record (`hook: false`) in a hooked role. A miss. |
 | unhooked | Read in an image with no proven hook of its own: a shell, a native child, a fork copy or an unproven image. A miss. |
 | unexplained | Any other read the hook did not record. A miss. |
+
+A listing is a run of list reads for the same image, thread and path, ending at another read on that thread; the tap lacks descriptor boundaries and cannot link the directory open to the run.
+A coarse tracer read that could match multiple hook operation or Python outcome keys stays unexplained.
 <!-- coverage:legend:end -->
 
 <!-- coverage:node:x86_64:start -->
 ### node 26.7.0 on x86_64
 
-Source fingerprint: `651699b99ebb5cfeea157a2656c26cecab064567c795e0126a8bfe2af792febd`. Standalone: **no**. Basis: 134 missed rows, 6 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 69.
+Source fingerprint: `dc5515b4fc4d3599c3b84f7a17c8f6fc85d116c3107a2db9cc0644df54073ed7`. Standalone: **no**. Basis: 151 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 77.
 Artifact: `coverage-node-x86_64`. Forced: absl::base_internal::NominalCPUFrequency (V8 reads tsc_freq_khz once, on whichever thread first needs it, so an ordinary x86-64 run makes this read in some processes and not others. The fixture calls the pinned initializer in each process before its first marker and checks the return value. Arm64 ordinary runs make no such read, so it is not forced there.).
 
-matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 69. 
+matched: 21. repeat: 9. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 77. 
 
 | Group | Process | Operation | Path |
 |---|---|---|---|
@@ -58,12 +62,14 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | matched | grandchild | open | `<fixture>/root/data/active-grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/data/grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/node.cjs` |
+| matched | root | list | `<fixture>/root/data/list-cross` |
+| matched | root | list | `<fixture>/root/data/list-mixed` |
+| matched | root | list | `<fixture>/root/data/list-repeat` |
 | matched | root | list | `<fixture>/root/data/listing` |
 | matched | root | lookup | `<fixture>/root/coverage.node` |
 | matched | root | lookup | `<fixture>/root/data/missing.txt` |
 | matched | root | lookup | `<fixture>/root/node.cjs` |
 | matched | root | open | `<fixture>/root/data/active-root.txt` |
-| matched | root | open | `<fixture>/root/data/listing` |
 | matched | root | open | `<fixture>/root/data/map-api.txt` |
 | matched | root | open | `<fixture>/root/data/root.txt` |
 | matched | root | open | `<fixture>/root/node.cjs` |
@@ -89,8 +95,8 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | pre-hook | grandchild | open | `/lib/x86_64-linux-gnu/libpthread.so.0` |
 | pre-hook | grandchild | open | `/lib/x86_64-linux-gnu/libstdc++.so.6` |
 | pre-hook | grandchild | open | `/proc/version_signature` |
-| pre-hook | pre-exec | exec | `/lib64/ld-linux-x86-64.so.2` |
-| pre-hook | pre-exec | exec | `<runtime-install>/bin/node` |
+| pre-hook | launch | exec | `/lib64/ld-linux-x86-64.so.2` |
+| pre-hook | launch | exec | `<runtime-install>/bin/node` |
 | pre-hook | root | lookup | `/etc/ld.so.preload` |
 | pre-hook | root | open | `/etc/ld.so.cache` |
 | pre-hook | root | open | `/etc/ssl/openssl.cnf` |
@@ -103,6 +109,16 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | pre-hook | root | open | `/lib/x86_64-linux-gnu/libstdc++.so.6` |
 | pre-hook | root | open | `/proc/version_signature` |
 | pre-hook | root | open | `<fixture>/root/data/node-pre.env` |
+| repeat | child | lookup | `<fixture>/root/coverage.node` |
+| repeat | child | lookup | `<fixture>/root/node.cjs` |
+| repeat | grandchild | lookup | `<fixture>/root/coverage.node` |
+| repeat | grandchild | lookup | `<fixture>/root/node.cjs` |
+| repeat | root | list | `<fixture>/root/data/list-mixed` |
+| repeat | root | list | `<fixture>/root/data/list-repeat` |
+| repeat | root | lookup | `<fixture>/root/coverage.node` |
+| repeat | root | lookup | `<fixture>/root/node.cjs` |
+| repeat | root | open | `<fixture>/root/data/root.txt` |
+| unexplained | child | list | `<fixture>/root/data/list-cross` |
 | unexplained | child | lookup | `/home/runner/work/_temp` |
 | unexplained | child | lookup | `/home/runner/work` |
 | unexplained | child | lookup | `/home/runner` |
@@ -124,6 +140,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | child | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.high` |
 | unexplained | child | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.max` |
 | unexplained | child | open | `<fixture>/package.json` |
+| unexplained | child | open | `<fixture>/root/data/list-cross` |
 | unexplained | child | open | `<fixture>/root/package.json` |
 | unexplained | child | open | `<runtime-install>/bin/node` |
 | unexplained | grandchild | lookup | `/home/runner/work/_temp` |
@@ -149,6 +166,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | grandchild | open | `<fixture>/package.json` |
 | unexplained | grandchild | open | `<fixture>/root/package.json` |
 | unexplained | grandchild | open | `<runtime-install>/bin/node` |
+| unexplained | root | list | `<fixture>/root/data/list-native` |
 | unexplained | root | lookup | `/home/runner/work/_temp` |
 | unexplained | root | lookup | `/home/runner/work` |
 | unexplained | root | lookup | `/home/runner` |
@@ -170,6 +188,11 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | root | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.high` |
 | unexplained | root | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.max` |
 | unexplained | root | open | `<fixture>/package.json` |
+| unexplained | root | open | `<fixture>/root/data/list-cross` |
+| unexplained | root | open | `<fixture>/root/data/list-mixed` |
+| unexplained | root | open | `<fixture>/root/data/list-native` |
+| unexplained | root | open | `<fixture>/root/data/list-repeat` |
+| unexplained | root | open | `<fixture>/root/data/listing` |
 | unexplained | root | open | `<fixture>/root/package.json` |
 | unexplained | root | open | `<runtime-install>/bin/node` |
 | unhooked | native | lookup | `/etc/ld.so.preload` |
@@ -198,6 +221,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unhooked | unhooked-5 | open | `/lib/x86_64-linux-gnu/libc.so.6` |
 
 Unhooked or unproven process images:
+- launch: unhooked (`inherited image`)
 - unhooked-1: unhooked (`inherited image`)
 - unhooked-2: unhooked (`inherited image`)
 - unhooked-3: unhooked (`/usr/bin/dash`)
@@ -210,10 +234,10 @@ Unhooked or unproven process images:
 <!-- coverage:node:aarch64:start -->
 ### node 26.7.0 on aarch64
 
-Source fingerprint: `651699b99ebb5cfeea157a2656c26cecab064567c795e0126a8bfe2af792febd`. Standalone: **no**. Basis: 128 missed rows, 6 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 63.
+Source fingerprint: `dc5515b4fc4d3599c3b84f7a17c8f6fc85d116c3107a2db9cc0644df54073ed7`. Standalone: **no**. Basis: 145 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 71.
 Artifact: `coverage-node-aarch64`. Forced: none.
 
-matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 63. 
+matched: 21. repeat: 9. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 71. 
 
 | Group | Process | Operation | Path |
 |---|---|---|---|
@@ -247,12 +271,14 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | matched | grandchild | open | `<fixture>/root/data/active-grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/data/grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/node.cjs` |
+| matched | root | list | `<fixture>/root/data/list-cross` |
+| matched | root | list | `<fixture>/root/data/list-mixed` |
+| matched | root | list | `<fixture>/root/data/list-repeat` |
 | matched | root | list | `<fixture>/root/data/listing` |
 | matched | root | lookup | `<fixture>/root/coverage.node` |
 | matched | root | lookup | `<fixture>/root/data/missing.txt` |
 | matched | root | lookup | `<fixture>/root/node.cjs` |
 | matched | root | open | `<fixture>/root/data/active-root.txt` |
-| matched | root | open | `<fixture>/root/data/listing` |
 | matched | root | open | `<fixture>/root/data/map-api.txt` |
 | matched | root | open | `<fixture>/root/data/root.txt` |
 | matched | root | open | `<fixture>/root/node.cjs` |
@@ -278,8 +304,8 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | pre-hook | grandchild | open | `/lib/aarch64-linux-gnu/libpthread.so.0` |
 | pre-hook | grandchild | open | `/lib/aarch64-linux-gnu/libstdc++.so.6` |
 | pre-hook | grandchild | open | `/proc/version_signature` |
-| pre-hook | pre-exec | exec | `/lib/ld-linux-aarch64.so.1` |
-| pre-hook | pre-exec | exec | `<runtime-install>/bin/node` |
+| pre-hook | launch | exec | `/lib/ld-linux-aarch64.so.1` |
+| pre-hook | launch | exec | `<runtime-install>/bin/node` |
 | pre-hook | root | lookup | `/etc/ld.so.preload` |
 | pre-hook | root | open | `/etc/ld.so.cache` |
 | pre-hook | root | open | `/etc/ssl/openssl.cnf` |
@@ -292,6 +318,16 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | pre-hook | root | open | `/lib/aarch64-linux-gnu/libstdc++.so.6` |
 | pre-hook | root | open | `/proc/version_signature` |
 | pre-hook | root | open | `<fixture>/root/data/node-pre.env` |
+| repeat | child | lookup | `<fixture>/root/coverage.node` |
+| repeat | child | lookup | `<fixture>/root/node.cjs` |
+| repeat | grandchild | lookup | `<fixture>/root/coverage.node` |
+| repeat | grandchild | lookup | `<fixture>/root/node.cjs` |
+| repeat | root | list | `<fixture>/root/data/list-mixed` |
+| repeat | root | list | `<fixture>/root/data/list-repeat` |
+| repeat | root | lookup | `<fixture>/root/coverage.node` |
+| repeat | root | lookup | `<fixture>/root/node.cjs` |
+| repeat | root | open | `<fixture>/root/data/root.txt` |
+| unexplained | child | list | `<fixture>/root/data/list-cross` |
 | unexplained | child | lookup | `/home/runner/work/_temp` |
 | unexplained | child | lookup | `/home/runner/work` |
 | unexplained | child | lookup | `/home/runner` |
@@ -312,6 +348,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | child | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.high` |
 | unexplained | child | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.max` |
 | unexplained | child | open | `<fixture>/package.json` |
+| unexplained | child | open | `<fixture>/root/data/list-cross` |
 | unexplained | child | open | `<fixture>/root/package.json` |
 | unexplained | grandchild | lookup | `/home/runner/work/_temp` |
 | unexplained | grandchild | lookup | `/home/runner/work` |
@@ -334,6 +371,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | grandchild | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.max` |
 | unexplained | grandchild | open | `<fixture>/package.json` |
 | unexplained | grandchild | open | `<fixture>/root/package.json` |
+| unexplained | root | list | `<fixture>/root/data/list-native` |
 | unexplained | root | lookup | `/home/runner/work/_temp` |
 | unexplained | root | lookup | `/home/runner/work` |
 | unexplained | root | lookup | `/home/runner` |
@@ -354,6 +392,11 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unexplained | root | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.high` |
 | unexplained | root | open | `/sys/fs/cgroup/system.slice/hosted-compute-agent.service/memory.max` |
 | unexplained | root | open | `<fixture>/package.json` |
+| unexplained | root | open | `<fixture>/root/data/list-cross` |
+| unexplained | root | open | `<fixture>/root/data/list-mixed` |
+| unexplained | root | open | `<fixture>/root/data/list-native` |
+| unexplained | root | open | `<fixture>/root/data/list-repeat` |
+| unexplained | root | open | `<fixture>/root/data/listing` |
 | unexplained | root | open | `<fixture>/root/package.json` |
 | unhooked | native | lookup | `/etc/ld.so.preload` |
 | unhooked | native | open | `/etc/ld.so.cache` |
@@ -381,6 +424,7 @@ matched: 19. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24
 | unhooked | unhooked-5 | open | `/lib/aarch64-linux-gnu/libc.so.6` |
 
 Unhooked or unproven process images:
+- launch: unhooked (`inherited image`)
 - unhooked-1: unhooked (`inherited image`)
 - unhooked-2: unhooked (`inherited image`)
 - unhooked-3: unhooked (`/usr/bin/dash`)
@@ -393,10 +437,10 @@ Unhooked or unproven process images:
 <!-- coverage:python:x86_64:start -->
 ### python 3.14.6 on x86_64
 
-Source fingerprint: `2cc9d0c1aa3a80f2c41e301d945e3b953c2f02f696b4dee91f0c8f9dde8cb559`. Standalone: **no**. Basis: 419 missed rows plus the conditional group of 6, 6 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 213 plus the conditional group of 6. Unexplained rows: 175.
+Source fingerprint: `1ee568356b42a1259e978079f1fa42e7191f00c3ac58b992cf018cc1968d70d5`. Standalone: **no**. Basis: 451 missed rows plus the conditional group of 6, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 213 plus the conditional group of 6. Unexplained rows: 201.
 Artifact: `coverage-python-x86_64`. Forced: none.
 
-matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional group of 6. bypass: 5. unhooked: 24. unexplained: 175. 
+matched: 117. repeat: 6. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional group of 6. bypass: 5. unhooked: 24. unexplained: 201. 
 
 | Group | Process | Operation | Path |
 |---|---|---|---|
@@ -426,14 +470,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | child | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | child | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | child | lookup | `<runtime-install>/bin/python3.14` |
-| matched | child | lookup | `<runtime-install>/bin/python3` |
 | matched | child | lookup | `<runtime-install>/bin` |
 | matched | child | lookup | `<runtime-install>` |
 | matched | child | open | `<fixture>/root/data/active-child.txt` |
 | matched | child | open | `<fixture>/root/data/child.txt` |
-| matched | child | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | child | open | `<fixture>/root/python.py` |
-| matched | child | open | `<fixture>/root` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -453,9 +494,6 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | child | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | child | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | child | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | child | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | child | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | grandchild | list | `<fixture>/root` |
@@ -469,14 +507,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | grandchild | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | grandchild | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | grandchild | lookup | `<runtime-install>/bin/python3.14` |
-| matched | grandchild | lookup | `<runtime-install>/bin/python3` |
 | matched | grandchild | lookup | `<runtime-install>/bin` |
 | matched | grandchild | lookup | `<runtime-install>` |
 | matched | grandchild | open | `<fixture>/root/data/active-grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/data/grandchild.txt` |
-| matched | grandchild | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | grandchild | open | `<fixture>/root/python.py` |
-| matched | grandchild | open | `<fixture>/root` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -496,10 +531,10 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
+| matched | root | list | `<fixture>/root/data/list-cross` |
+| matched | root | list | `<fixture>/root/data/list-mixed` |
+| matched | root | list | `<fixture>/root/data/list-repeat` |
 | matched | root | list | `<fixture>/root/data/listing` |
 | matched | root | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | root | list | `<fixture>/root` |
@@ -514,16 +549,12 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | root | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | root | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | root | lookup | `<runtime-install>/bin/python3.14` |
-| matched | root | lookup | `<runtime-install>/bin/python3` |
 | matched | root | lookup | `<runtime-install>/bin` |
 | matched | root | lookup | `<runtime-install>` |
 | matched | root | open | `<fixture>/root/data/active-root.txt` |
-| matched | root | open | `<fixture>/root/data/listing` |
 | matched | root | open | `<fixture>/root/data/map-api.txt` |
 | matched | root | open | `<fixture>/root/data/root.txt` |
-| matched | root | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | root | open | `<fixture>/root/python.py` |
-| matched | root | open | `<fixture>/root` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -543,9 +574,6 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | matched | root | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | root | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | root | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | root | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | root | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
 | pre-hook | child | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | pre-hook | child | list | `<runtime-install>/lib/python3.14/encodings` |
@@ -689,8 +717,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | pre-hook | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
 | pre-hook | grandchild | open | `<runtime-install>/lib/python3.14` |
 | pre-hook | grandchild | open | `<runtime-install>/pyvenv.cfg` |
-| pre-hook | pre-exec | exec | `/lib64/ld-linux-x86-64.so.2` |
-| pre-hook | pre-exec | exec | `<runtime-install>/bin/python3` |
+| pre-hook | launch | exec | `/lib64/ld-linux-x86-64.so.2` |
+| pre-hook | launch | exec | `<runtime-install>/bin/python3` |
 | pre-hook | root | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | pre-hook | root | list | `<runtime-install>/lib/python3.14/encodings` |
 | pre-hook | root | list | `<runtime-install>/lib/python3.14/site-packages` |
@@ -763,6 +791,13 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | pre-hook | root | open | `<runtime-install>/lib/python3.14` |
 | pre-hook | root | open | `<runtime-install>/pyvenv.cfg` |
 | pre-hook, conditional: glibc-hwcaps x86-64-v4 probe | root, child, grandchild | open, lookup | paths containing `/glibc-hwcaps/x86-64-v4`: 6 reads, present only where the loader lists x86-64-v4 |
+| repeat | child | open | `<fixture>/root/python.py` |
+| repeat | grandchild | open | `<fixture>/root/python.py` |
+| repeat | root | list | `<fixture>/root/data/list-mixed` |
+| repeat | root | list | `<fixture>/root/data/list-repeat` |
+| repeat | root | open | `<fixture>/root/data/root.txt` |
+| repeat | root | open | `<fixture>/root/python.py` |
+| unexplained | child | list | `<fixture>/root/data/list-cross` |
 | unexplained | child | lookup | `/home/runner/work/_temp` |
 | unexplained | child | lookup | `/home/runner/work` |
 | unexplained | child | lookup | `/home/runner` |
@@ -771,6 +806,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | child | lookup | `<fixture>/root/python.py` |
 | unexplained | child | lookup | `<fixture>/root` |
 | unexplained | child | lookup | `<fixture>` |
+| unexplained | child | lookup | `<runtime-install>/bin/python3` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -815,7 +851,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | child | open | `/lib/x86_64-linux-gnu/libffi.so.8` |
 | unexplained | child | open | `/proc/mounts` |
 | unexplained | child | open | `/proc/self/status` |
+| unexplained | child | open | `<fixture>/root/data/list-cross` |
+| unexplained | child | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | child | open | `<fixture>/root` |
 | unexplained | child | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-x86_64-linux-gnu.so` |
@@ -823,6 +863,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-x86_64-linux-gnu.so` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/site-packages` |
 | unexplained | grandchild | lookup | `/home/runner/work/_temp` |
 | unexplained | grandchild | lookup | `/home/runner/work` |
 | unexplained | grandchild | lookup | `/home/runner` |
@@ -831,6 +873,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | grandchild | lookup | `<fixture>/root/python.py` |
 | unexplained | grandchild | lookup | `<fixture>/root` |
 | unexplained | grandchild | lookup | `<fixture>` |
+| unexplained | grandchild | lookup | `<runtime-install>/bin/python3` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -875,7 +918,10 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | grandchild | open | `/lib/x86_64-linux-gnu/libffi.so.8` |
 | unexplained | grandchild | open | `/proc/mounts` |
 | unexplained | grandchild | open | `/proc/self/status` |
+| unexplained | grandchild | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | grandchild | open | `<fixture>/root` |
 | unexplained | grandchild | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-x86_64-linux-gnu.so` |
@@ -883,9 +929,13 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-x86_64-linux-gnu.so` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
+| unexplained | root | list | `<fixture>/root/data/list-native` |
 | unexplained | root | lookup | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | unexplained | root | lookup | `<fixture>/root/python.py` |
 | unexplained | root | lookup | `<fixture>/root` |
+| unexplained | root | lookup | `<runtime-install>/bin/python3` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -930,7 +980,15 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | root | open | `/lib/x86_64-linux-gnu/libffi.so.8` |
 | unexplained | root | open | `/proc/mounts` |
 | unexplained | root | open | `/proc/self/status` |
+| unexplained | root | open | `<fixture>/root/data/list-cross` |
+| unexplained | root | open | `<fixture>/root/data/list-mixed` |
+| unexplained | root | open | `<fixture>/root/data/list-native` |
+| unexplained | root | open | `<fixture>/root/data/list-repeat` |
+| unexplained | root | open | `<fixture>/root/data/listing` |
+| unexplained | root | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | root | open | `<fixture>/root` |
 | unexplained | root | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-x86_64-linux-gnu.so` |
@@ -938,6 +996,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-x86_64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-x86_64-linux-gnu.so` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/site-packages` |
 | unhooked | native | lookup | `/etc/ld.so.preload` |
 | unhooked | native | open | `/etc/ld.so.cache` |
 | unhooked | native | open | `/lib/x86_64-linux-gnu/libc.so.6` |
@@ -964,6 +1024,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional gr
 | unhooked | unhooked-5 | open | `/lib/x86_64-linux-gnu/libc.so.6` |
 
 Unhooked or unproven process images:
+- launch: unhooked (`inherited image`)
 - unhooked-1: unhooked (`inherited image`)
 - unhooked-2: unhooked (`inherited image`)
 - unhooked-3: unhooked (`/usr/bin/dash`)
@@ -976,10 +1037,10 @@ Unhooked or unproven process images:
 <!-- coverage:python:aarch64:start -->
 ### python 3.14.6 on aarch64
 
-Source fingerprint: `2cc9d0c1aa3a80f2c41e301d945e3b953c2f02f696b4dee91f0c8f9dde8cb559`. Standalone: **no**. Basis: 407 missed rows, 6 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 201. Unexplained rows: 175.
+Source fingerprint: `1ee568356b42a1259e978079f1fa42e7191f00c3ac58b992cf018cc1968d70d5`. Standalone: **no**. Basis: 439 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 201. Unexplained rows: 201.
 Artifact: `coverage-python-aarch64`. Forced: none.
 
-matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 24. unexplained: 175. 
+matched: 117. repeat: 6. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 24. unexplained: 201. 
 
 | Group | Process | Operation | Path |
 |---|---|---|---|
@@ -1009,14 +1070,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | child | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | child | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | child | lookup | `<runtime-install>/bin/python3.14` |
-| matched | child | lookup | `<runtime-install>/bin/python3` |
 | matched | child | lookup | `<runtime-install>/bin` |
 | matched | child | lookup | `<runtime-install>` |
 | matched | child | open | `<fixture>/root/data/active-child.txt` |
 | matched | child | open | `<fixture>/root/data/child.txt` |
-| matched | child | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | child | open | `<fixture>/root/python.py` |
-| matched | child | open | `<fixture>/root` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -1036,9 +1094,6 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | child | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | child | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | child | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | child | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | child | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | child | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | grandchild | list | `<fixture>/root` |
@@ -1052,14 +1107,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | grandchild | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | grandchild | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | grandchild | lookup | `<runtime-install>/bin/python3.14` |
-| matched | grandchild | lookup | `<runtime-install>/bin/python3` |
 | matched | grandchild | lookup | `<runtime-install>/bin` |
 | matched | grandchild | lookup | `<runtime-install>` |
 | matched | grandchild | open | `<fixture>/root/data/active-grandchild.txt` |
 | matched | grandchild | open | `<fixture>/root/data/grandchild.txt` |
-| matched | grandchild | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | grandchild | open | `<fixture>/root/python.py` |
-| matched | grandchild | open | `<fixture>/root` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -1079,10 +1131,10 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | grandchild | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
+| matched | root | list | `<fixture>/root/data/list-cross` |
+| matched | root | list | `<fixture>/root/data/list-mixed` |
+| matched | root | list | `<fixture>/root/data/list-repeat` |
 | matched | root | list | `<fixture>/root/data/listing` |
 | matched | root | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | root | list | `<fixture>/root` |
@@ -1097,16 +1149,12 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | root | lookup | `<runtime-install>/bin/Modules/Setup.local` |
 | matched | root | lookup | `<runtime-install>/bin/Modules/Setup` |
 | matched | root | lookup | `<runtime-install>/bin/python3.14` |
-| matched | root | lookup | `<runtime-install>/bin/python3` |
 | matched | root | lookup | `<runtime-install>/bin` |
 | matched | root | lookup | `<runtime-install>` |
 | matched | root | open | `<fixture>/root/data/active-root.txt` |
-| matched | root | open | `<fixture>/root/data/listing` |
 | matched | root | open | `<fixture>/root/data/map-api.txt` |
 | matched | root | open | `<fixture>/root/data/root.txt` |
-| matched | root | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | matched | root | open | `<fixture>/root/python.py` |
-| matched | root | open | `<fixture>/root` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/_py_warnings.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/_weakrefset.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/__pycache__/contextlib.cpython-314.pyc` |
@@ -1126,9 +1174,6 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | matched | root | open | `<runtime-install>/lib/python3.14/collections/__pycache__/__init__.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/__init__.cpython-314.pyc` |
 | matched | root | open | `<runtime-install>/lib/python3.14/ctypes/__pycache__/_endian.cpython-314.pyc` |
-| matched | root | open | `<runtime-install>/lib/python3.14/ctypes` |
-| matched | root | open | `<runtime-install>/lib/python3.14/lib-dynload` |
-| matched | root | open | `<runtime-install>/lib/python3.14/site-packages` |
 | matched | root | open | `<runtime-install>/lib/python3.14/sysconfig/__pycache__/__init__.cpython-314.pyc` |
 | pre-hook | child | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | pre-hook | child | list | `<runtime-install>/lib/python3.14/encodings` |
@@ -1264,8 +1309,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | pre-hook | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
 | pre-hook | grandchild | open | `<runtime-install>/lib/python3.14` |
 | pre-hook | grandchild | open | `<runtime-install>/pyvenv.cfg` |
-| pre-hook | pre-exec | exec | `/lib/ld-linux-aarch64.so.1` |
-| pre-hook | pre-exec | exec | `<runtime-install>/bin/python3` |
+| pre-hook | launch | exec | `/lib/ld-linux-aarch64.so.1` |
+| pre-hook | launch | exec | `<runtime-install>/bin/python3` |
 | pre-hook | root | list | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | pre-hook | root | list | `<runtime-install>/lib/python3.14/encodings` |
 | pre-hook | root | list | `<runtime-install>/lib/python3.14/site-packages` |
@@ -1333,6 +1378,13 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | pre-hook | root | open | `<runtime-install>/lib/python3.14/site-packages` |
 | pre-hook | root | open | `<runtime-install>/lib/python3.14` |
 | pre-hook | root | open | `<runtime-install>/pyvenv.cfg` |
+| repeat | child | open | `<fixture>/root/python.py` |
+| repeat | grandchild | open | `<fixture>/root/python.py` |
+| repeat | root | list | `<fixture>/root/data/list-mixed` |
+| repeat | root | list | `<fixture>/root/data/list-repeat` |
+| repeat | root | open | `<fixture>/root/data/root.txt` |
+| repeat | root | open | `<fixture>/root/python.py` |
+| unexplained | child | list | `<fixture>/root/data/list-cross` |
 | unexplained | child | lookup | `/home/runner/work/_temp` |
 | unexplained | child | lookup | `/home/runner/work` |
 | unexplained | child | lookup | `/home/runner` |
@@ -1341,6 +1393,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | child | lookup | `<fixture>/root/python.py` |
 | unexplained | child | lookup | `<fixture>/root` |
 | unexplained | child | lookup | `<fixture>` |
+| unexplained | child | lookup | `<runtime-install>/bin/python3` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | child | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -1385,7 +1438,11 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | child | open | `/lib/aarch64-linux-gnu/libffi.so.8` |
 | unexplained | child | open | `/proc/mounts` |
 | unexplained | child | open | `/proc/self/status` |
+| unexplained | child | open | `<fixture>/root/data/list-cross` |
+| unexplained | child | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | child | open | `<fixture>/root` |
 | unexplained | child | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-aarch64-linux-gnu.so` |
@@ -1393,6 +1450,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-aarch64-linux-gnu.so` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | child | open | `<runtime-install>/lib/python3.14/site-packages` |
 | unexplained | grandchild | lookup | `/home/runner/work/_temp` |
 | unexplained | grandchild | lookup | `/home/runner/work` |
 | unexplained | grandchild | lookup | `/home/runner` |
@@ -1401,6 +1460,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | grandchild | lookup | `<fixture>/root/python.py` |
 | unexplained | grandchild | lookup | `<fixture>/root` |
 | unexplained | grandchild | lookup | `<fixture>` |
+| unexplained | grandchild | lookup | `<runtime-install>/bin/python3` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | grandchild | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -1445,7 +1505,10 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | grandchild | open | `/lib/aarch64-linux-gnu/libffi.so.8` |
 | unexplained | grandchild | open | `/proc/mounts` |
 | unexplained | grandchild | open | `/proc/self/status` |
+| unexplained | grandchild | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | grandchild | open | `<fixture>/root` |
 | unexplained | grandchild | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-aarch64-linux-gnu.so` |
@@ -1453,9 +1516,13 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-aarch64-linux-gnu.so` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | grandchild | open | `<runtime-install>/lib/python3.14/site-packages` |
+| unexplained | root | list | `<fixture>/root/data/list-native` |
 | unexplained | root | lookup | `<fixture>/root/py-user/lib/python3.14/site-packages` |
 | unexplained | root | lookup | `<fixture>/root/python.py` |
 | unexplained | root | lookup | `<fixture>/root` |
+| unexplained | root | lookup | `<runtime-install>/bin/python3` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/_py_warnings.py` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/_weakrefset.py` |
 | unexplained | root | lookup | `<runtime-install>/lib/python3.14/collections/__init__.abi3.so` |
@@ -1500,7 +1567,15 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | root | open | `/lib/aarch64-linux-gnu/libffi.so.8` |
 | unexplained | root | open | `/proc/mounts` |
 | unexplained | root | open | `/proc/self/status` |
+| unexplained | root | open | `<fixture>/root/data/list-cross` |
+| unexplained | root | open | `<fixture>/root/data/list-mixed` |
+| unexplained | root | open | `<fixture>/root/data/list-native` |
+| unexplained | root | open | `<fixture>/root/data/list-repeat` |
+| unexplained | root | open | `<fixture>/root/data/listing` |
+| unexplained | root | open | `<fixture>/root/py-user/lib/python3.14/site-packages` |
+| unexplained | root | open | `<fixture>/root` |
 | unexplained | root | open | `<runtime-install>/lib/libffi.so.8` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/ctypes` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_ctypes.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/_struct.cpython-314-aarch64-linux-gnu.so` |
@@ -1508,6 +1583,8 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/math.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/mmap.cpython-314-aarch64-linux-gnu.so` |
 | unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload/select.cpython-314-aarch64-linux-gnu.so` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/lib-dynload` |
+| unexplained | root | open | `<runtime-install>/lib/python3.14/site-packages` |
 | unhooked | native | lookup | `/etc/ld.so.preload` |
 | unhooked | native | open | `/etc/ld.so.cache` |
 | unhooked | native | open | `/lib/aarch64-linux-gnu/libc.so.6` |
@@ -1534,6 +1611,7 @@ matched: 133. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 2
 | unhooked | unhooked-5 | open | `/lib/aarch64-linux-gnu/libc.so.6` |
 
 Unhooked or unproven process images:
+- launch: unhooked (`inherited image`)
 - unhooked-1: unhooked (`inherited image`)
 - unhooked-2: unhooked (`inherited image`)
 - unhooked-3: unhooked (`/usr/bin/dash`)
