@@ -435,6 +435,52 @@ impl Client {
         }
     }
 
+    fn candidate_page(
+        &self,
+        key: &str,
+        cursor: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<CandidatePage, CallError> {
+        #[derive(Serialize)]
+        struct CandidateRequest<'a> {
+            op: &'static str,
+            key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cursor: Option<&'a str>,
+        }
+        let response = self.call(
+            &CandidateRequest {
+                op: "candidates",
+                key,
+                cursor,
+            },
+            deadline,
+        )?;
+        let Response::Candidates {
+            candidates,
+            next_cursor,
+        } = response
+        else {
+            return Err(invalid_response());
+        };
+        if !valid_candidate_page(&candidates, cursor, next_cursor.as_deref()) {
+            return Err(invalid_response());
+        }
+        Ok(CandidatePage {
+            candidates,
+            next_cursor,
+        })
+    }
+
+    #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
+    pub(crate) fn preflight(
+        &self,
+        key: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), CallError> {
+        self.candidate_page(key, None, deadline).map(|_| ())
+    }
+
     #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
     pub(crate) fn candidates(
         &self,
@@ -444,25 +490,9 @@ impl Client {
         let mut cursor: Option<String> = None;
         let mut all = Vec::new();
         for _ in 0..MAX_CANDIDATE_PAGES {
-            let response = self.call(
-                &Request::Candidates {
-                    key: key.into(),
-                    cursor: cursor.clone(),
-                },
-                deadline,
-            )?;
-            let Response::Candidates {
-                candidates,
-                next_cursor,
-            } = response
-            else {
-                return Err(invalid_response());
-            };
-            if !valid_candidate_page(&candidates, cursor.as_deref(), next_cursor.as_deref()) {
-                return Err(invalid_response());
-            }
-            all.extend(candidates);
-            let Some(next) = next_cursor else {
+            let page = self.candidate_page(key, cursor.as_deref(), deadline)?;
+            all.extend(page.candidates);
+            let Some(next) = page.next_cursor else {
                 return Ok(all);
             };
             cursor = Some(next);
@@ -1107,6 +1137,45 @@ mod tests {
             requests
         });
         (Client { socket: path }, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_preflight_checks_one_page_and_refuses_invalid_replies() {
+        let (client, server, root) = candidate_page_server(
+            "preflight",
+            vec![serde_json::json!({
+                "type":"candidates",
+                "candidates":[candidate_json(1)],
+                "next_cursor":format!("s-{:064x}", 1)
+            })],
+        );
+        assert!(client.preflight("command-key", None).is_ok());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![Request::Candidates {
+                key: "command-key".into(),
+                cursor: None
+            }]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        for (name, response) in [
+            (
+                "denied",
+                serde_json::json!({"type":"error","code":"unavailable","message":"denied"}),
+            ),
+            (
+                "bad-preflight",
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":"bad"}),
+            ),
+            ("old-relay", serde_json::json!({"type":"found","passes":[]})),
+        ] {
+            let (client, server, root) = candidate_page_server(name, vec![response]);
+            assert!(client.preflight("command-key", None).is_err());
+            assert_eq!(server.join().unwrap().len(), 1);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(unix)]
