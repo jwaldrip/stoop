@@ -2191,7 +2191,7 @@ struct Runtime {
     #[cfg(unix)]
     pass_preflight: PassPreflight,
     #[cfg(unix)]
-    pass_preflight_elapsed: Duration,
+    pass_preflight_started: Option<Instant>,
     compared: bool,
     command_duration_ms: Option<u64>,
     shims: Option<crate::shim::session::Session>,
@@ -3028,7 +3028,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             }
             RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
-                runtime.pass_preflight_elapsed = preflight_started.elapsed();
+                runtime.pass_preflight_started = Some(preflight_started);
                 runtime.pass_preflight = Some((preflight_key, preflight));
             });
         }
@@ -4643,24 +4643,27 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
 fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option<Lookup> {
     let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
     #[cfg(unix)]
-    let (preflight, preflight_elapsed) = RUNTIME.with(|runtime| {
+    let (preflight, preflight_started) = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
         (
             runtime.pass_preflight.clone(),
-            runtime.pass_preflight_elapsed,
+            runtime.pass_preflight_started,
         )
     });
     #[cfg(not(unix))]
-    let preflight_elapsed = Duration::ZERO;
-    let mut remaining =
-        (seconds != 0).then(|| Duration::from_secs(seconds).saturating_sub(preflight_elapsed));
-    if remaining.is_some_and(|duration| duration.is_zero()) {
+    let preflight_started: Option<Instant> = None;
+    let deadline = (seconds != 0)
+        .then(|| {
+            preflight_started
+                .unwrap_or_else(Instant::now)
+                .checked_add(Duration::from_secs(seconds))
+        })
+        .flatten();
+    if deadline.is_some_and(|end| Instant::now() >= end) {
         return None;
     }
     let mut rejected = HashMap::new();
     loop {
-        let started = Instant::now();
-        let deadline = remaining.and_then(|duration| started.checked_add(duration));
         let control = Arc::new(LookupControl {
             #[cfg(unix)]
             preflight: preflight.clone(),
@@ -4727,18 +4730,13 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         {
             return None;
         }
-        let result = match remaining {
-            Some(duration) => receive
-                .recv_timeout(deadline.map_or(duration, |end| {
-                    end.saturating_duration_since(Instant::now())
-                }))
+        let result = match deadline {
+            Some(end) => receive
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
                 .ok(),
             None => receive.recv().ok(),
         };
-        if let Some(left) = &mut remaining {
-            *left = left.saturating_sub(started.elapsed());
-        }
-        let Some(mut result) = result.filter(|_| remaining.is_none_or(|left| !left.is_zero()))
+        let Some(mut result) = result.filter(|_| deadline.is_none_or(|end| Instant::now() < end))
         else {
             control.abandon();
             return None;
@@ -4755,8 +4753,9 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                             cx.o.resolved_outputs
                                 .as_ref()
                                 .expect("restore paths selected");
-                        let deadline =
-                            remaining.and_then(|duration| Instant::now().checked_add(duration));
+                        if deadline.is_some_and(|end| Instant::now() >= end) {
+                            return Err("lookup deadline expired".into());
+                        }
                         crate::outputs::transfer_shared(
                             crate::outputs::RestoreRequest {
                                 root: cx.root,
@@ -4775,6 +4774,9 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             } else {
                 plan
             };
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return None;
+            }
             match plan {
                 Ok(plan) => {
                     if cx.explain && !cx.o.quiet && plan.needs_restore() {
