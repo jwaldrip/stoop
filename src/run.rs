@@ -5956,6 +5956,43 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let salt = cx.salt;
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
+    if hit.is_some()
+        && RUNTIME.with(|runtime| {
+            runtime
+                .borrow()
+                .lookup_deadline
+                .is_some_and(|end| Instant::now() >= end)
+        })
+    {
+        *hit_idx = None;
+        *restore = None;
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.lookup_timed_out = true;
+            runtime.matched_signature = None;
+            runtime.report.origin = None;
+            runtime.report.record = false;
+            runtime.report.reason = "lookup timed out".into();
+            runtime.report.reason_code = "other";
+        });
+        if !o.quiet {
+            eprintln!(
+                "stoop: lookup timed out; {}",
+                if explain {
+                    "would run without a proof"
+                } else {
+                    "running without a proof"
+                }
+            );
+        }
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
+    }
     #[cfg(unix)]
     if hit.is_some() && !explain {
         if let Some(identity) = &o.shell_identity {

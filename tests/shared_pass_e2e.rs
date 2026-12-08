@@ -655,6 +655,7 @@ fn shared_rejects_wrong_argv() {
         "{}",
         stderr(&result)
     );
+    assert!(relay.state.lock().unwrap().find_probes.is_empty());
 }
 
 #[test]
@@ -1077,6 +1078,33 @@ fn changed_input_during_blob_fetch_runs_without_stale_restore() {
     assert!(result.status.success(), "{}", stderr(&result));
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(consumer.join("output/file")).unwrap(), b"edited");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn changed_probe_during_blob_fetch_runs_without_stale_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "probe-producer");
+    let consumer = workspace(&temp.0, "probe-consumer");
+    for root in [&producer, &consumer] {
+        fs::write(root.join("probe"), b"before").unwrap();
+    }
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    let options = ["--restore", "output", "--probe", "cat probe"];
+    recorded(&output(&producer, &relay.path, script, &options));
+    let hash = blake3::hash(b"payload").to_hex().to_string();
+    relay.state.lock().unwrap().rewrite_during_blob =
+        Some((hash, consumer.join("probe"), b"after".to_vec()));
+    let result = output(&consumer, &relay.path, script, &options);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(consumer.join("probe")).unwrap(), b"after");
     assert!(
         !stderr(&result).contains("stoop: skip"),
         "{}",
