@@ -4026,6 +4026,73 @@ mod unix {
         }
 
         #[test]
+        fn shared_restore_distinguishes_local_only_from_delivery_failure() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("out", b"data")]);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let client = crate::pass::Client::for_test(fixture.0.join("no-socket"));
+            let failed = transfer_shared(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                true,
+                None,
+            );
+            assert!(matches!(failed, Err(SharedTransferError::Failed(_))));
+
+            let size = crate::pass::MAX_BLOB_SIZE + 1;
+            let bytes = serde_json::to_vec(&Manifest {
+                format: "stoop.outputs/1",
+                key: "k",
+                core: proof.core(),
+                roots: vec![Root {
+                    root: "out".into(),
+                    ancestors: Vec::new(),
+                    entries: vec![
+                        Entry {
+                            path: "out".into(),
+                            id: "d".into(),
+                            size: None,
+                        },
+                        Entry {
+                            path: "out/file".into(),
+                            id: format!("f:{}", blake3::hash(b"data").to_hex()),
+                            size: Some(size),
+                        },
+                    ],
+                }],
+            })
+            .unwrap();
+            let restore = proof.restore.as_mut().unwrap();
+            restore.manifest = format!("m-{}", blake3::hash(&bytes).to_hex());
+            restore.bytes = size;
+            let manifest = manifest_path(&fixture, restore);
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(manifest, bytes).unwrap();
+            let local_only = transfer_shared(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                true,
+                None,
+            );
+            assert!(matches!(local_only, Err(SharedTransferError::LocalOnly(_))));
+        }
+
+        #[test]
         fn shared_restore_deadline_stops_a_delayed_blob_without_installing() {
             use std::os::unix::net::UnixListener;
             use std::sync::mpsc;
