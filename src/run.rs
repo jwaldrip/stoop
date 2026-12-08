@@ -4854,6 +4854,47 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                             }
                             other => crate::outputs::RestoreError::Invalid(other.to_string()),
                         })?;
+                        let (pathset, content) = proof.shared_index().ok_or_else(|| {
+                            crate::outputs::RestoreError::Invalid("unshareable pathset".into())
+                        })?;
+                        let signature = proof.signature(key);
+                        let expected_hash = &result.shared_origins[&proof.digest()].proof_hash;
+                        let found = client
+                            .find(
+                                key,
+                                vec![crate::pass::Probe {
+                                    pathset: pathset.id,
+                                    content,
+                                }],
+                                deadline,
+                            )
+                            .map_err(|error| {
+                                crate::outputs::RestoreError::Invalid(error.to_string())
+                            })?;
+                        let mut live = false;
+                        for pass in found {
+                            if pass.signature != signature {
+                                continue;
+                            }
+                            if let Some(origin) = pass.contested_by {
+                                vetoed.insert(signature.clone(), origin.clone());
+                                result
+                                    .contested_signatures
+                                    .insert(signature.clone(), origin);
+                            } else if pass.proof_hash == *expected_hash {
+                                live = true;
+                            }
+                        }
+                        if vetoed.contains_key(&signature) {
+                            return Err(crate::outputs::RestoreError::Invalid(
+                                "pass contested during output transfer".into(),
+                            ));
+                        }
+                        if !live {
+                            return Err(crate::outputs::RestoreError::Invalid(
+                                "shared pass expired during output transfer".into(),
+                            ));
+                        }
                         revalidate_after_wait(cx, &proof, true, true, deadline, None)
                             .map_err(crate::outputs::RestoreError::Invalid)?;
                         restore_candidate(cx, key, &proof, deadline)
@@ -6061,6 +6102,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                             *why = safe(&error);
                             *reason_code = "restore";
                             *hit_idx = None;
+                            RUNTIME.with(|runtime| {
+                                let mut runtime = runtime.borrow_mut();
+                                runtime.matched_signature = None;
+                                runtime.report.origin = None;
+                            });
                             failed = true;
                         }
                     }
@@ -9524,6 +9570,7 @@ mod restored_lookup_tests {
             .join(&hash[2..]);
         fs::write(&object, b"ho").unwrap();
         initialize_runtime(&o, false, false, false);
+        RUNTIME.with(|runtime| runtime.borrow_mut().matched_signature = Some("s-test".into()));
         let failed = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(failed.status, 0);
         assert!(matches!(failed.how, How::Untraced));
@@ -9536,6 +9583,7 @@ mod restored_lookup_tests {
             !RUNTIME.with(|runtime| runtime.borrow().matched_proof),
             "an unforced restore failure is not a forced proof match"
         );
+        assert!(RUNTIME.with(|runtime| runtime.borrow().matched_signature.is_none()));
         assert!(!root.join("out").exists());
 
         fs::write(&object, b"hi").unwrap();

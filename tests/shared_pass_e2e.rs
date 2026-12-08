@@ -56,6 +56,7 @@ struct State {
     find_probes: Vec<Vec<wire::Probe>>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
     rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
+    contest_during_blob: Option<String>,
     duplicate_find_contest: Option<bool>,
     fail_blob_put: bool,
     blob_put_calls: usize,
@@ -213,6 +214,12 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
         {
             let (_, path, body) = state.rewrite_during_blob.take().unwrap();
             fs::write(path, body).unwrap();
+        }
+        if state.contest_during_blob.as_deref() == Some(hash.as_str()) {
+            state.contest_during_blob = None;
+            for record in state.records.values_mut() {
+                record.contested = true;
+            }
         }
     }
     if state.unauthenticated {
@@ -1055,6 +1062,39 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
     let result = output(&b, &relay.path, script, &["--restore", "output"]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contest_during_blob_fetch_vetoes_the_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "contested-producer");
+    let consumer = workspace(&temp.0, "contested-consumer");
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    relay.state.lock().unwrap().contest_during_blob =
+        Some(blake3::hash(b"payload").to_hex().to_string());
+    let result = output(&consumer, &relay.path, script, &["--restore", "output"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .any(|record| record.contested));
 }
 
 #[test]
