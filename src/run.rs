@@ -4722,14 +4722,12 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             runtime.pass_preflight_started,
         )
     });
+    #[cfg(unix)]
+    let lookup_start = preflight_started.unwrap_or_else(Instant::now);
     #[cfg(not(unix))]
-    let preflight_started: Option<Instant> = None;
+    let lookup_start = Instant::now();
     let deadline = (seconds != 0)
-        .then(|| {
-            preflight_started
-                .unwrap_or_else(Instant::now)
-                .checked_add(Duration::from_secs(seconds))
-        })
+        .then(|| lookup_start.checked_add(Duration::from_secs(seconds)))
         .flatten();
     RUNTIME.with(|runtime| runtime.borrow_mut().lookup_deadline = deadline);
     if deadline.is_some_and(|end| Instant::now() >= end) {
