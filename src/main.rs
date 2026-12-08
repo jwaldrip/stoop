@@ -1668,9 +1668,9 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
             return 2;
         }
     }
-    // With a relay configured, run_core checks admission before reading hook records.
+    // Enabled sharing checks admission before reading hook records, including a missing socket.
     #[cfg(unix)]
-    let precheck_hook = crate::pass::Client::configured().is_none();
+    let precheck_hook = std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on");
     #[cfg(not(unix))]
     let precheck_hook = true;
     if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
