@@ -1340,10 +1340,6 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
                 next_cursor,
             }
         }
-        Ok((404, _)) => Response::Pathsets {
-            pathsets: Vec::new(),
-            next_cursor: None,
-        },
         Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
         _ => failure("unavailable", "pass service unavailable"),
     }
@@ -1988,16 +1984,24 @@ mod tests {
     }
 
     #[test]
-    fn absent_pathsets_are_a_cache_miss() {
+    fn absent_pathsets_fail_wide_not_as_a_cache_miss() {
         let (origin, service) = fake_service(404, Duration::ZERO);
         let server = fixture(origin);
-        assert_eq!(
+        assert!(matches!(
             pathsets(&server, "key".into(), None),
-            Response::Pathsets {
-                pathsets: Vec::new(),
-                next_cursor: None,
-            }
-        );
+            Response::Error { code, .. } if code == "unavailable"
+        ));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn an_unrouted_find_is_unavailable_not_an_empty_miss() {
+        let (origin, service) = fake_service(404, Duration::ZERO);
+        let server = fixture(origin);
+        assert!(matches!(
+            find(&server, "key".into(), Vec::new()),
+            Response::Error { code, .. } if code == "unavailable"
+        ));
         service.join().unwrap();
     }
 
