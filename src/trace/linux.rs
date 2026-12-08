@@ -217,6 +217,8 @@ enum Op {
     },
     /// getdents on an fd: the directory's entries were listed.
     List,
+    #[cfg(feature = "fault-injection")]
+    CoverageWrite,
     /// Descriptor operations used only by the whole-command cache guard.
     CloseFd,
     SeekFd,
@@ -1007,6 +1009,19 @@ fn run_inner<'a>(
         tbl.push((libc::SYS_seccomp, vec![Op::ShimSeccomp]));
         tbl.push((libc::SYS_ftruncate, vec![Op::Ftruncate { fd: 0 }]));
     }
+    #[cfg(feature = "fault-injection")]
+    if coverage_tap::requested() {
+        for nr in [
+            libc::SYS_write,
+            libc::SYS_writev,
+            libc::SYS_pwrite64,
+            libc::SYS_pwritev,
+            libc::SYS_pwritev2,
+        ] {
+            tbl.push((nr, vec![Op::CoverageWrite]));
+        }
+    }
+
     let shim_scope = events.and_then(|events| ShimScope::capture(events).ok());
     let shim_activity = events.map(|_| ShimActivity {
         uncertain: shim_scope.is_none(),
@@ -1058,6 +1073,8 @@ fn run_inner<'a>(
             libc::_exit(127);
         }
     }
+    #[cfg(feature = "fault-injection")]
+    let _coverage_capture = coverage_tap::start(pid, events);
 
     let mut tr = Tracer {
         ops: tbl.into_iter().collect(),
@@ -1200,6 +1217,9 @@ fn run_inner<'a>(
                 }
             }
         }
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::current(p);
+
         if tr.rec.is_some() {
             if tr.live_tasks.len() < MAX_EXEC_TASKS {
                 if tr.live_tasks.insert(p) {
@@ -1245,6 +1265,11 @@ fn run_inner<'a>(
         if syscall_exit || libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
             tr.after_topology_stop(p);
         }
+        #[cfg(feature = "fault-injection")]
+        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+            coverage_tap::exit(p);
+        }
+
         if libc::WIFEXITED(st) {
             tr.consumption_fds.retain(|(owner, _), _| *owner != p);
             tr.live_tasks.remove(&p);
@@ -1339,6 +1364,9 @@ fn run_inner<'a>(
                     tr.mark_shared_context();
                 }
                 let child = event_message(p);
+                #[cfg(feature = "fault-injection")]
+                coverage_tap::fork(p, child);
+
                 tr.note_vm_fork(p, child, event == libc::PTRACE_EVENT_VFORK);
                 if tr.rec.is_some() {
                     match child {
@@ -1354,6 +1382,9 @@ fn run_inner<'a>(
                 cont(p, 0);
             }
             e if e == libc::PTRACE_EVENT_EXEC => {
+                #[cfg(feature = "fault-injection")]
+                coverage_tap::exec(p, event_message(p));
+
                 tr.consumption_fds.retain(|(owner, _), _| *owner != p);
                 tr.pending_consumption.remove(&p);
                 tr.shared_vm_tasks.remove(&p);
@@ -2177,6 +2208,15 @@ fn record_touch(
     route_physical: bool,
     fifo_allowed: bool,
 ) {
+    #[cfg(feature = "fault-injection")]
+    coverage_tap::observation(
+        &path,
+        read,
+        listed,
+        content,
+        rec.as_ref().map(|rec| (rec.ignore, rec.root.as_path())),
+    );
+
     let entry = t.touched.entry(path);
     let path = entry.key();
     if let (Some(rec), Some(seen)) = (rec, t.seen.as_mut()) {
@@ -2767,6 +2807,9 @@ impl Tracer<'_> {
         let Some((arch, result)) = syscall_exit_info(pid) else {
             return;
         };
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::outcome(pid, "consumption", Some(result));
+
         let Ok(fd) = i32::try_from(result) else {
             return;
         };
@@ -3002,6 +3045,9 @@ impl Tracer<'_> {
         let Some(result) = syscall_exit_result(pid) else {
             return;
         };
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::outcome(pid, "witness", Some(result));
+
         if self.shared_context {
             return;
         }
@@ -3325,6 +3371,9 @@ impl Tracer<'_> {
     }
 
     fn flag(&mut self, why: &str) {
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::tracer_flag(why);
+
         if self.t.unsound.len() < 16 && !self.t.unsound.iter().any(|u| u == why) {
             self.t.unsound.push(why.to_string());
         }
@@ -3378,6 +3427,9 @@ impl Tracer<'_> {
     }
 
     fn finish_shim_open(&mut self, pid: i32, result: Option<i64>) {
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::outcome(pid, "shim-open", result);
+
         let Some(name) = self.pending_shim_open.remove(&pid) else {
             return;
         };
@@ -3817,6 +3869,9 @@ impl Tracer<'_> {
         access: Access,
         nofollow: bool,
     ) -> Option<PathBuf> {
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::lexical(pid, &raw);
+
         let nofollow = nofollow
             && raw
                 .rsplit(|byte| *byte == b'/')
@@ -4326,6 +4381,9 @@ impl Tracer<'_> {
                 self.flag("could not read a path from the traced process");
                 return;
             };
+            #[cfg(feature = "fault-injection")]
+            coverage_tap::lexical(pid, &raw);
+
             if !open_how_is_private(pid, args[1], raw.len() as u64 + 1) {
                 self.flag("it used openat2 with unverified or shared path memory");
                 return;
@@ -4382,6 +4440,9 @@ impl Tracer<'_> {
     }
 
     fn finish_openat2(&mut self, pid: i32, result: Option<i64>) {
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::outcome(pid, "openat2", result);
+
         let Some(pending) = self.pending_openat2.remove(&pid) else {
             return;
         };
@@ -4445,6 +4506,11 @@ impl Tracer<'_> {
         let Some(p) = self.resolve(pid, args, dirfd, path, access, nofollow) else {
             return;
         };
+        #[cfg(feature = "fault-injection")]
+        if writes && p.extension().is_some_and(|extension| extension == "ndjson") {
+            coverage_tap::stream_open(pid, &p);
+        }
+
         if writes && self.shim_scope.is_some() {
             self.shim_open(pid, &p, flags.map(|index| args[index] as i32));
         }
@@ -4937,6 +5003,9 @@ impl Tracer<'_> {
             }
             return;
         }
+        #[cfg(feature = "fault-injection")]
+        coverage_tap::syscall(pid, nr);
+
         // A successful clone reports its ptrace event before the next syscall.
         // Reaching another entry with a marker means the clone failed.
         self.pending_path_shares.remove(&pid);
@@ -4955,6 +5024,8 @@ impl Tracer<'_> {
         };
         for op in ops {
             match op {
+                #[cfg(feature = "fault-injection")]
+                Op::CoverageWrite => coverage_tap::stream_write(pid, args[0] as i32),
                 Op::Open { dirfd, path, flags } => self.open(pid, &args, dirfd, path, flags),
                 Op::OpenAt2 => self.openat2(pid, &args),
                 Op::CloseFd => self.close_consumed(pid, args[0] as i32),
@@ -5063,6 +5134,11 @@ impl Tracer<'_> {
                 }
                 Op::List => {
                     let fd = args[0] as i32;
+                    #[cfg(feature = "fault-injection")]
+                    if std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).is_err() {
+                        coverage_tap::fault("directory descriptor could not be resolved");
+                    }
+
                     if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) {
                         record_touch(
                             &mut self.t,
@@ -6653,5 +6729,425 @@ for path in sys.argv[1:]:
         }
         assert!(observer.collecting);
         assert_eq!(observer.tasks.len(), 1);
+    }
+}
+
+// This capture is present only in fault-injection builds and is never a proof input.
+#[cfg(feature = "fault-injection")]
+mod coverage_tap {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{BufWriter, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use serde_json::{json, Value};
+
+    const MAX_EVENTS: u64 = 1_000_000;
+
+    thread_local! {
+        static TAP: RefCell<Option<Tap>> = const { RefCell::new(None) };
+    }
+
+    struct Process {
+        instance: u64,
+        image: u64,
+    }
+
+    struct Tap {
+        output: BufWriter<File>,
+        events: Option<std::path::PathBuf>,
+        root: i32,
+        current: i32,
+        syscall: i64,
+        next_instance: u64,
+        processes: HashMap<i32, Process>,
+        tasks: HashMap<i32, i32>,
+        task_syscalls: HashMap<i32, i64>,
+        task_paths: HashMap<i32, Vec<u8>>,
+        count: u64,
+        bad: bool,
+        root_exited: bool,
+    }
+
+    pub(super) struct Guard;
+
+    fn hex(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut result = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            result.push(DIGITS[(byte >> 4) as usize] as char);
+            result.push(DIGITS[(byte & 15) as usize] as char);
+        }
+        result
+    }
+
+    fn tgid(tid: i32) -> Option<i32> {
+        fs::read_to_string(format!("/proc/{tid}/status"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("Tgid:")?.trim().parse().ok())
+    }
+
+    impl Tap {
+        fn emit(&mut self, event: Value) {
+            if self.count >= MAX_EVENTS {
+                self.bad = true;
+                return;
+            }
+            self.count += 1;
+            if serde_json::to_writer(&mut self.output, &event).is_err()
+                || self.output.write_all(b"\n").is_err()
+            {
+                self.bad = true;
+            }
+        }
+
+        fn task(&mut self, tid: i32) -> Option<(i32, u64, u64)> {
+            if !self.tasks.contains_key(&tid) && self.tasks.len() >= 16_384 {
+                self.bad = true;
+                return None;
+            }
+            let pid = match self.tasks.get(&tid).copied().or_else(|| tgid(tid)) {
+                Some(pid) => pid,
+                None => {
+                    self.bad = true;
+                    return None;
+                }
+            };
+            self.tasks.insert(tid, pid);
+            let process = self.processes.entry(pid).or_insert_with(|| {
+                self.next_instance += 1;
+                Process {
+                    instance: self.next_instance,
+                    image: 0,
+                }
+            });
+            Some((pid, process.instance, process.image))
+        }
+
+        fn finish(&mut self) {
+            let complete = !self.bad
+                && self.root_exited
+                && self.tasks.is_empty()
+                && self.output.flush().is_ok();
+            let end = json!({
+                "t": "end",
+                "complete": complete,
+                "events": self.count,
+                "root_exited": self.root_exited,
+                "remaining_tasks": self.tasks.len()
+            });
+            let _ = serde_json::to_writer(&mut self.output, &end);
+            let _ = self.output.write_all(b"\n");
+            let _ = self.output.flush();
+        }
+    }
+
+    pub(super) fn start(root: i32, events: Option<&Path>) -> Guard {
+        if let Some(path) = std::env::var_os("STOOP_TEST_TRACE_TAP") {
+            if let Ok(output) = OpenOptions::new().write(true).create_new(true).open(path) {
+                let mut tap = Tap {
+                    output: BufWriter::new(output),
+                    events: events.map(Path::to_path_buf),
+                    root,
+                    current: root,
+                    syscall: -1,
+                    next_instance: 1,
+                    processes: HashMap::from([(
+                        root,
+                        Process {
+                            instance: 1,
+                            image: 0,
+                        },
+                    )]),
+                    tasks: HashMap::from([(root, root)]),
+                    task_syscalls: HashMap::new(),
+                    task_paths: HashMap::new(),
+                    count: 0,
+                    bad: false,
+                    root_exited: false,
+                };
+                tap.emit(json!({
+                    "t": "start", "schema": 1, "pid": root, "instance": 1,
+                    "events_hex": events.map(|path| hex(path.as_os_str().as_bytes()))
+                }));
+                TAP.with(|slot| *slot.borrow_mut() = Some(tap));
+            }
+        }
+        Guard
+    }
+
+    pub(super) fn requested() -> bool {
+        std::env::var_os("STOOP_TEST_TRACE_TAP").is_some()
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TAP.with(|slot| {
+                if let Some(mut tap) = slot.borrow_mut().take() {
+                    tap.finish();
+                }
+            });
+        }
+    }
+
+    fn with_tap(f: impl FnOnce(&mut Tap)) {
+        TAP.with(|slot| {
+            if let Some(tap) = slot.borrow_mut().as_mut() {
+                f(tap);
+            }
+        });
+    }
+
+    pub(super) fn current(tid: i32) {
+        with_tap(|tap| {
+            tap.current = tid;
+            tap.syscall = tap.task_syscalls.get(&tid).copied().unwrap_or(-1);
+        });
+    }
+
+    pub(super) fn syscall(tid: i32, nr: i64) {
+        with_tap(|tap| {
+            tap.current = tid;
+            tap.syscall = nr;
+            tap.task_syscalls.insert(tid, nr);
+            tap.task_paths.remove(&tid);
+        });
+    }
+
+    pub(super) fn lexical(tid: i32, raw: &[u8]) {
+        with_tap(|tap| {
+            tap.task_paths.insert(tid, raw.to_vec());
+        });
+    }
+
+    pub(super) fn fork(parent_tid: i32, child: Option<i32>) {
+        with_tap(|tap| {
+            let Some(child_tid) = child else {
+                tap.bad = true;
+                return;
+            };
+            let Some((parent_pid, parent_instance, parent_image)) = tap.task(parent_tid) else {
+                return;
+            };
+            let Some((pid, instance, image)) = tap.task(child_tid) else {
+                return;
+            };
+            tap.emit(json!({
+                "t": "fork", "tid": parent_tid, "pid": parent_pid,
+                "instance": parent_instance, "image": parent_image,
+                "child_tid": child_tid, "child_pid": pid, "child_instance": instance,
+                "child_image": image, "thread": pid == parent_pid
+            }));
+        });
+    }
+
+    pub(super) fn exec(tid: i32, former: Option<i32>) {
+        with_tap(|tap| {
+            let Some(former) = former else {
+                tap.bad = true;
+                return;
+            };
+            let Some((pid, instance, _)) = tap.task(tid) else {
+                return;
+            };
+            let Some(image_path) = fs::read_link(format!("/proc/{tid}/exe")).ok() else {
+                tap.bad = true;
+                return;
+            };
+            if former != tid {
+                tap.tasks.remove(&former);
+            }
+            let process = tap
+                .processes
+                .get_mut(&pid)
+                .expect("task registered process");
+            process.image += 1;
+            let image = process.image;
+            tap.emit(json!({
+                "t": "exec", "tid": tid, "former_tid": former, "pid": pid,
+                "instance": instance, "image": image,
+                "path_hex": hex(image_path.as_os_str().as_bytes())
+            }));
+        });
+    }
+
+    pub(super) fn exit(tid: i32) {
+        with_tap(|tap| {
+            let Some((pid, instance, image)) = tap.task(tid) else {
+                return;
+            };
+            tap.emit(
+                json!({"t": "exit", "tid": tid, "pid": pid, "instance": instance, "image": image}),
+            );
+            tap.tasks.remove(&tid);
+            tap.task_syscalls.remove(&tid);
+            tap.task_paths.remove(&tid);
+            if tid == tap.root {
+                tap.root_exited = true;
+            }
+            if !tap.tasks.values().any(|other| *other == pid) {
+                tap.processes.remove(&pid);
+            }
+        });
+    }
+
+    pub(super) fn stream_open(tid: i32, path: &Path) {
+        with_tap(|tap| {
+            let Some((pid, instance, image)) = tap.task(tid) else {
+                return;
+            };
+            tap.emit(json!({
+                "t": "stream_open", "tid": tid, "pid": pid, "instance": instance,
+                "image": image, "path_hex": hex(path.as_os_str().as_bytes())
+            }));
+        });
+    }
+
+    pub(super) fn stream_write(tid: i32, fd: i32) {
+        with_tap(|tap| {
+            let Some(events) = tap.events.as_deref() else {
+                return;
+            };
+            let Ok(path) = fs::read_link(format!("/proc/{tid}/fd/{fd}")) else {
+                return;
+            };
+            if !path.starts_with(events) || path.extension().is_none_or(|ext| ext != "ndjson") {
+                return;
+            }
+            let Some((pid, instance, image)) = tap.task(tid) else {
+                return;
+            };
+            tap.emit(json!({
+                "t": "stream_write", "tid": tid, "pid": pid, "instance": instance,
+                "image": image, "path_hex": hex(path.as_os_str().as_bytes())
+            }));
+        });
+    }
+
+    pub(super) fn observation(
+        path: &Path,
+        read: bool,
+        listed: bool,
+        content: bool,
+        policy: Option<(&crate::ignore::Ignore, &Path)>,
+    ) {
+        if !read && !listed {
+            return;
+        }
+        with_tap(|tap| {
+            let tid = tap.current;
+            let Some((pid, instance, image)) = tap.task(tid) else {
+                return;
+            };
+            let op = if listed {
+                "list"
+            } else if matches!(tap.syscall, libc::SYS_execve | libc::SYS_execveat) {
+                "exec"
+            } else if content {
+                "open"
+            } else {
+                "lookup"
+            };
+            let ignored = policy
+                .map(|(ignore, root)| ignore.is_ignored(&crate::pathutil::to_key(root, path)));
+            let lexical = tap.task_paths.get(&tid).map(|path| hex(path));
+            tap.emit(json!({
+                "t": "read", "tid": tid, "pid": pid, "instance": instance,
+                "image": image, "op": op, "path_hex": hex(path.as_os_str().as_bytes()),
+                "lexical_hex": lexical, "ignored": ignored
+            }));
+        });
+    }
+
+    pub(super) fn outcome(tid: i32, source: &'static str, result: Option<i64>) {
+        with_tap(|tap| {
+            let Some((pid, instance, image)) = tap.task(tid) else {
+                return;
+            };
+            let lexical = tap.task_paths.get(&tid).map(|path| hex(path));
+            tap.emit(json!({
+                "t": "outcome", "tid": tid, "pid": pid, "instance": instance, "image": image,
+                "source": source, "syscall": tap.syscall, "lexical_hex": lexical,
+                "success": result.map(|value| value >= 0),
+                "errno": result.and_then(|value| if value < 0 { value.checked_neg() } else { None })
+            }));
+        });
+    }
+
+    pub(super) fn fault(reason: &'static str) {
+        with_tap(|tap| {
+            tap.bad = true;
+            tap.emit(json!({"t": "fault", "reason": reason}));
+        });
+    }
+
+    fn capture_loss(reason: &str) -> bool {
+        [
+            "could not read a path",
+            "could not resolve a relative path",
+            "could not resolve a process path alias",
+            "too many links while resolving a path",
+            "it executed an unkeyable file descriptor",
+            "it accessed an unkeyable descriptor alias",
+            "it accessed a deleted directory through a file descriptor",
+            "could not resolve a shebang interpreter",
+            "could not resolve an ELF interpreter",
+            "could not inspect an ELF interpreter",
+            "it opened a file by handle",
+            "it attempted to create an untraced child",
+            "it attempted to change namespaces",
+            "it attempted to change its filesystem root",
+            "it attempted to change mount topology",
+            "it traced another process",
+            "it wrote another process's memory",
+            "it opened a process memory file for writing",
+            "it opened /dev/userfaultfd",
+            "it used a userfaultfd ioctl",
+            "a seccomp notification listener could not be inspected",
+            "it installed a seccomp notification listener",
+            "it used openat2",
+            "openat2 path resolution",
+            "could not inspect the syscall",
+            "tracer wait ",
+        ]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+            || reason.contains("foreign syscall ABI")
+    }
+
+    pub(super) fn tracer_flag(reason: &str) {
+        if capture_loss(reason) {
+            fault("tracer could not capture or attribute an observation");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn capture_loss_flags_reject() {
+            for reason in [
+                "it attempted to create an untraced child",
+                "it opened a file by handle, which the tracer cannot follow",
+                "too many links while resolving a path",
+                "it executed an unkeyable file descriptor",
+                "it accessed an unkeyable descriptor alias",
+                "it accessed a deleted directory through a file descriptor",
+                "could not resolve a shebang interpreter",
+                "could not resolve an ELF interpreter",
+                "could not inspect an ELF interpreter",
+                "could not inspect the syscall ABI and arguments",
+                "a seccomp notification listener could not be inspected",
+                "it installed a seccomp notification listener, which can run system calls the tracer never sees",
+                "it ran code under a foreign syscall ABI",
+            ] {
+                assert!(super::capture_loss(reason), "{reason}");
+            }
+            assert!(!super::capture_loss(
+                "it wrote a GitHub Actions file command"
+            ));
+        }
     }
 }
