@@ -791,20 +791,21 @@ fn explicit_key_cannot_discover_a_matching_automatic_pass() {
 
 #[test]
 fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
-    for responsive in [true, false] {
+    for mode in ["denied", "disconnected", "missing"] {
         let temp = Temp::new();
         let mut relay = Relay::new(temp.0.join("relay.sock"));
         let root = workspace(&temp.0, "denied");
         let hooks = root.join(".stoop/hooks-v1.json");
         fs::create_dir_all(hooks.parent().unwrap()).unwrap();
         fs::write(&hooks, b"unreadable hook records").unwrap();
-        if responsive {
+        if mode == "denied" {
             relay.state.lock().unwrap().unauthenticated = true;
         } else {
             relay.shutdown();
         }
         let status = root.join("status.jsonl");
-        let result = support::command("/bin/sh")
+        let mut launcher = support::command("/bin/sh");
+        launcher
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/tmp")
@@ -828,9 +829,11 @@ fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
                 "sh",
                 "--files",
                 "{changed}",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        if mode == "missing" {
+            launcher.env_remove("STOOP_PASS");
+        }
+        let result = launcher.output().unwrap();
         assert!(result.status.success(), "{}", stderr(&result));
         assert_eq!(result.stdout, b"args=0\n", "{}", stderr(&result));
         assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");

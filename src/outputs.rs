@@ -3072,6 +3072,54 @@ mod unix {
         RootState::Differs(format!("{} changed", root.root))
     }
 
+    fn validate_routes_before_fetch(
+        repository: &File,
+        restore: &Restore,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), RestoreError> {
+        let mut absent = None;
+        let mut present = None;
+        for root in &restore.roots {
+            check_deadline(deadline)?;
+            let invalid =
+                || RestoreError::Invalid(format!("output {root} differs: {root} changed"));
+            let mut parent = repository.try_clone().map_err(|_| invalid())?;
+            let mut parts = Path::new(root).components().peekable();
+            while let Some(part) = parts.next() {
+                check_deadline(deadline)?;
+                let name = part.as_os_str();
+                let stat = match stat_at(&parent, name) {
+                    Ok(stat) => stat,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        absent.get_or_insert(root.as_str());
+                        break;
+                    }
+                    Err(_) => return Err(invalid()),
+                };
+                let kind = stat.st_mode & libc::S_IFMT;
+                if parts.peek().is_some() {
+                    if kind != libc::S_IFDIR {
+                        return Err(invalid());
+                    }
+                    parent = dir_at(&parent, name, false, true, format_args!("{root}"))
+                        .map_err(|_| invalid())?;
+                } else {
+                    if kind != libc::S_IFDIR && kind != libc::S_IFREG {
+                        return Err(invalid());
+                    }
+                    present.get_or_insert(root.as_str());
+                }
+            }
+        }
+        check_deadline(deadline)?;
+        if let (Some(present), Some(absent)) = (present, absent) {
+            return Err(RestoreError::Invalid(format!(
+                "outputs are partly in place: {present} is present and {absent} is absent"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) struct RestorePlan {
         repository: File,
         store: Store,
@@ -3259,29 +3307,44 @@ mod unix {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(root)
             .map_err(|error| format!("cannot restore {first}: {error}"))?;
-        let store = Store::open_mode(root, proof_store, outputs, explicit, false, None, deadline)
-            .map_err(|error| {
-                if check_deadline(deadline).is_err() {
-                    RestoreError::Expired
-                } else if error == MISSING_STORE
+        let store = match Store::open_mode(
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            false,
+            None,
+            deadline,
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                check_deadline(deadline)?;
+                if error == MISSING_STORE
                     && matches!(fs::symlink_metadata(outputs), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 {
-                    RestoreError::MissingCas(format!(
+                    validate_routes_before_fetch(&repository, restore, deadline)?;
+                    return Err(RestoreError::MissingCas(format!(
                         "cannot restore {first}: manifest {} is not in the outputs store",
                         restore.manifest
-                    ))
-                } else {
-                    let detail = error
-                        .strip_prefix("could not write the outputs store: ")
-                        .unwrap_or(&error);
-                    RestoreError::Invalid(format!(
-                        "cannot restore {first}: could not read the outputs store: {detail}"
-                    ))
+                    )));
                 }
-            })?;
+                let detail = error
+                    .strip_prefix("could not write the outputs store: ")
+                    .unwrap_or(&error);
+                return Err(RestoreError::Invalid(format!(
+                    "cannot restore {first}: could not read the outputs store: {detail}"
+                )));
+            }
+        };
         check_deadline(deadline)?;
         let parse_budget = ParseBudget::default();
-        let manifest = load_manifest(&store, proof, key, &parse_budget, deadline)?;
+        let manifest = match load_manifest(&store, proof, key, &parse_budget, deadline) {
+            Err(RestoreError::MissingCas(message)) => {
+                validate_routes_before_fetch(&repository, restore, deadline)?;
+                return Err(RestoreError::MissingCas(message));
+            }
+            result => result?,
+        };
         let mut budget = WalkBudget::new(limit);
         budget.deadline = deadline;
         let fixed = 64 * 1024 + manifest.roots.len() * std::mem::size_of::<Root>() * 2;
@@ -3999,6 +4062,22 @@ mod unix {
             assert!(matches!(
                 plan_until(&fixture, &proof, None),
                 Err(RestoreError::MissingCas(_))
+            ));
+            std::os::unix::fs::symlink(fixture.0.join("untrusted"), fixture.0.join("a")).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_file(fixture.0.join("a")).unwrap();
+            let missing_store = Fixture::new();
+            std::os::unix::fs::symlink(
+                missing_store.0.join("untrusted"),
+                missing_store.0.join("a"),
+            )
+            .unwrap();
+            assert!(matches!(
+                plan_until(&missing_store, &proof, None),
+                Err(RestoreError::Invalid(_))
             ));
             proof.restore.as_mut().unwrap().roots[0] = "../escape".into();
             assert!(matches!(

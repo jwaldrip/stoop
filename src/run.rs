@@ -3023,6 +3023,19 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 runtime.pass_preflight_started = Some(preflight_started);
                 runtime.pass_preflight = Some((preflight_key, preflight));
             });
+        } else if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+            RUNTIME.with(|runtime| {
+                let mut runtime = runtime.borrow_mut();
+                runtime.pass_unauthenticated = true;
+                runtime.report.record = false;
+                runtime.report.reason = "pass store unavailable".into();
+                runtime.report.reason_code = "pass-store-unavailable";
+            });
+            if !o.quiet {
+                eprintln!(
+                    "stoop: pass store unavailable (missing socket); running without a proof"
+                );
+            }
         }
     }
     let env_restore = std::env::var_os("STOOP_RESTORE");
