@@ -4653,45 +4653,46 @@ fn restore_candidate(
 }
 
 #[cfg(unix)]
-fn revalidate_after_fetch(
+fn revalidate_after_wait(
     cx: &RunCx<'_>,
     proof: &Proof,
+    shared: bool,
+    restoring: bool,
     deadline: Option<Instant>,
+    control: Option<&LookupControl>,
 ) -> Result<(), String> {
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err("lookup deadline expired".into());
     }
     if !verify(cx.root, &proof.inputs, true).is_empty() {
-        return Err("input changed during shared output transfer".into());
+        return Err("input changed during pass lookup".into());
     }
-    let (pathset, content) = proof.shared_index().ok_or("unshareable pathset")?;
-    if crate::proof::pathset_content(cx.root, &pathset).as_deref() != Some(content.as_str()) {
-        return Err("input or prior changed during shared output transfer".into());
+    if shared {
+        let (pathset, content) = proof.shared_index().ok_or("unshareable pathset")?;
+        if crate::proof::pathset_content(cx.root, &pathset).as_deref() != Some(content.as_str()) {
+            return Err("input or prior changed during pass lookup".into());
+        }
+    }
+    if !restoring && !verify(cx.root, &proof.outputs, true).is_empty() {
+        return Err("output changed during pass lookup".into());
+    }
+    if !units::universe::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient)
+        .is_ok_and(|current| same_ignore_patterns(&proof.ignore, &current))
+    {
+        return Err("ignore rules changed during pass lookup".into());
     }
     if proof
         .removed
         .iter()
         .any(|path| !removed_path_absent(cx.root, path))
     {
-        return Err("removed output appeared during shared output transfer".into());
+        return Err("removed output appeared during pass lookup".into());
     }
     if !proof.probes.is_empty() || !cx.o.probes.is_empty() {
-        let fresh = run_probes_until(&cx.o.probes, cx.cwd, cx.o.quiet, deadline, None)
-            .map_err(|_| "probe failed during shared output transfer")?;
+        let fresh = run_probes_until(&cx.o.probes, cx.cwd, cx.o.quiet, deadline, control)
+            .map_err(|_| "probe failed during pass lookup")?;
         if fresh != proof.probes {
-            return Err("probe changed during shared output transfer".into());
-        }
-    }
-    if let Some(identity) = &cx.o.shell_identity {
-        let unchanged = cx.o.argv.get(6).is_some_and(|script| {
-            let path = absolutize(cx.cwd, Path::new(script));
-            crate::input::identify(&path, true, false)
-                .as_deref()
-                .and_then(file_hash)
-                == Some(identity.body_hash.as_str())
-        });
-        if !unchanged {
-            return Err("shell script changed during shared output transfer".into());
+            return Err("probe changed during pass lookup".into());
         }
     }
     if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -4853,7 +4854,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                             }
                             other => crate::outputs::RestoreError::Invalid(other.to_string()),
                         })?;
-                        revalidate_after_fetch(cx, &proof, deadline)
+                        revalidate_after_wait(cx, &proof, true, true, deadline, None)
                             .map_err(crate::outputs::RestoreError::Invalid)?;
                         restore_candidate(cx, key, &proof, deadline)
                     })()
@@ -5749,6 +5750,18 @@ fn lookup_worker(
                                 }
                                 break;
                             }
+                        }
+                        if let Err(reason) = revalidate_after_wait(
+                            cx,
+                            p,
+                            source.is_some(),
+                            candidate.is_some(),
+                            deadline,
+                            Some(control),
+                        ) {
+                            why = reason;
+                            reason_code = "input";
+                            continue;
                         }
                     } else if source.is_some() {
                         continue;

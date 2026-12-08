@@ -680,6 +680,32 @@ fn shared_rechecks_inputs_after_index_match() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn input_changed_during_revocation_query_cannot_skip() {
+    for local in [true, false] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "find-producer");
+        let consumer = workspace(&temp.0, "find-consumer");
+        recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+        let root = if local { &producer } else { &consumer };
+        relay.state.lock().unwrap().rewrite_during_find =
+            Some((root.join("input"), b"changed during find".to_vec()));
+        let result = output(root, &relay.path, SCRIPT, &[]);
+        assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+        assert_eq!(
+            fs::read(root.join("input")).unwrap(),
+            b"changed during find"
+        );
+        assert!(
+            !stderr(&result).contains("stoop: skip"),
+            "{}",
+            stderr(&result)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn misindexed_proof_with_different_write_prior_cannot_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
