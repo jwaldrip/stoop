@@ -4589,6 +4589,11 @@ struct LookupControl {
     preflight: PassPreflight,
 }
 
+struct LookupRejections<'a> {
+    restore: &'a HashMap<String, String>,
+    vetoes: &'a HashMap<String, crate::pass::Origin>,
+}
+
 impl LookupControl {
     fn abandon(&self) {
         self.abandoned.store(true, Ordering::SeqCst);
@@ -4790,8 +4795,10 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                     record,
                     deadline,
                     &worker_control,
-                    &ignored,
-                    &prior_vetoes,
+                    LookupRejections {
+                        restore: &ignored,
+                        vetoes: &prior_vetoes,
+                    },
                     &runtime_hooks,
                 );
                 let _ = send.send(result);
@@ -5236,10 +5243,11 @@ fn lookup_worker(
     record: bool,
     deadline: Option<Instant>,
     control: &LookupControl,
-    rejected: &HashMap<String, String>,
-    prior_vetoes: &HashMap<String, crate::pass::Origin>,
+    rejections: LookupRejections<'_>,
     runtime_hooks: &[&'static str],
 ) -> LookupResult {
+    let rejected = rejections.restore;
+    let prior_vetoes = rejections.vetoes;
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
         while !control.abandoned.load(Ordering::SeqCst)
