@@ -2050,16 +2050,17 @@ fn plain_with_edits(
             command.env(name, value);
         }
     }
-    let status = match command.status() {
-        Ok(s) => crate::sys::exit_code(s),
+    let (status, kind) = match command.status() {
+        Ok(s) => (crate::sys::exit_code(s), crate::sys::exit_kind(s)),
         Err(e) => {
             eprintln!(
                 "stoop: cannot run {}: {e}",
                 safe(&argv[0].to_string_lossy())
             );
-            127
+            (127, trace::ExitKind::Unknown)
         }
     };
+    set_exit_kind(kind);
     command_finished(started, status);
     RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(milliseconds(started)));
     status
@@ -2092,6 +2093,7 @@ fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
         }
     };
     RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
+    set_exit_kind(diagnostic.trace.exit_kind);
     command_finished(started, diagnostic.trace.status);
     for line in trace::macos::report(&diagnostic, paths, raw) {
         eprintln!("stoop: {line}");
@@ -2178,6 +2180,7 @@ struct Runtime {
     plain_argv: Vec<OsString>,
     store: Option<PathBuf>,
     launched: bool,
+    exit_kind: trace::ExitKind,
     unit_run: bool,
     diagnostic: bool,
     lookup_timed_out: bool,
@@ -2325,6 +2328,12 @@ pub(crate) fn tracer_armed() {
     if let LaunchState::Running { traced, .. } = &mut state.state {
         *traced = true;
     }
+}
+
+/// Records how the command that just finished ended, before `command_finished`. The status
+/// alone cannot say: a normal exit with code 130 and a kill by signal 2 both report 130.
+fn set_exit_kind(kind: trace::ExitKind) {
+    RUNTIME.with(|runtime| runtime.borrow_mut().exit_kind = kind);
 }
 
 fn command_finished(started: Instant, status: i32) {
@@ -2818,7 +2827,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         && !runtime.pass_unauthenticated
         && shareable_key
         && runtime.launched
-        && (1..128).contains(&outcome.status)
+        && outcome.status != 0
+        && runtime.exit_kind == trace::ExitKind::Exited
     {
         if let (Some(client), Some(signature)) = (
             crate::pass::Client::configured(),
@@ -6964,6 +6974,7 @@ pub(crate) fn launch_traced(
                 }
             }
             trace.socket_root_snapshot = root_snapshot;
+            set_exit_kind(trace.exit_kind);
             command_finished(started, trace.status);
         }
         Err(_) => command_not_started(started, previously_started),

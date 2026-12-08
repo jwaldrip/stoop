@@ -938,6 +938,48 @@ fn failed_full_run_contests_signature_and_next_reader_runs() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contradiction_follows_how_the_command_ended_not_its_number() {
+    // A normal exit keeps its own code however high, so 128, 143 and 255 contest the pass.
+    // Death by a signal reports the same kind of number and must not.
+    let script = "cat input >/dev/null; if [ \"$FAIL\" = 1 ]; then \
+        if [ \"$CODE\" = sig ]; then kill -TERM $$; fi; exit $CODE; fi; printf ran";
+    for (code, contested) in [
+        ("1", true),
+        ("127", true),
+        ("128", true),
+        ("143", true),
+        ("200", true),
+        ("255", true),
+        ("sig", false),
+    ] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let a = workspace(&temp.0, "a");
+        recorded(&output(&a, &relay.path, script, &[]));
+        let failed = command(&a, &relay.path, script, &[])
+            .env("STOOP_FULL", "1")
+            .env("FAIL", "1")
+            .env("CODE", code)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{code}: {}", stderr(&failed));
+        assert_eq!(
+            relay
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .values()
+                .any(|record| record.contested),
+            contested,
+            "{code}: {}",
+            stderr(&failed)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn contest_from_clean_consumer_vetoes_warm_local_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
