@@ -1697,12 +1697,21 @@ fn check_node_yarn_pnp_preload_order(recording: bool) {
         "{output}"
     );
     if recording && tracer() {
-        assert!(output.contains("stoop: recorded"), "{output}");
-        let second = success(&fixture.run(&argv, &env));
+        #[cfg(target_os = "macos")]
         assert!(
-            second.contains("stoop: skip") && !second.contains("LOCAL_DATE="),
-            "{second}"
+            output.contains("not recorded")
+                && output.contains("guard: thread guard: second syscall thread"),
+            "{output}"
         );
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(output.contains("stoop: recorded"), "{output}");
+            let second = success(&fixture.run(&argv, &env));
+            assert!(
+                second.contains("stoop: skip") && !second.contains("LOCAL_DATE="),
+                "{second}"
+            );
+        }
     }
 }
 

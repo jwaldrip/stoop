@@ -20,10 +20,6 @@
 //!   that moved during it.
 //! - It does not see environment reads. The recorder's scan of the inputs for variable names is
 //!   the same on every platform.
-//! - A shared mapping initially requested without `PROT_WRITE` is exempt when its descriptor
-//!   was identified as POSIX shared memory. Another thread can replace that descriptor before
-//!   `mmap` uses it; a subsequent `mprotect` or Mach VM protection change can make the resulting
-//!   file mapping writable. Neither protection upgrade is tracked here.
 //! - It does not see what a Mach service reads for a process (name resolution, preferences).
 //!   This is a standing blind spot, documented with the recorder.
 //!
@@ -199,7 +195,6 @@ enum FdWriteKind {
     Sequential,
     Positional,
     ClearAppend,
-    SharedMapReadOnly,
 }
 
 /// One record the tracer printed, checked and decoded.
@@ -291,7 +286,7 @@ struct Queued {
 #[derive(Clone)]
 enum Fd {
     File(FileFd),
-    SharedMemory { _name: Arc<str>, duplicated: bool },
+    SharedMemory { _name: Arc<str> },
 }
 
 impl Fd {
@@ -968,9 +963,12 @@ impl Observer {
                             }
                             "pwrite" | "pwrite_nocancel" | "pwritev" | "pwritev_nocancel"
                             | "mmap-shared" => FdWriteKind::Positional,
-                            "mmap-shared-read-only" => FdWriteKind::SharedMapReadOnly,
                             "clear-append" => FdWriteKind::ClearAppend,
-                            _ => FdWriteKind::Metadata,
+                            "fchmod" | "fchmod_extended" | "fchown" | "fchflags" | "futimes"
+                            | "fsetxattr" | "fremovexattr" | "fsetattrlist" => {
+                                FdWriteKind::Metadata
+                            }
+                            _ => return None,
                         },
                     },
                 ))
@@ -1308,13 +1306,7 @@ impl Observer {
             Record::ShmOpen { fd, name } => {
                 if let Some(member) = self.members.get_mut(&pid) {
                     member.forgotten_shared.remove(&fd);
-                    member.fds.insert(
-                        fd,
-                        Fd::SharedMemory {
-                            _name: name,
-                            duplicated: false,
-                        },
-                    );
+                    member.fds.insert(fd, Fd::SharedMemory { _name: name });
                 }
             }
             Record::Dup { old, new, is_dup2 } => {
@@ -1324,9 +1316,6 @@ impl Observer {
                         return;
                     }
                     if new == old {
-                        // `dup2(fd, fd)` is a successful no-op. Any other duplication returns a
-                        // fresh descriptor, so the same number means the source was closed and
-                        // reused underneath the call: the descriptor is not the one identified.
                         if !is_dup2 {
                             if self.trace.unsound.len() < MAX_REASONS {
                                 self.trace.unsound.push(format!(
@@ -1352,15 +1341,6 @@ impl Observer {
                             }
                             member.fds.remove(&new);
                             member.forgotten_shared.insert(new, "ambiguous duplication");
-                        }
-                        Some(Fd::SharedMemory { _name, .. }) => {
-                            member.fds.insert(
-                                new,
-                                Fd::SharedMemory {
-                                    _name,
-                                    duplicated: true,
-                                },
-                            );
                         }
                         Some(entry) => {
                             member.fds.insert(new, entry);
@@ -1405,26 +1385,8 @@ impl Observer {
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd));
-                if let Some(Fd::SharedMemory { duplicated, .. }) = entry {
-                    let duplicated = *duplicated;
-                    if matches!(kind, FdWriteKind::SharedMapReadOnly) {
-                        self.shared_example_fd.get_or_insert(fd);
-                        let guard = match self.members.get(&pid) {
-                            Some(member) if member.ambiguous => {
-                                Some("thread guard: equal timestamps")
-                            }
-                            Some(member)
-                                if duplicated
-                                    && (member.thread.is_none() || member.multiple_threads) =>
-                            {
-                                Some("ambiguous duplication")
-                            }
-                            _ => None,
-                        };
-                        if let Some(guard) = guard {
-                            self.fd_write_unknown(fd, guard);
-                        }
-                    } else if matches!(
+                if matches!(entry, Some(Fd::SharedMemory { .. })) {
+                    if matches!(
                         kind,
                         FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
                     ) {
@@ -1461,20 +1423,12 @@ impl Observer {
                         (Some(entry), FdWriteKind::Sequential) if !entry.append => {
                             self.shim_stream_destructive(&entry.path);
                         }
-                        (
-                            Some(entry),
-                            FdWriteKind::Positional
-                            | FdWriteKind::ClearAppend
-                            | FdWriteKind::SharedMapReadOnly,
-                        ) => {
+                        (Some(entry), FdWriteKind::Positional | FdWriteKind::ClearAppend) => {
                             self.shim_stream_destructive(&entry.path);
                         }
                         (
                             None,
-                            FdWriteKind::Metadata
-                            | FdWriteKind::Truncate
-                            | FdWriteKind::Positional
-                            | FdWriteKind::SharedMapReadOnly,
+                            FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional,
                         ) => {
                             let guard = self
                                 .members
@@ -6272,7 +6226,6 @@ mod tests {
             "pwritev_nocancel",
             "clear-append",
             "mmap-shared",
-            "mmap-shared-read-only",
         ] {
             let (_tree, mut observer, events) = shim_observer(operation);
             let event = events.join("1-0123456789abcdef.ndjson");
@@ -6301,19 +6254,14 @@ mod tests {
 
     #[test]
     fn shim_unseen_file_backed_mapping_remains_unsound() {
-        for operation in ["mmap-shared", "mmap-shared-read-only"] {
-            let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
-            feed(
-                &mut observer,
-                &[&format!("FDW\t0.10\t100\t77\t{operation}\t10")],
-            );
-            observer.settle();
-            assert!(observer
-                .trace
-                .unsound
-                .iter()
-                .any(|reason| reason.contains("fd 77; guard: unknown fd")));
-        }
+        let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
+        feed(&mut observer, &["FDW\t0.10\t100\t77\tmmap-shared\t10"]);
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 77; guard: unknown fd")));
     }
 
     #[test]
@@ -6354,7 +6302,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_shared_memory_mapping_is_exempt_after_a_second_thread() {
+    fn shared_memory_mapping_refuses_after_a_second_thread() {
         let (_tree, mut observer, _events) = shim_observer("shared-read-only");
         feed(
             &mut observer,
@@ -6362,16 +6310,16 @@ mod tests {
                 "THREAD\t0.1\t100\t10",
                 &shm(10, 100, 3, "object"),
                 "THREAD\t0.11\t100\t20",
-                "FDW\t0.12\t100\t3\tmmap-shared-read-only\t10",
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
                 "FDEND\t0.13\t100\t10",
             ],
         );
         observer.settle();
-        assert!(!observer
+        assert!(observer
             .trace
             .unsound
             .iter()
-            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+            .any(|reason| reason.contains("thread guard: second syscall thread")));
         assert!(observer.shared_pending.is_empty());
     }
 
@@ -6383,7 +6331,7 @@ mod tests {
             &[
                 &shm(10, 100, 3, "object"),
                 "THREAD\t0.11\t100\t10",
-                "FDW\t0.11\t100\t3\tmmap-shared-read-only\t10",
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
                 "FDEND\t0.12\t100\t10",
             ],
         );
@@ -6406,7 +6354,7 @@ mod tests {
                     &format!("THREAD\t0.{second}\t100\t20"),
                     &shm(10, 100, 3, "object"),
                     "DUP\t0.11\t100\t3\t4\tdup",
-                    "FDW\t0.13\t100\t4\tmmap-shared-read-only\t10",
+                    "FDW\t0.13\t100\t4\tmmap-shared\t10",
                     "FDEND\t0.14\t100\t10",
                 ],
             );
@@ -6415,7 +6363,7 @@ mod tests {
                 .trace
                 .unsound
                 .iter()
-                .any(|reason| reason.contains("fd 4; guard: ambiguous duplication")));
+                .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
         }
     }
 
@@ -6451,16 +6399,20 @@ mod tests {
                 &shm(10, 100, 3, "object"),
                 "THREAD\t0.11\t100\t20",
                 "DUP\t0.12\t100\t3\t3\tdup2",
-                "FDW\t0.13\t100\t3\tmmap-shared-read-only\t10",
+                "FDW\t0.13\t100\t3\tmmap-shared\t10",
                 "FDEND\t0.14\t100\t10",
             ],
         );
         observer.settle();
-        assert!(!observer
+        assert!(matches!(
+            observer.members[&100].fds.get(&3),
+            Some(Fd::SharedMemory { .. })
+        ));
+        assert!(observer
             .trace
             .unsound
             .iter()
-            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+            .any(|reason| reason.contains("thread guard: second syscall thread")));
     }
 
     #[test]
@@ -6473,8 +6425,6 @@ mod tests {
                     "THREAD\t0.1\t100\t10",
                     &shm(10, 100, 3, "object"),
                     &format!("DUP\t0.11\t100\t3\t3\t{operation}"),
-                    "FDW\t0.12\t100\t3\tmmap-shared-read-only\t10",
-                    "FDEND\t0.13\t100\t10",
                 ],
             );
             observer.settle();
@@ -6501,6 +6451,22 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fd_write_operation_is_unsound() {
+        for operation in ["mmap-shared-read-only", "unknown"] {
+            let (_tree, mut observer, _events) = shim_observer("unknown-fd-write-operation");
+            feed(
+                &mut observer,
+                &[&format!("FDW\t0.11\t100\t3\t{operation}\t10")],
+            );
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("could not be read")));
+        }
+    }
+
+    #[test]
     fn read_only_mapping_refuses_an_ambiguous_descriptor_order() {
         let (_tree, mut observer, _events) = shim_observer("shared-read-only-tie");
         feed(
@@ -6509,7 +6475,7 @@ mod tests {
                 "THREAD\t0.1\t100\t10",
                 "CLOSE\t0.10\t100\t3",
                 &shm(10, 100, 3, "object"),
-                "FDW\t0.11\t100\t3\tmmap-shared-read-only\t10",
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
                 "FDEND\t0.12\t100\t10",
             ],
         );
@@ -6544,6 +6510,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_mapping_refuses_a_duplicate_replacing_the_fd_before_return() {
+        let (_tree, mut observer, _events) = shim_observer("shared-swap-during-mmap");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "THREAD\t0.13\t100\t20",
+                "DUP\t0.14\t100\t4\t3\tdup2",
+                "FDEND\t0.15\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: second syscall thread")));
     }
 
     #[test]

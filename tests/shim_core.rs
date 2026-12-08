@@ -2411,7 +2411,7 @@ fn macos_writable_shared_memory_and_duplicates_record() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_read_only_shared_mapping_after_second_thread_records() {
+fn macos_read_only_shared_mapping_after_second_thread_refuses() {
     let Some(shell) = shell() else { return };
     let (fixture, args) = macos_reconciliation_fixture("shm-read-after-thread");
     let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
@@ -2419,10 +2419,11 @@ fn macos_read_only_shared_mapping_after_second_thread_records() {
     assert!(
         text.contains("SYSCALL_OK=shm-read-after-thread")
             && text.contains("EXERCISED=shm-read-after-thread")
-            && text.contains("stoop: recorded"),
+            && text.contains("not recorded")
+            && text.contains("guard: thread guard: second syscall thread"),
         "{text}"
     );
-    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
 }
 
 #[cfg(target_os = "macos")]
