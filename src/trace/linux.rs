@@ -9,7 +9,7 @@
 //! same stop, because the write is about to change it.
 
 use super::identity::{self, Observation, ReadBudget, Seen};
-use super::{AtomicLanding, ExecEvent, Scope, ShimActivity, Trace};
+use super::{AtomicLanding, ExecEvent, ExitKind, Scope, ShimActivity, Trace};
 use crate::ignore::Ignore;
 use crate::input::{file_id, hash_file, hash_file_with_identity, hash_file_with_oid};
 use crate::oid_attrs::is_absent;
@@ -1279,6 +1279,11 @@ fn run_inner<'a>(
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
                 tr.t.exec_failed = !root_execed;
+                tr.t.exit_kind = if root_execed {
+                    ExitKind::Exited
+                } else {
+                    ExitKind::Unknown
+                };
                 root_finished = true;
             }
             tr.cwds.remove(&p);
@@ -1295,6 +1300,7 @@ fn run_inner<'a>(
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = 128 + libc::WTERMSIG(st);
+                tr.t.exit_kind = ExitKind::Signaled;
                 root_finished = true;
             }
             tr.cwds.remove(&p);

@@ -73,7 +73,9 @@ fn seed_journal(fixture: &Fixture, script: &[u8]) {
     use std::io::Write;
 
     let mut hash = blake3::Hasher::new();
-    for field in [script, b"", b"", b""] {
+    hash.update(b"stoop-sh-key-v2\0");
+    let body_hash = blake3::hash(script);
+    for field in [body_hash.as_bytes().as_slice(), b"", b"", b""] {
         hash.update(&(field.len() as u64).to_le_bytes());
         hash.update(field);
     }

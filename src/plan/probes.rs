@@ -192,6 +192,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 argv: vec![],
                 cwd: Some(String::new()),
                 scope: None,
+                shell_identity: None,
                 provenance: Some(crate::trace::Provenance {
                     os: "linux".into(),
                     arch: "x86_64".into(),
@@ -1748,6 +1749,7 @@ fn control_break_it_fixtures_all_run() {
         argv: vec![],
         cwd: Some(String::new()),
         scope: None,
+        shell_identity: None,
         provenance: Some(crate::trace::Provenance {
             os: "linux".into(),
             arch: "x86_64".into(),

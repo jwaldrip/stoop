@@ -75,7 +75,14 @@ fn put_ref(repo: &Path, key: &str, data: &Value) {
 }
 fn sh_key(script: &str, job: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [script.as_bytes(), b"fixture", job.as_bytes(), b""] {
+    h.update(b"stoop-sh-key-v2\0");
+    let body_hash = blake3::hash(script.as_bytes());
+    for part in [
+        body_hash.as_bytes().as_slice(),
+        b"fixture",
+        job.as_bytes(),
+        b"",
+    ] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
