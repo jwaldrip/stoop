@@ -1074,11 +1074,7 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
             let _ = write!(
                 out,
                 "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n\tself->shmwait = 1;\n{TIME}{}}}\n\n",
-                pid_line(
-                    "FDW",
-                    "%d\\t%s\\t%llu",
-                    "(int)arg4, (arg2 & 0x2) != 0 ? \"mmap-shared\" : \"mmap-shared-read-only\", (uint64_t)tid",
-                )
+                pid_line("FDW", "%d\\t%s\\t%llu", "(int)arg4, \"mmap-shared\", (uint64_t)tid")
             );
         }
         if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
@@ -1126,7 +1122,7 @@ fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     if let Some(header) = probes(DUP_CALLS, available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0);\n\tself->isdup = 0;\n\tself->dupold = 0;\n}}\n\n"
+            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0, probefunc);\n\tself->isdup = 0;\n\tself->dupold = 0;\n}}\n\n"
         );
     }
 
@@ -1281,6 +1277,9 @@ mod tests {
         );
         assert!(shim.contains(&dup));
         assert!(unhooked.contains(&dup));
+        for program in [&shim, &unhooked] {
+            assert!(program.contains("self->dupold, (int)arg0, probefunc"));
+        }
         for name in ["fcntl", "fcntl_nocancel"] {
             let mut missing = available.clone();
             missing.remove(name);
@@ -1328,9 +1327,7 @@ mod tests {
         assert!(shim.contains(
             "syscall::mmap:entry\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/"
         ));
-        assert!(shim.contains(
-            "(int)arg4, (arg2 & 0x2) != 0 ? \"mmap-shared\" : \"mmap-shared-read-only\", (uint64_t)tid"
-        ));
+        assert!(shim.contains("(int)arg4, \"mmap-shared\", (uint64_t)tid"));
         assert!(!unhooked.contains("mmap-shared"));
         let mut missing = available;
         missing.remove("mmap");
