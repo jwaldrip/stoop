@@ -52,7 +52,8 @@ struct State {
     lie_index: bool,
     corrupt: Option<String>,
     publish_calls: usize,
-    pathset_keys: Vec<String>,
+    candidate_keys: Vec<String>,
+    find_probes: Vec<Vec<wire::Probe>>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
 }
 
@@ -110,7 +111,8 @@ impl Relay {
                         let gate = gate.clone();
                         thread::spawn(move || {
                             if let Ok(request) = wire::read_frame::<wire::Request>(&mut stream) {
-                                let preflight = matches!(&request, wire::Request::Pathsets { .. });
+                                let preflight =
+                                    matches!(&request, wire::Request::Candidates { .. });
                                 let response = serve(&server_state, request);
                                 if preflight {
                                     if let Some(gate) = gate {
@@ -188,8 +190,11 @@ fn error(code: &str) -> wire::Response {
 }
 fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
-    if let wire::Request::Pathsets { key, .. } = &request {
-        state.pathset_keys.push(key.clone());
+    if let wire::Request::Candidates { key, .. } = &request {
+        state.candidate_keys.push(key.clone());
+    }
+    if let wire::Request::Find { probes, .. } = &request {
+        state.find_probes.push(probes.clone());
     }
     if matches!(&request, wire::Request::Find { .. }) {
         if let Some((path, body)) = state.rewrite_during_find.take() {
@@ -200,6 +205,44 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
         return error("unauthenticated");
     }
     match request {
+        wire::Request::Candidates { key, cursor } => {
+            let mut records: Vec<_> = state
+                .records
+                .values()
+                .filter(|record| {
+                    record.envelope.key == key
+                        && cursor
+                            .as_ref()
+                            .is_none_or(|after| record.envelope.signature > *after)
+                })
+                .collect();
+            records.sort_by(|a, b| a.envelope.signature.cmp(&b.envelope.signature));
+            let next_cursor = if records.len() > wire::MAX_CANDIDATES_PER_PAGE {
+                records.truncate(wire::MAX_CANDIDATES_PER_PAGE);
+                records
+                    .last()
+                    .map(|record| record.envelope.signature.clone())
+            } else {
+                None
+            };
+            let candidates = records
+                .into_iter()
+                .map(|record| wire::Candidate {
+                    pass: wire::Pass {
+                        signature: record.envelope.signature.clone(),
+                        proof_hash: record.envelope.proof_hash.clone(),
+                        origin: origin(),
+                        contested_by: record.contested.then(origin),
+                    },
+                    pathset: record.envelope.pathset.clone(),
+                    content: record.envelope.content.clone(),
+                })
+                .collect();
+            wire::Response::Candidates {
+                candidates,
+                next_cursor,
+            }
+        }
         wire::Request::Pathsets { key, cursor } => {
             let mut sets = std::collections::BTreeMap::new();
             for record in state
@@ -584,6 +627,7 @@ fn shared_rechecks_inputs_after_index_match() {
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    relay.state.lock().unwrap().find_probes.clear();
     fs::write(b.join("input"), b"changed bytes").unwrap();
     relay.state.lock().unwrap().lie_index = true;
     let result = output(&b, &relay.path, SCRIPT, &[]);
@@ -593,6 +637,7 @@ fn shared_rechecks_inputs_after_index_match() {
         "{}",
         stderr(&result)
     );
+    assert!(relay.state.lock().unwrap().find_probes.is_empty());
 }
 
 #[test]
@@ -684,14 +729,14 @@ fn explicit_key_cannot_discover_a_matching_automatic_pass() {
         "{}",
         stderr(&result)
     );
-    relay.state.lock().unwrap().pathset_keys.clear();
+    relay.state.lock().unwrap().candidate_keys.clear();
     let other = workspace(&temp.0, "key-c");
     let named = output(&other, &relay.path, SCRIPT, &["--key", "unique-custom-key"]);
     assert_eq!(named.stdout, b"ran", "{}", stderr(&named));
     let state = relay.state.lock().unwrap();
-    assert!(!state.pathset_keys.is_empty());
+    assert!(!state.candidate_keys.is_empty());
     assert!(state
-        .pathset_keys
+        .candidate_keys
         .iter()
         .all(|key| key != "unique-custom-key"));
 }
@@ -976,7 +1021,12 @@ fn relay_disappearance_runs_despite_a_local_proof() {
         stderr(&result)
     );
     assert!(
-        stderr(&result).contains("could not publish pass"),
+        !stderr(&result).contains("could not publish pass"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(
+        !stderr(&result).contains("stoop: recorded"),
         "{}",
         stderr(&result)
     );

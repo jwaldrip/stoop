@@ -2169,10 +2169,7 @@ pub(crate) enum LaunchState {
 }
 
 #[cfg(unix)]
-type PassPreflight = Option<(
-    String,
-    Result<Vec<crate::pass::PathsetRef>, (String, String)>,
-)>;
+type PassPreflight = Option<(String, Result<(), (String, String)>)>;
 
 #[derive(Default)]
 struct Runtime {
@@ -3006,24 +3003,18 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             };
             let preflight_started = Instant::now();
             let preflight = client
-                .pathsets(&preflight_key, probe_deadline())
+                .preflight(&preflight_key, probe_deadline())
                 .map_err(|error| (error.code, error.message));
-            if let Err((code, message)) = &preflight {
-                let cannot_authenticate = code == "unauthenticated"
-                    || ID_TOKEN_VARS
-                        .iter()
-                        .any(|name| id_token_string(name).is_none());
-                if cannot_authenticate {
-                    RUNTIME.with(|runtime| {
-                        let mut runtime = runtime.borrow_mut();
-                        runtime.pass_unauthenticated = true;
-                        runtime.report.record = false;
-                        runtime.report.reason = "pass store unavailable or unauthenticated".into();
-                        runtime.report.reason_code = "pass-store-unavailable";
-                    });
-                    if !o.quiet {
-                        eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
-                    }
+            if let Err((_, message)) = &preflight {
+                RUNTIME.with(|runtime| {
+                    let mut runtime = runtime.borrow_mut();
+                    runtime.pass_unauthenticated = true;
+                    runtime.report.record = false;
+                    runtime.report.reason = "pass store unavailable or unauthenticated".into();
+                    runtime.report.reason_code = "pass-store-unavailable";
+                });
+                if !o.quiet {
+                    eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
                 }
             }
             RUNTIME.with(|runtime| {
@@ -5052,64 +5043,68 @@ struct SharedCandidates {
 }
 
 #[cfg(unix)]
+struct SharedBlobBudget<'a> {
+    bytes: Vec<u8>,
+    remaining: &'a mut usize,
+}
+
+#[cfg(unix)]
+impl std::io::Write for SharedBlobBudget<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > *self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shared proof metadata budget exceeded",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        *self.remaining -= bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn shared_candidates(
     client: &crate::pass::Client,
     key: &str,
     o: &Opts,
     root: &Path,
-    pathsets: Vec<crate::pass::PathsetRef>,
     existing: &BTreeSet<String>,
     deadline: Option<Instant>,
 ) -> Result<SharedCandidates, crate::pass::CallError> {
-    let mut probes = Vec::with_capacity(pathsets.len());
-    for reference in pathsets {
-        if !reference.valid() {
-            return Err(crate::pass::CallError {
-                code: "invalid".into(),
-                message: "invalid pathset reference".into(),
-            });
-        }
-        let mut bytes = Vec::new();
-        client.get_blob(&reference.blob_hash, &mut bytes, deadline)?;
-        let paths = serde_json::from_slice(&bytes).map_err(|error| crate::pass::CallError {
-            code: "invalid".into(),
-            message: error.to_string(),
-        })?;
-        let pathset = crate::pass::Pathset {
-            id: reference.id,
-            paths,
-        };
-        if let Some(content) = crate::proof::pathset_content(root, &pathset) {
-            probes.push(crate::pass::Probe {
-                pathset: pathset.id,
-                content,
-            });
-        }
-    }
+    let candidates = client.candidates(key, deadline)?;
     let mut shared = SharedCandidates {
         proofs: Vec::new(),
         origins: HashMap::new(),
         contested: HashMap::new(),
     };
-    let found = client.find(key, probes.clone(), deadline)?;
-    for pass in &found {
-        if let Some(origin) = &pass.contested_by {
+    for candidate in &candidates {
+        if let Some(origin) = &candidate.pass.contested_by {
             shared
                 .contested
-                .insert(pass.signature.clone(), origin.clone());
+                .insert(candidate.pass.signature.clone(), origin.clone());
         }
     }
     let mut seen = BTreeSet::new();
-    for pass in found {
+    let mut remaining = (2 * crate::pass::MAX_BLOB_SIZE) as usize;
+    for candidate in candidates {
+        let pass = candidate.pass;
         if shared.contested.contains_key(&pass.signature)
             || existing.contains(&pass.signature)
-            || !seen.insert(pass.signature.clone())
+            || !seen.insert(pass.proof_hash.clone())
         {
             continue;
         }
-        let mut bytes = Vec::new();
-        client.get_blob(&pass.proof_hash, &mut bytes, deadline)?;
-        let Some((proof, encoded_argv)) = Proof::from_shared(&bytes) else {
+        let mut blob = SharedBlobBudget {
+            bytes: Vec::new(),
+            remaining: &mut remaining,
+        };
+        client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+        let Some((proof, encoded_argv)) = Proof::from_shared(&blob.bytes) else {
             continue;
         };
         if proof.created > now().saturating_add(600) {
@@ -5118,15 +5113,18 @@ fn shared_candidates(
         let Some(argv) = decode_shared_argv(&proof, encoded_argv) else {
             continue;
         };
-        let indexed = proof.shared_index().is_some_and(|(pathset, content)| {
-            probes
-                .iter()
-                .any(|probe| probe.pathset == pathset.id && probe.content == content)
-        });
-        if !indexed
-            || !shared_invocation_matches(o, key, &proof, &argv)
+        if !shared_invocation_matches(o, key, &proof, &argv)
             || proof.signature(key) != pass.signature
         {
+            continue;
+        }
+        let Some((pathset, content)) = proof.shared_index() else {
+            continue;
+        };
+        if pathset.id != candidate.pathset.id || content != candidate.content {
+            continue;
+        }
+        if crate::proof::pathset_content(root, &pathset).as_deref() != Some(content.as_str()) {
             continue;
         }
         shared.origins.insert(
@@ -5175,18 +5173,18 @@ fn lookup_worker(
     let mut shared_state =
         if !cx.explain && cx.hook.is_none() && !cx.bypass && (o.key.is_none() || o.shell_key) {
             crate::pass::Client::configured().and_then(|client| {
-                let pathsets = control
+                let admission = control
                     .preflight
                     .clone()
                     .filter(|(preflight_key, _)| preflight_key == key)
                     .map(|(_, result)| result)
                     .unwrap_or_else(|| {
                         client
-                            .pathsets(key, deadline)
+                            .preflight(key, deadline)
                             .map_err(|error| (error.code, error.message))
                     });
-                match pathsets {
-                    Ok(pathsets) => Some((client, pathsets)),
+                match admission {
+                    Ok(()) => Some(client),
                     Err((code, message)) => {
                         unauthenticated = code == "unauthenticated";
                         unavailable = !unauthenticated;
@@ -5201,7 +5199,7 @@ fn lookup_worker(
             None
         };
     #[cfg(unix)]
-    let pass_client = shared_state.as_ref().map(|(client, _)| client.clone());
+    let pass_client = shared_state.clone();
     let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
     let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
@@ -5690,9 +5688,9 @@ fn lookup_worker(
         }
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
-            if let Some((client, pathsets)) = shared_state.take() {
+            if let Some(client) = shared_state.take() {
                 let existing = proofs.iter().map(|proof| proof.signature(key)).collect();
-                match shared_candidates(&client, key, o, root, pathsets, &existing, deadline) {
+                match shared_candidates(&client, key, o, root, &existing, deadline) {
                     Ok(shared) => {
                         vetoes.extend(shared.contested);
                         proofs.retain(|proof| !vetoes.contains_key(&proof.signature(key)));
@@ -7709,9 +7707,10 @@ mod tests {
             let socket = root.join("relay.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let (pathset, _) = proof.shared_index().unwrap();
-            let path_bytes = serde_json::to_vec(&pathset.paths).unwrap();
-            let path_hash = blake3::hash(&path_bytes).to_hex().to_string();
+            let (pathset, content) = proof.shared_index().unwrap();
+            let path_hash = blake3::hash(&serde_json::to_vec(&pathset.paths).unwrap())
+                .to_hex()
+                .to_string();
             let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
             let opts = Opts {
                 argv: argv.clone(),
@@ -7734,18 +7733,17 @@ mod tests {
                 }),
             };
             let expected_key = key.to_owned();
-            let reference = crate::pass::PathsetRef {
-                id: pathset.id,
-                blob_hash: path_hash.clone(),
+            let candidate = crate::pass::Candidate {
+                pass,
+                pathset: crate::pass::PathsetRef {
+                    id: pathset.id,
+                    blob_hash: path_hash,
+                },
+                content,
             };
             let server = std::thread::spawn(move || {
-                for phase in 0..3 {
-                    let timeout = if contested && phase == 2 {
-                        Duration::from_millis(200)
-                    } else {
-                        Duration::from_secs(3)
-                    };
-                    let deadline = Instant::now() + timeout;
+                for phase in 0..if contested { 1 } else { 2 } {
+                    let deadline = Instant::now() + Duration::from_secs(3);
                     let (mut stream, _) = loop {
                         match listener.accept() {
                             Ok(connection) => break connection,
@@ -7754,13 +7752,6 @@ mod tests {
                                     && Instant::now() < deadline =>
                             {
                                 std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::WouldBlock
-                                    && contested
-                                    && phase == 2 =>
-                            {
-                                return;
                             }
                             Err(error) => panic!("fake relay accept: {error}"),
                         }
@@ -7772,26 +7763,16 @@ mod tests {
                     let request =
                         crate::pass::read_frame::<crate::pass::Request>(&mut stream).unwrap();
                     let response = match (phase, request) {
-                        (
-                            0,
-                            crate::pass::Request::BlobGet {
-                                hash, offset: 0, ..
-                            },
-                        ) if hash == path_hash => crate::pass::Response::Blob {
-                            hash,
-                            offset: 0,
-                            total: path_bytes.len() as u64,
-                            data: crate::pass::encode_chunk(&path_bytes),
-                        },
-                        (1, crate::pass::Request::Find { key, probes })
-                            if key == expected_key && probes.len() == 1 =>
+                        (0, crate::pass::Request::Candidates { key, cursor: None })
+                            if key == expected_key =>
                         {
-                            crate::pass::Response::Found {
-                                passes: vec![pass.clone()],
+                            crate::pass::Response::Candidates {
+                                candidates: vec![candidate.clone()],
+                                next_cursor: None,
                             }
                         }
                         (
-                            2,
+                            1,
                             crate::pass::Request::BlobGet {
                                 hash, offset: 0, ..
                             },
@@ -7807,16 +7788,8 @@ mod tests {
                 }
             });
             let client = crate::pass::Client::for_test(socket);
-            let result = shared_candidates(
-                &client,
-                key,
-                &opts,
-                &root,
-                vec![reference],
-                &BTreeSet::new(),
-                None,
-            )
-            .unwrap();
+            let result =
+                shared_candidates(&client, key, &opts, &root, &BTreeSet::new(), None).unwrap();
             server.join().unwrap();
             std::fs::remove_dir_all(root).unwrap();
             (result.proofs.len(), result.contested.len())
