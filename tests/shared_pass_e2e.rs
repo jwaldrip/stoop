@@ -57,6 +57,8 @@ struct State {
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
     rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
     duplicate_find_contest: Option<bool>,
+    fail_blob_put: bool,
+    blob_put_calls: usize,
 }
 
 #[derive(Default)]
@@ -320,6 +322,10 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             total,
             data,
         } => {
+            state.blob_put_calls += 1;
+            if state.fail_blob_put {
+                return error("unavailable");
+            }
             let Ok(bytes) = wire::decode_chunk(&data) else {
                 return error("invalid");
             };
@@ -703,6 +709,15 @@ fn shared_proof_cannot_skip_a_recorded_deletion() {
         "{}",
         stderr(&result)
     );
+    fs::write(a.join("victim"), b"delete me").unwrap();
+    let local = output(&a, &relay.path, script, &[]);
+    assert_eq!(local.stdout, b"ran", "{}", stderr(&local));
+    assert!(!a.join("victim").exists());
+    assert!(
+        !stderr(&local).contains("stoop: skip"),
+        "{}",
+        stderr(&local)
+    );
 }
 
 #[test]
@@ -724,6 +739,15 @@ fn shared_proof_without_manifest_cannot_satisfy_restore() {
         !stderr(&result).contains("stoop: skip"),
         "{}",
         stderr(&result)
+    );
+    fs::remove_dir_all(a.join("output")).unwrap();
+    let local = output(&a, &relay.path, script, &["--restore", "output"]);
+    assert_eq!(local.stdout, b"ran", "{}", stderr(&local));
+    assert_eq!(fs::read(a.join("output/file")).unwrap(), b"payload");
+    assert!(
+        !stderr(&local).contains("stoop: skip"),
+        "{}",
+        stderr(&local)
     );
 }
 
@@ -1038,6 +1062,38 @@ fn custom_key_stays_local_but_retains_local_skip() {
     );
     assert!(relay.state.lock().unwrap().records.is_empty());
     skipped(&output(&root, &relay.path, SCRIPT, &["--key", "named"]));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn local_only_and_failed_upload_have_distinct_queue_counts() {
+    for fail in [false, true] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "queue-count");
+        relay.state.lock().unwrap().fail_blob_put = fail;
+        let options = if fail {
+            vec![]
+        } else {
+            vec!["--key", "local-only"]
+        };
+        let result = command(&root, &relay.path, SCRIPT, &options)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &temp.0)
+            .output()
+            .unwrap();
+        recorded(&result);
+        let rows = fs::read_to_string(temp.0.join("stoop/ledger-v1.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(row["queue_failed"], fail, "{rows}");
+        let state = relay.state.lock().unwrap();
+        assert_eq!(state.blob_put_calls > 0, fail);
+        assert!(state.records.is_empty());
+        assert!(fs::read_dir(root.join(".stoop/proofs"))
+            .unwrap()
+            .next()
+            .is_some());
+    }
 }
 
 #[test]

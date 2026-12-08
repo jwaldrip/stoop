@@ -5442,20 +5442,17 @@ fn lookup_worker(
             }) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
-            } else if !shared_origins.is_empty()
-                && shared_origins.contains_key(&p.digest())
-                && !o.restore.is_empty()
+            } else if !o.restore.is_empty()
                 && p.restore
                     .as_ref()
                     .is_none_or(|restore| restore.roots != o.restore)
             {
                 candidate_reason = "output";
                 vec![("restore roots".to_string(), "missing or changed")]
-            } else if !shared_origins.is_empty()
-                && shared_origins.contains_key(&p.digest())
-                && p.removed
-                    .iter()
-                    .any(|path| !removed_path_absent(root, path))
+            } else if p
+                .removed
+                .iter()
+                .any(|path| !removed_path_absent(root, path))
             {
                 candidate_reason = "output";
                 vec![("removed output".to_string(), "present or unreadable")]
@@ -7720,6 +7717,24 @@ mod tests {
             .collect();
         assert!(decode_shared_argv(&proof, Some(encoded)).is_none());
         assert!(!shared_key_matches(&key, &proof, &forged));
+    }
+
+    #[test]
+    fn shared_blob_budget_rejects_excess_before_buffering() {
+        use std::io::Write;
+
+        let mut remaining = 3;
+        let mut blob = SharedBlobBudget {
+            bytes: Vec::new(),
+            remaining: &mut remaining,
+        };
+        blob.write_all(b"abc").unwrap();
+        assert_eq!(
+            blob.write_all(b"d").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(blob.bytes, b"abc");
+        assert_eq!(*blob.remaining, 0);
     }
 
     #[test]

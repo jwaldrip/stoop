@@ -503,54 +503,6 @@ impl Client {
         })
     }
 
-    pub(crate) fn pathsets(
-        &self,
-        key: &str,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<PathsetRef>, CallError> {
-        let mut cursor = None;
-        let mut seen_cursors = std::collections::BTreeSet::new();
-        let mut seen_pathsets = std::collections::BTreeSet::new();
-        let mut all = Vec::new();
-        for _ in 0..MAX_PATHSET_PAGES {
-            let response = self.call(
-                &Request::Pathsets {
-                    key: key.into(),
-                    cursor,
-                },
-                deadline,
-            )?;
-            let Response::Pathsets {
-                pathsets,
-                next_cursor,
-            } = response
-            else {
-                return Err(invalid_response());
-            };
-            if pathsets.len() > MAX_PATHSETS_PER_PAGE
-                || pathsets.iter().any(|pathset| !pathset.valid())
-            {
-                return Err(invalid_response());
-            }
-            for pathset in pathsets {
-                if seen_pathsets.insert(pathset.id.clone()) {
-                    all.push(pathset);
-                }
-            }
-            let Some(next) = next_cursor else {
-                return Ok(all);
-            };
-            if next.is_empty() || next.len() > 1024 || !seen_cursors.insert(next.clone()) {
-                return Err(invalid_response());
-            }
-            cursor = Some(next);
-        }
-        Err(CallError {
-            code: "too_large".into(),
-            message: "pass pathset page limit exceeded".into(),
-        })
-    }
-
     pub(crate) fn find(
         &self,
         key: &str,
