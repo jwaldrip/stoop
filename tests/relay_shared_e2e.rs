@@ -22,6 +22,8 @@ struct FakeService {
     corrupt: Arc<Mutex<Option<String>>>,
     reservation_status: Arc<AtomicU16>,
     find_status: Arc<AtomicU16>,
+    candidate_requests: Arc<Mutex<Vec<Value>>>,
+    candidate_contested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -39,6 +41,10 @@ impl FakeService {
         let server_reservation_status = Arc::clone(&reservation_status);
         let find_status = Arc::new(AtomicU16::new(0));
         let server_find_status = Arc::clone(&find_status);
+        let candidate_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_candidate_requests = Arc::clone(&candidate_requests);
+        let candidate_contested = Arc::new(AtomicBool::new(false));
+        let server_candidate_contested = Arc::clone(&candidate_contested);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -128,6 +134,41 @@ impl FakeService {
                             )
                         }
                     }
+                    ("POST", "/v1/passes:candidates") => {
+                        let request = parsed();
+                        server_candidate_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.clone());
+                        let key = request["key"].as_str().unwrap();
+                        let after = request["cursor"].as_str();
+                        let mut rows: Vec<Value> = passes.iter()
+                            .filter(|pass| pass["key"].as_str() == Some(key))
+                            .filter(|pass| after.is_none_or(|cursor| pass["signature"].as_str().unwrap() > cursor))
+                            .map(|pass| json!({
+                                "signature":pass["signature"],"proof_hash":pass["proof_hash"],
+                                "origin":{"run_id":"42","run_attempt":1},
+                                "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
+                                    json!({"run_id":"43","run_attempt":1})
+                                } else { Value::Null },
+                                "pathset":pass["pathset"],"content":pass["content"]
+                            }))
+                            .collect();
+                        rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+                        let next_cursor = if rows.len() > 16 {
+                            rows.truncate(16);
+                            rows.last().map(|row| row["signature"].clone())
+                        } else {
+                            None
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(
+                                &json!({"candidates":rows,"next_cursor":next_cursor}),
+                            )
+                            .unwrap(),
+                        )
+                    }
                     ("POST", "/v1/passes:find") => {
                         let status = server_find_status.load(Ordering::Acquire);
                         if status != 0 {
@@ -193,6 +234,8 @@ impl FakeService {
             corrupt,
             reservation_status,
             find_status,
+            candidate_requests,
+            candidate_contested,
             thread: Some(thread),
         }
     }
@@ -417,6 +460,26 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     fixture.restart(&service.origin);
     let indexed = fixture.request(json!({"op":"pathsets","key":"key","cursor":null}));
     assert_eq!(indexed["pathsets"][0]["blob_hash"], pathset_hash);
+    let candidate_request = json!({"op":"candidates","key":"key","cursor":null});
+    let candidates = fixture.request(candidate_request.clone());
+    assert_eq!(candidates["type"], "candidates");
+    assert_eq!(candidates["candidates"][0]["proof_hash"], proof_hash);
+    assert_eq!(
+        candidates["candidates"][0]["pathset"]["blob_hash"],
+        pathset_hash
+    );
+    assert_eq!(candidates["candidates"][0]["content"], content);
+    assert_eq!(candidates["candidates"][0]["contested_by"], Value::Null);
+    service.candidate_contested.store(true, Ordering::Release);
+    let contested = fixture.request(candidate_request);
+    assert_eq!(contested["candidates"][0]["contested_by"]["run_id"], "43");
+    assert_eq!(
+        *service.candidate_requests.lock().unwrap(),
+        vec![
+            json!({"key":"key","cursor":null}),
+            json!({"key":"key","cursor":null})
+        ]
+    );
     let found = fixture.request(json!({
         "op":"find","key":"key",
         "probes":[{"pathset":format!("ps-{pathset_hash}"),"content":content}]

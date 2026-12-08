@@ -1194,6 +1194,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             length,
         } => blob_get(server, &hash, offset, length),
         Request::Pathsets { key, cursor } => pathsets(server, key, cursor),
+        Request::Candidates { key, cursor } => candidates(server, key, cursor),
         Request::Find { key, probes } => find(server, key, probes),
         Request::Watch { .. } | Request::Unwatch { .. } => {
             failure("unsupported", "watch is not available")
@@ -1202,6 +1203,39 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     let _ = pass::write_frame_until(&mut stream, &response, Instant::now() + CALL_TIMEOUT);
     if stop_after_reply {
         server.stopped.store(true, Ordering::Release);
+    }
+}
+
+fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response {
+    if cursor
+        .as_deref()
+        .is_some_and(|value| !pass::valid_candidate_cursor(value))
+    {
+        return failure("invalid", "invalid candidate cursor");
+    }
+    match server.service.api(
+        "POST",
+        "/v1/passes:candidates",
+        &json!({"key": key, "cursor": cursor}),
+        Instant::now() + CALL_TIMEOUT,
+    ) {
+        Ok((200, value)) => match serde_json::from_value::<pass::CandidatePage>(value) {
+            Ok(page)
+                if pass::valid_candidate_page(
+                    &page.candidates,
+                    cursor.as_deref(),
+                    page.next_cursor.as_deref(),
+                ) =>
+            {
+                Response::Candidates {
+                    candidates: page.candidates,
+                    next_cursor: page.next_cursor,
+                }
+            }
+            _ => failure("unavailable", "invalid service response"),
+        },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        _ => failure("unavailable", "pass service unavailable"),
     }
 }
 
@@ -2015,6 +2049,115 @@ mod tests {
             matches!(pathsets(&server, "key".into(), None), Response::Error { code, .. } if code == "unavailable")
         );
         service.join().unwrap();
+    }
+
+    fn candidate_json(number: u64) -> Value {
+        let hash = format!("{number:064x}");
+        json!({
+            "signature":format!("s-{hash}"), "proof_hash":hash,
+            "origin":{"run_id":"42","run_attempt":1}, "contested_by":null,
+            "pathset":{"id":format!("ps-{hash}"),"blob_hash":hash},
+            "content":format!("c-{hash}")
+        })
+    }
+
+    #[test]
+    fn candidates_accept_empty_advancing_pages_and_refuse_denials() {
+        let next = format!("s-{:064x}", 4);
+        let (origin, service) =
+            fake_body(200, json!({"candidates":[],"next_cursor":next}).to_string());
+        let server = fixture(origin);
+        assert_eq!(
+            candidates(&server, "key".into(), None),
+            Response::Candidates {
+                candidates: Vec::new(),
+                next_cursor: Some(next)
+            }
+        );
+        service.join().unwrap();
+        for status in [403, 404, 500] {
+            let (origin, service) = fake_service(status, Duration::ZERO);
+            let server = fixture(origin);
+            assert!(matches!(
+                candidates(&server, "key".into(), None),
+                Response::Error { code, .. } if code == "unavailable"
+            ));
+            service.join().unwrap();
+        }
+        let server = fixture("http://127.0.0.1:1".into());
+        assert!(matches!(
+            candidates(&server, "key".into(), Some("bad".into())),
+            Response::Error { code, .. } if code == "invalid"
+        ));
+    }
+
+    #[test]
+    fn candidates_reject_malformed_or_unordered_service_pages() {
+        let mut missing_contest = candidate_json(2);
+        missing_contest
+            .as_object_mut()
+            .unwrap()
+            .remove("contested_by");
+        let mut invalid_pathset = candidate_json(2);
+        invalid_pathset["pathset"]["id"] = json!("ps-invalid");
+        let mut invalid_content = candidate_json(2);
+        invalid_content["content"] = json!("c-invalid");
+        let mut invalid_origin = candidate_json(2);
+        invalid_origin["origin"]["run_id"] = json!("0");
+        let previous = format!("s-{:064x}", 2);
+        let invalid_pages = vec![
+            (json!({"candidates":[]}), None),
+            (json!({"candidates":[],"next_cursor":"bad"}), None),
+            (
+                json!({"candidates":[],"next_cursor":previous}),
+                Some(previous.clone()),
+            ),
+            (
+                json!({"candidates":[missing_contest],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_pathset],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_content],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_origin],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2),candidate_json(1)],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2),candidate_json(2)],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2)],"next_cursor":format!("s-{:064x}",1)}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2)],"next_cursor":null}),
+                Some(previous),
+            ),
+            (
+                json!({"candidates":(1..=17).map(candidate_json).collect::<Vec<_>>(),"next_cursor":null}),
+                None,
+            ),
+        ];
+        for (body, cursor) in invalid_pages {
+            let (origin, service) = fake_body(200, body.to_string());
+            let server = fixture(origin);
+            assert!(
+                matches!(candidates(&server, "key".into(), cursor), Response::Error { code, .. } if code == "unavailable"),
+                "{body}"
+            );
+            service.join().unwrap();
+        }
     }
 
     #[test]
