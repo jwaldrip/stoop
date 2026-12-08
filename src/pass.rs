@@ -585,6 +585,7 @@ impl Client {
         &self,
         envelope: Envelope,
         required_blobs: Vec<String>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<String, CallError> {
         use ring::rand::SecureRandom;
         use std::fmt::Write as _;
@@ -632,7 +633,7 @@ impl Client {
                 total,
                 required_blobs: page,
             };
-            match self.call(&request, None)? {
+            match self.call(&request, deadline)? {
                 Response::Ok if offset + page.len() < total as usize => {}
                 Response::Queued { instance_id }
                     if offset + page.len() == total as usize && valid_instance(&instance_id) =>
@@ -725,6 +726,7 @@ impl Client {
         hash: &str,
         size: u64,
         input: &mut impl Read,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), CallError> {
         if !valid_hash(hash) {
             return Err(CallError {
@@ -749,7 +751,7 @@ impl Client {
                 total: size,
                 data: encode_chunk(&buffer[..count]),
             };
-            if !matches!(self.call(&request, None)?, Response::Ok) {
+            if !matches!(self.call(&request, deadline)?, Response::Ok) {
                 return Err(invalid_response());
             }
             offset += count as u64;
@@ -1463,7 +1465,10 @@ mod tests {
             created: 1,
             duration_ms: None,
         };
-        assert_eq!(client.publish(envelope, hashes).unwrap(), "1".repeat(32));
+        assert_eq!(
+            client.publish(envelope, hashes, None).unwrap(),
+            "1".repeat(32)
+        );
         server.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1536,7 +1541,7 @@ mod tests {
             let bytes = pathset_bytes(size);
             let hash = blake3::hash(&bytes).to_hex().to_string();
             client
-                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
+                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice(), None)
                 .unwrap();
         }
         server.join().unwrap();

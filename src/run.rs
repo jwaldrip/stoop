@@ -2181,6 +2181,7 @@ struct Runtime {
     unit_run: bool,
     diagnostic: bool,
     lookup_timed_out: bool,
+    lookup_deadline: Option<Instant>,
     matched_proof: bool,
     matched: Option<u64>,
     matched_signature: Option<String>,
@@ -4607,24 +4608,78 @@ fn restore_candidate(
     cx: &RunCx<'_>,
     key: &str,
     proof: &Proof,
-) -> Result<crate::outputs::RestorePlan, String> {
+    deadline: Option<Instant>,
+) -> Result<crate::outputs::RestorePlan, crate::outputs::RestoreError> {
     let output_store =
         cx.o.resolved_outputs
             .as_ref()
             .expect("restore paths selected before lookup");
-    let plan = crate::outputs::restore_plan(crate::outputs::RestoreRequest {
-        root: cx.root,
-        proof_store: cx.store.path(),
-        outputs: &output_store.read_path,
-        explicit: output_store.explicit,
-        key,
-        proof,
-    })?;
+    let plan = crate::outputs::restore_plan(
+        crate::outputs::RestoreRequest {
+            root: cx.root,
+            proof_store: cx.store.path(),
+            outputs: &output_store.read_path,
+            explicit: output_store.explicit,
+            key,
+            proof,
+        },
+        deadline,
+    )?;
     let diffs = verify_outside_restore(cx.root, &proof.outputs, &plan, cx.explain);
     if let Some((path, reason)) = diffs.first() {
-        return Err(format!("{path} {reason}").trim_end().to_string());
+        return Err(crate::outputs::RestoreError::Invalid(
+            format!("{path} {reason}").trim_end().to_string(),
+        ));
     }
     Ok(plan)
+}
+
+#[cfg(unix)]
+fn revalidate_after_fetch(
+    cx: &RunCx<'_>,
+    proof: &Proof,
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("lookup deadline expired".into());
+    }
+    if !verify(cx.root, &proof.inputs, true).is_empty() {
+        return Err("input changed during shared output transfer".into());
+    }
+    let (pathset, content) = proof.shared_index().ok_or("unshareable pathset")?;
+    if crate::proof::pathset_content(cx.root, &pathset).as_deref() != Some(content.as_str()) {
+        return Err("input or prior changed during shared output transfer".into());
+    }
+    if proof
+        .removed
+        .iter()
+        .any(|path| !removed_path_absent(cx.root, path))
+    {
+        return Err("removed output appeared during shared output transfer".into());
+    }
+    if !proof.probes.is_empty() || !cx.o.probes.is_empty() {
+        let fresh = run_probes_until(&cx.o.probes, cx.cwd, cx.o.quiet, deadline, None)
+            .map_err(|_| "probe failed during shared output transfer")?;
+        if fresh != proof.probes {
+            return Err("probe changed during shared output transfer".into());
+        }
+    }
+    if let Some(identity) = &cx.o.shell_identity {
+        let unchanged = cx.o.argv.get(6).is_some_and(|script| {
+            let path = absolutize(cx.cwd, Path::new(script));
+            crate::input::identify(&path, true, false)
+                .as_deref()
+                .and_then(file_hash)
+                == Some(identity.body_hash.as_str())
+        });
+        if !unchanged {
+            return Err("shell script changed during shared output transfer".into());
+        }
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("lookup deadline expired".into());
+    }
+    Ok(())
 }
 
 #[cfg(all(
@@ -4657,6 +4712,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 .checked_add(Duration::from_secs(seconds))
         })
         .flatten();
+    RUNTIME.with(|runtime| runtime.borrow_mut().lookup_deadline = deadline);
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return None;
     }
@@ -4744,19 +4800,20 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         };
         vetoed.extend(result.contested_signatures.clone());
         if let Some(proof) = result.pending_restore.take() {
-            let plan = restore_candidate(cx, key, &proof);
+            let plan = restore_candidate(cx, key, &proof, deadline);
             #[cfg(unix)]
-            let plan = if plan.is_err() && result.shared_origins.contains_key(&proof.digest()) {
-                let fetched = crate::pass::Client::configured()
-                    .ok_or_else(|| "pass store unavailable".to_owned())
-                    .and_then(|client| {
+            let plan = match plan {
+                Err(crate::outputs::RestoreError::MissingCas(_))
+                    if result.shared_origins.contains_key(&proof.digest()) =>
+                {
+                    (|| {
+                        let client = crate::pass::Client::configured().ok_or_else(|| {
+                            crate::outputs::RestoreError::Invalid("pass store unavailable".into())
+                        })?;
                         let output_store =
                             cx.o.resolved_outputs
                                 .as_ref()
                                 .expect("restore paths selected");
-                        if deadline.is_some_and(|end| Instant::now() >= end) {
-                            return Err("lookup deadline expired".into());
-                        }
                         crate::outputs::transfer_shared(
                             crate::outputs::RestoreRequest {
                                 root: cx.root,
@@ -4770,10 +4827,18 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                             false,
                             deadline,
                         )
-                    });
-                fetched.and_then(|_| restore_candidate(cx, key, &proof))
-            } else {
-                plan
+                        .map_err(|error| match error {
+                            crate::outputs::SharedTransferError::Expired => {
+                                crate::outputs::RestoreError::Expired
+                            }
+                            other => crate::outputs::RestoreError::Invalid(other.to_string()),
+                        })?;
+                        revalidate_after_fetch(cx, &proof, deadline)
+                            .map_err(crate::outputs::RestoreError::Invalid)?;
+                        restore_candidate(cx, key, &proof, deadline)
+                    })()
+                }
+                other => other,
             };
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return None;
@@ -4787,8 +4852,9 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                     }
                     result.lookup.restore = Some(plan);
                 }
+                Err(crate::outputs::RestoreError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(proof.digest(), reason);
+                    rejected.insert(proof.digest(), reason.to_string());
                     continue;
                 }
             }
@@ -4941,6 +5007,7 @@ fn publish_shared(
     key: &str,
     proof: &Proof,
 ) -> Result<String, SharedPublishError> {
+    let deadline = Instant::now().checked_add(Duration::from_secs(5));
     if proof.argv.is_empty() {
         return Err(SharedPublishError::LocalOnly("proof has no command".into()));
     }
@@ -4998,20 +5065,30 @@ fn publish_shared(
             },
             client,
             true,
-            None,
+            deadline,
         )
-        .map_err(SharedPublishError::Failed)?
+        .map_err(|error| match error {
+            crate::outputs::SharedTransferError::LocalOnly(reason) => {
+                SharedPublishError::LocalOnly(reason)
+            }
+            other => SharedPublishError::Failed(other.to_string()),
+        })?
     } else {
         Vec::new()
     };
     let path_hash = blake3::hash(&paths).to_hex().to_string();
     client
-        .put_blob(&path_hash, paths.len() as u64, &mut paths.as_slice())
+        .put_blob(
+            &path_hash,
+            paths.len() as u64,
+            &mut paths.as_slice(),
+            deadline,
+        )
         .map_err(|error| SharedPublishError::Failed(error.to_string()))?;
     required_blobs.push(path_hash.clone());
     let hash = blake3::hash(&bytes).to_hex().to_string();
     client
-        .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
+        .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice(), deadline)
         .map_err(|error| SharedPublishError::Failed(error.to_string()))?;
     required_blobs.push(hash.clone());
     required_blobs.sort_unstable();
@@ -5031,6 +5108,7 @@ fn publish_shared(
                 duration_ms: proof.duration_ms,
             },
             required_blobs,
+            deadline,
         )
         .map_err(|error| SharedPublishError::Failed(error.to_string()))
 }
@@ -5909,7 +5987,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 if explain {
                     would_restore = Some(plan.totals());
                 } else {
-                    match plan.restore() {
+                    match plan.restore(RUNTIME.with(|runtime| runtime.borrow().lookup_deadline)) {
                         Ok(totals) => restored = Some(totals),
                         Err(error) => {
                             *why = safe(&error);
@@ -9271,18 +9349,21 @@ mod restored_lookup_tests {
             salt: &salt,
             remote: None,
         };
-        let plan = crate::outputs::restore_plan(crate::outputs::RestoreRequest {
-            root: &root,
-            proof_store: &store_path,
-            outputs: o
-                .resolved_outputs
-                .as_ref()
-                .map(|store| store.read_path.as_path())
-                .unwrap(),
-            explicit: false,
-            key: "k",
-            proof: &proof,
-        })
+        let plan = crate::outputs::restore_plan(
+            crate::outputs::RestoreRequest {
+                root: &root,
+                proof_store: &store_path,
+                outputs: o
+                    .resolved_outputs
+                    .as_ref()
+                    .map(|store| store.read_path.as_path())
+                    .unwrap(),
+                explicit: false,
+                key: "k",
+                proof: &proof,
+            },
+            None,
+        )
         .unwrap();
         fs::remove_file(root.join("outside-output")).unwrap();
         let diffs = verify_outside_restore(&root, &proof.outputs, &plan, false);
@@ -9309,14 +9390,17 @@ mod restored_lookup_tests {
         assert!(matches!(explained.how, How::Skipped { restored: None, .. }));
         assert!(!root.join("out").exists());
         hit.restore = Some(
-            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
-                root: &root,
-                proof_store: &store_path,
-                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
-                explicit: false,
-                key: "k",
-                proof: &hit.proofs[0],
-            })
+            crate::outputs::restore_plan(
+                crate::outputs::RestoreRequest {
+                    root: &root,
+                    proof_store: &store_path,
+                    outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                    explicit: false,
+                    key: "k",
+                    proof: &hit.proofs[0],
+                },
+                None,
+            )
             .unwrap(),
         );
         cx.full_reason = &forced;
@@ -9330,14 +9414,17 @@ mod restored_lookup_tests {
             "forced runs must release the store lock"
         );
         hit.restore = Some(
-            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
-                root: &root,
-                proof_store: &store_path,
-                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
-                explicit: false,
-                key: "k",
-                proof: &hit.proofs[0],
-            })
+            crate::outputs::restore_plan(
+                crate::outputs::RestoreRequest {
+                    root: &root,
+                    proof_store: &store_path,
+                    outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                    explicit: false,
+                    key: "k",
+                    proof: &hit.proofs[0],
+                },
+                None,
+            )
             .unwrap(),
         );
         cx.full_reason = &full_reason;
@@ -9368,14 +9455,17 @@ mod restored_lookup_tests {
         fs::write(&object, b"hi").unwrap();
         hit.hit_idx = Some(0);
         hit.restore = Some(
-            crate::outputs::restore_plan(crate::outputs::RestoreRequest {
-                root: &root,
-                proof_store: &store_path,
-                outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
-                explicit: false,
-                key: "k",
-                proof: &hit.proofs[0],
-            })
+            crate::outputs::restore_plan(
+                crate::outputs::RestoreRequest {
+                    root: &root,
+                    proof_store: &store_path,
+                    outputs: &o.resolved_outputs.as_ref().unwrap().read_path,
+                    explicit: false,
+                    key: "k",
+                    proof: &hit.proofs[0],
+                },
+                None,
+            )
             .unwrap(),
         );
         set_launch_state(LaunchState::Idle);
