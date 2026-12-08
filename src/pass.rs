@@ -1355,6 +1355,120 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn deadline_page_server(
+        name: &str,
+        final_response: Response,
+    ) -> (
+        Client,
+        std::time::Instant,
+        std::thread::JoinHandle<Vec<Request>>,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+        let root =
+            std::env::temp_dir().join(format!("stoop-deadline-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for page in 0..2 {
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(client) => break client,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline + Duration::from_secs(2) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("relay accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                requests.push(read_frame::<Request>(&mut stream).unwrap());
+                let response_at = if page == 0 {
+                    deadline - Duration::from_secs(1)
+                } else {
+                    deadline + Duration::from_millis(200)
+                };
+                std::thread::sleep(response_at.saturating_duration_since(Instant::now()));
+                let response = if page == 0 {
+                    Response::Ok
+                } else {
+                    final_response.clone()
+                };
+                let _ = write_frame(&mut stream, &response);
+            }
+            requests
+        });
+        (Client { socket: path }, deadline, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_blob_shares_one_absolute_deadline_across_chunks() {
+        let (client, deadline, server, root) = deadline_page_server("blob", Response::Ok);
+        let size = MAX_BLOB_CHUNK as u64 + 1;
+        let mut input = std::io::repeat(0).take(size);
+        let error = client
+            .put_blob(&"0".repeat(64), size, &mut input, Some(deadline))
+            .unwrap_err();
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.message, "relay deadline elapsed");
+        let requests = server.join().unwrap();
+        assert!(matches!(&requests[0], Request::BlobPut { offset: 0, .. }));
+        assert!(
+            matches!(&requests[1], Request::BlobPut { offset, .. } if *offset == MAX_BLOB_CHUNK as u64)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_shares_one_absolute_deadline_across_pages() {
+        let (client, deadline, server, root) = deadline_page_server(
+            "publish",
+            Response::Queued {
+                instance_id: "1".repeat(32),
+            },
+        );
+        let hashes: Vec<String> = (0..=MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|n| format!("{n:064x}"))
+            .collect();
+        let path_hash = hashes[1].clone();
+        let envelope = Envelope {
+            key: "key".into(),
+            signature: format!("s-{}", hashes[0]),
+            pathset: PathsetRef {
+                id: format!("ps-{path_hash}"),
+                blob_hash: path_hash,
+            },
+            content: format!("c-{}", hashes[0]),
+            proof_hash: hashes[0].clone(),
+            created: 1,
+            duration_ms: None,
+        };
+        let error = client
+            .publish(envelope, hashes, Some(deadline))
+            .unwrap_err();
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.message, "relay deadline elapsed");
+        let requests = server.join().unwrap();
+        assert!(matches!(&requests[0], Request::Publish { offset: 0, .. }));
+        assert!(
+            matches!(&requests[1], Request::Publish { offset, .. } if *offset == MAX_PUBLISH_HASHES_PER_PAGE as u32)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn publish_splits_required_hashes_across_frames() {
         use std::os::unix::net::UnixListener;
