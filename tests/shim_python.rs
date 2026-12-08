@@ -745,6 +745,10 @@ fn python_environment_limit_fails_closed() {
 }
 
 #[cfg(all(debug_assertions, unix))]
+const PYTEST_CACHE_CHECK: &str =
+    "import os, sys\nassert sys.dont_write_bytecode\nassert sys.pycache_prefix == os.environ['PYTHONPYCACHEPREFIX']\n";
+
+#[cfg(all(debug_assertions, unix))]
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -774,11 +778,17 @@ fn python_pytest_records_and_ignores_new_runner_values() {
         "test_sample.py",
         include_str!("fixtures/shim/python/test_sample.py"),
     );
+    fixture.write("conftest.py", PYTEST_CACHE_CHECK);
+    // Keep this fixture off the interpreter's shared bytecode cache.
+    let pycache = fixture.root.join(".pycache");
+    let pycache = pycache.to_str().unwrap();
     let argv = [python.to_str().unwrap(), "-m", "pytest", "-q"];
     let initial = [
         ("STOOP_SHIMS", "python"),
         ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
         ("PYTEST_ADDOPTS", ""),
+        ("PYTHONPYCACHEPREFIX", pycache),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
     ];
     let result = success(&fixture.run(&argv, &initial));
     assert!(
@@ -789,6 +799,8 @@ fn python_pytest_records_and_ignores_new_runner_values() {
         ("STOOP_SHIMS", "python"),
         ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
         ("PYTEST_ADDOPTS", ""),
+        ("PYTHONPYCACHEPREFIX", pycache),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
         ("GITHUB_RUN_ID", "new-run"),
         ("GITHUB_SHA", "new-sha"),
         ("RUNNER_TEMP", "/new/runner/temp"),
@@ -1687,11 +1699,13 @@ fn python_pytest_tmpfile_diagnostic() {
         "test_sample.py",
         include_str!("fixtures/shim/python/test_sample.py"),
     );
+    fixture.write("conftest.py", PYTEST_CACHE_CHECK);
     fixture.write(
         "audit/sitecustomize.py",
         include_str!("fixtures/shim/python/pytest_tmpfile_probe.py"),
     );
     let audit = fixture.root.join("audit");
+    let pycache = fixture.root.join(".pycache");
     let probe = fixture.root.join("tmpfile-probe.log");
     let argv = [python.to_str().unwrap(), "-m", "pytest", "-q"];
     let result = success(&fixture.run(
@@ -1700,6 +1714,8 @@ fn python_pytest_tmpfile_diagnostic() {
             ("STOOP_SHIMS", "python"),
             ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
             ("PYTEST_ADDOPTS", ""),
+            ("PYTHONPYCACHEPREFIX", pycache.to_str().unwrap()),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
             ("PYTHONPATH", audit.to_str().unwrap()),
             ("STOOP_PYTEST_TMPFILE_PROBE", probe.to_str().unwrap()),
         ],

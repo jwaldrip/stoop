@@ -2017,7 +2017,7 @@ fn plan_runs_self_hosted_record_from_unprotected_branch() {
 }
 
 #[test]
-fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
+fn learned_runner_marker_transition_keeps_the_proof_reusable() {
     let script = "cat in.txt > /dev/null\n";
     let mut w = Ws::new("marker-learned-plan", &[script]);
     let runner = if cfg!(target_arch = "aarch64") {
@@ -2111,13 +2111,8 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     };
     assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
     let learned = run(5, false, false, "1");
-    assert!(!learned.contains("stoop: skip"), "{learned}");
-    assert!(learned.contains("env exclusions changed"), "{learned}");
-    assert!(learned.contains("recorded"), "{learned}");
-    assert_eq!(
-        read_proof()["env_learned"],
-        serde_json::json!(["NSC_VM_ID"])
-    );
+    assert!(learned.contains("stoop: skip"), "{learned}");
+    assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
 
     let workflow_ref = "owner/repo/.github/workflows/ci.yml@refs/heads/main";
     let output = support::stoop()
@@ -2152,11 +2147,10 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     );
     let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["skip"], serde_json::json!([]), "{plan}");
-    assert_eq!(plan["jobs"][0]["code"], "unplannable", "{plan}");
     assert!(
-        plan["jobs"][0]["detail"]
+        !plan["jobs"][0]["detail"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .contains("NSC_VM_ID was learned"),
         "{plan}"
     );

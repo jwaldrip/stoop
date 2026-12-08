@@ -18,6 +18,16 @@ pub struct ShimFixture {
     base: PathBuf,
 }
 
+pub struct ShimCapture {
+    key: String,
+    tap: PathBuf,
+    pub output: Output,
+    pub streams: Vec<Vec<Value>>,
+    pub trace: Option<Vec<Value>>,
+    pub proof: Option<Value>,
+    pub faults: Vec<String>,
+}
+
 impl ShimFixture {
     pub fn new(test: &str) -> Self {
         let base = std::env::var_os("RUNNER_TEMP")
@@ -113,10 +123,19 @@ impl ShimFixture {
         options: &[&str],
         argv: &[&str],
         env: &[(&str, &str)],
-        inherited_fd: Option<i32>,
+        launch: (Option<i32>, bool),
     ) -> Output {
         assert!(!argv.is_empty(), "fixture needs a command");
+        let (inherited_fd, isolated_env) = launch;
         let mut command = crate::support::stoop();
+        if isolated_env {
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &self.root);
+            #[cfg(target_os = "macos")]
+            command.env("STOOP_MACOS_TRACE", "dtrace");
+        }
         #[cfg(target_os = "linux")]
         if let Some(fd) = inherited_fd {
             use std::os::unix::process::CommandExt;
@@ -170,12 +189,16 @@ impl ShimFixture {
     }
 
     pub fn run(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {
-        self.command("run", "shim", &[], argv, env, None)
+        self.command("run", "shim", &[], argv, env, (None, false))
+    }
+
+    pub fn run_isolated(&self, argv: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command("run", "shim", &[], argv, env, (None, true))
     }
 
     #[cfg(target_os = "linux")]
     pub fn run_with_fd(&self, argv: &[&str], env: &[(&str, &str)], fd: i32) -> Output {
-        self.command("run", "shim", &[], argv, env, Some(fd))
+        self.command("run", "shim", &[], argv, env, (Some(fd), false))
     }
 
     pub fn run_with_options(
@@ -184,7 +207,7 @@ impl ShimFixture {
         argv: &[&str],
         env: &[(&str, &str)],
     ) -> Output {
-        self.command("run", "shim", options, argv, env, None)
+        self.command("run", "shim", options, argv, env, (None, false))
     }
 
     pub fn explain(&self, argv: &[&str], env: &[(&str, &str)]) -> String {
@@ -197,7 +220,7 @@ impl ShimFixture {
         argv: &[&str],
         env: &[(&str, &str)],
     ) -> String {
-        let output = self.command("explain", "shim", options, argv, env, None);
+        let output = self.command("explain", "shim", options, argv, env, (None, false));
         format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -211,7 +234,7 @@ impl ShimFixture {
         let mut env = env.to_vec();
         env.push(("STOOP_SHIM_KEEP_EVENTS", "1"));
         let key = format!("shim-events-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let output = self.command("run", &key, &[], argv, &env, None);
+        let output = self.command("run", &key, &[], argv, &env, (None, false));
         assert!(
             output.status.success(),
             "{}",
@@ -231,6 +254,195 @@ impl ShimFixture {
                     .collect::<Vec<Value>>()
             })
             .collect()
+    }
+}
+
+impl ShimFixture {
+    fn direct_command(
+        &self,
+        subcommand: &str,
+        key: &str,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        tap: &Path,
+    ) -> std::process::Command {
+        let mut command = crate::support::stoop();
+        super::clear_env(&mut command);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("STOOP_SHIM") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .env("STOOP_STORE", &self.store)
+            .env("STOOP_SHIM_HOME", &self.home)
+            .env("STOOP_SHIMS", "fake")
+            .env("STOOP_SHIM_KEEP_EVENTS", "1")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env_remove("STOOP_TEST_TRACE_DROP")
+            .env_remove("STOOP_TEST_TRACE_TAP")
+            .env_remove("STOOP_MACOS_TRACE")
+            .env_remove("STOOP_REQUIRE_DTRACE")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONNOUSERSITE")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("GITHUB_STOOP_PROBE")
+            .args([subcommand, "--root", ".", "--key", key, "--"])
+            .args(argv);
+        #[cfg(all(target_os = "linux", feature = "fault-injection"))]
+        command.env("STOOP_TEST_TRACE_TAP", tap);
+        #[cfg(not(all(target_os = "linux", feature = "fault-injection")))]
+        let _ = tap;
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command
+    }
+
+    /// Capture output, per-instance streams and the Linux tap from one launch.
+    /// Unlike `command`, this uses direct argv on macOS for untraced diagnostics.
+    pub fn capture(&self, argv: &[&str], env: &[(&str, &str)]) -> ShimCapture {
+        assert!(!argv.is_empty(), "fixture needs a command");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.base, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key = format!("shim-capture-{sequence}");
+        let tap = self.base.join(format!("trace-{sequence}.ndjson"));
+        let mut before = Vec::new();
+        event_files(&self.home.join("runs"), &mut before);
+
+        let output = self
+            .direct_command("run", &key, argv, env, &tap)
+            .output()
+            .expect("run captured fixture");
+
+        let mut paths = Vec::new();
+        event_files(&self.home.join("runs"), &mut paths);
+        paths.sort();
+        let mut streams = Vec::new();
+        let mut faults = Vec::new();
+        for path in paths.into_iter().filter(|path| !before.contains(path)) {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    if !bytes.ends_with(b"\n") {
+                        faults.push(format!("unfinished event stream {}", path.display()));
+                    }
+                    let mut events = Vec::new();
+                    for line in bytes
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| !line.is_empty())
+                    {
+                        match serde_json::from_slice::<Value>(line) {
+                            Ok(event) => events.push(event),
+                            Err(error) => faults.push(format!("invalid event stream: {error}")),
+                        }
+                    }
+                    let Some(hello) = events.first() else {
+                        faults.push("empty event stream".into());
+                        continue;
+                    };
+                    let identity = hello["pid"].as_u64().zip(hello["inst"].as_str());
+                    let expected =
+                        identity.map(|(pid, instance)| format!("{pid}-{instance}.ndjson"));
+                    if hello["t"] != "hello"
+                        || hello["v"] != 1
+                        || expected.as_deref() != path.file_name().and_then(|name| name.to_str())
+                    {
+                        faults.push("invalid v1 hello or stream identity".into());
+                    }
+                    for (index, event) in events.iter().enumerate() {
+                        if event["seq"].as_u64() != Some(index as u64) {
+                            faults.push("noncontiguous event sequence".into());
+                        }
+                        if ["cap", "lost", "fault"]
+                            .iter()
+                            .any(|kind| event["t"] == *kind)
+                        {
+                            faults.push(format!("hook reported {}", event["t"]));
+                        }
+                        if event["t"] == "bye" && index + 1 != events.len() {
+                            faults.push("event stream continues after bye".into());
+                        }
+                    }
+                    streams.push(events);
+                }
+                Err(error) => faults.push(format!("cannot read event stream: {error}")),
+            }
+        }
+        let trace = match fs::read(&tap) {
+            Ok(bytes) => {
+                if !bytes.ends_with(b"\n") {
+                    faults.push("unfinished tracer capture".into());
+                }
+                let mut events = Vec::new();
+                for line in bytes
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                {
+                    match serde_json::from_slice::<Value>(line) {
+                        Ok(event) => events.push(event),
+                        Err(error) => faults.push(format!("invalid tracer capture: {error}")),
+                    }
+                }
+                if !events
+                    .last()
+                    .is_some_and(|event| event["t"] == "end" && event["complete"] == true)
+                {
+                    faults.push("tracer capture is incomplete".into());
+                }
+                if !events
+                    .first()
+                    .is_some_and(|event| event["t"] == "start" && event["schema"] == 1)
+                    || !events.last().is_some_and(|event| {
+                        event["events"].as_u64() == Some(events.len().saturating_sub(1) as u64)
+                    })
+                {
+                    faults.push("tracer capture has a missing header or event".into());
+                }
+                Some(events)
+            }
+            Err(_) => None,
+        };
+        let proof = fs::read(self.store.join("proofs").join(format!("{key}.json")))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        ShimCapture {
+            key,
+            tap,
+            output,
+            streams,
+            trace,
+            proof,
+            faults,
+        }
+    }
+
+    pub fn explain_capture(
+        &self,
+        capture: &ShimCapture,
+        argv: &[&str],
+        env: &[(&str, &str)],
+    ) -> String {
+        let output = self
+            .direct_command("explain", &capture.key, argv, env, &capture.tap)
+            .output()
+            .expect("explain captured fixture");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    pub fn base(&self) -> &Path {
+        &self.base
     }
 }
 

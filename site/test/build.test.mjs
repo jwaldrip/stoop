@@ -49,6 +49,16 @@ test("built action examples use the Cargo release tag", () => {
   assert.throws(() => check("jwaldrip/stoop@main", "broken copy"), /current release tag/);
 });
 
+test("environment guide is indexed, linked from CI, and names both exclusion reasons", () => {
+  const page = index().pages.find((p) => p.path === "docs/environment.md");
+  assert.ok(page, "environment guide is in the docs index");
+  assert.ok(read("docs/ci.html").includes('href="environment.html"'));
+  const text = read("docs/environment.md");
+  assert.ok(text.includes("not named by the command or its qualifying files"));
+  assert.ok(text.includes("explicitly ignored by --ignore-env"));
+  assert.ok(text.includes("STOOP_ENV_COUNT_ALL=1"));
+});
+
 test("every page loads the WebMCP script, and no origin-trial tag appears unless a token is configured", () => {
   const configured = existsSync(join(SITE, "webmcp-origin-trial.txt"));
   for (const page of pagesOnly()) {

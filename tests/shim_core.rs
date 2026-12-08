@@ -113,7 +113,12 @@ fn enabling_a_hook_preserves_changed_input_witnesses() {
     let watched = fixture.root.join("watched");
     let modified = std::fs::metadata(&watched).unwrap().modified().unwrap();
     let argv = [shell.to_str().unwrap(), "driver.sh"];
-    let initial = success(&fixture.run(&argv, &[("STOOP_SHIMS", "0")]));
+    let disabled = [
+        ("STOOP_SHIMS", "0"),
+        ("GITHUB_TEST_NOISE", "fixture"),
+        ("NSC_VM_ID", "fixture"),
+    ];
+    let initial = success(&fixture.run_isolated(&argv, &disabled));
     assert!(initial.contains("stoop: recorded"), "{initial}");
 
     fixture.write("watched", "after!");
@@ -123,7 +128,8 @@ fn enabling_a_hook_preserves_changed_input_witnesses() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    let result = success(&fixture.run(&argv, &[]));
+    let enabled = [("GITHUB_TEST_NOISE", "fixture"), ("NSC_VM_ID", "fixture")];
+    let result = success(&fixture.run_isolated(&argv, &enabled));
     assert!(result.contains("EXECUTED"), "{result}");
     if cfg!(target_os = "linux") {
         assert!(
@@ -224,6 +230,52 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
         skipped.contains("stoop: skip") && !skipped.contains("VALUE=set later"),
         "{skipped}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it() {
+    let Some(shell) = shell() else { return };
+    let emitter = emitter();
+    let fixture = ShimFixture::new("hook-generated-git");
+    fixture.write(
+        "driver.sh",
+        "/bin/sh \"$1\" env get GIT_CONFIG_KEY_0\nprintf 'KEY0=%s\\n' \"$GIT_CONFIG_KEY_0\"\n",
+    );
+    let argv = [
+        shell.to_str().unwrap(),
+        "driver.sh",
+        emitter.to_str().unwrap(),
+    ];
+    let first = success(&fixture.run_isolated(&argv, &[]));
+    assert!(
+        first.contains("KEY0=maintenance.auto") && first.contains("stoop: recorded"),
+        "{first}"
+    );
+    let path = fixture.store.join("proofs/shim.json");
+    let mut proof: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        proof["proofs"][0]["env"]["GIT_CONFIG_KEY_0"],
+        blake3::hash(b"maintenance.auto").to_hex().to_string()
+    );
+    assert!(proof["proofs"][0]["env_relevance"]["hook_floor"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|name| name == "GIT_CONFIG_KEY_0"));
+    let second = success(&fixture.run_isolated(&argv, &[]));
+    assert!(second.contains("stoop: skip"), "{second}");
+    proof["proofs"][0]["env"]["GIT_CONFIG_KEY_0"] = serde_json::json!("u");
+    std::fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let old = success(&fixture.run_isolated(&argv, &[]));
+    assert!(
+        old.contains("env `GIT_CONFIG_KEY_0` changed (added)"),
+        "{old}"
+    );
+    assert!(old.contains("stoop: recorded"), "{old}");
+    let repaired = success(&fixture.run_isolated(&argv, &[]));
+    assert!(repaired.contains("stoop: skip"), "{repaired}");
 }
 
 #[cfg(unix)]
