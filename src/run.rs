@@ -4596,12 +4596,19 @@ impl LookupControl {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct SharedSource {
+    origin: crate::pass::Origin,
+    proof_hash: String,
+}
+
 struct LookupResult {
     lookup: Lookup,
     pending_restore: Option<Proof>,
     remote_import: Option<Vec<u8>>,
-    shared_origins: HashMap<String, crate::pass::Origin>,
-    contested: bool,
+    shared_origins: HashMap<String, SharedSource>,
+    contested_signatures: HashMap<String, crate::pass::Origin>,
     unauthenticated: bool,
 }
 
@@ -4663,6 +4670,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         return None;
     }
     let mut rejected = HashMap::new();
+    let mut vetoed = HashMap::new();
     loop {
         let control = Arc::new(LookupControl {
             #[cfg(unix)]
@@ -4691,6 +4699,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         let remote_write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
         let key_owned = key.to_string();
         let ignored = rejected.clone();
+        let prior_vetoes = vetoed.clone();
         let runtime_hooks = runtime_hooks.clone();
         if std::thread::Builder::new()
             .spawn(move || {
@@ -4722,6 +4731,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                     deadline,
                     &worker_control,
                     &ignored,
+                    &prior_vetoes,
                     &runtime_hooks,
                 );
                 let _ = send.send(result);
@@ -4741,11 +4751,11 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
             control.abandon();
             return None;
         };
+        vetoed.extend(result.contested_signatures.clone());
         if let Some(proof) = result.pending_restore.take() {
             let plan = restore_candidate(cx, key, &proof);
             #[cfg(unix)]
-            let plan = if plan.is_err() && result.shared_origins.contains_key(&proof.signature(key))
-            {
+            let plan = if plan.is_err() && result.shared_origins.contains_key(&proof.digest()) {
                 let fetched = crate::pass::Client::configured()
                     .ok_or_else(|| "pass store unavailable".to_owned())
                     .and_then(|client| {
@@ -4814,11 +4824,14 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         RUNTIME.with(|runtime| {
             let mut runtime = runtime.borrow_mut();
             runtime.pass_unauthenticated |= result.unauthenticated;
-            runtime.report.contested |= result.contested;
+            runtime.report.contested |= !result.contested_signatures.is_empty();
             if let Some(index) = result.lookup.hit_idx {
-                let signature = result.lookup.proofs[index].signature(key);
-                runtime.report.origin = result.shared_origins.get(&signature).cloned();
-                runtime.matched_signature = Some(signature);
+                let proof = &result.lookup.proofs[index];
+                runtime.report.origin = result
+                    .shared_origins
+                    .get(&proof.digest())
+                    .map(|source| source.origin.clone());
+                runtime.matched_signature = Some(proof.signature(key));
             }
         });
         return Some(result.lookup);
@@ -4925,20 +4938,30 @@ fn removed_path_absent(root: &Path, name: &str) -> bool {
 }
 
 #[cfg(unix)]
+enum SharedPublishError {
+    LocalOnly(String),
+    Failed(String),
+}
+
+#[cfg(unix)]
 fn publish_shared(
     client: &crate::pass::Client,
     cx: &RunCx<'_>,
     key: &str,
     proof: &Proof,
-) -> Result<String, String> {
+) -> Result<String, SharedPublishError> {
     if proof.argv.is_empty() {
-        return Err("proof has no command".into());
+        return Err(SharedPublishError::LocalOnly("proof has no command".into()));
     }
     if cx.o.key.is_some() && !cx.o.shell_key {
-        return Err("custom --key proofs are not shared yet".into());
+        return Err(SharedPublishError::LocalOnly(
+            "custom --key proofs are not shared yet".into(),
+        ));
     }
     if !shared_key_matches(key, proof, &cx.o.argv) {
-        return Err("command does not match its shared key".into());
+        return Err(SharedPublishError::LocalOnly(
+            "command does not match its shared key".into(),
+        ));
     }
     if proof
         .inputs
@@ -4951,23 +4974,28 @@ fn publish_shared(
             )
         })
     {
-        return Err("socket-absence facts are not shared yet".into());
+        return Err(SharedPublishError::LocalOnly(
+            "socket-absence facts are not shared yet".into(),
+        ));
     }
     let (pathset, content) = proof
         .shared_index()
-        .ok_or("proof has an unshareable pathset")?;
+        .ok_or_else(|| SharedPublishError::LocalOnly("proof has an unshareable pathset".into()))?;
     let bytes = proof.shared_bytes(&cx.o.argv);
-    let paths = serde_json::to_vec(&pathset.paths).map_err(|error| error.to_string())?;
+    let paths = serde_json::to_vec(&pathset.paths)
+        .map_err(|error| SharedPublishError::LocalOnly(error.to_string()))?;
     if bytes.len() as u64 > crate::pass::MAX_BLOB_SIZE
         || paths.len() as u64 > crate::pass::MAX_BLOB_SIZE
     {
-        return Err("shared object exceeds 64 MiB and is not shared yet".into());
+        return Err(SharedPublishError::LocalOnly(
+            "shared object exceeds 64 MiB and is not shared yet".into(),
+        ));
     }
     let mut required_blobs = if proof.restore.is_some() {
         let output_store =
             cx.o.resolved_outputs
                 .as_ref()
-                .ok_or("missing outputs store")?;
+                .ok_or_else(|| SharedPublishError::LocalOnly("missing outputs store".into()))?;
         crate::outputs::transfer_shared(
             crate::outputs::RestoreRequest {
                 root: cx.root,
@@ -4980,19 +5008,20 @@ fn publish_shared(
             client,
             true,
             None,
-        )?
+        )
+        .map_err(SharedPublishError::Failed)?
     } else {
         Vec::new()
     };
     let path_hash = blake3::hash(&paths).to_hex().to_string();
     client
         .put_blob(&path_hash, paths.len() as u64, &mut paths.as_slice())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SharedPublishError::Failed(error.to_string()))?;
     required_blobs.push(path_hash.clone());
     let hash = blake3::hash(&bytes).to_hex().to_string();
     client
         .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SharedPublishError::Failed(error.to_string()))?;
     required_blobs.push(hash.clone());
     required_blobs.sort_unstable();
     required_blobs.dedup();
@@ -5012,13 +5041,13 @@ fn publish_shared(
             },
             required_blobs,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| SharedPublishError::Failed(error.to_string()))
 }
 
 #[cfg(unix)]
 struct SharedCandidates {
     proofs: Vec<Proof>,
-    origins: HashMap<String, crate::pass::Origin>,
+    origins: HashMap<String, SharedSource>,
     contested: HashMap<String, crate::pass::Origin>,
 }
 
@@ -5062,12 +5091,20 @@ fn shared_candidates(
         origins: HashMap::new(),
         contested: HashMap::new(),
     };
-    for pass in client.find(key, probes.clone(), deadline)? {
-        if let Some(origin) = pass.contested_by {
-            shared.contested.insert(pass.signature, origin);
-            continue;
+    let found = client.find(key, probes.clone(), deadline)?;
+    for pass in &found {
+        if let Some(origin) = &pass.contested_by {
+            shared
+                .contested
+                .insert(pass.signature.clone(), origin.clone());
         }
-        if existing.contains(&pass.signature) {
+    }
+    let mut seen = BTreeSet::new();
+    for pass in found {
+        if shared.contested.contains_key(&pass.signature)
+            || existing.contains(&pass.signature)
+            || !seen.insert(pass.signature.clone())
+        {
             continue;
         }
         let mut bytes = Vec::new();
@@ -5092,7 +5129,13 @@ fn shared_candidates(
         {
             continue;
         }
-        shared.origins.insert(pass.signature, pass.origin);
+        shared.origins.insert(
+            proof.digest(),
+            SharedSource {
+                origin: pass.origin,
+                proof_hash: pass.proof_hash,
+            },
+        );
         shared.proofs.push(proof);
     }
     Ok(shared)
@@ -5105,6 +5148,7 @@ fn lookup_worker(
     deadline: Option<Instant>,
     control: &LookupControl,
     rejected: &HashMap<String, String>,
+    prior_vetoes: &HashMap<String, crate::pass::Origin>,
     runtime_hooks: &[&'static str],
 ) -> LookupResult {
     #[cfg(feature = "fault-injection")]
@@ -5156,6 +5200,8 @@ fn lookup_worker(
         } else {
             None
         };
+    #[cfg(unix)]
+    let pass_client = shared_state.as_ref().map(|(client, _)| client.clone());
     let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
     let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
@@ -5182,7 +5228,7 @@ fn lookup_worker(
                 pending_restore: None,
                 remote_import: None,
                 shared_origins: HashMap::new(),
-                contested: false,
+                contested_signatures: prior_vetoes.clone(),
                 unauthenticated,
             }
         }
@@ -5211,7 +5257,7 @@ fn lookup_worker(
                     pending_restore: None,
                     remote_import: None,
                     shared_origins: HashMap::new(),
-                    contested: false,
+                    contested_signatures: prior_vetoes.clone(),
                     unauthenticated,
                 };
             }
@@ -5229,10 +5275,8 @@ fn lookup_worker(
     let mut shared_origins = HashMap::new();
     #[cfg(not(unix))]
     let shared_origins = HashMap::new();
-    #[cfg(unix)]
-    let mut contested_by: Option<crate::pass::Origin> = None;
-    #[cfg(not(unix))]
-    let contested_by: Option<crate::pass::Origin> = None;
+    #[allow(unused_mut)]
+    let mut vetoes = prior_vetoes.clone();
     let mut seen = Seen::default();
     loop {
         why = if refused {
@@ -5247,6 +5291,9 @@ fn lookup_worker(
         let floor = crate::proof::environment_floor(&proofs);
         let enumeration_floor = crate::proof::hook_enumeration_floor(&proofs);
         for (i, p) in proofs.iter().enumerate() {
+            if !vetoes.is_empty() && vetoes.contains_key(&p.signature(key)) {
+                continue;
+            }
             let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
             let mut candidate = None;
@@ -5319,7 +5366,8 @@ fn lookup_worker(
             }) {
                 candidate_reason = "environment";
                 vec![("env exclusions".to_string(), "changed")]
-            } else if shared_origins.contains_key(&p.signature(key))
+            } else if !shared_origins.is_empty()
+                && shared_origins.contains_key(&p.digest())
                 && !o.restore.is_empty()
                 && p.restore
                     .as_ref()
@@ -5327,7 +5375,8 @@ fn lookup_worker(
             {
                 candidate_reason = "output";
                 vec![("restore roots".to_string(), "missing or changed")]
-            } else if shared_origins.contains_key(&p.signature(key))
+            } else if !shared_origins.is_empty()
+                && shared_origins.contains_key(&p.digest())
                 && p.removed
                     .iter()
                     .any(|path| !removed_path_absent(root, path))
@@ -5560,6 +5609,57 @@ fn lookup_worker(
                 }
             }
             if diffs.is_empty() {
+                #[cfg(unix)]
+                if let Some(client) = &pass_client {
+                    let source = if shared_origins.is_empty() {
+                        None
+                    } else {
+                        shared_origins.get(&p.digest())
+                    };
+                    if let Some((pathset, content)) = p.shared_index() {
+                        let signature = p.signature(key);
+                        match client.find(
+                            key,
+                            vec![crate::pass::Probe {
+                                pathset: pathset.id,
+                                content,
+                            }],
+                            deadline,
+                        ) {
+                            Ok(found) => {
+                                let mut live = false;
+                                for pass in found {
+                                    if pass.signature != signature {
+                                        continue;
+                                    }
+                                    if let Some(origin) = pass.contested_by {
+                                        vetoes.insert(signature.clone(), origin);
+                                    } else if source
+                                        .is_some_and(|source| source.proof_hash == pass.proof_hash)
+                                    {
+                                        live = true;
+                                    }
+                                }
+                                if vetoes.contains_key(&signature) || (source.is_some() && !live) {
+                                    continue;
+                                }
+                            }
+                            Err(error) => {
+                                unauthenticated = error.code == "unauthenticated";
+                                unavailable = !unauthenticated;
+                                if unavailable && !o.quiet {
+                                    eprintln!(
+                                        "stoop: pass store unavailable: {}",
+                                        safe(&error.to_string())
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    } else if source.is_some() {
+                        continue;
+                    }
+                }
                 hit_idx = Some(i);
                 pending_restore = candidate;
                 break;
@@ -5589,17 +5689,19 @@ fn lookup_worker(
             }
         }
         #[cfg(unix)]
-        if !bypass {
+        if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
             if let Some((client, pathsets)) = shared_state.take() {
                 let existing = proofs.iter().map(|proof| proof.signature(key)).collect();
                 match shared_candidates(&client, key, o, root, pathsets, &existing, deadline) {
                     Ok(shared) => {
-                        if let Some(origin) = shared.contested.values().next() {
-                            contested_by = Some(origin.clone());
-                        }
-                        proofs
-                            .retain(|proof| !shared.contested.contains_key(&proof.signature(key)));
-                        proofs.extend(shared.proofs);
+                        vetoes.extend(shared.contested);
+                        proofs.retain(|proof| !vetoes.contains_key(&proof.signature(key)));
+                        proofs.extend(
+                            shared
+                                .proofs
+                                .into_iter()
+                                .filter(|proof| !vetoes.contains_key(&proof.signature(key))),
+                        );
                         shared_origins = shared.origins;
                         continue;
                     }
@@ -5624,7 +5726,7 @@ fn lookup_worker(
             break;
         }
         if hit_idx.is_none() {
-            if let Some(origin) = &contested_by {
+            if let Some(origin) = vetoes.values().next() {
                 why = format!("pass contested by run {}", safe(&origin.run_id));
                 reason_code = "pass-contested";
             }
@@ -5633,7 +5735,7 @@ fn lookup_worker(
             || pulled
             || remote.is_none()
             || bypass
-            || contested_by.is_some()
+            || !vetoes.is_empty()
             || explain
             || control.abandoned.load(Ordering::SeqCst)
             || deadline.is_some_and(|end| Instant::now() >= end)
@@ -5663,6 +5765,11 @@ fn lookup_worker(
         let Some((_, bytes)) = fetched else { break };
         if control.abandoned.load(Ordering::SeqCst) {
             break;
+        }
+        #[cfg(unix)]
+        if !shared_origins.is_empty() {
+            proofs.retain(|proof| !shared_origins.contains_key(&proof.digest()));
+            shared_origins.clear();
         }
         match merge_remote_proofs(key, &bytes, &mut proofs) {
             Ok(true) => {
@@ -5694,7 +5801,7 @@ fn lookup_worker(
         pending_restore,
         remote_import,
         shared_origins,
-        contested: contested_by.is_some(),
+        contested_signatures: vetoes,
         unauthenticated,
     }
 }
@@ -6508,7 +6615,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         Ok(instance) => RUNTIME.with(|runtime| {
                             runtime.borrow_mut().report.queued_instance = Some(instance);
                         }),
-                        Err(error) => {
+                        Err(SharedPublishError::LocalOnly(error)) => {
+                            eprintln!(
+                                "stoop: could not publish pass: {}; continuing",
+                                safe(&error)
+                            );
+                        }
+                        Err(SharedPublishError::Failed(error)) => {
                             RUNTIME.with(|runtime| runtime.borrow_mut().report.queue_failed = true);
                             eprintln!(
                                 "stoop: could not publish pass: {}; continuing",
