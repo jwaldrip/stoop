@@ -17,6 +17,7 @@ pub(crate) const MAX_PATHSETS_PER_PAGE: usize = 16;
 pub(crate) const MAX_PATHSET_PAGES: usize = 64;
 pub(crate) const MAX_CANDIDATES_PER_PAGE: usize = 16;
 pub(crate) const MAX_CANDIDATE_PAGES: usize = 64;
+pub(crate) const MAX_FIND_CANDIDATES: usize = 256;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -526,7 +527,15 @@ impl Client {
                 probes: page,
             };
             match self.call(&request, deadline)? {
-                Response::Found { passes } if passes.iter().all(Pass::valid) => all.extend(passes),
+                Response::Found { passes } if passes.iter().all(Pass::valid) => {
+                    if passes.len() > MAX_FIND_CANDIDATES - all.len() {
+                        return Err(CallError {
+                            code: "too_large".into(),
+                            message: "pass candidate limit exceeded".into(),
+                        });
+                    }
+                    all.extend(passes);
+                }
                 _ => return Err(invalid_response()),
             }
         }
@@ -1085,12 +1094,54 @@ mod tests {
                         Err(error) => panic!("relay accept: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
                 requests.push(read_frame::<Request>(&mut stream).unwrap());
                 write_frame(&mut stream, &page).unwrap();
             }
             requests
         });
         (Client { socket: path }, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_caps_candidates_across_all_probe_pages_without_partial_results() {
+        for (name, sizes, expected) in [
+            ("find-exact", vec![255, 1], true),
+            ("find-total-overflow", vec![256, 1], false),
+            ("find-page-overflow", vec![257], false),
+        ] {
+            let pages = sizes
+                .iter()
+                .map(|size| {
+                    serde_json::json!({
+                        "type":"found",
+                        "passes":(1..=*size).map(candidate_json).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let (client, server, root) = candidate_page_server(name, pages);
+            let probe = Probe {
+                pathset: format!("ps-{:064x}", 1),
+                content: format!("c-{:064x}", 1),
+            };
+            let count = if sizes.len() == 1 {
+                1
+            } else {
+                MAX_PATHSETS_PER_PAGE + 1
+            };
+            let result = client.find("command-key", vec![probe; count], None);
+            if expected {
+                assert_eq!(result.unwrap().len(), MAX_FIND_CANDIDATES);
+            } else {
+                assert_eq!(result.unwrap_err().code, "too_large");
+            }
+            assert_eq!(server.join().unwrap().len(), sizes.len());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(unix)]
