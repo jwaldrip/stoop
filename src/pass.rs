@@ -15,6 +15,8 @@ pub(crate) const MAX_PUBLISH_HASHES_PER_PAGE: usize = 8192;
 pub(crate) const MAX_PUBLISH_PAGES: usize = 64;
 pub(crate) const MAX_PATHSETS_PER_PAGE: usize = 16;
 pub(crate) const MAX_PATHSET_PAGES: usize = 64;
+pub(crate) const MAX_CANDIDATES_PER_PAGE: usize = 16;
+pub(crate) const MAX_CANDIDATE_PAGES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -80,6 +82,7 @@ pub(crate) struct Pass {
     pub proof_hash: String,
     pub origin: Origin,
     /// A contested pass must never be used, even if the index returned it.
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub contested_by: Option<Origin>,
 }
 
@@ -91,6 +94,60 @@ impl Pass {
             && self.origin.valid()
             && self.contested_by.as_ref().is_none_or(Origin::valid)
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Candidate {
+    #[serde(flatten)]
+    pub pass: Pass,
+    pub pathset: PathsetRef,
+    pub content: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CandidatePage {
+    pub candidates: Vec<Candidate>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub next_cursor: Option<String>,
+}
+
+fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_candidate_cursor(cursor: &str) -> bool {
+    cursor.strip_prefix("s-").is_some_and(valid_hash)
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_candidate_page(
+    candidates: &[Candidate],
+    cursor: Option<&str>,
+    next_cursor: Option<&str>,
+) -> bool {
+    candidates.len() <= MAX_CANDIDATES_PER_PAGE
+        && cursor.is_none_or(valid_candidate_cursor)
+        && candidates.iter().all(|candidate| {
+            candidate.pass.valid()
+                && candidate.pathset.valid()
+                && candidate.content.strip_prefix("c-").is_some_and(valid_hash)
+                && cursor.is_none_or(|before| candidate.pass.signature.as_str() > before)
+        })
+        && candidates
+            .windows(2)
+            .all(|pair| pair[0].pass.signature < pair[1].pass.signature)
+        && next_cursor.is_none_or(|next| {
+            valid_candidate_cursor(next)
+                && cursor.is_none_or(|before| next > before)
+                && candidates
+                    .last()
+                    .is_none_or(|last| last.pass.signature.as_str() <= next)
+        })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +212,11 @@ pub(crate) enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    Candidates {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     Find {
         key: String,
         probes: Vec<Probe>,
@@ -202,6 +264,11 @@ pub(crate) enum Response {
     Pathsets {
         pathsets: Vec<PathsetRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+    },
+    Candidates {
+        candidates: Vec<Candidate>,
+        #[serde(deserialize_with = "deserialize_required_option")]
         next_cursor: Option<String>,
     },
     Found {
@@ -366,6 +433,44 @@ impl Client {
             Response::Error { code, message } => Err(CallError { code, message }),
             other => Ok(other),
         }
+    }
+
+    #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
+    pub(crate) fn candidates(
+        &self,
+        key: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<Candidate>, CallError> {
+        let mut cursor: Option<String> = None;
+        let mut all = Vec::new();
+        for _ in 0..MAX_CANDIDATE_PAGES {
+            let response = self.call(
+                &Request::Candidates {
+                    key: key.into(),
+                    cursor: cursor.clone(),
+                },
+                deadline,
+            )?;
+            let Response::Candidates {
+                candidates,
+                next_cursor,
+            } = response
+            else {
+                return Err(invalid_response());
+            };
+            if !valid_candidate_page(&candidates, cursor.as_deref(), next_cursor.as_deref()) {
+                return Err(invalid_response());
+            }
+            all.extend(candidates);
+            let Some(next) = next_cursor else {
+                return Ok(all);
+            };
+            cursor = Some(next);
+        }
+        Err(CallError {
+            code: "too_large".into(),
+            message: "pass candidate page limit exceeded".into(),
+        })
     }
 
     pub(crate) fn pathsets(
@@ -950,6 +1055,125 @@ pub(crate) fn connect_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn candidate_json(number: u64) -> serde_json::Value {
+        let hash = format!("{number:064x}");
+        serde_json::json!({
+            "signature": format!("s-{hash}"),
+            "proof_hash": hash,
+            "origin": {"run_id": "42", "run_attempt": 1},
+            "contested_by": null,
+            "pathset": {"id": format!("ps-{hash}"), "blob_hash": hash},
+            "content": format!("c-{hash}")
+        })
+    }
+
+    #[cfg(unix)]
+    fn candidate_page_server(
+        name: &str,
+        pages: Vec<serde_json::Value>,
+    ) -> (
+        Client,
+        std::thread::JoinHandle<Vec<Request>>,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::net::UnixListener;
+        let root =
+            std::env::temp_dir().join(format!("stoop-candidate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for page in pages {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(client) => break client,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < end =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("relay accept: {error}"),
+                    }
+                };
+                requests.push(read_frame::<Request>(&mut stream).unwrap());
+                write_frame(&mut stream, &page).unwrap();
+            }
+            requests
+        });
+        (Client { socket: path }, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidates_follow_empty_scanned_pages_and_use_only_key_and_cursor() {
+        let cursor = format!("s-{:064x}", 1);
+        let (client, server, root) = candidate_page_server(
+            "empty-page",
+            vec![
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":cursor}),
+                serde_json::json!({"type":"candidates","candidates":[candidate_json(2)],"next_cursor":null}),
+            ],
+        );
+        let found = client.candidates("command-key", None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pass.signature, format!("s-{:064x}", 2));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                Request::Candidates {
+                    key: "command-key".into(),
+                    cursor: None
+                },
+                Request::Candidates {
+                    key: "command-key".into(),
+                    cursor: Some(cursor)
+                },
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidates_refuse_a_continuation_at_the_page_limit() {
+        let pages = (1..=MAX_CANDIDATE_PAGES)
+            .map(|number| {
+                serde_json::json!({
+                    "type":"candidates",
+                    "candidates":[],
+                    "next_cursor":format!("s-{number:064x}")
+                })
+            })
+            .collect();
+        let (client, server, root) = candidate_page_server("page-limit", pages);
+        let error = client.candidates("command-key", None).unwrap_err();
+        assert_eq!(error.code, "too_large");
+        assert_eq!(server.join().unwrap().len(), MAX_CANDIDATE_PAGES);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidates_require_explicit_contest_and_cursor_fields() {
+        let mut candidate = candidate_json(1);
+        candidate.as_object_mut().unwrap().remove("contested_by");
+        assert!(serde_json::from_value::<Candidate>(candidate).is_err());
+        assert!(serde_json::from_value::<Response>(
+            serde_json::json!({"type":"candidates","candidates":[]})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<Response>(
+            serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null})
+        )
+        .is_ok());
+    }
 
     #[test]
     fn flush_reason_requires_a_failed_delivery() {

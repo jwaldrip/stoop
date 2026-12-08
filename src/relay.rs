@@ -1,0 +1,2584 @@
+//! Per-job pass relay. Credentials enter the daemon through a pipe, never its
+//! arguments or environment. The socket protocol is shared with `pass`.
+
+use crate::http::{self, Body};
+use crate::metrics::send::{self, Credentials};
+use crate::pass::{self, Envelope, PathsetRef, Request, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FLUSH_MS: u64 = 120_000;
+const QUEUE_LIMIT: usize = 256;
+const MAX_CLIENTS: usize = 64;
+const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BLOB_CACHE_FILES: usize = 128;
+const PARTIAL_IDLE: Duration = Duration::from_secs(60);
+const MAX_STAGED_PUBLICATIONS: usize = 16;
+const MAX_DEPENDENCY_SLOTS: usize = pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES * 2;
+const MAX_TRACKED_BLOBS: usize = MAX_DEPENDENCY_SLOTS;
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize, Deserialize)]
+struct Startup {
+    service_url: String,
+    curl: PathBuf,
+    request_url: Option<String>,
+    request_token: Option<String>,
+}
+
+pub(crate) fn command(args: &[OsString]) -> i32 {
+    let result = match args.first().and_then(|v| v.to_str()) {
+        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str()),
+        Some("flush") if args.len() == 1 => control(
+            Request::Flush {
+                deadline_ms: 30_000,
+            },
+            Duration::from_secs(31),
+        ),
+        Some("flush") if args.len() == 3 && args[1] == "--deadline-ms" => {
+            match args[2].to_str().and_then(|v| v.parse::<u64>().ok()) {
+                Some(ms) if ms <= MAX_FLUSH_MS => control(
+                    Request::Flush { deadline_ms: ms },
+                    Duration::from_millis(ms.saturating_add(1000)),
+                ),
+                _ => Err("invalid flush deadline".into()),
+            }
+        }
+        Some("stop") if args.len() == 1 => control(Request::Stop, CALL_TIMEOUT),
+        Some("serve") if args.len() == 1 => return serve_child(),
+        _ => {
+            eprintln!("usage: stoop relay start --url ORIGIN | flush [--deadline-ms N] | stop");
+            return 2;
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("stoop: relay: {error}");
+            1
+        }
+    }
+}
+
+fn socket_path() -> Result<PathBuf, String> {
+    let root = std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP is not set")?;
+    Ok(PathBuf::from(root).join("stoop/relay.sock"))
+}
+
+fn start(url: &OsStr) -> Result<(), String> {
+    let url = url
+        .to_str()
+        .ok_or("invalid service origin")?
+        .trim_end_matches('/');
+    http::service_origin(url).ok_or("invalid service origin")?;
+    let startup = Startup {
+        service_url: url.to_owned(),
+        curl: resolve_curl()?,
+        request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+    };
+    let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
+    let mut command = Command::new(executable);
+    command
+        .args(["relay", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // The service address may also have been supplied in a workflow input.
+    // Do not leave it, or either OIDC request value, in the daemon environment.
+    for (key, value) in std::env::vars_os() {
+        let bytes = value.as_os_str().as_bytes();
+        if contains(bytes, url.as_bytes())
+            || startup
+                .request_url
+                .as_ref()
+                .is_some_and(|v| contains(bytes, v.as_bytes()))
+            || startup
+                .request_token
+                .as_ref()
+                .is_some_and(|v| contains(bytes, v.as_bytes()))
+        {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command.spawn().map_err(|_| "cannot start relay")?;
+    let result = (|| {
+        let mut input = child.stdin.take().ok_or("cannot start relay")?;
+        pass::write_frame(&mut input, &startup).map_err(|_| "cannot start relay")?;
+        drop(input);
+        let output = child.stdout.take().ok_or("cannot start relay")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut output = output;
+            let _ = tx.send(pass::read_frame::<Response>(&mut output));
+        });
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok(Ok(Response::Ok)) => Ok(()),
+            Ok(Ok(Response::Error { message, .. })) => Err(message),
+            _ => Err("relay did not start".into()),
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn resolve_curl() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let search = std::env::var_os("PATH").ok_or("cannot find curl")?;
+    for directory in std::env::split_paths(&search) {
+        let Ok(path) = directory.join("curl").canonicalize() else {
+            continue;
+        };
+        if path.is_absolute()
+            && std::fs::metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(path);
+        }
+    }
+    Err("cannot find curl".into())
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn control(request: Request, timeout: Duration) -> Result<(), String> {
+    let state = crate::journal::JobState::open()?;
+    let directory = state.relay_directory()?;
+    let stat = socket_stat(&directory)
+        .map_err(|_| "relay unavailable")?
+        .ok_or("relay unavailable")?;
+    if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
+        return Err("relay unavailable".into());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut stream =
+        pass::connect_until(&socket_path()?, deadline).map_err(|_| "relay unavailable")?;
+    pass::write_frame_until(&mut stream, &request, deadline).map_err(|_| "relay unavailable")?;
+    let response =
+        pass::read_frame_until(&mut stream, deadline).map_err(|_| "relay unavailable")?;
+    match (request, response) {
+        (Request::Stop, Response::Ok) => {
+            wait_socket_removed(&directory, socket_identity(&stat), deadline)
+        }
+        (Request::Flush { .. }, Response::Flushed { snapshot }) if snapshot.valid() => {
+            crate::ledger::append_relay_flush(&snapshot);
+            println!(
+                "stoop: relay: queued {}, published {}, failed {}, pending {}",
+                snapshot.publish_queued,
+                snapshot.published,
+                snapshot.publish_failed,
+                snapshot.pending
+            );
+            if let Some(reason) = snapshot.failure_reason {
+                if snapshot.publish_failed > 0 {
+                    eprintln!(
+                        "stoop: {} passes not shared; a delivery reported: {}",
+                        snapshot.publish_failed,
+                        reason.message()
+                    );
+                } else {
+                    eprintln!("stoop: pass delivery failed: {}", reason.message());
+                }
+            }
+            if snapshot.pending > 0 {
+                Err("publish queue did not flush before the deadline".into())
+            } else if snapshot.failed > 0 {
+                Err(format!("{} deliveries failed", snapshot.failed))
+            } else {
+                Ok(())
+            }
+        }
+        (_, Response::Error { code, .. })
+            if !code.is_empty()
+                && code.len() <= 40
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            Err(format!("relay operation failed ({code})"))
+        }
+        _ => Err("invalid relay response".into()),
+    }
+}
+
+fn wait_socket_removed(
+    directory: &File,
+    expected: (u64, u64),
+    deadline: Instant,
+) -> Result<(), String> {
+    loop {
+        match socket_stat(directory).map_err(|_| "cannot verify relay stop")? {
+            None => return Ok(()),
+            Some(stat) if socket_identity(&stat) == expected && is_owned_socket(&stat) => {}
+            Some(_) => return Err("relay socket changed during stop".into()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("relay did not stop before the deadline".into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn serve_child() -> i32 {
+    let startup: Startup = match pass::read_frame(&mut std::io::stdin().lock()) {
+        Ok(startup) => startup,
+        Err(_) => return 1,
+    };
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = serve(startup, &ready_tx);
+        if let Err(error) = result {
+            let _ = ready_tx.try_send(Err(error));
+        }
+    });
+    let ready = match ready_rx.recv_timeout(CALL_TIMEOUT) {
+        Ok(Ok(())) => Response::Ok,
+        Ok(Err(message)) => failure("unavailable", &message),
+        Err(_) => failure("unavailable", "relay failed to start"),
+    };
+    let ok = matches!(ready, Response::Ok);
+    {
+        let mut output = std::io::stdout().lock();
+        if pass::write_frame(&mut output, &ready).is_err() || output.flush().is_err() || !ok {
+            return 1;
+        }
+    }
+    // The server thread owns the listener and queue; keep this process alive.
+    loop {
+        match ready_rx.recv() {
+            Err(_) | Ok(Err(_)) => return 0,
+            Ok(Ok(())) => {}
+        }
+    }
+}
+
+fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
+    let origin = http::service_origin(&startup.service_url)
+        .ok_or("invalid service origin")?
+        .to_owned();
+    if !startup.curl.is_absolute()
+        || !std::fs::metadata(&startup.curl).is_ok_and(|meta| meta.is_file())
+    {
+        return Err("curl is unavailable".into());
+    }
+    let credentials = match (startup.request_url, startup.request_token) {
+        (Some(url), Some(token)) => Some(Credentials::from_parts(url, token)),
+        _ => None,
+    };
+    let state = crate::journal::JobState::open()?;
+    let guard = state.lock()?;
+    let directory = state.relay_directory()?;
+    let (listener, socket_id) = bind_socket(&directory)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| "cannot start relay socket")?;
+    drop(guard);
+
+    let service = Arc::new(Service {
+        origin,
+        curl: startup.curl,
+        credentials,
+        token: Mutex::new(None),
+    });
+    let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
+    let progress = Arc::new(Progress::default());
+    let blob_states = Arc::new(Mutex::new(HashMap::new()));
+    let worker_service = Arc::clone(&service);
+    let worker_progress = Arc::clone(&progress);
+    let worker_blobs = Arc::clone(&blob_states);
+    std::thread::spawn(move || work_queue(rx, worker_service, worker_progress, worker_blobs));
+    let instance_id = new_instance_id()?;
+    let server = Arc::new(Server {
+        service,
+        queue: tx,
+        directory,
+        instance_id,
+        progress,
+        pathsets: Mutex::new(HashMap::new()),
+        uploads: Mutex::new(HashMap::new()),
+        publications: Mutex::new(HashMap::new()),
+        dependency_slots: Arc::new(AtomicUsize::new(0)),
+        blob_states,
+        budget: Arc::new(Mutex::new(Budget::default())),
+        blobs: Mutex::new(HashMap::new()),
+        stopped: AtomicBool::new(false),
+        clients: AtomicUsize::new(0),
+    });
+    ready.send(Ok(())).map_err(|_| "startup receiver closed")?;
+    let mut cleanup_at = Instant::now() + Duration::from_secs(10);
+    while !server.stopped.load(Ordering::Acquire) {
+        if Instant::now() >= cleanup_at {
+            expire_uploads(&server);
+            cleanup_at = Instant::now() + Duration::from_secs(10);
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if server.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+                    server.clients.fetch_sub(1, Ordering::AcqRel);
+                    if peer(&stream).is_some() {
+                        let response = failure("unavailable", "relay client limit exceeded (64)");
+                        let _ = pass::write_frame_until(
+                            &mut stream,
+                            &response,
+                            Instant::now() + Duration::from_millis(100),
+                        );
+                    }
+                    continue;
+                }
+                let server = Arc::clone(&server);
+                std::thread::spawn(move || {
+                    handle(stream, &server);
+                    server.clients.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    || error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                if let Ok(mut blobs) = server.blobs.lock() {
+                    blobs.retain(|_, blob| Arc::strong_count(blob) > 1);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                drain_after_listener_failure(&server.progress);
+                break;
+            }
+        }
+    }
+    if let Ok(_guard) = state.lock() {
+        if socket_stat(&server.directory)
+            .ok()
+            .flatten()
+            .is_some_and(|stat| socket_identity(&stat) == socket_id && is_owned_socket(&stat))
+        {
+            // SAFETY: the directory descriptor and NUL-terminated name are valid.
+            unsafe { libc::unlinkat(server.directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) };
+        }
+    }
+    Ok(())
+}
+
+fn bind_socket(directory: &File) -> Result<(UnixListener, (u64, u64)), String> {
+    let original = File::open(".").map_err(|_| "cannot preserve relay working directory")?;
+    // Startup occurs before the listener or worker threads exist in this daemon.
+    // SAFETY: both descriptors refer to open directories.
+    if unsafe { libc::fchdir(directory.as_raw_fd()) } != 0 {
+        return Err("cannot enter job state directory".into());
+    }
+    let result = (|| {
+        remove_stale_socket(directory)?;
+        // This fresh daemon has not started workers; no other thread creates files here.
+        // SAFETY: umask changes only this process's file creation mask.
+        let previous = unsafe { libc::umask(0o177) };
+        let listener = UnixListener::bind("relay.sock");
+        unsafe { libc::umask(previous) };
+        let listener = listener.map_err(|_| "cannot bind relay socket")?;
+        let stat = socket_stat(directory)
+            .map_err(|_| "cannot inspect relay socket")?
+            .ok_or("relay socket disappeared")?;
+        if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
+            return Err("relay socket is not private".into());
+        }
+        Ok((listener, socket_identity(&stat)))
+    })();
+    // SAFETY: original remains open and points to the startup working directory.
+    if unsafe { libc::fchdir(original.as_raw_fd()) } != 0 {
+        return Err("cannot restore relay working directory".into());
+    }
+    result
+}
+
+fn socket_stat(directory: &File) -> std::io::Result<Option<libc::stat>> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the directory descriptor, name and output storage are valid.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            c"relay.sock".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(Some(unsafe { stat.assume_init() }));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+fn is_owned_socket(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFSOCK && stat.st_uid == unsafe { libc::geteuid() }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn socket_identity(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn remove_stale_socket(directory: &File) -> Result<(), String> {
+    let Some(stat) = socket_stat(directory).map_err(|_| "cannot inspect relay socket")? else {
+        return Ok(());
+    };
+    if !is_owned_socket(&stat) {
+        return Err("relay socket path is occupied".into());
+    }
+    match UnixStream::connect("relay.sock") {
+        Ok(_) => Err("relay is already running".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // SAFETY: the directory descriptor and NUL-terminated name are valid.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) } == 0 {
+                Ok(())
+            } else {
+                Err("cannot remove stale relay socket".into())
+            }
+        }
+        Err(_) => Err("cannot check existing relay socket".into()),
+    }
+}
+
+fn peer(stream: &UnixStream) -> Option<i32> {
+    let credentials = pass::peer_credentials(stream).ok()?;
+    credentials.same_uid.then_some(credentials.pid.unwrap_or(0))
+}
+
+struct Service {
+    origin: String,
+    curl: PathBuf,
+    credentials: Option<Credentials>,
+    token: Mutex<Option<(String, Instant)>>,
+}
+
+impl Service {
+    fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
+        let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
+        let mut token = self.token.lock().map_err(|_| "unavailable")?;
+        if !refresh {
+            if let Some((value, until)) = token.as_ref() {
+                if *until > Instant::now() {
+                    return Ok(value.clone());
+                }
+            }
+        }
+        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+            .map_err(|_| "unavailable")?;
+        *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
+        Ok(value)
+    }
+
+    fn api(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: &Value,
+        deadline: Instant,
+    ) -> Result<(u16, Value), &'static str> {
+        let body = serde_json::to_string(body).map_err(|_| "invalid request")?;
+        let url = format!("{}{endpoint}", self.origin);
+        for refresh in [false, true] {
+            let bearer = self.bearer(deadline, refresh)?;
+            let authorization = format!("Bearer {bearer}");
+            let headers = [
+                ("Authorization", authorization.as_str()),
+                ("Content-Type", "application/json"),
+            ];
+            let mut response = Vec::new();
+            let status = http::request(
+                http::Request {
+                    executable: &self.curl,
+                    method,
+                    url: &url,
+                    headers: &headers,
+                    body: Body::Json(&body),
+                    max_response: pass::MAX_FRAME as u64,
+                    deadline,
+                },
+                &mut response,
+            )
+            .map_err(|_| "unavailable")?;
+            if status == 401 && !refresh {
+                continue;
+            }
+            if status == 204 {
+                return Ok((status, Value::Null));
+            }
+            if status == 503
+                && endpoint == "/v1/passes:find"
+                && std::str::from_utf8(&response)
+                    .is_ok_and(|text| text.trim() == "pass candidate limit exceeded")
+            {
+                return Ok((
+                    status,
+                    Value::String("pass candidate limit exceeded".into()),
+                ));
+            }
+            if !(200..300).contains(&status) {
+                return Ok((status, Value::Null));
+            }
+            let document =
+                serde_json::from_slice(&response).map_err(|_| "invalid service response")?;
+            return Ok((status, document));
+        }
+        Err("unauthenticated")
+    }
+
+    fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        let (status, answer) = self.api(
+            "POST",
+            "/v1/blobs:missing",
+            &json!({"hash": hash, "size": size}),
+            deadline,
+        )?;
+        if status == 413 {
+            return Err("too_large");
+        }
+        if status == 429 {
+            return Err("quota");
+        }
+        if status != 200 {
+            return Err(status_reason(status));
+        }
+        match answer.get("exists").and_then(Value::as_bool) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err("unavailable"),
+        }
+        let url = answer
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("invalid upload response")?;
+        let headers = signed_headers(&answer)?;
+        if !valid_upload_headers(&headers, size)
+            || !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+        {
+            return Err("refused");
+        }
+        let borrowed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut file = file.try_clone().map_err(|_| "cannot read blob")?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| "cannot read blob")?;
+        let status = http::request(
+            http::Request {
+                executable: &self.curl,
+                method: "PUT",
+                url,
+                headers: &borrowed,
+                body: Body::File(&file),
+                max_response: 4096,
+                deadline,
+            },
+            &mut std::io::sink(),
+        )
+        .map_err(|_| "unavailable")?;
+        if !(200..300).contains(&status) && status != 412 {
+            return Err(status_reason(status));
+        }
+        let (status, _) = self.api(
+            "POST",
+            "/v1/blobs:finalize",
+            &json!({"hash": hash}),
+            deadline,
+        )?;
+        if status == 204 {
+            Ok(())
+        } else {
+            Err(status_reason(status))
+        }
+    }
+
+    fn download(&self, hash: &str, mut file: File) -> Result<File, &'static str> {
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (status, answer) =
+            self.api("POST", "/v1/blobs:get", &json!({"hash": hash}), deadline)?;
+        if status != 200 {
+            return Err("blob unavailable");
+        }
+        let url = answer
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("invalid download response")?;
+        let headers = signed_headers(&answer)?;
+        let borrowed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let status = http::request(
+            http::Request {
+                executable: &self.curl,
+                method: "GET",
+                url,
+                headers: &borrowed,
+                body: Body::Empty,
+                max_response: pass::MAX_BLOB_SIZE,
+                deadline,
+            },
+            &mut file,
+        )
+        .map_err(|_| "blob download failed")?;
+        if status != 200 {
+            return Err("blob download failed");
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| "cannot verify blob")?;
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut file, &mut hasher).map_err(|_| "cannot verify blob")?;
+        if hasher.finalize().to_hex().as_str() != hash {
+            return Err("blob hash mismatch");
+        }
+        Ok(file)
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        429 => "quota",
+        400..=499 => "refused",
+        _ => "unavailable",
+    }
+}
+
+fn signed_headers(answer: &Value) -> Result<Vec<(String, String)>, &'static str> {
+    let headers = answer
+        .get("headers")
+        .and_then(Value::as_object)
+        .ok_or("invalid signed headers")?;
+    if headers.len() > 32 {
+        return Err("invalid signed headers");
+    }
+    headers
+        .iter()
+        .map(|(k, v)| {
+            Ok((
+                k.clone(),
+                v.as_str().ok_or("invalid signed headers")?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+fn valid_upload_headers(headers: &[(String, String)], size: u64) -> bool {
+    let mut length = None;
+    let mut precondition = None;
+    for (name, value) in headers {
+        let slot = if name.eq_ignore_ascii_case("content-length") {
+            &mut length
+        } else if name.eq_ignore_ascii_case("x-goog-if-generation-match") {
+            &mut precondition
+        } else {
+            continue;
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return false;
+        }
+    }
+    length == Some(size.to_string().as_str()) && precondition == Some("0")
+}
+
+#[derive(Default)]
+struct Budget {
+    bytes: u64,
+    files: usize,
+}
+
+struct Lease {
+    budget: Arc<Mutex<Budget>>,
+    bytes: u64,
+}
+
+impl Lease {
+    fn shrink(&mut self, bytes: u64) {
+        if bytes < self.bytes {
+            if let Ok(mut budget) = self.budget.lock() {
+                budget.bytes -= self.bytes - bytes;
+                self.bytes = bytes;
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.bytes -= self.bytes;
+            budget.files -= 1;
+        }
+    }
+}
+
+struct StoredBlob {
+    file: File,
+    len: u64,
+    _lease: Lease,
+}
+
+type Blob = Arc<StoredBlob>;
+struct Upload {
+    file: File,
+    lease: Lease,
+    expected: u64,
+    received: u64,
+    hasher: blake3::Hasher,
+    touched: Instant,
+}
+fn new_instance_id() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "cannot create relay instance ID")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(32);
+    for byte in bytes {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 15) as usize] as char);
+    }
+    Ok(id)
+}
+
+struct DependencyLease {
+    slots: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Drop for DependencyLease {
+    fn drop(&mut self) {
+        self.slots.fetch_sub(self.count, Ordering::AcqRel);
+    }
+}
+
+struct PublicationStage {
+    envelope: Envelope,
+    total: usize,
+    hashes: Vec<String>,
+    pages: usize,
+    touched: Instant,
+    lease: DependencyLease,
+}
+
+struct CachedPathsets {
+    expires: Instant,
+    values: Vec<PathsetRef>,
+    next_cursor: Option<String>,
+}
+
+struct Server {
+    instance_id: String,
+    service: Arc<Service>,
+    queue: mpsc::SyncSender<Work>,
+    progress: Arc<Progress>,
+    directory: File,
+    pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
+    uploads: Mutex<HashMap<(i32, String), Upload>>,
+    publications: Mutex<HashMap<String, PublicationStage>>,
+    dependency_slots: Arc<AtomicUsize>,
+    blob_states: Arc<Mutex<HashMap<String, bool>>>,
+    blobs: Mutex<HashMap<String, Blob>>,
+    budget: Arc<Mutex<Budget>>,
+    stopped: AtomicBool,
+    clients: AtomicUsize,
+}
+
+enum Work {
+    Blob {
+        hash: String,
+        size: u64,
+        file: Blob,
+    },
+    Publish {
+        required_blobs: Vec<String>,
+        _lease: DependencyLease,
+        envelope: Envelope,
+    },
+    Contradict {
+        key: String,
+        signature: String,
+    },
+}
+#[derive(Default)]
+struct Counts {
+    queued: u64,
+    done: u64,
+    publish_queued: u64,
+    published: u64,
+    publish_failed: u64,
+    failed: u64,
+    failure_reason: Option<pass::FailureReason>,
+    stopping: bool,
+}
+#[derive(Default)]
+struct Progress {
+    counts: Mutex<Counts>,
+    changed: Condvar,
+}
+
+fn drain_after_listener_failure(progress: &Progress) {
+    let Ok(mut counts) = progress.counts.lock() else {
+        return;
+    };
+    counts.stopping = true;
+    while counts.done < counts.queued {
+        let Ok(next) = progress.changed.wait(counts) else {
+            return;
+        };
+        counts = next;
+    }
+}
+
+fn enqueue(server: &Server, work: Work) -> Response {
+    let Ok(mut counts) = server.progress.counts.lock() else {
+        return failure("unavailable", "publish queue unavailable");
+    };
+    if counts.stopping {
+        return failure("unavailable", "relay is stopping");
+    }
+    let is_publish = matches!(&work, Work::Publish { .. });
+    match server.queue.try_send(work) {
+        Ok(()) => {
+            counts.queued += 1;
+            counts.publish_queued += u64::from(is_publish);
+            Response::Queued {
+                instance_id: server.instance_id.clone(),
+            }
+        }
+        Err(_) => failure("unavailable", "publish queue is full or unavailable"),
+    }
+}
+
+fn publish_page(
+    server: &Server,
+    publication_id: String,
+    envelope: Envelope,
+    offset: u32,
+    total: u32,
+    page: Vec<String>,
+) -> Response {
+    let total = total as usize;
+    let offset = offset as usize;
+    if total > pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MAX_PUBLISH_PAGES {
+        return failure(
+            "too_large",
+            "publication dependency limit exceeded (524288)",
+        );
+    }
+    if page.len() > pass::MAX_PUBLISH_HASHES_PER_PAGE {
+        return failure("too_large", "publication page limit exceeded (8192 hashes)");
+    }
+    if !pass::valid_instance(&publication_id)
+        || !envelope.pathset.valid()
+        || !valid_hash(&envelope.proof_hash)
+        || !envelope
+            .signature
+            .strip_prefix("s-")
+            .is_some_and(valid_hash)
+        || !envelope.content.strip_prefix("c-").is_some_and(valid_hash)
+        || envelope.key.is_empty()
+        || total == 0
+        || page.is_empty()
+        || offset.checked_add(page.len()).is_none_or(|end| end > total)
+        || page.iter().any(|hash| !valid_hash(hash))
+        || page.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return failure("invalid", "invalid publication page");
+    }
+    let Ok(mut stages) = server.publications.lock() else {
+        return failure("unavailable", "publication staging unavailable");
+    };
+    stages.retain(|_, stage| stage.touched.elapsed() < PARTIAL_IDLE);
+    if offset == 0 {
+        stages.remove(&publication_id);
+        if stages.len() >= MAX_STAGED_PUBLICATIONS {
+            return failure("unavailable", "too many staged publications");
+        }
+        let reserved =
+            server
+                .dependency_slots
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(total)
+                        .filter(|next| *next <= MAX_DEPENDENCY_SLOTS)
+                });
+        if reserved.is_err() {
+            return failure("unavailable", "publication dependency budget exceeded");
+        }
+        stages.insert(
+            publication_id.clone(),
+            PublicationStage {
+                envelope: envelope.clone(),
+                total,
+                hashes: Vec::with_capacity(total),
+                pages: 0,
+                touched: Instant::now(),
+                lease: DependencyLease {
+                    slots: Arc::clone(&server.dependency_slots),
+                    count: total,
+                },
+            },
+        );
+    }
+    let Some(stage) = stages.get_mut(&publication_id) else {
+        return failure("invalid", "publication was not started");
+    };
+    if stage.pages >= pass::MAX_PUBLISH_PAGES {
+        stages.remove(&publication_id);
+        return failure("too_large", "publication page limit exceeded (64 pages)");
+    }
+    if stage.envelope != envelope
+        || stage.total != total
+        || stage.hashes.len() != offset
+        || stage
+            .hashes
+            .last()
+            .zip(page.first())
+            .is_some_and(|(last, first)| last >= first)
+    {
+        stages.remove(&publication_id);
+        return failure("invalid", "publication pages are inconsistent");
+    }
+    stage.hashes.extend(page);
+    stage.pages += 1;
+    stage.touched = Instant::now();
+    if stage.hashes.len() != total {
+        return Response::Ok;
+    }
+    let Some(stage) = stages.remove(&publication_id) else {
+        return failure("unavailable", "publication staging disappeared");
+    };
+    if stage
+        .hashes
+        .binary_search(&stage.envelope.proof_hash)
+        .is_err()
+        || stage
+            .hashes
+            .binary_search(&stage.envelope.pathset.blob_hash)
+            .is_err()
+    {
+        return failure(
+            "invalid",
+            "publication omits a required proof or pathset blob",
+        );
+    }
+    let known = server
+        .blob_states
+        .lock()
+        .ok()
+        .is_some_and(|states| stage.hashes.iter().all(|hash| states.contains_key(hash)));
+    if !known {
+        return failure(
+            "invalid",
+            "publication references a blob that was not queued",
+        );
+    }
+    if let Ok(mut cache) = server.pathsets.lock() {
+        cache.retain(|(key, _), _| key != &stage.envelope.key);
+    }
+    enqueue(
+        server,
+        Work::Publish {
+            envelope: stage.envelope,
+            required_blobs: stage.hashes,
+            _lease: stage.lease,
+        },
+    )
+}
+
+fn work_queue(
+    rx: mpsc::Receiver<Work>,
+    service: Arc<Service>,
+    progress: Arc<Progress>,
+    blob_states: Arc<Mutex<HashMap<String, bool>>>,
+) {
+    while let Ok(work) = rx.recv() {
+        let is_publish = matches!(&work, Work::Publish { .. });
+        let mut published = false;
+        let result = match work {
+            Work::Blob { hash, size, file } => {
+                let result = service.upload(&hash, size, &file.file);
+                if let Ok(mut states) = blob_states.lock() {
+                    states.insert(hash, result.is_ok());
+                }
+                result
+            }
+            Work::Publish {
+                envelope,
+                required_blobs,
+                _lease,
+            } => {
+                if !blob_states.lock().ok().is_some_and(|states| {
+                    required_blobs
+                        .iter()
+                        .all(|hash| states.get(hash) == Some(&true))
+                }) {
+                    Err("an earlier blob failed")
+                } else {
+                    let result = service.api(
+                        "PUT",
+                        "/v1/passes",
+                        &serde_json::to_value(envelope).unwrap_or(Value::Null),
+                        Instant::now() + TRANSFER_TIMEOUT,
+                    );
+                    match result {
+                        Ok((204, _)) => {
+                            published = true;
+                            Ok(())
+                        }
+                        Ok((status, _)) => Err(status_reason(status)),
+                        Err(_) => Err("unavailable"),
+                    }
+                }
+            }
+            Work::Contradict { key, signature } => match service.api(
+                "POST",
+                "/v1/contradictions",
+                &json!({"key":key,"signature":signature}),
+                Instant::now() + TRANSFER_TIMEOUT,
+            ) {
+                Ok((204, _)) => Ok(()),
+                Ok((status, _)) => Err(status_reason(status)),
+                Err(_) => Err("unavailable"),
+            },
+        };
+        if let Ok(mut counts) = progress.counts.lock() {
+            counts.done += 1;
+            counts.published += u64::from(published);
+            counts.publish_failed += u64::from(is_publish && result.is_err());
+            counts.failed += u64::from(result.is_err());
+            if let Err(reason) = result {
+                use pass::FailureReason;
+                let reason = match reason {
+                    "too_large" => FailureReason::TooLarge,
+                    "quota" => FailureReason::Quota,
+                    "refused" => FailureReason::Refused,
+                    _ => FailureReason::Unavailable,
+                };
+                let rank = |value| match value {
+                    FailureReason::TooLarge => 3,
+                    FailureReason::Quota => 2,
+                    FailureReason::Refused => 1,
+                    FailureReason::Unavailable => 0,
+                };
+                if counts
+                    .failure_reason
+                    .is_none_or(|old| rank(reason) > rank(old))
+                {
+                    counts.failure_reason = Some(reason);
+                }
+            }
+            progress.changed.notify_all();
+        }
+    }
+}
+
+fn flush(server: &Server, ms: u64) -> Response {
+    if ms > MAX_FLUSH_MS {
+        return failure("invalid", "flush deadline exceeds limit");
+    }
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    let Ok(mut counts) = server.progress.counts.lock() else {
+        return failure("unavailable", "publish queue unavailable");
+    };
+    let target = counts.queued;
+    while counts.done < target {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((next, _)) = server.progress.changed.wait_timeout(counts, remaining) else {
+            return failure("unavailable", "publish queue unavailable");
+        };
+        counts = next;
+    }
+    Response::Flushed {
+        snapshot: pass::FlushSnapshot {
+            instance_id: server.instance_id.clone(),
+            publish_queued: counts.publish_queued,
+            published: counts.published,
+            publish_failed: counts.publish_failed,
+            failed: counts.failed,
+            pending: counts.queued - counts.done,
+            failure_reason: counts.failure_reason,
+        },
+    }
+}
+
+fn handle(mut stream: UnixStream, server: &Arc<Server>) {
+    let Some(owner) = peer(&stream) else {
+        return;
+    };
+    let request =
+        match pass::read_frame_until::<Request>(&mut stream, Instant::now() + CALL_TIMEOUT) {
+            Ok(request) => request,
+            Err(_) => return,
+        };
+    let mut stop_after_reply = false;
+    let response = match request {
+        Request::Flush { deadline_ms } => flush(server, deadline_ms),
+        Request::Stop => match server.progress.counts.lock() {
+            Ok(mut counts) if counts.done == counts.queued => {
+                counts.stopping = true;
+                stop_after_reply = true;
+                Response::Ok
+            }
+            Ok(_) => failure("unavailable", "flush the publish queue before stopping"),
+            Err(_) => failure("unavailable", "publish queue unavailable"),
+        },
+        _ if server.service.credentials.is_none() => {
+            failure("unauthenticated", "no OIDC request credentials")
+        }
+        Request::Publish {
+            publication_id,
+            envelope,
+            offset,
+            total,
+            required_blobs,
+        } => publish_page(
+            server,
+            publication_id,
+            envelope,
+            offset,
+            total,
+            required_blobs,
+        ),
+        Request::Contradict { key, signature } => {
+            if let Ok(mut cache) = server.pathsets.lock() {
+                cache.retain(|(cached, _), _| cached != &key);
+            }
+            enqueue(server, Work::Contradict { key, signature })
+        }
+        Request::BlobPut {
+            hash,
+            offset,
+            total,
+            data,
+        } => blob_put(server, owner, hash, offset, total, &data),
+        Request::BlobGet {
+            hash,
+            offset,
+            length,
+        } => blob_get(server, &hash, offset, length),
+        Request::Pathsets { key, cursor } => pathsets(server, key, cursor),
+        Request::Candidates { key, cursor } => candidates(server, key, cursor),
+        Request::Find { key, probes } => find(server, key, probes),
+        Request::Watch { .. } | Request::Unwatch { .. } => {
+            failure("unsupported", "watch is not available")
+        }
+    };
+    let _ = pass::write_frame_until(&mut stream, &response, Instant::now() + CALL_TIMEOUT);
+    if stop_after_reply {
+        server.stopped.store(true, Ordering::Release);
+    }
+}
+
+fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response {
+    if cursor
+        .as_deref()
+        .is_some_and(|value| !pass::valid_candidate_cursor(value))
+    {
+        return failure("invalid", "invalid candidate cursor");
+    }
+    match server.service.api(
+        "POST",
+        "/v1/passes:candidates",
+        &json!({"key": key, "cursor": cursor}),
+        Instant::now() + CALL_TIMEOUT,
+    ) {
+        Ok((200, value)) => match serde_json::from_value::<pass::CandidatePage>(value) {
+            Ok(page)
+                if pass::valid_candidate_page(
+                    &page.candidates,
+                    cursor.as_deref(),
+                    page.next_cursor.as_deref(),
+                ) =>
+            {
+                Response::Candidates {
+                    candidates: page.candidates,
+                    next_cursor: page.next_cursor,
+                }
+            }
+            _ => failure("unavailable", "invalid service response"),
+        },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        _ => failure("unavailable", "pass service unavailable"),
+    }
+}
+
+fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
+    if probes.len() > 16 {
+        return failure("invalid", "pass probe limit exceeded (16)");
+    }
+    if probes.iter().any(|probe| {
+        !valid_cursor(&probe.pathset) || !probe.content.strip_prefix("c-").is_some_and(valid_hash)
+    }) {
+        return failure("invalid", "invalid pass probe");
+    }
+    match server.service.api(
+        "POST",
+        "/v1/passes:find",
+        &json!({"key":key,"probes":probes}),
+        Instant::now() + CALL_TIMEOUT,
+    ) {
+        Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
+            value.get("passes").cloned().unwrap_or(Value::Null),
+        ) {
+            Ok(passes) if passes.len() > 256 => {
+                failure("unavailable", "pass candidate limit exceeded")
+            }
+            Ok(passes) if passes.iter().all(pass::Pass::valid) => Response::Found { passes },
+            _ => failure("unavailable", "invalid service response"),
+        },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        Ok((503, Value::String(reason))) => failure("unavailable", &reason),
+        _ => failure("unavailable", "pass service unavailable"),
+    }
+}
+
+fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
+    if cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_cursor(cursor))
+    {
+        return failure("invalid", "invalid pathset cursor");
+    }
+    let cache_key = (key.clone(), cursor.clone());
+    if let Ok(cache) = server.pathsets.lock() {
+        if let Some(page) = cache.get(&cache_key) {
+            if page.expires > Instant::now() {
+                return Response::Pathsets {
+                    pathsets: page.values.clone(),
+                    next_cursor: page.next_cursor.clone(),
+                };
+            }
+        }
+    }
+    let body = match &cursor {
+        Some(cursor) => json!({"key":key,"cursor":cursor}),
+        None => json!({"key":key}),
+    };
+    match server
+        .service
+        .api("POST", "/v1/pathsets", &body, Instant::now() + CALL_TIMEOUT)
+    {
+        Ok((200, value)) => {
+            let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
+                value.get("pathsets").cloned().unwrap_or(Value::Null),
+            ) {
+                Ok(pathsets) if pathsets.len() > 16 => {
+                    return failure("unavailable", "pathset page limit exceeded (16)");
+                }
+                Ok(pathsets)
+                    if pathsets.iter().all(PathsetRef::valid)
+                        && pathsets.windows(2).all(|pair| pair[0].id < pair[1].id)
+                        && cursor.as_ref().is_none_or(|before| {
+                            pathsets.first().is_none_or(|first| &first.id > before)
+                        }) =>
+                {
+                    pathsets
+                }
+                _ => return failure("unavailable", "invalid service response"),
+            };
+            let next_cursor = match value.get("next_cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(next))
+                    if valid_cursor(next) && cursor.as_ref().is_none_or(|before| next > before) =>
+                {
+                    Some(next.clone())
+                }
+                _ => return failure("unavailable", "invalid service cursor"),
+            };
+            if let Ok(mut cache) = server.pathsets.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key,
+                    CachedPathsets {
+                        expires: Instant::now() + Duration::from_secs(1),
+                        values: pathsets.clone(),
+                        next_cursor: next_cursor.clone(),
+                    },
+                );
+            }
+            Response::Pathsets {
+                pathsets,
+                next_cursor,
+            }
+        }
+        Ok((404, _)) => Response::Pathsets {
+            pathsets: Vec::new(),
+            next_cursor: None,
+        },
+        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        _ => failure("unavailable", "pass service unavailable"),
+    }
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    cursor.strip_prefix("ps-").is_some_and(valid_hash)
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn temporary_file(directory: &File) -> Result<File, &'static str> {
+    use std::os::fd::FromRawFd;
+    for _ in 0..16 {
+        let name = std::ffi::CString::new(format!(
+            ".relay-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ))
+        .map_err(|_| "cannot name temporary blob")?;
+        // SAFETY: the descriptor and name are valid; O_EXCL and O_NOFOLLOW
+        // prevent a pre-existing path from redirecting this creation.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: fd is a new descriptor and is owned by this File.
+            let file = unsafe { File::from_raw_fd(fd) };
+            // SAFETY: unlinkat operates relative to the pinned directory.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err("cannot unlink temporary blob");
+            }
+            return Ok(file);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+            return Err("cannot create temporary blob");
+        }
+    }
+    Err("cannot create temporary blob")
+}
+
+fn reserve_blob(server: &Server, bytes: u64) -> Option<Lease> {
+    if bytes > MAX_BLOB_CACHE_BYTES {
+        return None;
+    }
+    loop {
+        {
+            let mut budget = server.budget.lock().ok()?;
+            if budget.files < MAX_BLOB_CACHE_FILES && budget.bytes <= MAX_BLOB_CACHE_BYTES - bytes {
+                budget.files += 1;
+                budget.bytes += bytes;
+                return Some(Lease {
+                    budget: Arc::clone(&server.budget),
+                    bytes,
+                });
+            }
+        }
+        let mut blobs = server.blobs.lock().ok()?;
+        let key = blobs
+            .iter()
+            .find(|(_, blob)| Arc::strong_count(blob) == 1)
+            .map(|(key, _)| key.clone())?;
+        blobs.remove(&key);
+    }
+}
+
+fn expire_uploads(server: &Server) {
+    if let Ok(mut uploads) = server.uploads.lock() {
+        uploads.retain(|_, upload| upload.touched.elapsed() < PARTIAL_IDLE);
+    }
+    if let Ok(mut publications) = server.publications.lock() {
+        publications.retain(|_, stage| stage.touched.elapsed() < PARTIAL_IDLE);
+    }
+}
+
+fn blob_put(
+    server: &Server,
+    owner: i32,
+    hash: String,
+    offset: u64,
+    total: u64,
+    encoded: &str,
+) -> Response {
+    if !valid_hash(&hash) {
+        return failure("invalid", "invalid blob identity");
+    }
+    if total > pass::MAX_BLOB_SIZE {
+        return failure("too_large", "pass blob exceeds 64 MiB");
+    }
+    let data = match pass::decode_chunk(encoded) {
+        Ok(data) => data,
+        Err(_) => return failure("invalid", "invalid blob chunk"),
+    };
+    if offset
+        .checked_add(data.len() as u64)
+        .is_none_or(|end| end > total)
+        || (data.is_empty() && offset < total)
+    {
+        return failure("invalid", "invalid blob chunk range");
+    }
+    let Ok(mut uploads) = server.uploads.lock() else {
+        return failure("unavailable", "blob cache unavailable");
+    };
+    uploads.retain(|_, upload| upload.touched.elapsed() < PARTIAL_IDLE);
+    let upload_key = (owner, hash.clone());
+    if offset == 0 {
+        uploads.remove(&upload_key);
+        if uploads.len() >= 256 {
+            return failure("unavailable", "too many in-progress blobs");
+        }
+        let Some(lease) = reserve_blob(server, total) else {
+            return failure("unavailable", "blob cache is full");
+        };
+        let file = match temporary_file(&server.directory) {
+            Ok(file) => file,
+            Err(message) => return failure("unavailable", message),
+        };
+        uploads.insert(
+            upload_key.clone(),
+            Upload {
+                file,
+                lease,
+                expected: total,
+                received: 0,
+                hasher: blake3::Hasher::new(),
+                touched: Instant::now(),
+            },
+        );
+    }
+    let Some(upload) = uploads.get_mut(&upload_key) else {
+        return failure("invalid", "blob upload not started");
+    };
+    if upload.received != offset || upload.expected != total {
+        return failure("invalid", "blob chunks are out of order");
+    }
+    upload.touched = Instant::now();
+    if upload.file.write_all(&data).is_err() {
+        uploads.remove(&upload_key);
+        return failure("unavailable", "cannot store blob");
+    }
+    upload.hasher.update(&data);
+    upload.received += data.len() as u64;
+    if upload.received != total {
+        return Response::Ok;
+    }
+    let Some(upload) = uploads.remove(&upload_key) else {
+        return failure("unavailable", "blob upload disappeared");
+    };
+    if upload.hasher.finalize().to_hex().as_str() != hash {
+        return failure("invalid", "blob hash mismatch");
+    }
+    let file = Arc::new(StoredBlob {
+        file: upload.file,
+        len: total,
+        _lease: upload.lease,
+    });
+    let Ok(mut states) = server.blob_states.lock() else {
+        return failure("unavailable", "blob status unavailable");
+    };
+    if !states.contains_key(&hash) && states.len() >= MAX_TRACKED_BLOBS {
+        return failure("unavailable", "blob status budget exceeded");
+    }
+    let previous = states.insert(hash.clone(), false);
+    let result = enqueue(
+        server,
+        Work::Blob {
+            hash: hash.clone(),
+            size: total,
+            file: Arc::clone(&file),
+        },
+    );
+    if !matches!(result, Response::Queued { .. }) {
+        match previous {
+            Some(previous) => {
+                states.insert(hash, previous);
+            }
+            None => {
+                states.remove(&hash);
+            }
+        }
+        return result;
+    }
+    drop(states);
+    if let Ok(mut blobs) = server.blobs.lock() {
+        blobs.insert(hash, file);
+        Response::Ok
+    } else {
+        failure("unavailable", "blob cache unavailable")
+    }
+}
+
+fn blob_get(server: &Server, hash: &str, offset: u64, length: u32) -> Response {
+    if !valid_hash(hash) || length as usize > pass::MAX_BLOB_CHUNK {
+        return failure("invalid", "invalid blob request");
+    }
+    let existing = server
+        .blobs
+        .lock()
+        .ok()
+        .and_then(|blobs| blobs.get(hash).cloned());
+    let file = match existing {
+        Some(file) => file,
+        None => {
+            let Some(mut lease) = reserve_blob(server, pass::MAX_BLOB_SIZE) else {
+                return failure("unavailable", "blob cache is full");
+            };
+            let file = match temporary_file(&server.directory)
+                .and_then(|file| server.service.download(hash, file))
+            {
+                Ok(file) => file,
+                Err(message) => return failure("unavailable", message),
+            };
+            let Ok(size) = file.metadata().map(|m| m.len()) else {
+                return failure("unavailable", "cannot inspect blob");
+            };
+            lease.shrink(size);
+            let file = Arc::new(StoredBlob {
+                file,
+                len: size,
+                _lease: lease,
+            });
+            if let Ok(mut blobs) = server.blobs.lock() {
+                blobs.insert(hash.to_owned(), Arc::clone(&file));
+            }
+            file
+        }
+    };
+    let total = file.len;
+    if offset > total {
+        return failure("invalid", "invalid blob offset");
+    }
+    let size = (total - offset).min(u64::from(length)) as usize;
+    let mut data = vec![0; size];
+    if file.file.read_exact_at(&mut data, offset).is_err() {
+        return failure("unavailable", "cannot read blob");
+    }
+    Response::Blob {
+        hash: hash.to_owned(),
+        offset,
+        total,
+        data: pass::encode_chunk(&data),
+    }
+}
+
+fn failure(code: &str, message: &str) -> Response {
+    Response::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+            if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() - header_end < length {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+        bytes
+    }
+
+    fn fake_service(status: u16, delay: Duration) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_request(&mut stream);
+            std::thread::sleep(delay);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            bytes
+        });
+        (origin, thread)
+    }
+
+    fn fake_body(status: u16, body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (origin, thread)
+    }
+
+    fn fixture(origin: String) -> Server {
+        let service = Arc::new(Service {
+            origin,
+            curl: resolve_curl().unwrap(),
+            credentials: Some(Credentials::from_parts(
+                "fixture-url".into(),
+                "fixture-token".into(),
+            )),
+            token: Mutex::new(Some((
+                "header.payload.signature".into(),
+                Instant::now() + Duration::from_secs(60),
+            ))),
+        });
+        let (queue, rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        let progress = Arc::new(Progress::default());
+        let blob_states = Arc::new(Mutex::new(HashMap::new()));
+        std::thread::spawn({
+            let service = Arc::clone(&service);
+            let progress = Arc::clone(&progress);
+            let blob_states = Arc::clone(&blob_states);
+            move || work_queue(rx, service, progress, blob_states)
+        });
+        Server {
+            instance_id: "0".repeat(32),
+            service,
+            queue,
+            progress,
+            directory: File::open(std::env::temp_dir()).unwrap(),
+            pathsets: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            publications: Mutex::new(HashMap::new()),
+            dependency_slots: Arc::new(AtomicUsize::new(0)),
+            blob_states,
+            budget: Arc::new(Mutex::new(Budget::default())),
+            blobs: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+        }
+    }
+
+    fn envelope() -> Envelope {
+        Envelope {
+            key: "key".into(),
+            signature: format!("s-{}", "2".repeat(64)),
+            pathset: PathsetRef {
+                id: format!("ps-{}", "0".repeat(64)),
+                blob_hash: "0".repeat(64),
+            },
+            content: format!("c-{}", "3".repeat(64)),
+            proof_hash: "1".repeat(64),
+            created: 1,
+            duration_ms: None,
+        }
+    }
+
+    fn queued(server: &Server) -> Response {
+        Response::Queued {
+            instance_id: server.instance_id.clone(),
+        }
+    }
+
+    fn publication(server: &Server, envelope: Envelope, required_blobs: Vec<String>) -> Work {
+        let count = required_blobs.len();
+        server.dependency_slots.fetch_add(count, Ordering::Relaxed);
+        Work::Publish {
+            envelope,
+            required_blobs,
+            _lease: DependencyLease {
+                slots: Arc::clone(&server.dependency_slots),
+                count,
+            },
+        }
+    }
+
+    fn flushed(
+        server: &Server,
+        queued: u64,
+        published: u64,
+        publish_failed: u64,
+        failed: u64,
+        pending: u64,
+    ) -> Response {
+        Response::Flushed {
+            snapshot: pass::FlushSnapshot {
+                instance_id: server.instance_id.clone(),
+                publish_queued: queued,
+                published,
+                publish_failed,
+                failed,
+                pending,
+                failure_reason: (failed > 0).then_some(pass::FailureReason::Unavailable),
+            },
+        }
+    }
+
+    #[test]
+    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+        let (origin, service) = fake_service(204, Duration::ZERO);
+        let server = fixture(origin);
+        let hashes: Vec<String> = (0..131_073u32)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
+        {
+            let mut states = server.blob_states.lock().unwrap();
+            for hash in &hashes {
+                states.insert(hash.clone(), true);
+            }
+        }
+        let mut envelope = envelope();
+        envelope.proof_hash = hashes[1].clone();
+        let publication_id = "1".repeat(32);
+        let total = hashes.len() as u32;
+        for (index, page) in hashes.chunks(pass::MAX_PUBLISH_HASHES_PER_PAGE).enumerate() {
+            let offset = index * pass::MAX_PUBLISH_HASHES_PER_PAGE;
+            let result = publish_page(
+                &server,
+                publication_id.clone(),
+                envelope.clone(),
+                offset as u32,
+                total,
+                page.to_vec(),
+            );
+            if offset + page.len() == hashes.len() {
+                assert_eq!(result, queued(&server));
+            } else {
+                assert_eq!(result, Response::Ok);
+            }
+        }
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+        assert!(service.join().unwrap().starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn publication_pages_reject_gaps_and_release_abandoned_budget() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let publication_id = "1".repeat(32);
+        let hash = "0".repeat(64);
+        assert_eq!(
+            publish_page(
+                &server,
+                publication_id.clone(),
+                envelope(),
+                0,
+                2,
+                vec![hash]
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            publish_page(
+                &server,
+                publication_id.clone(),
+                envelope(),
+                2,
+                2,
+                vec!["1".repeat(64)]
+            ),
+            Response::Error { .. }
+        ));
+        {
+            let mut stages = server.publications.lock().unwrap();
+            stages.get_mut(&publication_id).unwrap().touched =
+                Instant::now() - PARTIAL_IDLE - Duration::from_secs(1);
+        }
+        expire_uploads(&server);
+        assert!(server.publications.lock().unwrap().is_empty());
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn publication_caps_return_explicit_reasons() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let id = "1".repeat(32);
+        let hash = "0".repeat(64);
+        assert!(matches!(
+            publish_page(&server, id.clone(), envelope(), 0, 524_289, vec![hash.clone()]),
+            Response::Error { code, message } if code == "too_large" && message.contains("524288")
+        ));
+        assert!(matches!(
+            publish_page(&server, id.clone(), envelope(), 0, 8193, vec![hash; 8193]),
+            Response::Error { code, message } if code == "too_large" && message.contains("8192")
+        ));
+        for offset in 0..64u32 {
+            assert_eq!(
+                publish_page(
+                    &server,
+                    id.clone(),
+                    envelope(),
+                    offset,
+                    65,
+                    vec![format!("{offset:064x}")]
+                ),
+                Response::Ok
+            );
+        }
+        assert!(matches!(
+            publish_page(&server, id, envelope(), 64, 65, vec![format!("{:064x}", 64)]),
+            Response::Error { code, message } if code == "too_large" && message.contains("64 pages")
+        ));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn publication_rejects_missing_required_blob() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let response = publish_page(
+            &server,
+            "1".repeat(32),
+            envelope(),
+            0,
+            1,
+            vec!["0".repeat(64)],
+        );
+        assert!(matches!(response, Response::Error { code, .. } if code == "invalid"));
+        assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn oversized_blob_reports_the_actual_limit() {
+        let server = fixture("http://127.0.0.1:1".into());
+        assert_eq!(
+            blob_put(&server, 1, "0".repeat(64), 0, pass::MAX_BLOB_SIZE + 1, ""),
+            failure("too_large", "pass blob exceeds 64 MiB")
+        );
+        assert_eq!(server.budget.lock().unwrap().files, 0);
+    }
+
+    #[test]
+    fn partial_upload_restarts_and_expires_without_leaking_budget() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let hash = "0".repeat(64);
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 0, 10, &pass::encode_chunk(b"abc")),
+            Response::Ok
+        );
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 3, 10, &pass::encode_chunk(b"de")),
+            Response::Ok
+        );
+        assert_eq!(
+            blob_put(&server, 1, hash.clone(), 0, 10, &pass::encode_chunk(b"x")),
+            Response::Ok
+        );
+        {
+            let mut uploads = server.uploads.lock().unwrap();
+            assert_eq!(uploads.len(), 1);
+            uploads.get_mut(&(1, hash)).unwrap().touched =
+                Instant::now() - PARTIAL_IDLE - Duration::from_secs(1);
+        }
+        expire_uploads(&server);
+        assert!(server.uploads.lock().unwrap().is_empty());
+        let budget = server.budget.lock().unwrap();
+        assert_eq!((budget.bytes, budget.files), (0, 0));
+    }
+
+    #[test]
+    fn cache_budget_evicts_idle_blobs_but_not_active_ones() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let lease = reserve_blob(&server, MAX_BLOB_CACHE_BYTES).unwrap();
+        let active = Arc::new(StoredBlob {
+            file: File::open(std::env::temp_dir()).unwrap(),
+            len: 0,
+            _lease: lease,
+        });
+        server
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("held".into(), Arc::clone(&active));
+        assert!(reserve_blob(&server, 1).is_none());
+        drop(active);
+        let replacement = reserve_blob(&server, 1).unwrap();
+        assert!(server.blobs.lock().unwrap().is_empty());
+        assert_eq!(server.budget.lock().unwrap().bytes, 1);
+        drop(replacement);
+        assert_eq!(server.budget.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn slow_publish_stays_queued_after_flush_timeout() {
+        let (origin, service) = fake_service(204, Duration::from_millis(250));
+        let server = fixture(origin);
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 20), flushed(&server, 1, 0, 0, 0, 1));
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"PUT /v1/passes HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn fatal_listener_error_drains_accepted_work_and_closes_admission() {
+        let (origin, service) = fake_service(204, Duration::from_millis(100));
+        let server = fixture(origin);
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        drain_after_listener_failure(&server.progress);
+        assert_eq!(flush(&server, 0), flushed(&server, 1, 1, 0, 0, 0));
+        assert!(matches!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            Response::Error { code, .. } if code == "unavailable"
+        ));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn absent_pathsets_are_a_cache_miss() {
+        let (origin, service) = fake_service(404, Duration::ZERO);
+        let server = fixture(origin);
+        assert_eq!(
+            pathsets(&server, "key".into(), None),
+            Response::Pathsets {
+                pathsets: Vec::new(),
+                next_cursor: None,
+            }
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_requests_bypass_inherited_proxies() {
+        const MARKER: &str = "STOOP_PROXY_TEST_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            let (origin, service) = fake_service(204, Duration::ZERO);
+            let server = fixture(origin);
+            assert!(matches!(
+                server.service.api(
+                    "PUT",
+                    "/v1/passes",
+                    &json!({}),
+                    Instant::now() + CALL_TIMEOUT
+                ),
+                Ok((204, _))
+            ));
+            service.join().unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::tests::loopback_requests_bypass_inherited_proxies",
+            ])
+            .env(MARKER, "1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("no_proxy", "")
+            .env("NO_PROXY", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn malformed_pathset_reference_is_rejected() {
+        let (origin, service) = fake_body(
+            200,
+            json!({"pathsets":[{"id":"ps-invalid","blob_hash":"0".repeat(64)}]}).to_string(),
+        );
+        let server = fixture(origin);
+        assert!(
+            matches!(pathsets(&server, "key".into(), None), Response::Error { code, .. } if code == "unavailable")
+        );
+        service.join().unwrap();
+    }
+
+    fn candidate_json(number: u64) -> Value {
+        let hash = format!("{number:064x}");
+        json!({
+            "signature":format!("s-{hash}"), "proof_hash":hash,
+            "origin":{"run_id":"42","run_attempt":1}, "contested_by":null,
+            "pathset":{"id":format!("ps-{hash}"),"blob_hash":hash},
+            "content":format!("c-{hash}")
+        })
+    }
+
+    #[test]
+    fn candidates_accept_empty_advancing_pages_and_refuse_denials() {
+        let next = format!("s-{:064x}", 4);
+        let (origin, service) =
+            fake_body(200, json!({"candidates":[],"next_cursor":next}).to_string());
+        let server = fixture(origin);
+        assert_eq!(
+            candidates(&server, "key".into(), None),
+            Response::Candidates {
+                candidates: Vec::new(),
+                next_cursor: Some(next)
+            }
+        );
+        service.join().unwrap();
+        for status in [403, 404, 500] {
+            let (origin, service) = fake_service(status, Duration::ZERO);
+            let server = fixture(origin);
+            assert!(matches!(
+                candidates(&server, "key".into(), None),
+                Response::Error { code, .. } if code == "unavailable"
+            ));
+            service.join().unwrap();
+        }
+        let server = fixture("http://127.0.0.1:1".into());
+        assert!(matches!(
+            candidates(&server, "key".into(), Some("bad".into())),
+            Response::Error { code, .. } if code == "invalid"
+        ));
+    }
+
+    #[test]
+    fn candidates_reject_malformed_or_unordered_service_pages() {
+        let mut missing_contest = candidate_json(2);
+        missing_contest
+            .as_object_mut()
+            .unwrap()
+            .remove("contested_by");
+        let mut invalid_pathset = candidate_json(2);
+        invalid_pathset["pathset"]["id"] = json!("ps-invalid");
+        let mut invalid_content = candidate_json(2);
+        invalid_content["content"] = json!("c-invalid");
+        let mut invalid_origin = candidate_json(2);
+        invalid_origin["origin"]["run_id"] = json!("0");
+        let previous = format!("s-{:064x}", 2);
+        let invalid_pages = vec![
+            (json!({"candidates":[]}), None),
+            (json!({"candidates":[],"next_cursor":"bad"}), None),
+            (
+                json!({"candidates":[],"next_cursor":previous}),
+                Some(previous.clone()),
+            ),
+            (
+                json!({"candidates":[missing_contest],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_pathset],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_content],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_origin],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2),candidate_json(1)],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2),candidate_json(2)],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2)],"next_cursor":format!("s-{:064x}",1)}),
+                None,
+            ),
+            (
+                json!({"candidates":[candidate_json(2)],"next_cursor":null}),
+                Some(previous),
+            ),
+            (
+                json!({"candidates":(1..=17).map(candidate_json).collect::<Vec<_>>(),"next_cursor":null}),
+                None,
+            ),
+        ];
+        for (body, cursor) in invalid_pages {
+            let (origin, service) = fake_body(200, body.to_string());
+            let server = fixture(origin);
+            assert!(
+                matches!(candidates(&server, "key".into(), cursor), Response::Error { code, .. } if code == "unavailable"),
+                "{body}"
+            );
+            service.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn candidate_limit_reason_survives_service_error() {
+        let (origin, service) = fake_body(503, "pass candidate limit exceeded\n".into());
+        let server = fixture(origin);
+        assert!(matches!(
+            find(&server, "key".into(), Vec::new()),
+            Response::Error { code, message }
+                if code == "unavailable" && message == "pass candidate limit exceeded"
+        ));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn find_rejects_probe_overflow_and_invalid_ids() {
+        let server = fixture("http://127.0.0.1:1".into());
+        let probe = pass::Probe {
+            pathset: format!("ps-{}", "0".repeat(64)),
+            content: format!("c-{}", "1".repeat(64)),
+        };
+        assert!(matches!(
+            find(&server, "key".into(), vec![probe; 17]),
+            Response::Error { message, .. } if message == "pass probe limit exceeded (16)"
+        ));
+        assert!(matches!(
+            find(&server, "key".into(), vec![pass::Probe { pathset: "bad".into(), content: "bad".into() }]),
+            Response::Error { code, .. } if code == "invalid"
+        ));
+    }
+
+    #[test]
+    fn malformed_find_candidate_is_rejected() {
+        let (origin, service) = fake_body(
+            200,
+            json!({
+                "passes": [{
+                    "signature":"s-invalid",
+                    "proof_hash":"0".repeat(64),
+                    "origin":{"run_id":"42","run_attempt":1},
+                    "contested_by":null
+                }]
+            })
+            .to_string(),
+        );
+        let server = fixture(origin);
+        assert!(
+            matches!(find(&server, "key".into(), Vec::new()), Response::Error { code, .. } if code == "unavailable")
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn pathset_pages_preserve_empty_pages_and_opaque_cursors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let cursor = format!("ps-{}", "1".repeat(64));
+        let next = cursor.clone();
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stage in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request(&mut stream));
+                let body = if stage == 0 {
+                    json!({"pathsets": [], "next_cursor": next}).to_string()
+                } else {
+                    json!({"pathsets": [{"id": format!("ps-{}", "2".repeat(64)), "blob_hash": "2".repeat(64)}]}).to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let server = fixture(origin);
+        assert_eq!(
+            pathsets(&server, "key".into(), None),
+            Response::Pathsets {
+                pathsets: Vec::new(),
+                next_cursor: Some(cursor.clone())
+            }
+        );
+        assert_eq!(
+            pathsets(&server, "key".into(), Some(cursor.clone())),
+            Response::Pathsets {
+                pathsets: vec![PathsetRef {
+                    id: format!("ps-{}", "2".repeat(64)),
+                    blob_hash: "2".repeat(64)
+                }],
+                next_cursor: None,
+            }
+        );
+        let requests = service.join().unwrap();
+        assert!(String::from_utf8_lossy(&requests[1]).contains(&cursor));
+        assert_eq!(
+            pathsets(&server, "key".into(), None),
+            Response::Pathsets {
+                pathsets: Vec::new(),
+                next_cursor: Some(cursor)
+            }
+        );
+    }
+
+    #[test]
+    fn blob_finalizes_before_its_pass_is_published() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let upload_url = format!("{origin}/signed-upload");
+        let payload = b"output bytes";
+        let hash = blake3::hash(payload).to_hex().to_string();
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stage in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let body = if stage == 0 {
+                    json!({
+                        "exists": false,
+                        "url": upload_url,
+                        "headers": {
+                            "Content-Length": payload.len().to_string(),
+                            "x-goog-if-generation-match": "0"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                let status = if stage <= 1 { 200 } else { 204 };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let server = fixture(origin);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-order-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        file.write_all(payload).unwrap();
+        server
+            .blob_states
+            .lock()
+            .unwrap()
+            .insert(hash.clone(), false);
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Blob {
+                    hash: hash.clone(),
+                    size: payload.len() as u64,
+                    file: Arc::new(StoredBlob {
+                        file,
+                        len: payload.len() as u64,
+                        _lease: reserve_blob(&server, payload.len() as u64).unwrap(),
+                    })
+                }
+            ),
+            queued(&server)
+        );
+        let mut proof = envelope();
+        proof.proof_hash = hash.clone();
+        assert_eq!(
+            enqueue(&server, publication(&server, proof, vec![hash])),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
+        let requests = service.join().unwrap();
+        assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
+        assert!(requests[1].starts_with(b"PUT /signed-upload "));
+        assert!(requests[1].ends_with(payload));
+        assert!(!String::from_utf8_lossy(&requests[1])
+            .to_ascii_lowercase()
+            .contains("authorization:"));
+        assert!(requests[2].starts_with(b"POST /v1/blobs:finalize "));
+        assert!(requests[3].starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn failed_blob_blocks_only_its_own_publication() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let service = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for status in [503, 204] {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request(&mut stream));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let server = fixture(origin);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-failed-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        server
+            .blob_states
+            .lock()
+            .unwrap()
+            .insert("0".repeat(64), false);
+        assert_eq!(
+            enqueue(
+                &server,
+                Work::Blob {
+                    hash: "0".repeat(64),
+                    size: 0,
+                    file: Arc::new(StoredBlob {
+                        file,
+                        len: 0,
+                        _lease: reserve_blob(&server, 0).unwrap(),
+                    })
+                }
+            ),
+            queued(&server)
+        );
+        assert_eq!(
+            enqueue(
+                &server,
+                publication(&server, envelope(), vec!["0".repeat(64)])
+            ),
+            queued(&server)
+        );
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 3000), flushed(&server, 2, 1, 1, 2, 0));
+        let requests = service.join().unwrap();
+        assert!(requests[0].starts_with(b"POST /v1/blobs:missing "));
+        assert!(requests[1].starts_with(b"PUT /v1/passes "));
+    }
+
+    #[test]
+    fn async_blob_cap_failures_are_named_in_flush() {
+        for (status, expected) in [
+            (413, pass::FailureReason::TooLarge),
+            (429, pass::FailureReason::Quota),
+        ] {
+            let (origin, service) = fake_service(status, Duration::ZERO);
+            let server = fixture(origin);
+            let file = File::open(std::env::temp_dir()).unwrap();
+            server
+                .blob_states
+                .lock()
+                .unwrap()
+                .insert("0".repeat(64), false);
+            assert_eq!(
+                enqueue(
+                    &server,
+                    Work::Blob {
+                        hash: "0".repeat(64),
+                        size: 0,
+                        file: Arc::new(StoredBlob {
+                            file,
+                            len: 0,
+                            _lease: reserve_blob(&server, 0).unwrap()
+                        }),
+                    }
+                ),
+                queued(&server)
+            );
+            let Response::Flushed { snapshot } = flush(&server, 3000) else {
+                panic!("expected a flush snapshot");
+            };
+            assert_eq!(snapshot.failed, 1);
+            assert_eq!(snapshot.failure_reason, Some(expected));
+            service.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn signed_upload_requires_exact_size_and_create_only_precondition() {
+        let headers = vec![
+            ("Content-Length".into(), "7".into()),
+            ("x-goog-if-generation-match".into(), "0".into()),
+        ];
+        assert!(valid_upload_headers(&headers, 7));
+        assert!(!valid_upload_headers(&headers, 8));
+        assert!(!valid_upload_headers(&headers[..1], 7));
+        let mut duplicate = headers;
+        duplicate.push(("content-length".into(), "7".into()));
+        assert!(!valid_upload_headers(&duplicate, 7));
+    }
+
+    #[test]
+    fn signed_upload_streams_the_open_file_and_headers() {
+        let (origin, service) = fake_service(204, Duration::ZERO);
+        let path = std::env::temp_dir().join(format!(
+            "stoop-relay-upload-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        let data = b"verified binary payload \0\xfe";
+        file.write_all(data).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let length = data.len().to_string();
+        let headers = [
+            ("Content-Length", length.as_str()),
+            ("x-goog-if-generation-match", "0"),
+        ];
+        let code = http::request(
+            http::Request {
+                executable: &resolve_curl().unwrap(),
+                method: "PUT",
+                url: &origin,
+                headers: &headers,
+                body: Body::File(&file),
+                max_response: 4096,
+                deadline: Instant::now() + CALL_TIMEOUT,
+            },
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(code, 204);
+        let request = service.join().unwrap();
+        let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&request[header_end..], data);
+        assert!(String::from_utf8_lossy(&request[..header_end])
+            .to_ascii_lowercase()
+            .contains("x-goog-if-generation-match: 0"));
+    }
+
+    #[test]
+    fn token_request_uses_service_origin_as_audience() {
+        const MARKER: &str = "STOOP_RELAY_TOKEN_CAPTURE";
+        if std::env::var_os(MARKER).is_some() {
+            let credentials = Credentials::from_parts(
+                "https://pipelines.actions.githubusercontent.com/token".into(),
+                "request-token".into(),
+            );
+            assert_eq!(
+                send::token(
+                    &credentials,
+                    "https://passes.example.org",
+                    Instant::now() + CALL_TIMEOUT,
+                )
+                .unwrap(),
+                "header.payload.signature"
+            );
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "stoop-relay-token-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let curl = directory.join("curl");
+        let capture = directory.join("config");
+        fs::write(
+            &curl,
+            "#!/bin/sh\n/bin/cat > \"$STOOP_RELAY_TOKEN_CAPTURE\"\nprintf '%s\\n200' '{\"value\":\"header.payload.signature\"}'\n",
+        ).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::tests::token_request_uses_service_origin_as_audience",
+            ])
+            .env(MARKER, &capture)
+            .env("PATH", &directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config = fs::read_to_string(capture).unwrap();
+        assert!(config.contains("audience=https%3A%2F%2Fpasses.example.org"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn service_origin_is_the_oidc_audience() {
+        assert_eq!(
+            http::service_origin("https://passes.example.org:443"),
+            Some("https://passes.example.org:443")
+        );
+        assert_eq!(
+            http::service_origin("https://passes.example.org/path"),
+            None
+        );
+        assert_eq!(
+            http::service_origin("https://user@passes.example.org"),
+            None
+        );
+    }
+}
