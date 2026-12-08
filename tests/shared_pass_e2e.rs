@@ -526,6 +526,14 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     let second = output(&b, &relay.path, SCRIPT, &[]);
     skipped(&second);
     assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    {
+        let state = relay.state.lock().unwrap();
+        let published = &state.records.values().next().unwrap().envelope;
+        assert!(!state.find_probes.is_empty());
+        assert!(state.find_probes.iter().flatten().all(|probe| {
+            probe.pathset == published.pathset.id && probe.content == published.content
+        }));
+    }
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
 }
