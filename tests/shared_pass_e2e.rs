@@ -55,6 +55,8 @@ struct State {
     candidate_keys: Vec<String>,
     find_probes: Vec<Vec<wire::Probe>>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
+    rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
+    duplicate_find_contest: Option<bool>,
 }
 
 #[derive(Default)]
@@ -201,6 +203,16 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             fs::write(path, body).unwrap();
         }
     }
+    if let wire::Request::BlobGet { hash, .. } = &request {
+        if state
+            .rewrite_during_blob
+            .as_ref()
+            .is_some_and(|(target, _, _)| target == hash)
+        {
+            let (_, path, body) = state.rewrite_during_blob.take().unwrap();
+            fs::write(path, body).unwrap();
+        }
+    }
     if state.unauthenticated {
         return error("unauthenticated");
     }
@@ -270,8 +282,8 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 next_cursor,
             }
         }
-        wire::Request::Find { key, probes } => wire::Response::Found {
-            passes: state
+        wire::Request::Find { key, probes } => {
+            let mut passes: Vec<_> = state
                 .records
                 .values()
                 .filter(|record| {
@@ -288,8 +300,20 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                     origin: origin(),
                     contested_by: record.contested.then(origin),
                 })
-                .collect(),
-        },
+                .collect();
+            if let (Some(contested_first), Some(first)) =
+                (state.duplicate_find_contest, passes.first().cloned())
+            {
+                let mut contested = first;
+                contested.contested_by = Some(origin());
+                if contested_first {
+                    passes.insert(0, contested);
+                } else {
+                    passes.push(contested);
+                }
+            }
+            wire::Response::Found { passes }
+        }
         wire::Request::BlobPut {
             hash,
             offset,
@@ -841,6 +865,64 @@ fn failed_full_run_contests_signature_and_next_reader_runs() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contest_from_clean_consumer_vetoes_warm_local_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "warm-producer");
+    let consumer = workspace(&temp.0, "clean-contester");
+    let script = "cat input >/dev/null; mkdir -p output; printf payload > output/file; printf ran; test \"$FAIL\" != 1";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    let failed = command(&consumer, &relay.path, script, &["--restore", "output"])
+        .env("STOOP_FULL", "1")
+        .env("FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", stderr(&failed));
+    assert!(
+        stderr(&failed).contains("would-skip-failed"),
+        "{}",
+        stderr(&failed)
+    );
+    assert!(relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .any(|record| record.contested));
+    assert_eq!(fs::read(producer.join("output/file")).unwrap(), b"payload");
+    let warm = output(&producer, &relay.path, script, &["--restore", "output"]);
+    assert!(warm.status.success(), "{}", stderr(&warm));
+    assert_eq!(warm.stdout, b"ran", "{}", stderr(&warm));
+    assert!(!stderr(&warm).contains("stoop: skip"), "{}", stderr(&warm));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contested_duplicate_vetoes_the_local_proof_in_either_order() {
+    for contested_first in [false, true] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "duplicate");
+        recorded(&output(&root, &relay.path, SCRIPT, &[]));
+        relay.state.lock().unwrap().duplicate_find_contest = Some(contested_first);
+        let result = output(&root, &relay.path, SCRIPT, &[]);
+        assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+        assert!(
+            !stderr(&result).contains("stoop: skip"),
+            "{}",
+            stderr(&result)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn unauthenticated_fork_runs_with_populated_local_store_and_writes_nothing() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -911,6 +993,34 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
     let result = output(&b, &relay.path, script, &["--restore", "output"]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn changed_input_during_blob_fetch_runs_without_stale_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "fetch-producer");
+    let consumer = workspace(&temp.0, "fetch-consumer");
+    let script = "mkdir -p output; cat input > output/file; printf ran";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    let hash = blake3::hash(b"same bytes").to_hex().to_string();
+    relay.state.lock().unwrap().rewrite_during_blob =
+        Some((hash, consumer.join("input"), b"edited".to_vec()));
+    let result = output(&consumer, &relay.path, script, &["--restore", "output"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(consumer.join("output/file")).unwrap(), b"edited");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
 }
 
 #[test]

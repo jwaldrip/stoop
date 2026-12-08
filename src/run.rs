@@ -5348,9 +5348,9 @@ fn lookup_worker(
     let mut pending_restore;
     let mut remote_import = None;
     #[cfg(unix)]
-    let mut shared_origins = HashMap::new();
+    let mut shared_origins: HashMap<String, SharedSource> = HashMap::new();
     #[cfg(not(unix))]
-    let shared_origins = HashMap::new();
+    let shared_origins: HashMap<String, SharedSource> = HashMap::new();
     #[allow(unused_mut)]
     let mut vetoes = prior_vetoes.clone();
     let mut seen = Seen::default();
