@@ -478,6 +478,8 @@ mod unix {
     #[cfg(test)]
     type BlobUnlinkProbe = Box<dyn FnMut()>;
     #[cfg(test)]
+    type RestoreInstallProbe = Box<dyn FnMut()>;
+    #[cfg(test)]
     thread_local! {
         static CAPTURE_PUBLISH_PROBE: std::cell::RefCell<Option<CapturePublishProbe>> =
             const { std::cell::RefCell::new(None) };
@@ -485,7 +487,7 @@ mod unix {
             const { std::cell::RefCell::new(None) };
         static REVERSE_INVENTORY_FOR_TEST: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
-        static RESTORE_INSTALL_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        static RESTORE_INSTALL_PROBE: std::cell::RefCell<Option<RestoreInstallProbe>> =
             const { std::cell::RefCell::new(None) };
     }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -2504,7 +2506,11 @@ mod unix {
         store_file(&shard, OsStr::new(&name), libc::O_RDONLY)
     }
 
-    fn validate_restore_header(proof: &Proof) -> Result<&Restore, RestoreError> {
+    fn validate_restore_header(
+        proof: &Proof,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<&Restore, RestoreError> {
+        check_deadline(deadline)?;
         let restore = proof
             .restore
             .as_ref()
@@ -2522,19 +2528,22 @@ mod unix {
             || restore.entries > MAX_ENTRIES
             || restore.bytes > MAX_BYTES
             || !restore.manifest.strip_prefix("m-").is_some_and(hash_text)
-            || restore.roots.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(damaged());
         }
+        let mut previous: Option<&str> = None;
         for name in &restore.roots {
+            check_deadline(deadline)?;
             if !safe_relative_path(name)
                 || name.len() > 4096
                 || Path::new(name).components().count() > 255
                 || name == ".stoopignore"
                 || name == ".stoop.toml"
+                || previous.is_some_and(|prior| prior >= name.as_str())
             {
                 return Err(damaged());
             }
+            previous = Some(name);
             let mut ancestor = Path::new(name).parent();
             while let Some(parent) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
                 if restore
@@ -2559,7 +2568,7 @@ mod unix {
     ) -> Result<LoadedManifest, RestoreError> {
         use serde::de::DeserializeSeed;
         check_deadline(deadline)?;
-        let restore = validate_restore_header(proof)?;
+        let restore = validate_restore_header(proof, deadline)?;
         let root = restore.roots.first().map_or("<output>", String::as_str);
         let damaged = || {
             RestoreError::Invalid(format!(
@@ -3094,7 +3103,7 @@ mod unix {
             key,
             proof,
         } = request;
-        let restore = validate_restore_header(proof)?;
+        let restore = validate_restore_header(proof, deadline)?;
         let hash = restore
             .manifest
             .strip_prefix("m-")
@@ -3243,7 +3252,7 @@ mod unix {
             key,
             proof,
         } = request;
-        let restore = validate_restore_header(proof)?;
+        let restore = validate_restore_header(proof, deadline)?;
         let first = restore.roots.first().map_or("<output>", String::as_str);
         let repository = OpenOptions::new()
             .read(true)
@@ -3967,6 +3976,15 @@ mod unix {
                 plan_until(&fixture, &proof, None),
                 Err(RestoreError::MissingCas(_))
             ));
+            let other_object = object(&fixture, b"b");
+            fs::remove_file(&other_object).unwrap();
+            std::os::unix::fs::symlink(fixture.0.join("untrusted"), &other_object).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_file(&other_object).unwrap();
+            fs::write(other_object, b"b").unwrap();
             std::os::unix::fs::symlink(fixture.0.join("untrusted"), &object_path).unwrap();
             assert!(matches!(
                 plan_until(&fixture, &proof, None),
