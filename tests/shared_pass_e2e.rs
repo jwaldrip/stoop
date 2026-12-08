@@ -52,6 +52,14 @@ struct State {
     lie_index: bool,
     corrupt: Option<String>,
     publish_calls: usize,
+    candidate_keys: Vec<String>,
+    find_probes: Vec<Vec<wire::Probe>>,
+    rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
+    rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
+    contest_during_blob: Option<String>,
+    duplicate_find_contest: Option<bool>,
+    fail_blob_put: bool,
+    blob_put_calls: usize,
 }
 
 #[derive(Default)]
@@ -100,11 +108,16 @@ impl Relay {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
                         let server_state = Arc::clone(&server_state);
                         let gate = gate.clone();
                         thread::spawn(move || {
                             if let Ok(request) = wire::read_frame::<wire::Request>(&mut stream) {
-                                let preflight = matches!(&request, wire::Request::Pathsets { .. });
+                                let preflight =
+                                    matches!(&request, wire::Request::Candidates { .. });
                                 let response = serve(&server_state, request);
                                 if preflight {
                                     if let Some(gate) = gate {
@@ -182,10 +195,75 @@ fn error(code: &str) -> wire::Response {
 }
 fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
+    if let wire::Request::Candidates { key, .. } = &request {
+        state.candidate_keys.push(key.clone());
+    }
+    if let wire::Request::Find { probes, .. } = &request {
+        state.find_probes.push(probes.clone());
+    }
+    if matches!(&request, wire::Request::Find { .. }) {
+        if let Some((path, body)) = state.rewrite_during_find.take() {
+            fs::write(path, body).unwrap();
+        }
+    }
+    if let wire::Request::BlobGet { hash, .. } = &request {
+        if state
+            .rewrite_during_blob
+            .as_ref()
+            .is_some_and(|(target, _, _)| target == hash)
+        {
+            let (_, path, body) = state.rewrite_during_blob.take().unwrap();
+            fs::write(path, body).unwrap();
+        }
+        if state.contest_during_blob.as_deref() == Some(hash.as_str()) {
+            state.contest_during_blob = None;
+            for record in state.records.values_mut() {
+                record.contested = true;
+            }
+        }
+    }
     if state.unauthenticated {
         return error("unauthenticated");
     }
     match request {
+        wire::Request::Candidates { key, cursor } => {
+            let mut records: Vec<_> = state
+                .records
+                .values()
+                .filter(|record| {
+                    record.envelope.key == key
+                        && cursor
+                            .as_ref()
+                            .is_none_or(|after| record.envelope.signature > *after)
+                })
+                .collect();
+            records.sort_by(|a, b| a.envelope.signature.cmp(&b.envelope.signature));
+            let next_cursor = if records.len() > wire::MAX_CANDIDATES_PER_PAGE {
+                records.truncate(wire::MAX_CANDIDATES_PER_PAGE);
+                records
+                    .last()
+                    .map(|record| record.envelope.signature.clone())
+            } else {
+                None
+            };
+            let candidates = records
+                .into_iter()
+                .map(|record| wire::Candidate {
+                    pass: wire::Pass {
+                        signature: record.envelope.signature.clone(),
+                        proof_hash: record.envelope.proof_hash.clone(),
+                        origin: origin(),
+                        contested_by: record.contested.then(origin),
+                    },
+                    pathset: record.envelope.pathset.clone(),
+                    content: record.envelope.content.clone(),
+                })
+                .collect();
+            wire::Response::Candidates {
+                candidates,
+                next_cursor,
+            }
+        }
         wire::Request::Pathsets { key, cursor } => {
             let mut sets = std::collections::BTreeMap::new();
             for record in state
@@ -213,8 +291,8 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 next_cursor,
             }
         }
-        wire::Request::Find { key, probes } => wire::Response::Found {
-            passes: state
+        wire::Request::Find { key, probes } => {
+            let mut passes: Vec<_> = state
                 .records
                 .values()
                 .filter(|record| {
@@ -231,14 +309,30 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                     origin: origin(),
                     contested_by: record.contested.then(origin),
                 })
-                .collect(),
-        },
+                .collect();
+            if let (Some(contested_first), Some(first)) =
+                (state.duplicate_find_contest, passes.first().cloned())
+            {
+                let mut contested = first;
+                contested.contested_by = Some(origin());
+                if contested_first {
+                    passes.insert(0, contested);
+                } else {
+                    passes.push(contested);
+                }
+            }
+            wire::Response::Found { passes }
+        }
         wire::Request::BlobPut {
             hash,
             offset,
             total,
             data,
         } => {
+            state.blob_put_calls += 1;
+            if state.fail_blob_put {
+                return error("unavailable");
+            }
             let Ok(bytes) = wire::decode_chunk(&data) else {
                 return error("invalid");
             };
@@ -439,6 +533,14 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     let second = output(&b, &relay.path, SCRIPT, &[]);
     skipped(&second);
     assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    {
+        let state = relay.state.lock().unwrap();
+        let published = &state.records.values().next().unwrap().envelope;
+        assert!(!state.find_probes.is_empty());
+        assert!(state.find_probes.iter().flatten().all(|probe| {
+            probe.pathset == published.pathset.id && probe.content == published.content
+        }));
+    }
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
 }
@@ -516,6 +618,35 @@ fn modified_shell_script_is_neither_recorded_nor_shared() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shell_rewrite_during_lookup_runs_the_new_script_without_recording() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "shell-original");
+    let b = workspace(&temp.0, "shell-reader");
+    let first = temp.0.join("first.sh");
+    let second = temp.0.join("second.sh");
+    fs::write(&first, "cat input >/dev/null; printf ran\n").unwrap();
+    fs::copy(&first, &second).unwrap();
+    recorded(
+        &shell_command(&a, &relay.path, &first, "checks", "{}")
+            .output()
+            .unwrap(),
+    );
+    relay.state.lock().unwrap().rewrite_during_find =
+        Some((second.clone(), b"printf changed\n".to_vec()));
+    let result = shell_command(&b, &relay.path, &second, "checks", "{}")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"changed");
+    assert!(stderr(&result).contains("shell script changed during lookup"));
+    assert!(!stderr(&result).contains("stoop: skip"));
+    let proofs = b.join(".stoop/proofs");
+    assert!(!proofs.exists() || fs::read_dir(proofs).unwrap().next().is_none());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_rejects_wrong_argv() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -531,6 +662,7 @@ fn shared_rejects_wrong_argv() {
         "{}",
         stderr(&result)
     );
+    assert!(relay.state.lock().unwrap().find_probes.is_empty());
 }
 
 #[test]
@@ -541,6 +673,7 @@ fn shared_rechecks_inputs_after_index_match() {
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    relay.state.lock().unwrap().find_probes.clear();
     fs::write(b.join("input"), b"changed bytes").unwrap();
     relay.state.lock().unwrap().lie_index = true;
     let result = output(&b, &relay.path, SCRIPT, &[]);
@@ -550,6 +683,222 @@ fn shared_rechecks_inputs_after_index_match() {
         "{}",
         stderr(&result)
     );
+    assert!(relay.state.lock().unwrap().find_probes.is_empty());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn input_changed_during_revocation_query_cannot_skip() {
+    for local in [true, false] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "find-producer");
+        let consumer = workspace(&temp.0, "find-consumer");
+        recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+        let root = if local { &producer } else { &consumer };
+        relay.state.lock().unwrap().rewrite_during_find =
+            Some((root.join("input"), b"changed during find".to_vec()));
+        let result = output(root, &relay.path, SCRIPT, &[]);
+        assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+        assert_eq!(
+            fs::read(root.join("input")).unwrap(),
+            b"changed during find"
+        );
+        assert!(
+            !stderr(&result).contains("stoop: skip"),
+            "{}",
+            stderr(&result)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn misindexed_proof_with_different_write_prior_cannot_skip() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "prior-a");
+    let b = workspace(&temp.0, "prior-b");
+    let script = "cat input >/dev/null; printf saved > result; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    fs::write(b.join("result"), b"saved").unwrap();
+    relay.state.lock().unwrap().lie_index = true;
+    let result = output(&b, &relay.path, script, &[]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shared_proof_cannot_skip_a_recorded_deletion() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "removed-a");
+    let b = workspace(&temp.0, "removed-b");
+    fs::write(a.join("victim"), b"delete me").unwrap();
+    fs::write(b.join("victim"), b"delete me").unwrap();
+    let script = "rm victim; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    let result = output(&b, &relay.path, script, &[]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(!b.join("victim").exists());
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    fs::write(a.join("victim"), b"delete me").unwrap();
+    let local = output(&a, &relay.path, script, &[]);
+    assert_eq!(local.stdout, b"ran", "{}", stderr(&local));
+    assert!(!a.join("victim").exists());
+    assert!(
+        !stderr(&local).contains("stoop: skip"),
+        "{}",
+        stderr(&local)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn shared_proof_without_manifest_cannot_satisfy_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "manifest-a");
+    let b = workspace(&temp.0, "manifest-b");
+    for root in [&a, &b] {
+        fs::write(root.join(".stoopignore"), "output\n").unwrap();
+    }
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    recorded(&output(&a, &relay.path, script, &[]));
+    let result = output(&b, &relay.path, script, &["--restore", "output"]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    fs::remove_dir_all(a.join("output")).unwrap();
+    // The consumer has published a valid manifest; this check exercises the local proof alone.
+    let local = command(&a, &relay.path, script, &["--restore", "output"])
+        .env("STOOP_PASS_MODE", "off")
+        .output()
+        .unwrap();
+    assert_eq!(local.stdout, b"ran", "{}", stderr(&local));
+    assert_eq!(fs::read(a.join("output/file")).unwrap(), b"payload");
+    assert!(
+        !stderr(&local).contains("stoop: skip"),
+        "{}",
+        stderr(&local)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn explicit_key_cannot_discover_a_matching_automatic_pass() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "key-a");
+    let b = workspace(&temp.0, "key-b");
+    recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    let key = relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .envelope
+        .key
+        .clone();
+    let result = output(&b, &relay.path, SCRIPT, &["--key", &key]);
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    relay.state.lock().unwrap().candidate_keys.clear();
+    let other = workspace(&temp.0, "key-c");
+    let named = output(&other, &relay.path, SCRIPT, &["--key", "unique-custom-key"]);
+    assert_eq!(named.stdout, b"ran", "{}", stderr(&named));
+    let state = relay.state.lock().unwrap();
+    assert!(!state.candidate_keys.is_empty());
+    assert!(state
+        .candidate_keys
+        .iter()
+        .all(|key| key != "unique-custom-key"));
+}
+
+#[test]
+fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
+    for mode in ["denied", "disconnected", "missing"] {
+        let temp = Temp::new();
+        let mut relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "denied");
+        let hooks = root.join(".stoop/hooks-v1.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        fs::write(&hooks, b"unreadable hook records").unwrap();
+        if mode == "denied" {
+            relay.state.lock().unwrap().unauthenticated = true;
+        } else {
+            relay.shutdown();
+        }
+        let status = root.join("status.jsonl");
+        let mut launcher = support::command("/bin/sh");
+        launcher
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_PASS", &relay.path)
+            .env("STOOP_PASS_MODE", "on")
+            .current_dir(&root)
+            .args(["-c", "exec 3>\"$1\"; shift; exec \"$@\"", "sh"])
+            .arg(&status)
+            .arg(env!("CARGO_BIN_EXE_stoop"))
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--status-fd",
+                "3",
+                "--",
+                "sh",
+                "-c",
+                "printf 'args=%s\\n' \"$#\"",
+                "sh",
+                "--files",
+                "{changed}",
+            ]);
+        if mode == "missing" {
+            launcher.env_remove("STOOP_PASS");
+        }
+        let result = launcher.output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert_eq!(result.stdout, b"args=0\n", "{}", stderr(&result));
+        assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");
+        let text = fs::read_to_string(status).unwrap();
+        let decision: serde_json::Value =
+            serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(decision["started"], true, "{text}");
+        assert_eq!(decision["traced"], false, "{text}");
+        assert_eq!(decision["how"], "untraced", "{text}");
+        let invalid = output(
+            &root,
+            &relay.path,
+            "printf should-not-run",
+            &["--restore", "../escape"],
+        );
+        assert_eq!(invalid.status.code(), Some(2), "{}", stderr(&invalid));
+        assert!(invalid.stdout.is_empty());
+        assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");
+    }
 }
 
 #[test]
@@ -585,6 +934,111 @@ fn failed_full_run_contests_signature_and_next_reader_runs() {
         "{}",
         stderr(&next)
     );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contradiction_follows_how_the_command_ended_not_its_number() {
+    // A normal exit keeps its own code however high, so 128, 143 and 255 contest the pass.
+    // Death by a signal reports the same kind of number and must not.
+    let script = "cat input >/dev/null; if [ \"$FAIL\" = 1 ]; then \
+        if [ \"$CODE\" = sig ]; then kill -TERM $$; fi; exit $CODE; fi; printf ran";
+    for (code, contested) in [
+        ("1", true),
+        ("127", true),
+        ("128", true),
+        ("143", true),
+        ("200", true),
+        ("255", true),
+        ("sig", false),
+    ] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let a = workspace(&temp.0, "a");
+        recorded(
+            &command(&a, &relay.path, script, &[])
+                .env("CODE", code)
+                .output()
+                .unwrap(),
+        );
+        let failed = command(&a, &relay.path, script, &[])
+            .env("STOOP_FULL", "1")
+            .env("FAIL", "1")
+            .env("CODE", code)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{code}: {}", stderr(&failed));
+        assert_eq!(
+            relay
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .values()
+                .any(|record| record.contested),
+            contested,
+            "{code}: {}",
+            stderr(&failed)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contest_from_clean_consumer_vetoes_warm_local_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "warm-producer");
+    let consumer = workspace(&temp.0, "clean-contester");
+    let script = "cat input >/dev/null; mkdir -p output; printf payload > output/file; printf ran; test \"$FAIL\" != 1";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    let failed = command(&consumer, &relay.path, script, &["--restore", "output"])
+        .env("STOOP_FULL", "1")
+        .env("FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", stderr(&failed));
+    assert!(
+        stderr(&failed).contains("would-skip-failed"),
+        "{}",
+        stderr(&failed)
+    );
+    assert!(relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .any(|record| record.contested));
+    assert_eq!(fs::read(producer.join("output/file")).unwrap(), b"payload");
+    let warm = output(&producer, &relay.path, script, &["--restore", "output"]);
+    assert!(warm.status.success(), "{}", stderr(&warm));
+    assert_eq!(warm.stdout, b"ran", "{}", stderr(&warm));
+    assert!(!stderr(&warm).contains("stoop: skip"), "{}", stderr(&warm));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contested_duplicate_vetoes_the_local_proof_in_either_order() {
+    for contested_first in [false, true] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "duplicate");
+        recorded(&output(&root, &relay.path, SCRIPT, &[]));
+        relay.state.lock().unwrap().duplicate_find_contest = Some(contested_first);
+        let result = output(&root, &relay.path, SCRIPT, &[]);
+        assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+        assert!(
+            !stderr(&result).contains("stoop: skip"),
+            "{}",
+            stderr(&result)
+        );
+    }
 }
 
 #[test]
@@ -663,6 +1117,94 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn contest_during_blob_fetch_vetoes_the_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "contested-producer");
+    let consumer = workspace(&temp.0, "contested-consumer");
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    relay.state.lock().unwrap().contest_during_blob =
+        Some(blake3::hash(b"payload").to_hex().to_string());
+    let result = output(&consumer, &relay.path, script, &["--restore", "output"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values()
+        .any(|record| record.contested));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn changed_input_during_blob_fetch_runs_without_stale_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "fetch-producer");
+    let consumer = workspace(&temp.0, "fetch-consumer");
+    let script = "mkdir -p output; cat input > output/file; printf ran";
+    recorded(&output(
+        &producer,
+        &relay.path,
+        script,
+        &["--restore", "output"],
+    ));
+    let hash = blake3::hash(b"same bytes").to_hex().to_string();
+    relay.state.lock().unwrap().rewrite_during_blob =
+        Some((hash, consumer.join("input"), b"edited".to_vec()));
+    let result = output(&consumer, &relay.path, script, &["--restore", "output"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(consumer.join("output/file")).unwrap(), b"edited");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn changed_probe_during_blob_fetch_runs_without_stale_restore() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "probe-producer");
+    let consumer = workspace(&temp.0, "probe-consumer");
+    for root in [&producer, &consumer] {
+        fs::write(root.join("probe"), b"before").unwrap();
+    }
+    let script = "mkdir -p output; printf payload > output/file; printf ran";
+    let options = ["--restore", "output", "--probe", "cat probe"];
+    recorded(&output(&producer, &relay.path, script, &options));
+    let hash = blake3::hash(b"payload").to_hex().to_string();
+    relay.state.lock().unwrap().rewrite_during_blob =
+        Some((hash, consumer.join("probe"), b"after".to_vec()));
+    let result = output(&consumer, &relay.path, script, &options);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
+    assert_eq!(fs::read(consumer.join("probe")).unwrap(), b"after");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn custom_key_stays_local_but_retains_local_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -676,6 +1218,38 @@ fn custom_key_stays_local_but_retains_local_skip() {
     );
     assert!(relay.state.lock().unwrap().records.is_empty());
     skipped(&output(&root, &relay.path, SCRIPT, &["--key", "named"]));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn local_only_and_failed_upload_have_distinct_queue_counts() {
+    for fail in [false, true] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = workspace(&temp.0, "queue-count");
+        relay.state.lock().unwrap().fail_blob_put = fail;
+        let options = if fail {
+            vec![]
+        } else {
+            vec!["--key", "local-only"]
+        };
+        let result = command(&root, &relay.path, SCRIPT, &options)
+            .env("GITHUB_ACTIONS", "true")
+            .env("RUNNER_TEMP", &temp.0)
+            .output()
+            .unwrap();
+        recorded(&result);
+        let rows = fs::read_to_string(temp.0.join("stoop/ledger-v1.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(row["queue_failed"], fail, "{rows}");
+        let state = relay.state.lock().unwrap();
+        assert_eq!(state.blob_put_calls > 0, fail);
+        assert!(state.records.is_empty());
+        assert!(fs::read_dir(root.join(".stoop/proofs"))
+            .unwrap()
+            .next()
+            .is_some());
+    }
 }
 
 #[test]
@@ -769,7 +1343,12 @@ fn relay_disappearance_runs_despite_a_local_proof() {
         stderr(&result)
     );
     assert!(
-        stderr(&result).contains("could not publish pass"),
+        !stderr(&result).contains("could not publish pass"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(
+        !stderr(&result).contains("stoop: recorded"),
         "{}",
         stderr(&result)
     );

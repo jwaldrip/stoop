@@ -1,14 +1,14 @@
-<!--meta {"title": "Getting started", "description": "Install stoop, wrap your first command, and read what it tells you.", "lede": "Install it, wrap one command, and read what it tells you. Five minutes, most of them spent waiting on the first run.", "image": "03-ledge", "alt": "A peregrine on a limestone ledge, watching the valley below."}-->
+<!--meta {"title": "Getting started", "description": "Install stoop, wrap your first command, and read what it tells you.", "lede": "Install it, wrap one command, and read what it tells you.", "image": "03-ledge", "alt": "A peregrine on a limestone ledge, watching the valley below."}-->
 <h2 id="install">Install</h2>
 <p>Install the prebuilt binary without Rust:</p>
 <pre><code><span class="p">$</span> curl -fsSL https://stoop.build/install.sh | sh</code></pre>
-<p>By default the installer uses <code>~/.local/bin</code>. Set <code>STOOP_INSTALL_DIR</code> to another user-owned directory or <code>STOOP_VERSION=v0.1.0</code> to pin a release. It also supports <code>--help</code>, <code>--dry-run</code> and <code>--uninstall</code> when saved and run locally. <code>STOOP_RELEASE_BASE</code> is for local loopback testing only.</p>
+<p>Without a pinned version, the installer finds the latest GitHub release. By default it uses <code>~/.local/bin</code>; set <code>STOOP_INSTALL_DIR</code> to another user-owned directory or <code>STOOP_VERSION=v0.1.0</code> to pin a release. It also supports <code>--help</code>, <code>--dry-run</code> and <code>--uninstall</code> when saved and run locally. <code>STOOP_RELEASE_BASE</code> is for local loopback testing only.</p>
 <p>The installer checks the archive against the release's SHA-256 checksum, which detects corruption or a tampered mirror. An attacker who controls the release can change both the archive and checksum. If <code>gh</code> is installed, the installer also verifies GitHub build provenance and fails on verification errors; otherwise it says the check was skipped. Attestation verifies the artifact's claimed build provenance, not that the source or build is safe. Piping the installer into a shell trusts stoop.build and TLS to deliver the script.</p>
 <p>To build it yourself instead, from a clone:</p>
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>Tracing needs Linux on x86-64 or arm64, or macOS with DTrace turned on.</strong> On macOS stoop records only when <code>STOOP_MACOS_TRACE=dtrace</code> is set and <code>stoop doctor</code> says DTrace works there. Otherwise, and on Windows, stoop builds and runs the wrapped command untraced, so it never skips and never records. That keeps a workflow portable; the savings happen where tracing is available. Windows has no installer yet, so build it with <code>cargo build --release</code>.</p>
+  <p><strong>Tracing needs Linux on x86-64 or arm64, or macOS with DTrace turned on.</strong> Since 0.6.1, macOS records only when <code>STOOP_MACOS_TRACE=dtrace</code> is set and <code>stoop doctor</code> says DTrace works there. Otherwise, and on Windows, stoop runs the wrapped command untraced, so it never skips and never records. Windows has no installer yet, so build it with <code>cargo build --release</code>.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
@@ -37,6 +37,12 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
 <span class="p">$</span> stoop forget cargo-46fcb2881638d3cc</code></pre>
 <p>Each key keeps up to 8 proofs. <code>forget</code> drops all of them for that key.</p>
 
+<h2 id="restore">Restore selected outputs</h2>
+<p>Since 0.4.0, <code>--restore</code> can capture an output created by a successful traced run. The path must be inside the repository and absent before the run. On a matching skip, stoop restores it only when all declared roots are absent; an existing or partly present root makes the command run.</p>
+<pre><code><span class="p">$</span> stoop run --restore dist -- npm run build
+<span class="p">$</span> stoop prune --outputs</code></pre>
+<p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
+
 <h2 id="not-recorded">When it refuses to record</h2>
 <p>stoop would rather run a command again than skip one it can't vouch for. When a run can't be trusted it says so, runs normally, and writes nothing:</p>
 <pre><code><span class="p">$</span> stoop run -- sh -c "curl -sI https://example.com | head -1"
@@ -46,8 +52,21 @@ stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose res
 <p>That address is the container's DNS resolver: the first thing curl talked to. <a href="blind-spots.html">Blind spots</a> covers what to do about it.</p>
 
 <h2 id="ci">Then put it in CI</h2>
-<p>In GitHub Actions, add the action after checkout, then wrap the commands you want it to check:</p>
-<pre><code>- <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
-- <span class="k">run</span>: stoop run -- cargo test</code></pre>
-<p>The recipe explains how to attest the recording job's store and use <code>shell: stoop sh {0}</code> when you want to wrap whole shell steps.</p>
+<p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>
+<pre><code><span class="k">jobs</span>:
+  <span class="k">test</span>:
+    <span class="k">runs-on</span>: ubuntu-latest
+    <span class="k">permissions</span>:
+      <span class="k">contents</span>: read
+      <span class="k">id-token</span>: write
+    <span class="k">defaults</span>:
+      <span class="k">run</span>:
+        <span class="k">shell</span>: stoop sh {0}
+    <span class="k">steps</span>:
+      - <span class="k">uses</span>: actions/checkout@v4
+      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+        <span class="k">with</span>:
+          <span class="k">scope</span>: test
+      - <span class="k">run</span>: cargo test</code></pre>
+<p>The action hashes and attests the recording job's scoped store, then verifies it before check jobs use it. Without a trusted attestation, check jobs run cold. The recipe covers the trust limits and other providers.</p>
 <p><a href="ci.html">CI recipes</a> has the full workflow, plus GitLab CI, CircleCI and Buildkite.</p>

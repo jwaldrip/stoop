@@ -40,7 +40,7 @@
 
 mod script;
 
-use super::{Scope, Touch, Trace};
+use super::{ExitKind, Scope, Touch, Trace};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -58,8 +58,9 @@ pub const DIAGNOSTIC_ONLY: &str =
 /// The tracer name in a proof's provenance. The OS build is appended, because the system
 /// libraries live in a shared cache that only a new build changes.
 pub const TRACER: &str = "dtrace";
-/// Bumped when a change to the recording rules could make an older proof wrong.
-pub const TRACER_VERSION: u32 = 1;
+/// Bumped when a change to the recording rules could make an older proof wrong. Version 2 reads
+/// paths before calls that can mutate them and clears saved arguments after faults.
+pub const TRACER_VERSION: u32 = 2;
 
 const DESCRIPTOR_UNKNOWN: &str =
     "a path relative to a directory descriptor the tracer did not see opened";
@@ -97,6 +98,8 @@ const SPAWN_SETEXEC: &str =
     "a process replaced itself with posix_spawn, which this tracer cannot follow";
 const SPAWN_ACTIONS: &str = "a spawn used file actions this tracer could not read";
 const SPAWN_OTHER: &str = "a spawn used attributes this tracer does not follow";
+const USER_BUFFER_UNREADABLE: &str =
+    "the tracer could not read a syscall argument from user memory";
 
 /// `AT_FDCWD` on macOS.
 const AT_FDCWD: i32 = -2;
@@ -287,6 +290,8 @@ pub struct Observer {
     errnos: BTreeMap<PathBuf, i32>,
     losses: usize,
     loss_reported: bool,
+    /// Bounded context from DTrace's ERROR probe, captured only when a probe faults.
+    fault_context: Vec<String>,
     raw: Vec<String>,
     spawns: Vec<(u32, u32)>,
     execs: Vec<(u32, PathBuf)>,
@@ -303,6 +308,9 @@ pub struct Observer {
     fd_bases: HashSet<PathBuf>,
     census: BTreeMap<String, u64>,
     net_census: BTreeMap<String, u64>,
+    /// The first path each system call reported, one per call. A second path (":2") and an
+    /// exec line are not calls, so they are not counted.
+    reported: BTreeMap<String, u64>,
     network: Vec<String>,
     canonical: HashMap<PathBuf, Option<PathBuf>>,
     saw_agg_end: bool,
@@ -352,6 +360,7 @@ impl Observer {
             errnos: BTreeMap::new(),
             losses: 0,
             loss_reported: false,
+            fault_context: Vec::new(),
             raw: Vec::new(),
             spawns: Vec::new(),
             execs: Vec::new(),
@@ -365,6 +374,7 @@ impl Observer {
             fd_bases: HashSet::new(),
             census: BTreeMap::new(),
             net_census: BTreeMap::new(),
+            reported: BTreeMap::new(),
             network: Vec::new(),
             canonical: HashMap::new(),
             saw_agg_end: false,
@@ -410,6 +420,20 @@ impl Observer {
         }
         if line.starts_with("dtrace:") {
             self.loss(line);
+            return;
+        }
+        if let Some(context) = line.strip_prefix("DFAULT\t") {
+            if self.fault_context.len() < 8 {
+                let mut shown = String::new();
+                for ch in context.chars().take(256) {
+                    if ch == '\t' {
+                        shown.push(' ');
+                    } else if !ch.is_control() {
+                        shown.push(ch);
+                    }
+                }
+                self.fault_context.push(shown);
+            }
             return;
         }
         let kind = line.split('\t').next().unwrap_or("");
@@ -526,6 +550,11 @@ impl Observer {
                     self.flag(LENGTH_MISMATCH);
                     return Some(None);
                 }
+                // A call reports its path once, in its first slot. A second path (":2") and
+                // an exec line are not calls, so neither is counted.
+                if !op.ends_with(":2") && *op != "exec" {
+                    *self.reported.entry((*op).to_owned()).or_default() += 1;
+                }
                 Some((
                     ts,
                     pid,
@@ -617,6 +646,12 @@ impl Observer {
             ("SFA", [_, _, tid, index, action, fd, x, len, path]) => {
                 let (ts, pid) = head(rest)?;
                 let len = len.parse::<usize>().ok()?;
+                // The script's copy stops at STRSIZE - 1 bytes, so a longer path arrives cut
+                // short with a declared length that still looks whole.
+                if len >= STRSIZE - 1 {
+                    self.flag(CUT_OFF);
+                    return Some(None);
+                }
                 if path.len() != len {
                     self.flag(LENGTH_MISMATCH);
                     return Some(None);
@@ -669,15 +704,32 @@ impl Observer {
     /// is a message from DTrace or sudo about a loss or an error, so it is never a clean run.
     pub fn tracer_stderr(&mut self, lines: usize, first: &str) {
         self.losses += lines.max(1);
-        self.flag(format!(
-            "the tracer wrote to its error stream: {}",
-            first
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .take(600)
-                .collect::<String>()
-                .replace('\n', " / ")
-        ));
+        let unreadable = first.contains("dtrace: error")
+            && first.contains("syscall::")
+            && first.contains("invalid address");
+        let mut reason =
+            String::with_capacity(USER_BUFFER_UNREADABLE.len() + first.len().min(600) + 41);
+        if unreadable {
+            reason.push_str(USER_BUFFER_UNREADABLE);
+            reason.push_str(": ");
+        }
+        reason.push_str("the tracer wrote to its error stream: ");
+        for ch in first
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(600)
+        {
+            if ch == '\n' {
+                reason.push_str(" / ");
+            } else {
+                reason.push(ch);
+            }
+        }
+        for context in &self.fault_context {
+            reason.push_str("; DTrace fault context: ");
+            reason.push_str(context);
+        }
+        self.flag(reason);
     }
 
     fn queue(&mut self, ts: u64, pid: u32, record: Record) {
@@ -901,6 +953,8 @@ impl Observer {
             Some(member) => (member.cwd.clone(), member.fds.clone()),
             None => (None, HashMap::new()),
         };
+        // Failed spawns can leave a header but no child or action records. Validate the
+        // action count only when SPAWNX links the header to a child.
         if let Some(tid) = tid {
             match self.spawn_info.remove(&(parent, tid)) {
                 Some(info) => self.file_actions(parent, &info, &mut cwd, &mut fds),
@@ -1222,6 +1276,13 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
+        if self.losses == 0 && !self.fault_context.is_empty() {
+            self.losses += 1;
+            self.push_reason(format!(
+                "the tracer reported a probe fault: {}",
+                self.fault_context[0]
+            ));
+        }
         if !self.saw_root_exit {
             self.push_reason(ROOT_EXIT_UNSEEN);
         }
@@ -1304,6 +1365,42 @@ impl Observer {
                     self.spawns.len()
                 ));
             }
+            // Every call that reports a path reports exactly one. A call with no path is a NULL
+            // path or a return the tracer never saw, and a path with no call behind it is not
+            // trusted. The census counts calls by name with no argument test, so it sees both.
+            let names: BTreeSet<&str> = self
+                .census
+                .keys()
+                .chain(self.reported.keys())
+                .map(String::as_str)
+                .filter(|name| script::op_of(name, 0).is_some() || *name == "chdir")
+                .collect();
+            let (mut missing, mut extra) = (0u64, 0u64);
+            let mut unreported: Vec<&str> = Vec::new();
+            let mut unmatched: Vec<&str> = Vec::new();
+            for name in names {
+                let made = self.census.get(name).copied().unwrap_or(0);
+                let seen = self.reported.get(name).copied().unwrap_or(0);
+                if made > seen {
+                    missing += made - seen;
+                    unreported.push(name);
+                } else if seen > made {
+                    extra += seen - made;
+                    unmatched.push(name);
+                }
+            }
+            if missing > 0 {
+                reasons.push(format!(
+                    "it made {missing} call(s) to {} whose path the tracer did not report",
+                    Self::call_list(&unreported)
+                ));
+            }
+            if extra > 0 {
+                reasons.push(format!(
+                    "the tracer reported {extra} path(s) for {} that no call in the tree made",
+                    Self::call_list(&unmatched)
+                ));
+            }
             if !self.saw_root_exec {
                 reasons.push(NO_ROOT_EXEC.to_owned());
             }
@@ -1344,6 +1441,18 @@ impl Observer {
         for reason in reasons {
             self.push_reason(reason);
         }
+    }
+
+    /// The first few call names a reason lists, then how many more there are.
+    fn call_list(names: &[&str]) -> String {
+        let named: Vec<&str> = names.iter().take(MAX_NAMED_CALLS).copied().collect();
+        let more = names.len().saturating_sub(MAX_NAMED_CALLS);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        format!("{}{tail}", named.join(", "))
     }
 
     /// A lookup that failed for a reason other than absence depended on something a proof does
@@ -1982,13 +2091,12 @@ fn run_controlled(
     }
     // The command has started from here on. A failure is reported as unsound, never as `Err`:
     // the caller would run the command a second time.
-    let code = match command.wait() {
-        Ok(status) => Some(
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-        ),
-        Err(_) => None,
+    let (code, exit_kind) = match command.wait() {
+        Ok(status) => match status.code() {
+            Some(code) => (Some(code), ExitKind::Exited),
+            None => (Some(128 + status.signal().unwrap_or(0)), ExitKind::Signaled),
+        },
+        Err(_) => (None, ExitKind::Unknown),
     };
 
     let mut stopped_by_itself = true;
@@ -2038,6 +2146,7 @@ fn run_controlled(
         observer.push_reason(STATUS_UNKNOWN);
     }
     let mut diagnostic = observer.finish(code.unwrap_or(1));
+    diagnostic.trace.exit_kind = exit_kind;
     diagnostic.started = Some(started);
     Ok(diagnostic)
 }
@@ -3296,6 +3405,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_syscall_buffer_is_a_named_loss() {
+        let mut o = recorder();
+        o.feed("DFAULT\tpid=100\ttid=7\terrno=14\tepid=124\taction=1\toffset=12\tfault=1\taddress=0x1234\texec=sh");
+        o.tracer_stderr(
+            1,
+            "dtrace: error on enabled probe ID 1 (syscall::open:return): invalid address",
+        );
+        let d = finished(o);
+        assert_eq!(d.losses, 1);
+        let first = reasons(&d)[0];
+        assert!(first.starts_with(USER_BUFFER_UNREADABLE));
+        assert!(first.contains("error stream") && first.contains("syscall::open:return"));
+        assert!(first.contains("errno=14") && first.contains("exec=sh"));
+    }
+
+    #[test]
+    fn a_fault_context_without_stderr_still_refuses_recording() {
+        let mut o = recorder();
+        o.feed("DFAULT\tpid=100\ttid=7\terrno=14");
+        let d = finished(o);
+        assert_eq!(d.losses, 1);
+        assert!(reasons(&d)
+            .iter()
+            .any(|reason| reason.contains("probe fault") && reason.contains("errno=14")));
+    }
+
+    #[test]
     fn a_complete_fake_run_sees_the_commands_paths() {
         let argv = [OsString::from("/usr/bin/true")];
         let d = run_with(
@@ -3698,13 +3834,20 @@ mod tests {
     /// The footer of a run whose calls account for every event it reported.
     fn end(observer: &mut Observer) {
         observer.settle();
-        let census = [
+        let mut census = vec![
             format!(
                 "AGG\tfork\t{}",
                 observer.spawns.len() + observer.pending.len()
             ),
             format!("AGG\texecve\t{}", observer.execs.len()),
         ];
+        // A reported path is a call the tree made, so the census of a synthetic run counts it.
+        census.extend(
+            observer
+                .reported
+                .iter()
+                .map(|(name, count)| format!("AGG\t{name}\t{count}")),
+        );
         for line in &census {
             observer.feed(line);
         }
@@ -3719,6 +3862,93 @@ mod tests {
     #[test]
     fn a_recording_run_has_no_standing_reason() {
         let d = finished(recorder());
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_path_call_that_reported_no_path_makes_the_run_unsound() {
+        // A NULL path: the call is in the census, and no record carries its path.
+        let mut o = recorder();
+        feed(&mut o, &["AGG\taccess\t1"]);
+        let d = finished(o);
+        assert!(reasons(&d)
+            .contains(&"it made 1 call(s) to access whose path the tracer did not report"));
+    }
+
+    #[test]
+    fn a_reported_path_with_no_call_behind_it_makes_the_run_unsound() {
+        let mut o = recorder();
+        feed(&mut o, &[&ev_at(10, 100, "access", "-", "-", "/work/x")]);
+        o.settle();
+        feed(
+            &mut o,
+            &[
+                "AGG\tfork\t0",
+                "AGG\texecve\t0",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        let d = o.finish(0);
+        assert!(reasons(&d)
+            .contains(&"the tracer reported 1 path(s) for access that no call in the tree made"));
+    }
+
+    #[test]
+    fn a_second_path_is_not_a_second_call() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ev_at(10, 100, "rename", "-", "-", "/work/a"),
+                &ev_at(10, 100, "rename:2", "-", "-", "/work/b"),
+            ],
+        );
+        o.settle();
+        feed(
+            &mut o,
+            &[
+                "AGG\tfork\t0",
+                "AGG\texecve\t0",
+                "AGG\trename\t1",
+                "EXIT\t0.900\t100",
+                "STOP",
+                "AGGEND",
+            ],
+        );
+        let d = o.finish(0);
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_return_seen_before_its_path_record_still_places_the_descriptor() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &ret(100, 11, 10, 3),
+                &ev_at(10, 100, "open", "-", "1048576", "/work/a"),
+                &ev_at(12, 100, "openat", "3", "0", "child"),
+            ],
+        );
+        let d = finished(o);
+        assert!(d.trace.touched.contains_key(Path::new("/work/a/child")));
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_failure_seen_before_its_path_record_still_marks_the_lookup_failed() {
+        let mut o = recorder();
+        feed(
+            &mut o,
+            &[
+                &fail_with(100, 2, 10, "/work/missing"),
+                &ev_at(10, 100, "stat", "-", "-", "/work/missing"),
+            ],
+        );
+        let d = finished(o);
+        assert!(d.failed.contains(Path::new("/work/missing")));
         assert_eq!(reasons(&d), Vec::<&str>::new());
     }
 
@@ -4052,6 +4282,71 @@ mod tests {
         assert_eq!(reasons(&d), Vec::<&str>::new());
         assert!(d.trace.touched.contains_key(Path::new("/work/rel")));
         assert!(d.trace.touched.contains_key(Path::new("/work/a/inherited")));
+    }
+
+    #[test]
+    fn a_failed_spawn_without_a_child_does_not_require_action_records() {
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let mut o = recorder();
+        feed(&mut o, &[&header]);
+        let failed = finished(o);
+        assert_eq!(reasons(&failed), Vec::<&str>::new());
+        assert_eq!(failed.processes, 1);
+
+        // Once a child exists, the same missing action must make the run unsound.
+        let linked = spawn_with(&[], &header);
+        assert!(reasons(&linked).contains(&SPAWN_ACTIONS));
+    }
+
+    #[test]
+    fn spawn_actions_seen_before_their_header_still_describe_the_child() {
+        let mut o = recorder();
+        let a = action(0, 5, 0, 0, "/work/elsewhere");
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        feed(
+            &mut o,
+            &[
+                &a,
+                &header,
+                "SPAWNX\t0.20\t100\t200\t7",
+                &ev_at(21, 200, "stat", "-", "-", "rel"),
+                "EXIT\t0.23\t200",
+            ],
+        );
+        let d = finished(o);
+        assert!(d
+            .trace
+            .touched
+            .contains_key(Path::new("/work/elsewhere/rel")));
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_spawn_path_at_the_string_limit_is_refused_as_cut_off() {
+        let long = format!("/work/{}", "a".repeat(STRSIZE - 1 - "/work/".len()));
+        let a = action(0, 5, 0, 0, &long);
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let d = spawn_with(&[&a], &header);
+        assert!(reasons(&d).contains(&CUT_OFF));
+    }
+
+    #[test]
+    fn a_spawn_path_just_under_the_string_limit_is_kept() {
+        let long = format!("/work/{}", "a".repeat(STRSIZE - 2 - "/work/".len()));
+        let a = action(0, 5, 0, 0, &long);
+        let header = format!("SFAH\t0.14\t100\t7\t{}\t1\t0\t0", 8 + script::ACTION_SIZE);
+        let d = spawn_with(&[&a], &header);
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+        assert!(d
+            .trace
+            .touched
+            .contains_key(Path::new(&format!("{long}/rel"))));
+    }
+
+    #[test]
+    fn the_script_reads_strings_at_the_decoders_limit() {
+        let program = script::build(&std::collections::BTreeSet::new());
+        assert!(program.contains(&format!("#pragma D option strsize={STRSIZE}\n")));
     }
 
     #[test]

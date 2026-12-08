@@ -1542,6 +1542,34 @@ mod security_tests {
 
     #[test]
     fn lock_excludes_other_admissions_and_panic_block_is_nonblocking() {
+        // Another test in this process may spawn a child while the lock is held. The child keeps a
+        // copy of the lock descriptor until it execs or exits, so the lock can stay held after the
+        // guard drops (#185). The scenario therefore runs alone in its own process.
+        const CHILD: &str = "STOOP_TEST_LOCK_EXCLUSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "journal::security_tests::lock_excludes_other_admissions_and_panic_block_is_nonblocking",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
         let fixture = Fixture::new();
         let guard = fixture.state.lock().unwrap();
         assert!(fixture.state.try_lock().is_err());

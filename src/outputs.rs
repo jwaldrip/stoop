@@ -250,6 +250,76 @@ pub struct RestoreRequest<'a> {
     pub proof: &'a Proof,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    MissingCas(String),
+    Invalid(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Expired,
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCas(message) | Self::Invalid(message) => f.write_str(message),
+            Self::Expired => f.write_str("restore deadline expired"),
+        }
+    }
+}
+
+impl From<String> for RestoreError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SharedTransferError {
+    LocalOnly(String),
+    Failed(String),
+    Expired,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for SharedTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalOnly(message) | Self::Failed(message) => f.write_str(message),
+            Self::Expired => f.write_str("shared output transfer deadline expired"),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<RestoreError> for SharedTransferError {
+    fn from(error: RestoreError) -> Self {
+        match error {
+            RestoreError::Expired => Self::Expired,
+            RestoreError::MissingCas(message) | RestoreError::Invalid(message) => {
+                Self::Failed(message)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<String> for SharedTransferError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+#[cfg(unix)]
+fn check_deadline(deadline: Option<std::time::Instant>) -> Result<(), RestoreError> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        Err(RestoreError::Expired)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Restored {
     pub entries: u64,
@@ -301,21 +371,29 @@ impl RestorePlan {
         Vec::new()
     }
 
-    pub fn restore(self) -> Result<Restored, String> {
+    pub fn restore(self, deadline: Option<std::time::Instant>) -> Result<Restored, String> {
         #[cfg(unix)]
-        return self.inner.restore();
+        return self.inner.restore(deadline);
         #[cfg(not(unix))]
-        Err("restoring outputs is unavailable on this platform".into())
+        {
+            let _ = deadline;
+            Err("restoring outputs is unavailable on this platform".into())
+        }
     }
 }
 
-pub fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> {
+pub fn restore_plan(
+    request: RestoreRequest<'_>,
+    deadline: Option<std::time::Instant>,
+) -> Result<RestorePlan, RestoreError> {
     #[cfg(unix)]
-    return unix::restore_plan(request).map(|inner| RestorePlan { inner });
+    return unix::restore_plan(request, deadline).map(|inner| RestorePlan { inner });
     #[cfg(not(unix))]
     {
-        let _ = request;
-        Err("restoring outputs is unavailable on this platform".into())
+        let _ = (request, deadline);
+        Err(RestoreError::Invalid(
+            "restoring outputs is unavailable on this platform".into(),
+        ))
     }
 }
 
@@ -326,7 +404,7 @@ pub(crate) fn transfer_shared(
     client: &crate::pass::Client,
     upload: bool,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SharedTransferError> {
     unix::transfer_shared(request, client, upload, deadline)
 }
 /// Counts refer to regular content-addressed files, not directories or temporary files.
@@ -402,6 +480,8 @@ mod unix {
     #[cfg(test)]
     type BlobUnlinkProbe = Box<dyn FnMut()>;
     #[cfg(test)]
+    type RestoreInstallProbe = Box<dyn FnMut()>;
+    #[cfg(test)]
     thread_local! {
         static CAPTURE_PUBLISH_PROBE: std::cell::RefCell<Option<CapturePublishProbe>> =
             const { std::cell::RefCell::new(None) };
@@ -409,6 +489,8 @@ mod unix {
             const { std::cell::RefCell::new(None) };
         static REVERSE_INVENTORY_FOR_TEST: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
+        static RESTORE_INSTALL_PROBE: std::cell::RefCell<Option<RestoreInstallProbe>> =
+            const { std::cell::RefCell::new(None) };
     }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -419,6 +501,7 @@ mod unix {
         first_names: usize,
         second_names: usize,
         refused: bool,
+        deadline: Option<std::time::Instant>,
     }
 
     impl WalkBudget {
@@ -429,6 +512,7 @@ mod unix {
                 second: false,
                 first_names: 0,
                 second_names: 0,
+                deadline: None,
                 refused: false,
             }
         }
@@ -456,6 +540,7 @@ mod unix {
         }
 
         fn queued_name(&mut self, size: usize) -> io::Result<()> {
+            check_io_deadline(self.deadline)?;
             let cost = size.saturating_add(std::mem::size_of::<OsString>() * 2);
             let extra = if self.second {
                 let old = self.second_names.saturating_sub(self.first_names);
@@ -710,6 +795,42 @@ mod unix {
         Ok(())
     }
 
+    fn check_io_deadline(deadline: Option<std::time::Instant>) -> io::Result<()> {
+        check_deadline(deadline)
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error.to_string()))
+    }
+
+    fn lock_until(
+        file: &File,
+        exclusive: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<()> {
+        let Some(deadline) = deadline else {
+            return lock(file, exclusive);
+        };
+        loop {
+            check_io_deadline(Some(deadline))?;
+            let operation = if exclusive {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            };
+            // SAFETY: flock only changes the lock on this open file description.
+            if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+                return check_io_deadline(Some(deadline));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+        }
+    }
+
     fn private_file(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
         let f = open_at(
             parent,
@@ -822,7 +943,7 @@ mod unix {
             explicit: bool,
             proof_root: Option<&File>,
         ) -> Result<Self, String> {
-            Self::open_mode(root, proof_store, outputs, explicit, true, proof_root)
+            Self::open_mode(root, proof_store, outputs, explicit, true, proof_root, None)
         }
 
         fn open_existing(
@@ -831,7 +952,7 @@ mod unix {
             outputs: &Path,
             explicit: bool,
         ) -> Result<Self, String> {
-            Self::open_mode(root, proof_store, outputs, explicit, false, None)
+            Self::open_mode(root, proof_store, outputs, explicit, false, None, None)
         }
 
         fn open_mode(
@@ -841,10 +962,12 @@ mod unix {
             explicit: bool,
             create: bool,
             proof_root: Option<&File>,
+            deadline: Option<std::time::Instant>,
         ) -> Result<Self, String> {
             let mut dir = File::open("/").map_err(store_error)?;
             let mut current = PathBuf::from("/");
             for component in outputs.components() {
+                check_io_deadline(deadline).map_err(store_error)?;
                 let Component::Normal(name) = component else {
                     continue;
                 };
@@ -940,7 +1063,7 @@ mod unix {
                 store_file(&v1, OsStr::new("lock"), libc::O_RDONLY)
                     .map_err(|error| store_open_error(error, false))?
             };
-            lock(&lock_file, create).map_err(store_error)?;
+            lock_until(&lock_file, create, deadline).map_err(store_error)?;
             // A store with no owner file is being created. Its proof directory must exist before any
             // object or manifest is published, and the exclusive lock keeps two creators apart.
             if create && owner_missing(&v1)? {
@@ -974,7 +1097,7 @@ mod unix {
                 }
             }
             if create {
-                lock(&lock_file, false).map_err(store_error)?;
+                lock_until(&lock_file, false, deadline).map_err(store_error)?;
             }
             Ok(Self {
                 objects,
@@ -1314,6 +1437,7 @@ mod unix {
             path: String,
             depth: usize,
         ) -> Result<Option<(File, Vec<OsString>, String)>, String> {
+            check_deadline(self.budget.deadline).map_err(|error| error.to_string())?;
             if name.to_str().is_none() {
                 return Err(format!("{} is not valid UTF-8", path));
             }
@@ -1393,6 +1517,7 @@ mod unix {
                     .map_err(store_error)?;
                 let mut read = 0u64;
                 loop {
+                    check_deadline(self.budget.deadline).map_err(|error| error.to_string())?;
                     let n = source
                         .read(self.buffer)
                         .map_err(|error| output_error(&path, error))?;
@@ -1586,7 +1711,7 @@ mod unix {
             });
         }
         for output in &result {
-            validate_root_links(output, MAX_MANIFEST.saturating_sub(budget.used))?;
+            validate_root_links(output, MAX_MANIFEST.saturating_sub(budget.used), None)?;
         }
         if let Some(expected) = expected {
             let actual: BTreeSet<&str> = result
@@ -1874,6 +1999,8 @@ mod unix {
         source: io::BufReader<File>,
         hash: blake3::Hasher,
         budget: &'a ParseBudget,
+        deadline: Option<std::time::Instant>,
+        read_bytes: usize,
     }
     impl Read for ManifestReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1886,6 +2013,11 @@ mod unix {
             }
             let length = buf.len().min(remaining);
             let count = self.source.read(&mut buf[..length])?;
+            let previous = self.read_bytes;
+            self.read_bytes = self.read_bytes.saturating_add(count);
+            if self.read_bytes / 4096 != previous / 4096 || count == 0 {
+                check_io_deadline(self.deadline)?;
+            }
             self.budget.consumed(count)?;
             self.hash.update(&buf[..count]);
             Ok(count)
@@ -2128,8 +2260,13 @@ mod unix {
             .map(|index| &root.entries[index])
     }
 
-    fn validate_root_links(root: &Root, available: usize) -> Result<(), String> {
+    fn validate_root_links(
+        root: &Root,
+        available: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
         for entry in &root.entries {
+            check_deadline(deadline).map_err(|error| error.to_string())?;
             let Some(target) = entry.id.strip_prefix("l:") else {
                 continue;
             };
@@ -2170,6 +2307,7 @@ mod unix {
             let mut frames = vec![target.split('/')];
             let mut hops = 0;
             while let Some(frame) = frames.last_mut() {
+                check_deadline(deadline).map_err(|error| error.to_string())?;
                 let Some(part) = frame.next() else {
                     frames.pop();
                     continue;
@@ -2235,6 +2373,7 @@ mod unix {
         proof: &Proof,
         key: &str,
         available: usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), &'static str> {
         if manifest.key != key || manifest.core != proof.core() {
             return Err("belongs to another proof");
@@ -2253,6 +2392,7 @@ mod unix {
         let mut count = 0u64;
         let mut bytes = 0u64;
         for root in &manifest.roots {
+            check_deadline(deadline).map_err(|_| "deadline expired")?;
             if !safe_relative_path(&root.root)
                 || root
                     .entries
@@ -2274,6 +2414,7 @@ mod unix {
             }
             let mut previous: Option<&str> = None;
             for entry in &root.entries {
+                check_deadline(deadline).map_err(|_| "deadline expired")?;
                 if !safe_relative_path(&entry.path)
                     || !Path::new(&entry.path).starts_with(&root.root)
                     || previous.is_some_and(|path| path >= entry.path.as_str())
@@ -2337,7 +2478,7 @@ mod unix {
                     return Err("is damaged");
                 }
             }
-            validate_root_links(root, available).map_err(|_| "is damaged")?;
+            validate_root_links(root, available, deadline).map_err(|_| "is damaged")?;
         }
         if count != restore.entries || bytes != restore.bytes {
             return Err("is damaged");
@@ -2367,36 +2508,92 @@ mod unix {
         store_file(&shard, OsStr::new(&name), libc::O_RDONLY)
     }
 
+    fn validate_restore_header(
+        proof: &Proof,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<&Restore, RestoreError> {
+        check_deadline(deadline)?;
+        let restore = proof
+            .restore
+            .as_ref()
+            .ok_or_else(|| RestoreError::Invalid("no restore manifest".into()))?;
+        let root = restore.roots.first().map_or("<output>", String::as_str);
+        let damaged = || {
+            RestoreError::Invalid(format!(
+                "cannot restore {root}: manifest {} is damaged",
+                restore.manifest
+            ))
+        };
+        if restore.v != 1
+            || restore.roots.is_empty()
+            || restore.entries < restore.roots.len() as u64
+            || restore.entries > MAX_ENTRIES
+            || restore.bytes > MAX_BYTES
+            || !restore.manifest.strip_prefix("m-").is_some_and(hash_text)
+        {
+            return Err(damaged());
+        }
+        let mut previous: Option<&str> = None;
+        for name in &restore.roots {
+            check_deadline(deadline)?;
+            if !safe_relative_path(name)
+                || name.len() > 4096
+                || Path::new(name).components().count() > 255
+                || name == ".stoopignore"
+                || name == ".stoop.toml"
+                || previous.is_some_and(|prior| prior >= name.as_str())
+            {
+                return Err(damaged());
+            }
+            previous = Some(name);
+            let mut ancestor = Path::new(name).parent();
+            while let Some(parent) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
+                if restore
+                    .roots
+                    .binary_search_by(|root| root.as_str().cmp(parent.to_str().unwrap_or("")))
+                    .is_ok()
+                {
+                    return Err(damaged());
+                }
+                ancestor = parent.parent();
+            }
+        }
+        Ok(restore)
+    }
+
     fn load_manifest(
         store: &Store,
         proof: &Proof,
         key: &str,
         budget: &ParseBudget,
-    ) -> Result<LoadedManifest, String> {
+        deadline: Option<std::time::Instant>,
+    ) -> Result<LoadedManifest, RestoreError> {
         use serde::de::DeserializeSeed;
-        let restore = proof.restore.as_ref().expect("restore proof");
+        check_deadline(deadline)?;
+        let restore = validate_restore_header(proof, deadline)?;
         let root = restore.roots.first().map_or("<output>", String::as_str);
         let damaged = || {
-            format!(
+            RestoreError::Invalid(format!(
                 "cannot restore {root}: manifest {} is damaged",
                 restore.manifest
-            )
+            ))
         };
-        let Some(hash) = restore
+        let hash = restore
             .manifest
             .strip_prefix("m-")
-            .filter(|hash| hash_text(hash))
-        else {
-            return Err(damaged());
-        };
+            .expect("validated manifest");
         let file = store_member(&store.manifests, hash, true).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                format!(
+            if check_deadline(deadline).is_err() {
+                RestoreError::Expired
+            } else if error.kind() == io::ErrorKind::NotFound {
+                RestoreError::MissingCas(format!(
                     "cannot restore {root}: manifest {} is not in the outputs store",
                     restore.manifest
-                )
+                ))
             } else {
-                format!("cannot restore {root}: could not read the outputs store: {error}")
+                RestoreError::Invalid(format!(
+                    "cannot restore {root}: could not read the outputs store: {error}"
+                ))
             }
         })?;
         if file.metadata().map_err(|_| damaged())?.len() > MAX_MANIFEST as u64 {
@@ -2407,14 +2604,19 @@ mod unix {
             source: io::BufReader::new(file),
             hash: blake3::Hasher::new(),
             budget,
+            deadline,
+            read_bytes: 0,
         };
         let manifest = {
             let mut decoder = serde_json::Deserializer::from_reader(&mut reader);
             let classify = |error: serde_json::Error| match error.io_error_kind() {
-                Some(io::ErrorKind::OutOfMemory) | None => damaged(),
-                Some(_) => {
-                    format!("cannot restore {root}: could not read the outputs store: {error}")
+                Some(io::ErrorKind::TimedOut) if check_deadline(deadline).is_err() => {
+                    RestoreError::Expired
                 }
+                Some(io::ErrorKind::OutOfMemory) | None => damaged(),
+                Some(_) => RestoreError::Invalid(format!(
+                    "cannot restore {root}: could not read the outputs store: {error}"
+                )),
             };
             let value = ManifestSeed(budget)
                 .deserialize(&mut decoder)
@@ -2426,18 +2628,20 @@ mod unix {
         if reader.hash.finalize().to_hex().as_str() != hash {
             return Err(damaged());
         }
-        validate_manifest(
+        let valid = validate_manifest(
             &manifest,
             restore,
             proof,
             key,
             MAX_MANIFEST.saturating_sub(budget.total()),
-        )
-        .map_err(|reason| {
-            format!(
+            deadline,
+        );
+        check_deadline(deadline)?;
+        valid.map_err(|reason| {
+            RestoreError::Invalid(format!(
                 "cannot restore {root}: manifest {} {reason}",
                 restore.manifest
-            )
+            ))
         })?;
         Ok(manifest)
     }
@@ -2649,6 +2853,8 @@ mod unix {
             source: io::BufReader::new(file),
             hash: blake3::Hasher::new(),
             budget: &budget,
+            deadline: None,
+            read_bytes: 0,
         };
         let manifest = {
             let mut decoder = serde_json::Deserializer::from_reader(&mut reader);
@@ -2868,6 +3074,54 @@ mod unix {
         RootState::Differs(format!("{} changed", root.root))
     }
 
+    fn validate_routes_before_fetch(
+        repository: &File,
+        restore: &Restore,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), RestoreError> {
+        let mut absent = None;
+        let mut present = None;
+        for root in &restore.roots {
+            check_deadline(deadline)?;
+            let invalid =
+                || RestoreError::Invalid(format!("output {root} differs: {root} changed"));
+            let mut parent = repository.try_clone().map_err(|_| invalid())?;
+            let mut parts = Path::new(root).components().peekable();
+            while let Some(part) = parts.next() {
+                check_deadline(deadline)?;
+                let name = part.as_os_str();
+                let stat = match stat_at(&parent, name) {
+                    Ok(stat) => stat,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        absent.get_or_insert(root.as_str());
+                        break;
+                    }
+                    Err(_) => return Err(invalid()),
+                };
+                let kind = stat.st_mode & libc::S_IFMT;
+                if parts.peek().is_some() {
+                    if kind != libc::S_IFDIR {
+                        return Err(invalid());
+                    }
+                    parent = dir_at(&parent, name, false, true, format_args!("{root}"))
+                        .map_err(|_| invalid())?;
+                } else {
+                    if kind != libc::S_IFDIR && kind != libc::S_IFREG {
+                        return Err(invalid());
+                    }
+                    present.get_or_insert(root.as_str());
+                }
+            }
+        }
+        check_deadline(deadline)?;
+        if let (Some(present), Some(absent)) = (present, absent) {
+            return Err(RestoreError::Invalid(format!(
+                "outputs are partly in place: {present} is present and {absent} is absent"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) struct RestorePlan {
         repository: File,
         store: Store,
@@ -2889,7 +3143,8 @@ mod unix {
         client: &crate::pass::Client,
         upload: bool,
         deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, SharedTransferError> {
+        check_deadline(deadline)?;
         let RestoreRequest {
             root,
             proof_store,
@@ -2898,22 +3153,33 @@ mod unix {
             key,
             proof,
         } = request;
-        let restore = proof.restore.as_ref().ok_or("no restore manifest")?;
+        let restore = validate_restore_header(proof, deadline)?;
         let hash = restore
             .manifest
             .strip_prefix("m-")
-            .filter(|hash| hash_text(hash))
-            .ok_or("invalid restore manifest hash")?;
-        let store = if upload {
-            Store::open_existing(root, proof_store, outputs, explicit)?
-        } else {
-            Store::open(root, proof_store, outputs, explicit, None)?
-        };
+            .expect("validated manifest");
+        let store = Store::open_mode(
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            !upload,
+            None,
+            deadline,
+        )
+        .map_err(|error| {
+            if check_deadline(deadline).is_err() {
+                SharedTransferError::Expired
+            } else {
+                SharedTransferError::Failed(error)
+            }
+        })?;
+        check_deadline(deadline)?;
         if !upload {
             transfer_member(&store, client, hash, true, false, deadline)?;
         }
         // Validate all output sizes before starting any upload.
-        let manifest = load_manifest(&store, proof, key, &ParseBudget::default())?;
+        let manifest = load_manifest(&store, proof, key, &ParseBudget::default(), deadline)?;
         if manifest
             .roots
             .iter()
@@ -2924,7 +3190,32 @@ mod unix {
                     .is_some_and(|size| size > crate::pass::MAX_BLOB_SIZE)
             })
         {
-            return Err("output object exceeds 64 MiB and is not shared yet".into());
+            let message = "output object exceeds 64 MiB and is not shared yet".into();
+            return Err(if upload {
+                SharedTransferError::LocalOnly(message)
+            } else {
+                SharedTransferError::Failed(message)
+            });
+        }
+        if !upload {
+            match restore_plan(
+                RestoreRequest {
+                    root,
+                    proof_store,
+                    outputs,
+                    explicit,
+                    key,
+                    proof,
+                },
+                deadline,
+            ) {
+                Ok(plan) => {
+                    drop(plan);
+                    return Ok(Vec::new());
+                }
+                Err(RestoreError::MissingCas(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let mut required = BTreeSet::new();
         if upload {
@@ -2932,6 +3223,7 @@ mod unix {
             transfer_member(&store, client, hash, true, true, deadline)?;
         }
         for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
+            check_deadline(deadline)?;
             if let Some(hash) = entry
                 .id
                 .strip_prefix("f:")
@@ -2943,6 +3235,7 @@ mod unix {
                 transfer_member(&store, client, hash, false, upload, deadline)?;
             }
         }
+        check_deadline(deadline)?;
         Ok(required.into_iter().map(str::to_owned).collect())
     }
 
@@ -2953,17 +3246,18 @@ mod unix {
         manifest: bool,
         upload: bool,
         deadline: Option<std::time::Instant>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SharedTransferError> {
+        check_deadline(deadline)?;
         let parent = if manifest {
             &store.manifests
         } else {
             &store.objects
         };
-        match store_member(parent, hash, manifest) {
+        let result = match store_member(parent, hash, manifest) {
             Ok(mut file) if upload => {
                 let size = file.metadata().map_err(store_error)?.len();
                 client
-                    .put_blob(hash, size, &mut file)
+                    .put_blob(hash, size, &mut file, deadline)
                     .map_err(|error| error.to_string())
             }
             Ok(_) => Ok(()),
@@ -2971,21 +3265,35 @@ mod unix {
                 let mut staging = temp(&store.tmp).map_err(store_error)?;
                 client
                     .get_blob(hash, &mut staging.file, deadline)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| {
+                        if check_deadline(deadline).is_err() {
+                            SharedTransferError::Expired
+                        } else {
+                            SharedTransferError::Failed(error.to_string())
+                        }
+                    })?;
+                check_deadline(deadline)?;
                 store.install(staging, hash, manifest)
             }
             Err(error) => Err(store_error(error)),
-        }
+        };
+        check_deadline(deadline)?;
+        result.map_err(SharedTransferError::Failed)
     }
 
-    pub(super) fn restore_plan(request: RestoreRequest<'_>) -> Result<RestorePlan, String> {
-        restore_plan_with_limit(request, MAX_MANIFEST)
+    pub(super) fn restore_plan(
+        request: RestoreRequest<'_>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<RestorePlan, RestoreError> {
+        restore_plan_with_limit(request, MAX_MANIFEST, deadline)
     }
 
     fn restore_plan_with_limit(
         request: RestoreRequest<'_>,
         limit: usize,
-    ) -> Result<RestorePlan, String> {
+        deadline: Option<std::time::Instant>,
+    ) -> Result<RestorePlan, RestoreError> {
+        check_deadline(deadline)?;
         let RestoreRequest {
             root,
             proof_store,
@@ -2994,35 +3302,59 @@ mod unix {
             key,
             proof,
         } = request;
-        let restore = proof.restore.as_ref().expect("restore proof");
+        let restore = validate_restore_header(proof, deadline)?;
         let first = restore.roots.first().map_or("<output>", String::as_str);
         let repository = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(root)
             .map_err(|error| format!("cannot restore {first}: {error}"))?;
-        let store =
-            Store::open_existing(root, proof_store, outputs, explicit).map_err(|error| {
-                if error == MISSING_STORE {
-                    format!(
+        let store = match Store::open_mode(
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            false,
+            None,
+            deadline,
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                check_deadline(deadline)?;
+                if error == MISSING_STORE
+                    && matches!(fs::symlink_metadata(outputs), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    validate_routes_before_fetch(&repository, restore, deadline)?;
+                    return Err(RestoreError::MissingCas(format!(
                         "cannot restore {first}: manifest {} is not in the outputs store",
                         restore.manifest
-                    )
-                } else {
-                    let detail = error
-                        .strip_prefix("could not write the outputs store: ")
-                        .unwrap_or(&error);
-                    format!("cannot restore {first}: could not read the outputs store: {detail}")
+                    )));
                 }
-            })?;
+                let detail = error
+                    .strip_prefix("could not write the outputs store: ")
+                    .unwrap_or(&error);
+                return Err(RestoreError::Invalid(format!(
+                    "cannot restore {first}: could not read the outputs store: {detail}"
+                )));
+            }
+        };
+        check_deadline(deadline)?;
         let parse_budget = ParseBudget::default();
-        let manifest = load_manifest(&store, proof, key, &parse_budget)?;
+        let manifest = match load_manifest(&store, proof, key, &parse_budget, deadline) {
+            Err(RestoreError::MissingCas(message)) => {
+                validate_routes_before_fetch(&repository, restore, deadline)?;
+                return Err(RestoreError::MissingCas(message));
+            }
+            result => result?,
+        };
         let mut budget = WalkBudget::new(limit);
+        budget.deadline = deadline;
         let fixed = 64 * 1024 + manifest.roots.len() * std::mem::size_of::<Root>() * 2;
         budget
             .charge(fixed, first)
             .map_err(|_| format!("{first} is too large to compare"))?;
         for output in &manifest.roots {
+            check_deadline(deadline)?;
             let ancestors = output
                 .ancestors
                 .iter()
@@ -3037,14 +3369,17 @@ mod unix {
         let mut absent: Option<&str> = None;
         let mut present: Option<&str> = None;
         for output in &manifest.roots {
-            match root_state(
+            check_deadline(deadline)?;
+            let state = root_state(
                 &repository,
                 output,
                 &mut budget,
                 &mut count,
                 &mut bytes,
                 &mut buffer,
-            ) {
+            );
+            check_deadline(deadline)?;
+            match state {
                 RootState::Absent => {
                     absent.get_or_insert(&output.root);
                 }
@@ -3052,37 +3387,51 @@ mod unix {
                     present.get_or_insert(&output.root);
                 }
                 RootState::TooLarge => {
-                    return Err(format!("{} is too large to compare", output.root))
+                    return Err(format!("{} is too large to compare", output.root).into())
                 }
                 RootState::Differs(detail) => {
-                    return Err(format!("output {} differs: {detail}", output.root))
+                    return Err(format!("output {} differs: {detail}", output.root).into())
                 }
             }
         }
         if let (Some(present), Some(absent)) = (present, absent) {
             return Err(format!(
                 "outputs are partly in place: {present} is present and {absent} is absent"
-            ));
+            )
+            .into());
         }
         let needs_restore = absent.is_some();
         if needs_restore {
+            let mut missing = None;
             for output in &manifest.roots {
                 for entry in &output.entries {
+                    check_deadline(deadline)?;
                     if let Some(hash) = entry
                         .id
                         .strip_prefix("f:")
                         .or_else(|| entry.id.strip_prefix("x:"))
                     {
-                        let file = store_member(&store.objects, hash, false).map_err(|error| {
-                            if error.kind() == io::ErrorKind::NotFound {
-                                format!(
-                                    "cannot restore {}: {} is missing from the outputs store",
-                                    output.root, entry.path
-                                )
-                            } else {
-                                format!("cannot restore {}: could not read the outputs store: {}: {error}", output.root, entry.path)
+                        let file = match store_member(&store.objects, hash, false) {
+                            Ok(file) => file,
+                            Err(_) if check_deadline(deadline).is_err() => {
+                                return Err(RestoreError::Expired);
                             }
-                        })?;
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                missing.get_or_insert_with(|| {
+                                    format!(
+                                        "cannot restore {}: {} is missing from the outputs store",
+                                        output.root, entry.path
+                                    )
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(RestoreError::Invalid(format!(
+                                    "cannot restore {}: could not read the outputs store: {}: {error}",
+                                    output.root, entry.path
+                                )));
+                            }
+                        };
                         if file
                             .metadata()
                             .map_err(|error| {
@@ -3094,12 +3443,16 @@ mod unix {
                             .len()
                             != entry.size.unwrap_or(0)
                         {
-                            return Err(format!("cannot restore {}: {} does not match its hash in the outputs store", output.root, entry.path));
+                            return Err(format!("cannot restore {}: {} does not match its hash in the outputs store", output.root, entry.path).into());
                         }
                     }
                 }
             }
+            if let Some(message) = missing {
+                return Err(RestoreError::MissingCas(message));
+            }
         }
+        check_deadline(deadline)?;
         Ok(RestorePlan {
             repository,
             store,
@@ -3183,8 +3536,12 @@ mod unix {
         Ok(())
     }
 
-    fn fresh_stage(parent: &File) -> io::Result<(OsString, File)> {
+    fn fresh_stage(
+        parent: &File,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(OsString, File)> {
         loop {
+            check_io_deadline(deadline)?;
             let number = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let name = OsString::from(format!(
                 ".stoop-restore-{}-{number:016x}",
@@ -3226,11 +3583,13 @@ mod unix {
         repository: &File,
         root: &str,
         created: &mut Vec<CreatedPath>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(File, OsString), String> {
         let mut parent = repository.try_clone().map_err(|error| error.to_string())?;
         let mut path = PathBuf::new();
         let mut parts = Path::new(root).components().peekable();
         while let Some(part) = parts.next() {
+            check_deadline(deadline).map_err(|error| error.to_string())?;
             let name = part.as_os_str();
             path.push(name);
             if parts.peek().is_none() {
@@ -3292,7 +3651,14 @@ mod unix {
         Err(io::Error::new(io::ErrorKind::InvalidData, "empty entry"))
     }
 
-    fn build_entry(stage: &File, root: &Root, entry: &Entry, store: &Store) -> Result<(), String> {
+    fn build_entry(
+        stage: &File,
+        root: &Root,
+        entry: &Entry,
+        store: &Store,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        check_deadline(deadline).map_err(|error| error.to_string())?;
         let (parent, name) =
             entry_parent(stage, &root.root, entry).map_err(|error| error.to_string())?;
         if entry.id == "d" {
@@ -3349,6 +3715,7 @@ mod unix {
         let mut buffer = [0u8; 64 * 1024];
         let mut copied = 0u64;
         loop {
+            check_deadline(deadline).map_err(|error| error.to_string())?;
             let n = source.read(&mut buffer).map_err(|error| {
                 format!("could not read the outputs store: {}: {error}", entry.path)
             })?;
@@ -3400,21 +3767,28 @@ mod unix {
     }
 
     impl RestorePlan {
-        pub(super) fn restore(self) -> Result<Restored, String> {
+        pub(super) fn restore(
+            self,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<Restored, String> {
+            check_deadline(deadline).map_err(|error| error.to_string())?;
             if !self.needs_restore {
                 return Ok(self.totals);
             }
             let (mut installed, mut ancestors) = (Vec::new(), Vec::new());
             for root in &self.roots {
                 let result = (|| {
-                    let (parent, name) = root_parent(&self.repository, &root.root, &mut ancestors)?;
+                    check_deadline(deadline).map_err(|error| error.to_string())?;
+                    let (parent, name) =
+                        root_parent(&self.repository, &root.root, &mut ancestors, deadline)?;
                     let tracked_parent = parent.try_clone().map_err(|error| error.to_string())?;
                     let (stage_name, stage) =
-                        fresh_stage(&parent).map_err(|error| error.to_string())?;
+                        fresh_stage(&parent, deadline).map_err(|error| error.to_string())?;
                     let result = (|| {
                         for entry in &root.entries {
-                            build_entry(&stage, root, entry, &self.store)?;
+                            build_entry(&stage, root, entry, &self.store, deadline)?;
                         }
+                        check_deadline(deadline).map_err(|error| error.to_string())?;
                         rename_noreplace(&stage, OsStr::new("root"), &parent, &name).map_err(
                             |error| {
                                 if error.kind() == io::ErrorKind::AlreadyExists {
@@ -3428,12 +3802,19 @@ mod unix {
                             parent: tracked_parent,
                             name,
                         });
-                        Ok::<(), String>(())
+                        #[cfg(test)]
+                        RESTORE_INSTALL_PROBE.with(|probe| {
+                            if let Some(probe) = probe.borrow_mut().as_deref_mut() {
+                                probe();
+                            }
+                        });
+                        check_deadline(deadline).map_err(|error| error.to_string())
                     })();
                     drop(stage);
                     let cleanup =
                         remove_owned(&parent, &stage_name).map_err(|error| error.to_string());
-                    result.and(cleanup)
+                    result.and(cleanup)?;
+                    check_deadline(deadline).map_err(|error| error.to_string())
                 })();
                 if let Err(error) = result {
                     rollback(&mut installed, &mut ancestors);
@@ -3507,14 +3888,25 @@ mod unix {
         }
 
         fn plan(fixture: &Fixture, proof: &Proof) -> Result<RestorePlan, String> {
-            restore_plan(RestoreRequest {
-                root: &fixture.0,
-                proof_store: &fixture.0.join(".stoop"),
-                outputs: &fixture.0.join(".stoop/outputs"),
-                explicit: false,
-                key: "k",
-                proof,
-            })
+            plan_until(fixture, proof, None).map_err(|error| error.to_string())
+        }
+
+        fn plan_until(
+            fixture: &Fixture,
+            proof: &Proof,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<RestorePlan, RestoreError> {
+            restore_plan(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &fixture.0.join(".stoop"),
+                    outputs: &fixture.0.join(".stoop/outputs"),
+                    explicit: false,
+                    key: "k",
+                    proof,
+                },
+                deadline,
+            )
         }
 
         fn object(fixture: &Fixture, bytes: &[u8]) -> PathBuf {
@@ -3524,6 +3916,423 @@ mod unix {
                 .join(".stoop/outputs/v1/objects")
                 .join(&hash[..2])
                 .join(&hash[2..])
+        }
+
+        #[test]
+        fn restore_deadline_bounds_a_held_store_lock() {
+            use std::time::{Duration, Instant};
+
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"data")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let held = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(outputs.join("v1/lock"))
+                .unwrap();
+            lock(&held, true).unwrap();
+            let client = crate::pass::Client::for_test(fixture.0.join("no-socket"));
+            assert!(matches!(
+                plan_until(
+                    &fixture,
+                    &proof,
+                    Some(Instant::now() + Duration::from_millis(40))
+                ),
+                Err(RestoreError::Expired)
+            ));
+            for upload in [false, true] {
+                assert!(matches!(
+                    transfer_shared(
+                        RestoreRequest {
+                            root: &fixture.0,
+                            proof_store: &proof_store,
+                            outputs: &outputs,
+                            explicit: false,
+                            key: "k",
+                            proof: &proof,
+                        },
+                        &client,
+                        upload,
+                        Some(Instant::now() + Duration::from_millis(40)),
+                    ),
+                    Err(SharedTransferError::Expired)
+                ));
+            }
+            assert!(!fixture.0.join("out").exists());
+            drop(held);
+            let observer = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(outputs.join("v1/lock"))
+                .unwrap();
+            lock_until(
+                &observer,
+                true,
+                Some(Instant::now() + Duration::from_secs(1)),
+            )
+            .unwrap();
+            drop(observer);
+            plan(&fixture, &proof).unwrap().restore(None).unwrap();
+            assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"data");
+        }
+
+        #[test]
+        fn restore_deadline_rejects_expired_planning_and_install() {
+            use std::time::Instant;
+
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"data")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, Some(Instant::now())),
+                Err(RestoreError::Expired)
+            ));
+            let plan = plan(&fixture, &proof).unwrap();
+            assert!(plan
+                .restore(Some(Instant::now()))
+                .unwrap_err()
+                .contains("deadline expired"));
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn restore_deadline_rolls_back_installed_roots_and_ancestors() {
+            use std::time::{Duration, Instant};
+
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("build/a", b"a"), ("build/b", b"b")]);
+            fs::remove_dir_all(fixture.0.join("build")).unwrap();
+            let plan = plan(&fixture, &proof).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let called = std::rc::Rc::new(std::cell::Cell::new(false));
+            let observed = called.clone();
+            RESTORE_INSTALL_PROBE.with(|probe| {
+                *probe.borrow_mut() = Some(Box::new(move || {
+                    observed.set(true);
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }));
+            });
+            let result = plan.restore(Some(deadline));
+            RESTORE_INSTALL_PROBE.with(|probe| {
+                probe.borrow_mut().take();
+            });
+            assert!(called.get(), "the first root was not installed");
+            assert!(result.unwrap_err().contains("deadline expired"));
+            assert!(!fixture.0.join("build").exists());
+        }
+
+        #[test]
+        fn restore_plan_fetches_only_missing_cas() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("a", b"a"), ("b", b"b")]);
+            fs::remove_dir_all(fixture.0.join("b")).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_dir_all(fixture.0.join("a")).unwrap();
+            drop(plan_until(&fixture, &proof, None).unwrap());
+
+            let object_path = object(&fixture, b"a");
+            fs::remove_file(&object_path).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::MissingCas(_))
+            ));
+            let other_object = object(&fixture, b"b");
+            fs::remove_file(&other_object).unwrap();
+            std::os::unix::fs::symlink(fixture.0.join("untrusted"), &other_object).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_file(&other_object).unwrap();
+            fs::write(other_object, b"b").unwrap();
+            std::os::unix::fs::symlink(fixture.0.join("untrusted"), &object_path).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_file(&object_path).unwrap();
+            fs::write(&object_path, b"a").unwrap();
+
+            let manifest = manifest_path(&fixture, proof.restore.as_ref().unwrap());
+            let original = fs::read(&manifest).unwrap();
+            fs::remove_file(&manifest).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::MissingCas(_))
+            ));
+            std::os::unix::fs::symlink(fixture.0.join("untrusted"), fixture.0.join("a")).unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::remove_file(fixture.0.join("a")).unwrap();
+            let missing_store = Fixture::new();
+            std::os::unix::fs::symlink(
+                missing_store.0.join("untrusted"),
+                missing_store.0.join("a"),
+            )
+            .unwrap();
+            assert!(matches!(
+                plan_until(&missing_store, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            proof.restore.as_mut().unwrap().roots[0] = "../escape".into();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            proof.restore.as_mut().unwrap().roots[0] = "a".into();
+            fs::write(&manifest, b"{}").unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            fs::write(&manifest, original).unwrap();
+            fs::set_permissions(
+                fixture.0.join(".stoop/outputs/v1"),
+                fs::Permissions::from_mode(0o777),
+            )
+            .unwrap();
+            assert!(matches!(
+                plan_until(&fixture, &proof, None),
+                Err(RestoreError::Invalid(_))
+            ));
+            assert!(!fixture.0.join("a").exists());
+            assert!(!fixture.0.join("b").exists());
+        }
+
+        #[test]
+        fn shared_restore_distinguishes_local_only_from_delivery_failure() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("out", b"data")]);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let client = crate::pass::Client::for_test(fixture.0.join("no-socket"));
+            let failed = transfer_shared(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                true,
+                None,
+            );
+            assert!(matches!(failed, Err(SharedTransferError::Failed(_))));
+
+            let size = crate::pass::MAX_BLOB_SIZE + 1;
+            let bytes = serde_json::to_vec(&Manifest {
+                format: "stoop.outputs/1",
+                key: "k",
+                core: proof.core(),
+                roots: vec![Root {
+                    root: "out".into(),
+                    ancestors: Vec::new(),
+                    entries: vec![
+                        Entry {
+                            path: "out".into(),
+                            id: "d".into(),
+                            size: None,
+                        },
+                        Entry {
+                            path: "out/file".into(),
+                            id: format!("f:{}", blake3::hash(b"data").to_hex()),
+                            size: Some(size),
+                        },
+                    ],
+                }],
+            })
+            .unwrap();
+            let restore = proof.restore.as_mut().unwrap();
+            restore.manifest = format!("m-{}", blake3::hash(&bytes).to_hex());
+            restore.bytes = size;
+            let manifest = manifest_path(&fixture, restore);
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(manifest, bytes).unwrap();
+            let local_only = transfer_shared(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                true,
+                None,
+            );
+            assert!(matches!(local_only, Err(SharedTransferError::LocalOnly(_))));
+        }
+
+        #[test]
+        fn shared_restore_downloads_and_installs_on_a_clean_consumer() {
+            use std::collections::HashMap;
+            use std::os::unix::net::UnixListener;
+            use std::time::{Duration, Instant};
+
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            let restore = proof.restore.as_ref().unwrap();
+            let manifest_hash = restore.manifest.strip_prefix("m-").unwrap().to_owned();
+            let object_hash = blake3::hash(b"payload").to_hex().to_string();
+            let blobs = HashMap::from([
+                (
+                    manifest_hash,
+                    fs::read(manifest_path(&producer, restore)).unwrap(),
+                ),
+                (object_hash, b"payload".to_vec()),
+            ]);
+            let socket = consumer.0.join("pass.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut served = 0;
+                while served < 2 && Instant::now() < until {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(1)))
+                                .unwrap();
+                            let request =
+                                crate::pass::read_frame::<crate::pass::Request>(&mut stream)
+                                    .unwrap();
+                            let crate::pass::Request::BlobGet {
+                                hash,
+                                offset,
+                                length,
+                            } = request
+                            else {
+                                panic!("unexpected relay request");
+                            };
+                            let bytes = blobs.get(&hash).expect("unexpected blob");
+                            let start = offset as usize;
+                            let end = (start + length as usize).min(bytes.len());
+                            crate::pass::write_frame(
+                                &mut stream,
+                                &crate::pass::Response::Blob {
+                                    hash,
+                                    offset,
+                                    total: bytes.len() as u64,
+                                    data: crate::pass::encode_chunk(&bytes[start..end]),
+                                },
+                            )
+                            .unwrap();
+                            served += 1;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("relay accept: {error}"),
+                    }
+                }
+                served
+            });
+            let proof_store = consumer.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let client = crate::pass::Client::for_test(socket);
+            let deadline = Some(Instant::now() + Duration::from_secs(3));
+            let transfer = transfer_shared(
+                RestoreRequest {
+                    root: &consumer.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                false,
+                deadline,
+            );
+            let served = server.join().unwrap();
+            assert_eq!(served, 2, "manifest and object were not both fetched");
+            transfer.unwrap();
+            assert!(!consumer.0.join("out").exists());
+            plan_until(&consumer, &proof, deadline)
+                .unwrap()
+                .restore(deadline)
+                .unwrap();
+            assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+        }
+
+        #[test]
+        fn shared_restore_deadline_stops_a_delayed_blob_without_installing() {
+            use std::os::unix::net::UnixListener;
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"data")]);
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let manifest = manifest_path(&fixture, proof.restore.as_ref().unwrap());
+            fs::remove_file(&manifest).unwrap();
+            let socket = fixture.0.join("pass.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (release, released) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = released.recv_timeout(Duration::from_secs(2));
+                            drop(stream);
+                            return true;
+                        }
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < until =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        _ => return false,
+                    }
+                }
+            });
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let client = crate::pass::Client::for_test(socket);
+            let result = transfer_shared(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                &client,
+                false,
+                Some(Instant::now() + Duration::from_millis(200)),
+            );
+            let _ = release.send(());
+            assert!(server.join().unwrap(), "the fake relay was not contacted");
+            assert!(matches!(result, Err(SharedTransferError::Expired)));
+            assert!(!fixture.0.join("out").exists());
+            assert!(!manifest.exists());
+            assert_eq!(fs::read_dir(outputs.join("v1/tmp")).unwrap().count(), 0);
+            let observer = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(outputs.join("v1/lock"))
+                .unwrap();
+            lock_until(
+                &observer,
+                true,
+                Some(Instant::now() + Duration::from_secs(1)),
+            )
+            .unwrap();
         }
         fn capture_for_prune(fixture: &Fixture, key: &str, bytes: &[u8], save: bool) -> Restore {
             let prepared = fixture.prepared();
@@ -3611,16 +4420,19 @@ mod unix {
             assert!(!manifest_path(&fixture, &restore).exists());
             assert!(!object(&fixture, b"imported data").exists());
             let proof = store.load("imported").pop().unwrap();
-            let error = match restore_plan(RestoreRequest {
-                root: &fixture.0,
-                proof_store: &proof_store,
-                outputs: &outputs,
-                explicit: false,
-                key: "imported",
-                proof: &proof,
-            }) {
+            let error = match restore_plan(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "imported",
+                    proof: &proof,
+                },
+                None,
+            ) {
                 Ok(_) => panic!("a missing manifest was accepted"),
-                Err(error) => error,
+                Err(error) => error.to_string(),
             };
             assert!(error.contains(&restore.manifest), "{error}");
             assert!(error.contains("is not in the outputs store"), "{error}");
@@ -3639,17 +4451,20 @@ mod unix {
             let proof = crate::proof::Store::new(proof_store.clone())
                 .load("")
                 .remove(0);
-            let planned = restore_plan(RestoreRequest {
-                root: &fixture.0,
-                proof_store: &proof_store,
-                outputs: &outputs,
-                explicit: false,
-                key: "",
-                proof: &proof,
-            })
+            let planned = restore_plan(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &proof_store,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "",
+                    proof: &proof,
+                },
+                None,
+            )
             .unwrap();
             assert!(planned.needs_restore);
-            planned.restore().unwrap();
+            planned.restore(None).unwrap();
             assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"empty key");
         }
 
@@ -4977,7 +5792,7 @@ mod unix {
                     }],
                 };
                 assert_eq!(
-                    validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                    validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                     Err("is damaged")
                 );
             }
@@ -5015,7 +5830,7 @@ mod unix {
                 ("out/z", "l:B/B/B/../../../x"),
             ]);
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Err("is damaged")
             );
         }
@@ -5049,12 +5864,12 @@ mod unix {
                 ("out/node_modules/pkg/bin/cli.js", file.as_str()),
             ]);
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Ok(())
             );
             let (manifest, restore, proof) = forged_link("missing/../x");
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Err("is damaged")
             );
         }
@@ -5065,7 +5880,7 @@ mod unix {
             assert!(error.contains("out/z is a reserved name"), "{error}");
             let (manifest, restore, proof) = forged_link(".GiT/config");
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Err("is damaged")
             );
         }
@@ -5168,7 +5983,7 @@ mod unix {
             fs::remove_dir_all(fixture.0.join("out")).unwrap();
             let planned = plan(&fixture, &proof).unwrap();
             assert!(planned.needs_restore);
-            let restored = planned.restore().unwrap();
+            let restored = planned.restore(None).unwrap();
             assert_eq!((restored.entries, restored.bytes), (4, 3));
             assert_eq!(fs::read(fixture.0.join("out/nested/run")).unwrap(), b"run");
             assert_ne!(
@@ -5205,7 +6020,7 @@ mod unix {
             let proof = captured_roots(&fixture, &[("out", b"hi")]);
             fs::remove_dir_all(fixture.0.join("out")).unwrap();
             fs::write(object(&fixture, b"hi"), b"no").unwrap();
-            let error = plan(&fixture, &proof).unwrap().restore().unwrap_err();
+            let error = plan(&fixture, &proof).unwrap().restore(None).unwrap_err();
             assert!(error.contains("does not match its hash"), "{error}");
             assert!(!fixture.0.join("out").exists());
         }
@@ -5217,7 +6032,7 @@ mod unix {
             fs::remove_dir_all(fixture.0.join("out")).unwrap();
             let planned = plan(&fixture, &proof).unwrap();
             fs::create_dir(fixture.0.join("out")).unwrap();
-            let error = planned.restore().unwrap_err();
+            let error = planned.restore(None).unwrap_err();
             assert!(
                 error.contains("appeared while stoop restored it"),
                 "{error}"
@@ -5296,7 +6111,7 @@ mod unix {
             proof.restore = Some(captured.restore.clone());
             drop(captured);
             fs::remove_dir_all(fixture.0.join("build")).unwrap();
-            plan(&fixture, &proof).unwrap().restore().unwrap();
+            plan(&fixture, &proof).unwrap().restore(None).unwrap();
             assert_eq!(fs::read(fixture.0.join("build/bin")).unwrap(), b"binary");
             assert!(!plan(&fixture, &proof).unwrap().needs_restore);
         }
@@ -5309,7 +6124,7 @@ mod unix {
             fs::remove_dir_all(fixture.0.join("b")).unwrap();
             let planned = plan(&fixture, &proof).unwrap();
             fs::write(object(&fixture, b"bb"), b"xx").unwrap();
-            let error = planned.restore().unwrap_err();
+            let error = planned.restore(None).unwrap_err();
             assert!(error.contains("cannot restore b:"), "{error}");
             assert!(!fixture.0.join("a").exists());
             assert!(!fixture.0.join("b").exists());
@@ -5322,7 +6137,7 @@ mod unix {
             fs::remove_dir_all(fixture.0.join("build")).unwrap();
             let planned = plan(&fixture, &proof).unwrap();
             fs::write(object(&fixture, b"bb"), b"xx").unwrap();
-            assert!(planned.restore().is_err());
+            assert!(planned.restore(None).is_err());
             assert!(!fixture.0.join("build").exists());
         }
 
@@ -5453,7 +6268,7 @@ mod unix {
         fn mutant_accepting_absolute_manifest_links_is_refused() {
             let (manifest, restore, proof) = forged_link("/etc/passwd");
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Err("is damaged")
             );
         }
@@ -5462,7 +6277,7 @@ mod unix {
         fn mutant_accepting_escaping_manifest_links_is_refused() {
             let (manifest, restore, proof) = forged_link("../../escape");
             assert_eq!(
-                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST),
+                validate_manifest(&manifest, &restore, &proof, "k", MAX_MANIFEST, None),
                 Err("is damaged")
             );
         }
@@ -5510,14 +6325,14 @@ mod unix {
                 key: "k",
                 proof: &proof,
             };
-            let plan = restore_plan_with_limit(request(), walk_limit.used).unwrap();
+            let plan = restore_plan_with_limit(request(), walk_limit.used, None).unwrap();
             assert!(!plan.needs_restore);
             drop(plan);
-            let error = match restore_plan_with_limit(request(), walk_limit.used - 1) {
+            let error = match restore_plan_with_limit(request(), walk_limit.used - 1, None) {
                 Err(error) => error,
                 Ok(_) => panic!("undersized walk budget accepted"),
             };
-            assert_eq!(error, "out is too large to compare");
+            assert_eq!(error.to_string(), "out is too large to compare");
         }
 
         #[test]
@@ -5561,7 +6376,7 @@ mod unix {
             let planned = plan(&fixture, &proof).unwrap();
             let blob = object(&fixture, b"hi");
             fs::set_permissions(&blob, fs::Permissions::from_mode(0o666)).unwrap();
-            let error = planned.restore().unwrap_err();
+            let error = planned.restore(None).unwrap_err();
             assert!(error.contains("writable by other users"), "{error}");
             assert!(!fixture.0.join("out").exists());
         }
@@ -5576,7 +6391,7 @@ mod unix {
             let base = fixture.0.join(".stoop/outputs/v1");
             fs::rename(base.join("objects"), base.join("objects-original")).unwrap();
             std::os::unix::fs::symlink(&outside.0, base.join("objects")).unwrap();
-            planned.restore().unwrap();
+            planned.restore(None).unwrap();
             assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
             assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
         }
@@ -5608,16 +6423,19 @@ mod unix {
             proof.restore = Some(captured.restore.clone());
             drop(captured);
             fs::remove_dir_all(fixture.0.join("out")).unwrap();
-            let planned = restore_plan(RestoreRequest {
-                root: &fixture.0,
-                proof_store: &store_path,
-                outputs: &outputs,
-                explicit: false,
-                key: "k",
-                proof: &proof,
-            })
+            let planned = restore_plan(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &store_path,
+                    outputs: &outputs,
+                    explicit: false,
+                    key: "k",
+                    proof: &proof,
+                },
+                None,
+            )
             .unwrap();
-            planned.restore().unwrap();
+            planned.restore(None).unwrap();
             assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
         }
         #[test]

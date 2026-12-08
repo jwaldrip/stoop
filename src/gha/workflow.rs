@@ -208,7 +208,21 @@ fn static_value(v: &Value) -> Result<Value, String> {
 fn env(v: Option<&Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (k, v) in object(v, "env")? {
-        if !k.starts_with("STOOP_") {
+        if k.contains("${{") {
+            return Err("expression in environment key".into());
+        }
+        if k == "STOOP_ENV_COUNT_ALL" {
+            let valid = match v {
+                Value::Null => true,
+                Value::String(value) => matches!(value.as_str(), "" | "0" | "1"),
+                Value::Number(value) => matches!(value.as_i64(), Some(0 | 1)),
+                _ => false,
+            };
+            if !valid {
+                return Err("STOOP_ENV_COUNT_ALL must be a static 0 or 1".into());
+            }
+            out.insert(k.clone(), v.clone());
+        } else if !k.starts_with("STOOP_") {
             out.insert(k.clone(), static_value(v)?);
         }
     }
@@ -989,6 +1003,7 @@ fn build(
         // Check role applies after container and job overrides, not to the workflow alone.
         stoop_settings(&[Some(&workflow_settings)], false)?;
         let container_env = j.get("container").and_then(|c| c.get("env"));
+        env(container_env)?;
         stoop_settings(
             &[Some(&workflow_settings), container_env, j.get("env")],
             true,
@@ -1454,6 +1469,77 @@ mod tests {
             key(&cache),
             key(&cache.replace("path: target", "path: build"))
         );
+    }
+
+    #[test]
+    fn environment_restore_switch_is_keyed_at_every_scope() {
+        let base = fixture("", RUN);
+        let base_key = key(&base);
+        let workflow = base.replace("on: push\n", "on: push\nenv: {STOOP_ENV_COUNT_ALL: '1'}\n");
+        let job = fixture("    env: {STOOP_ENV_COUNT_ALL: '1'}\n", RUN);
+        let step = fixture(
+            "",
+            "      - run: cargo test\n        env: {STOOP_ENV_COUNT_ALL: '1'}\n",
+        );
+        for changed in [&workflow, &job, &step] {
+            assert_ne!(base_key, key(changed), "{changed}");
+            assert_ne!(
+                key(changed),
+                key(&changed.replace("'1'", "'0'")),
+                "{changed}"
+            );
+        }
+        let legacy = fixture("    env: {STOOP_ENV_SCAN_ALL: '1'}\n", RUN);
+        assert_eq!(base_key, key(&legacy));
+    }
+
+    #[test]
+    fn expression_environment_keys_block_planning() {
+        let env = "'${{ github.ref }}': '1'";
+        let workflow =
+            fixture("", RUN).replace("on: push\n", &format!("on: push\nenv: {{{env}}}\n"));
+        let job = fixture(&format!("    env: {{{env}}}\n"), RUN);
+        let step = fixture(
+            "",
+            &format!("      - run: cargo test\n        env: {{{env}}}\n"),
+        );
+        for text in [&workflow, &job, &step] {
+            let blocked = spec(text)
+                .blocked
+                .expect("dynamic environment key must block planning");
+            assert!(
+                blocked.detail.contains("expression in environment key"),
+                "{}",
+                blocked.detail
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_or_unknown_environment_restore_switch_blocks_planning() {
+        for value in ["'${{ vars.MODE }}'", "'maybe'", "'true'", "2", "true"] {
+            let workflow = fixture("", RUN).replace(
+                "on: push\n",
+                &format!("on: push\nenv: {{STOOP_ENV_COUNT_ALL: {value}}}\n"),
+            );
+            let job = fixture(&format!("    env: {{STOOP_ENV_COUNT_ALL: {value}}}\n"), RUN);
+            let step = fixture(
+                "",
+                &format!(
+                    "      - run: cargo test\n        env: {{STOOP_ENV_COUNT_ALL: {value}}}\n"
+                ),
+            );
+            for text in [&workflow, &job, &step] {
+                let blocked = spec(text)
+                    .blocked
+                    .expect("unknown switch must block planning");
+                assert!(
+                    blocked.detail.contains("STOOP_ENV_COUNT_ALL"),
+                    "{}",
+                    blocked.detail
+                );
+            }
+        }
     }
 
     #[test]

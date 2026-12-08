@@ -17,6 +17,7 @@ pub(crate) const MAX_PATHSETS_PER_PAGE: usize = 16;
 pub(crate) const MAX_PATHSET_PAGES: usize = 64;
 pub(crate) const MAX_CANDIDATES_PER_PAGE: usize = 16;
 pub(crate) const MAX_CANDIDATE_PAGES: usize = 64;
+pub(crate) const MAX_FIND_CANDIDATES: usize = 256;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -503,54 +504,6 @@ impl Client {
         })
     }
 
-    pub(crate) fn pathsets(
-        &self,
-        key: &str,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<PathsetRef>, CallError> {
-        let mut cursor = None;
-        let mut seen_cursors = std::collections::BTreeSet::new();
-        let mut seen_pathsets = std::collections::BTreeSet::new();
-        let mut all = Vec::new();
-        for _ in 0..MAX_PATHSET_PAGES {
-            let response = self.call(
-                &Request::Pathsets {
-                    key: key.into(),
-                    cursor,
-                },
-                deadline,
-            )?;
-            let Response::Pathsets {
-                pathsets,
-                next_cursor,
-            } = response
-            else {
-                return Err(invalid_response());
-            };
-            if pathsets.len() > MAX_PATHSETS_PER_PAGE
-                || pathsets.iter().any(|pathset| !pathset.valid())
-            {
-                return Err(invalid_response());
-            }
-            for pathset in pathsets {
-                if seen_pathsets.insert(pathset.id.clone()) {
-                    all.push(pathset);
-                }
-            }
-            let Some(next) = next_cursor else {
-                return Ok(all);
-            };
-            if next.is_empty() || next.len() > 1024 || !seen_cursors.insert(next.clone()) {
-                return Err(invalid_response());
-            }
-            cursor = Some(next);
-        }
-        Err(CallError {
-            code: "too_large".into(),
-            message: "pass pathset page limit exceeded".into(),
-        })
-    }
-
     pub(crate) fn find(
         &self,
         key: &str,
@@ -574,7 +527,15 @@ impl Client {
                 probes: page,
             };
             match self.call(&request, deadline)? {
-                Response::Found { passes } if passes.iter().all(Pass::valid) => all.extend(passes),
+                Response::Found { passes } if passes.iter().all(Pass::valid) => {
+                    if passes.len() > MAX_FIND_CANDIDATES - all.len() {
+                        return Err(CallError {
+                            code: "too_large".into(),
+                            message: "pass candidate limit exceeded".into(),
+                        });
+                    }
+                    all.extend(passes);
+                }
                 _ => return Err(invalid_response()),
             }
         }
@@ -585,6 +546,7 @@ impl Client {
         &self,
         envelope: Envelope,
         required_blobs: Vec<String>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<String, CallError> {
         use ring::rand::SecureRandom;
         use std::fmt::Write as _;
@@ -632,7 +594,7 @@ impl Client {
                 total,
                 required_blobs: page,
             };
-            match self.call(&request, None)? {
+            match self.call(&request, deadline)? {
                 Response::Ok if offset + page.len() < total as usize => {}
                 Response::Queued { instance_id }
                     if offset + page.len() == total as usize && valid_instance(&instance_id) =>
@@ -725,6 +687,7 @@ impl Client {
         hash: &str,
         size: u64,
         input: &mut impl Read,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), CallError> {
         if !valid_hash(hash) {
             return Err(CallError {
@@ -749,7 +712,7 @@ impl Client {
                 total: size,
                 data: encode_chunk(&buffer[..count]),
             };
-            if !matches!(self.call(&request, None)?, Response::Ok) {
+            if !matches!(self.call(&request, deadline)?, Response::Ok) {
                 return Err(invalid_response());
             }
             offset += count as u64;
@@ -1145,6 +1108,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn find_caps_candidates_across_all_probe_pages_without_partial_results() {
+        for (name, sizes, expected) in [
+            ("find-exact", vec![255, 1], true),
+            ("find-total-overflow", vec![256, 1], false),
+            ("find-page-overflow", vec![257], false),
+        ] {
+            let pages = sizes
+                .iter()
+                .map(|size| {
+                    serde_json::json!({
+                        "type":"found",
+                        "passes":(1..=*size).map(candidate_json).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let (client, server, root) = candidate_page_server(name, pages);
+            let probe = Probe {
+                pathset: format!("ps-{:064x}", 1),
+                content: format!("c-{:064x}", 1),
+            };
+            let count = if sizes.len() == 1 {
+                1
+            } else {
+                MAX_PATHSETS_PER_PAGE + 1
+            };
+            let result = client.find("command-key", vec![probe; count], None);
+            if expected {
+                assert_eq!(result.unwrap().len(), MAX_FIND_CANDIDATES);
+            } else {
+                assert_eq!(result.unwrap_err().code, "too_large");
+            }
+            assert_eq!(server.join().unwrap().len(), sizes.len());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn candidate_preflight_checks_one_page_and_refuses_invalid_replies() {
         let (client, server, root) = candidate_page_server(
             "preflight",
@@ -1337,6 +1338,10 @@ mod tests {
                     Err(error) => panic!("relay accept: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             assert!(matches!(
                 read_frame::<Request>(&mut stream).unwrap(),
                 Request::Stop
@@ -1398,6 +1403,120 @@ mod tests {
         let error = read_frame::<Response>(&mut stream).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    fn deadline_page_server(
+        name: &str,
+        final_response: Response,
+    ) -> (
+        Client,
+        std::time::Instant,
+        std::thread::JoinHandle<Vec<Request>>,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+        let root =
+            std::env::temp_dir().join(format!("stoop-deadline-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for page in 0..2 {
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(client) => break client,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline + Duration::from_secs(2) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("relay accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                requests.push(read_frame::<Request>(&mut stream).unwrap());
+                let response_at = if page == 0 {
+                    deadline - Duration::from_secs(1)
+                } else {
+                    deadline + Duration::from_millis(200)
+                };
+                std::thread::sleep(response_at.saturating_duration_since(Instant::now()));
+                let response = if page == 0 {
+                    Response::Ok
+                } else {
+                    final_response.clone()
+                };
+                let _ = write_frame(&mut stream, &response);
+            }
+            requests
+        });
+        (Client { socket: path }, deadline, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_blob_shares_one_absolute_deadline_across_chunks() {
+        let (client, deadline, server, root) = deadline_page_server("blob", Response::Ok);
+        let size = MAX_BLOB_CHUNK as u64 + 1;
+        let mut input = std::io::repeat(0).take(size);
+        let error = client
+            .put_blob(&"0".repeat(64), size, &mut input, Some(deadline))
+            .unwrap_err();
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.message, "relay deadline elapsed");
+        let requests = server.join().unwrap();
+        assert!(matches!(&requests[0], Request::BlobPut { offset: 0, .. }));
+        assert!(
+            matches!(&requests[1], Request::BlobPut { offset, .. } if *offset == MAX_BLOB_CHUNK as u64)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_shares_one_absolute_deadline_across_pages() {
+        let (client, deadline, server, root) = deadline_page_server(
+            "publish",
+            Response::Queued {
+                instance_id: "1".repeat(32),
+            },
+        );
+        let hashes: Vec<String> = (0..=MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|n| format!("{n:064x}"))
+            .collect();
+        let path_hash = hashes[1].clone();
+        let envelope = Envelope {
+            key: "key".into(),
+            signature: format!("s-{}", hashes[0]),
+            pathset: PathsetRef {
+                id: format!("ps-{path_hash}"),
+                blob_hash: path_hash,
+            },
+            content: format!("c-{}", hashes[0]),
+            proof_hash: hashes[0].clone(),
+            created: 1,
+            duration_ms: None,
+        };
+        let error = client
+            .publish(envelope, hashes, Some(deadline))
+            .unwrap_err();
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.message, "relay deadline elapsed");
+        let requests = server.join().unwrap();
+        assert!(matches!(&requests[0], Request::Publish { offset: 0, .. }));
+        assert!(
+            matches!(&requests[1], Request::Publish { offset, .. } if *offset == MAX_PUBLISH_HASHES_PER_PAGE as u32)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1463,7 +1582,10 @@ mod tests {
             created: 1,
             duration_ms: None,
         };
-        assert_eq!(client.publish(envelope, hashes).unwrap(), "1".repeat(32));
+        assert_eq!(
+            client.publish(envelope, hashes, None).unwrap(),
+            "1".repeat(32)
+        );
         server.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1536,7 +1658,7 @@ mod tests {
             let bytes = pathset_bytes(size);
             let hash = blake3::hash(&bytes).to_hex().to_string();
             client
-                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice())
+                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice(), None)
                 .unwrap();
         }
         server.join().unwrap();

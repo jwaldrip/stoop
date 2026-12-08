@@ -372,7 +372,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn shell_key(script: &str, matrix: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
-    for field in [script.as_bytes(), b"fixture", b"test", b""] {
+    h.update(b"stoop-sh-key-v2\0");
+    let body_hash = blake3::hash(script.as_bytes());
+    for field in [body_hash.as_bytes().as_slice(), b"fixture", b"test", b""] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field);
     }
@@ -954,6 +956,15 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oid_basis: Option<RecordedOidBasis>,
     }
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct RecordedShellIdentity {
+        body_hash: String,
+        workflow: String,
+        job: String,
+        cwd: String,
+        args: Vec<String>,
+        matrix: Option<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Proof {
         inputs: Vec<Input>,
@@ -974,6 +985,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        shell_identity: Option<RecordedShellIdentity>,
     }
     let scripts = ["cat in.txt > /dev/null\n", "true\n"];
     let w = Ws::new("remote-digests", &scripts);
@@ -1031,6 +1043,12 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 assert_eq!(bytes.pop(), Some(b']'));
                 bytes.extend_from_slice(b",{\"env_learned\":");
                 serde_json::to_writer(&mut bytes, learned).unwrap();
+                bytes.extend_from_slice(b"}]");
+            }
+            if let Some(identity) = &p.shell_identity {
+                assert_eq!(bytes.pop(), Some(b']'));
+                bytes.extend_from_slice(b",{\"shell_identity\":");
+                serde_json::to_writer(&mut bytes, identity).unwrap();
                 bytes.extend_from_slice(b"}]");
             }
             step["proof"] == format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
@@ -1107,6 +1125,15 @@ fn concurrent_proof_race(proof_only: bool) {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oid_basis: Option<RecordedOidBasis>,
     }
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct RecordedShellIdentity {
+        body_hash: String,
+        workflow: String,
+        job: String,
+        cwd: String,
+        args: Vec<String>,
+        matrix: Option<String>,
+    }
     #[derive(serde::Deserialize)]
     struct Proof {
         inputs: Vec<Input>,
@@ -1127,6 +1154,7 @@ fn concurrent_proof_race(proof_only: bool) {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        shell_identity: Option<RecordedShellIdentity>,
     }
     let script = "cat in.txt > /dev/null\n";
     let old = Ws::new(
@@ -1212,6 +1240,12 @@ fn concurrent_proof_race(proof_only: bool) {
             assert_eq!(bytes.pop(), Some(b']'));
             bytes.extend_from_slice(b",{\"env_learned\":");
             serde_json::to_writer(&mut bytes, learned).unwrap();
+            bytes.extend_from_slice(b"}]");
+        }
+        if let Some(identity) = &p.shell_identity {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.extend_from_slice(b",{\"shell_identity\":");
+            serde_json::to_writer(&mut bytes, identity).unwrap();
             bytes.extend_from_slice(b"}]");
         }
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
@@ -2017,7 +2051,7 @@ fn plan_runs_self_hosted_record_from_unprotected_branch() {
 }
 
 #[test]
-fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
+fn learned_runner_marker_transition_keeps_the_proof_reusable() {
     let script = "cat in.txt > /dev/null\n";
     let mut w = Ws::new("marker-learned-plan", &[script]);
     let runner = if cfg!(target_arch = "aarch64") {
@@ -2111,13 +2145,8 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     };
     assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
     let learned = run(5, false, false, "1");
-    assert!(!learned.contains("stoop: skip"), "{learned}");
-    assert!(learned.contains("env exclusions changed"), "{learned}");
-    assert!(learned.contains("recorded"), "{learned}");
-    assert_eq!(
-        read_proof()["env_learned"],
-        serde_json::json!(["NSC_VM_ID"])
-    );
+    assert!(learned.contains("stoop: skip"), "{learned}");
+    assert_eq!(read_proof()["env_learned"], serde_json::json!([]));
 
     let workflow_ref = "owner/repo/.github/workflows/ci.yml@refs/heads/main";
     let output = support::stoop()
@@ -2152,11 +2181,10 @@ fn learned_marker_overlap_rerecords_and_planner_refuses_the_new_proof() {
     );
     let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["skip"], serde_json::json!([]), "{plan}");
-    assert_eq!(plan["jobs"][0]["code"], "unplannable", "{plan}");
     assert!(
-        plan["jobs"][0]["detail"]
+        !plan["jobs"][0]["detail"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .contains("NSC_VM_ID was learned"),
         "{plan}"
     );
