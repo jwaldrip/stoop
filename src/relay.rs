@@ -931,7 +931,7 @@ fn publish_page(
         let reserved =
             server
                 .dependency_slots
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(total)
                         .filter(|next| *next <= MAX_DEPENDENCY_SLOTS)
                 });
