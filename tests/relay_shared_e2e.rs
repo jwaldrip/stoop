@@ -24,6 +24,7 @@ struct FakeService {
     find_status: Arc<AtomicU16>,
     candidate_requests: Arc<Mutex<Vec<Value>>>,
     candidate_contested: Arc<AtomicBool>,
+    contradiction_requests: Arc<Mutex<Vec<Value>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -45,6 +46,8 @@ impl FakeService {
         let server_candidate_requests = Arc::clone(&candidate_requests);
         let candidate_contested = Arc::new(AtomicBool::new(false));
         let server_candidate_contested = Arc::clone(&candidate_contested);
+        let contradiction_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_contradiction_requests = Arc::clone(&contradiction_requests);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -169,6 +172,22 @@ impl FakeService {
                             .unwrap(),
                         )
                     }
+                    ("POST", "/v1/contradictions") => {
+                        let request = parsed();
+                        server_contradiction_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.clone());
+                        if passes.iter().any(|pass| {
+                            pass["key"] == request["key"]
+                                && pass["signature"] == request["signature"]
+                        }) {
+                            server_candidate_contested.store(true, Ordering::Release);
+                            (204, Vec::new())
+                        } else {
+                            (404, Vec::new())
+                        }
+                    }
                     ("POST", "/v1/passes:find") => {
                         let status = server_find_status.load(Ordering::Acquire);
                         if status != 0 {
@@ -181,7 +200,13 @@ impl FakeService {
                                 pass["key"].as_str() == Some(key) && probes.iter().any(|probe| {
                                     probe["pathset"] == pass["pathset"]["id"] && probe["content"] == pass["content"]
                                 })
-                            }).map(|pass| json!({"signature":pass["signature"],"proof_hash":pass["proof_hash"],"origin":{"run_id":"42","run_attempt":1},"contested_by":null})).collect();
+                            }).map(|pass| json!({
+                                "signature":pass["signature"],"proof_hash":pass["proof_hash"],
+                                "origin":{"run_id":"42","run_attempt":1},
+                                "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
+                                    json!({"run_id":"43","run_attempt":1})
+                                } else { Value::Null }
+                            })).collect();
                             (200, serde_json::to_vec(&json!({"passes":found})).unwrap())
                         }
                     }
@@ -236,6 +261,7 @@ impl FakeService {
             find_status,
             candidate_requests,
             candidate_contested,
+            contradiction_requests,
             thread: Some(thread),
         }
     }
@@ -495,6 +521,59 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
     assert_eq!(blob["type"], "blob");
     assert_eq!(blob["data"], "cHJvb2Y");
+}
+
+#[test]
+fn real_relay_redelivers_contradictions_after_expiry() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let (pathset_hash, _, content) = fixture.queue_pass();
+    let flush = || {
+        let result = fixture
+            .cli()
+            .args(["relay", "flush", "--deadline-ms", "10000"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    flush();
+    let signature = format!("s-{}", "2".repeat(64));
+    let contradiction = json!({"op":"contradict","key":"key","signature":signature});
+    let find = json!({
+        "op":"find","key":"key",
+        "probes":[{"pathset":format!("ps-{pathset_hash}"),"content":content}]
+    });
+    assert_eq!(
+        fixture.request(find.clone())["passes"][0]["contested_by"],
+        Value::Null
+    );
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // The fake service advances past the previous contest's expiry.
+            service.candidate_contested.store(false, Ordering::Release);
+            assert_eq!(
+                fixture.request(find.clone())["passes"][0]["contested_by"],
+                Value::Null
+            );
+        }
+        assert_eq!(fixture.request(contradiction.clone())["type"], "queued");
+        flush();
+        assert_eq!(
+            fixture.request(find.clone())["passes"][0]["contested_by"]["run_id"],
+            "43"
+        );
+    }
+    assert_eq!(
+        *service.contradiction_requests.lock().unwrap(),
+        vec![
+            json!({"key":"key","signature":signature}),
+            json!({"key":"key","signature":signature})
+        ]
+    );
 }
 
 #[test]
