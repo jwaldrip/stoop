@@ -783,7 +783,11 @@ fn shared_proof_without_manifest_cannot_satisfy_restore() {
         stderr(&result)
     );
     fs::remove_dir_all(a.join("output")).unwrap();
-    let local = output(&a, &relay.path, script, &["--restore", "output"]);
+    // The consumer has published a valid manifest; this check exercises the local proof alone.
+    let local = command(&a, &relay.path, script, &["--restore", "output"])
+        .env("STOOP_PASS_MODE", "off")
+        .output()
+        .unwrap();
     assert_eq!(local.stdout, b"ran", "{}", stderr(&local));
     assert_eq!(fs::read(a.join("output/file")).unwrap(), b"payload");
     assert!(
