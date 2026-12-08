@@ -65,7 +65,7 @@ For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, under
 Each decision is one line on stderr:
 
 - `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes tracing overhead.
-- `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
+- `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. A newly counted name that is unset is reported as ``env `NAME` changed (newly counted, unset)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
 - `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.
 
@@ -97,7 +97,7 @@ A matching suite may set `unit_env` to a table of string overrides for unit laun
 
 ## What a skip means
 
-A skip is a claim that the files the command read last time it passed, the environment it saw and any probe output are all unchanged. Network permission and the effective ignore rules must also match the proof.
+A skip compares the files the command read last time it passed, its relevant environment names and any probe output. A name is relevant if the command or a qualifying input names it, a runtime hook observed it, it is an implicit runtime setting, or it was forced with `--env`. For runner names in ordinary runs only repository inputs qualify; full-environment runs retain their outside-file scan. A tool may read a variable without any of these signals, so declare such dependencies with `--env`; see the blind spots page. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Network permission and effective ignore rules must also match.
 
 `STOOP_LOOKUP_TIMEOUT` defaults to 300 seconds; 0 disables it. A timed-out lookup or pre-run probe runs the command plainly without recording, and a timed-out post-run probe keeps the command's status without recording. Some locks, restore planning, ordinary file reads and the post-run sync fetch are outside the deadline. See https://stoop.build/docs/cli.html#environment for the limits.
 

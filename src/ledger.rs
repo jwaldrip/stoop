@@ -27,8 +27,49 @@ pub(crate) struct Row {
     pub reason: String,
     #[serde(default)]
     pub reason_code: String,
+    #[serde(default)]
+    pub origin: Option<crate::pass::Origin>,
+    #[serde(default)]
+    pub queued_instance: Option<String>,
+    #[serde(default)]
+    pub queue_failed: bool,
+    #[serde(default)]
+    pub contested: bool,
+    #[serde(default)]
+    pub would_exit_early: bool,
     pub dir: String,
     pub command: String,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FlushRow {
+    pub v: u8,
+    pub kind: String,
+    #[serde(flatten)]
+    pub snapshot: crate::pass::FlushSnapshot,
+}
+
+/// Called by the relay control after each flush, including an incomplete one.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn append_relay_flush(snapshot: &crate::pass::FlushSnapshot) {
+    let Some(dir) = directory() else { return };
+    if !snapshot.valid() {
+        eprintln!("stoop: ledger: invalid relay flush snapshot; continuing");
+        return;
+    }
+    let row = FlushRow {
+        v: 1,
+        kind: "pass-flush".into(),
+        snapshot: snapshot.clone(),
+    };
+    if let Err(error) = unix::append_row(&dir, &row) {
+        eprintln!(
+            "stoop: ledger: {}; continuing",
+            crate::safe_workflow(&error.to_string())
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -53,6 +94,8 @@ pub(crate) fn reason_code(code: &str) -> &'static str {
         "options" => "options",
         "forced" => "forced",
         "restore" => "restore",
+        "pass-contested" => "pass-contested",
+        "pass-store-unavailable" => "pass-store-unavailable",
         "other" => "other",
         _ => "unknown",
     }
@@ -70,6 +113,7 @@ fn decision_text(decision: Decision) -> &'static str {
         Decision::Failed => "failed",
         Decision::Untraced => "untraced",
         Decision::Plain => "plain",
+        Decision::ExitedEarly => "exited-early",
         Decision::Off => "off",
     }
 }
@@ -146,6 +190,11 @@ fn row_for(
         dropped: outcome.report.dropped,
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
+        origin: outcome.report.origin.clone(),
+        queued_instance: outcome.report.queued_instance.clone(),
+        queue_failed: outcome.report.queue_failed,
+        contested: outcome.report.contested,
+        would_exit_early: false,
         dir: if relative.is_empty() {
             ".".into()
         } else {
@@ -164,7 +213,7 @@ fn row_for(
 
 #[cfg(unix)]
 mod unix {
-    use super::Row;
+    use serde::Serialize;
     use std::ffi::{CStr, CString};
     use std::fs::{File, OpenOptions, Permissions};
     use std::io::{self, Write};
@@ -349,7 +398,7 @@ mod unix {
         Ok((directory, lock))
     }
 
-    pub(super) fn append_row(dir: &Path, row: &Row) -> io::Result<()> {
+    pub(super) fn append_row<T: Serialize>(dir: &Path, row: &T) -> io::Result<()> {
         let (directory, lock) = locked(dir, true)?;
         let mut file = private_file(&directory, LEDGER, libc::O_WRONLY | libc::O_APPEND, true)?;
         ensure_link(&directory, LOCK, &lock)?;
@@ -548,6 +597,7 @@ mod tests {
             (Decision::Failed, "failed"),
             (Decision::Untraced, "untraced"),
             (Decision::Plain, "plain"),
+            (Decision::ExitedEarly, "exited-early"),
             (Decision::Off, "off"),
         ];
         for (decision, expected) in variants {
@@ -566,6 +616,7 @@ mod tests {
                     dropped: 2,
                     reason: "x".repeat(201),
                     reason_code: "input",
+                    ..Report::default()
                 },
             };
             let argv = vec![OsString::from(format!("hello\n{}", "á".repeat(201)))];

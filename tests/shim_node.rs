@@ -394,10 +394,6 @@ fn node_enum_and_spawn_events() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace posix_spawn entry invalid-address refusal (#254)"
-)]
 fn node_enum_and_spawn_suppression() {
     check_node_enum_and_spawn_suppression(true);
 }
