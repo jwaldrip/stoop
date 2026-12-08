@@ -252,8 +252,10 @@ pub struct RestoreRequest<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RestoreError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     MissingCas(String),
     Invalid(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Expired,
 }
 
