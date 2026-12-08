@@ -955,7 +955,12 @@ fn contradiction_follows_how_the_command_ended_not_its_number() {
         let temp = Temp::new();
         let relay = Relay::new(temp.0.join("relay.sock"));
         let a = workspace(&temp.0, "a");
-        recorded(&output(&a, &relay.path, script, &[]));
+        recorded(
+            &command(&a, &relay.path, script, &[])
+                .env("CODE", code)
+                .output()
+                .unwrap(),
+        );
         let failed = command(&a, &relay.path, script, &[])
             .env("STOOP_FULL", "1")
             .env("FAIL", "1")
