@@ -1131,6 +1131,10 @@ mod tests {
                         Err(error) => panic!("relay accept: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
                 requests.push(read_frame::<Request>(&mut stream).unwrap());
                 write_frame(&mut stream, &page).unwrap();
             }
