@@ -63,6 +63,17 @@ type Pass struct {
 	ContestedBy *Origin `json:"contested_by" firestore:"contested_by"`
 }
 
+type Candidate struct {
+	Pass
+	Pathset Pathset `json:"pathset"`
+	Content string  `json:"content"`
+}
+
+type CandidatePage struct {
+	Candidates []Candidate `json:"candidates"`
+	NextCursor *string     `json:"next_cursor"`
+}
+
 type Verifier interface {
 	Verify(context.Context, string) (oidc.Identity, error)
 }
@@ -75,6 +86,7 @@ type UploadReservation struct {
 type Index interface {
 	Allow(context.Context, string, time.Time) (bool, error)
 	Pathsets(context.Context, string, string, string, time.Time) (PathsetPage, error)
+	Candidates(context.Context, string, string, string, time.Time) (CandidatePage, error)
 	Find(context.Context, string, string, []Probe, time.Time) ([]Pass, error)
 	Publish(context.Context, string, Envelope, Origin, time.Time) error
 	Contradict(context.Context, string, string, string, Origin, time.Time) error

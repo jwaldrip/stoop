@@ -107,6 +107,53 @@ func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now 
 		}
 	}
 }
+
+// Candidates scans by document ID without requiring receiver-derived hashes.
+// Expired records still advance the cursor until Firestore's TTL removes them.
+func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, now time.Time) (CandidatePage, error) {
+	const pageSize = 16
+	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(pageSize + 1)
+	if cursor != "" {
+		query = query.StartAfter(cursor)
+	}
+	it := query.Documents(ctx)
+	defer it.Stop()
+	page := CandidatePage{Candidates: make([]Candidate, 0, pageSize)}
+	last := ""
+	for count := 0; ; count++ {
+		doc, err := it.Next()
+		if err == iterator.Done {
+			return page, nil
+		}
+		if err != nil {
+			return CandidatePage{}, err
+		}
+		if count == pageSize {
+			page.NextCursor = &last
+			return page, nil
+		}
+		last = doc.Ref.ID
+		var item storedPass
+		if err := doc.DataTo(&item); err != nil {
+			return CandidatePage{}, err
+		}
+		if !item.ExpireAt.After(now) {
+			continue
+		}
+		if !sigPattern.MatchString(last) || item.Pass.Signature != last ||
+			!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
+			!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
+			(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) {
+			return CandidatePage{}, ErrInvalid
+		}
+		page.Candidates = append(page.Candidates, Candidate{
+			Pass:    item.Pass,
+			Pathset: Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
+			Content: item.Content,
+		})
+	}
+}
+
 func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, now time.Time) ([]Pass, error) {
 	out := make([]Pass, 0)
 	seenPass := make(map[string]bool)
