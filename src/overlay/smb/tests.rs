@@ -2284,3 +2284,50 @@ fn conflicting_lock_waits_for_inflight_write() {
     assert_eq!(result.unwrap(), 0);
     assert!(early.is_err(), "lock was granted while write was in flight");
 }
+
+#[test]
+fn concurrent_appenders_do_not_overwrite_successful_writes() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("append.txt"), b"base").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "append.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "append.txt", 1);
+    assert_eq!(status, 0);
+    let write_body = |handle, byte| {
+        let mut body = vec![0; 48];
+        p16(&mut body, 0, 49);
+        p16(&mut body, 2, 112);
+        p32(&mut body, 4, 1);
+        p64(&mut body, 8, u64::MAX);
+        p64(&mut body, 16, handle);
+        p64(&mut body, 24, handle);
+        body.push(byte);
+        body
+    };
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.write_block.lock().unwrap() = Some((entered, resume));
+    let first_thread =
+        std::thread::spawn(move || u32at(&first.call(9, &write_body(first_id, b'A')), 8));
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let (sent, done) = std::sync::mpsc::channel();
+    let second_thread = std::thread::spawn(move || {
+        let _ = sent.send(u32at(&second.call(9, &write_body(second_id, b'B')), 8));
+    });
+    let early = done.recv_timeout(std::time::Duration::from_millis(250));
+    release.send(()).unwrap();
+    assert_eq!(first_thread.join().unwrap(), 0);
+    let second_result = early.or_else(|_| done.recv_timeout(std::time::Duration::from_secs(2)));
+    second_thread.join().unwrap();
+    assert_eq!(second_result.unwrap(), 0);
+    let contents = fs::read(host.root.join("append.txt")).unwrap();
+    assert!(
+        contents == b"baseAB" || contents == b"baseBA",
+        "{contents:?}"
+    );
+}
