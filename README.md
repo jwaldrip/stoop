@@ -198,17 +198,15 @@ pending child stops, or when an exec has more than 128 arguments or 16 KiB of
 argument bytes. Runners observed before a limit can still be reported; the
 command continues unchanged.
 
-## Changed-unit hook
+## Legacy changed placeholders
 
-Mark where a test command accepts test files, and optionally identify those files:
+Existing commands can still use a quoted placeholder:
 
 ```sh
 stoop run -- npx jest '{changed:*.test.ts}'
 ```
 
-Always single-quote the placeholder. Stoop refuses the shell-mangled forms before anything runs. On Linux x86-64 and arm64, a changed run of a recorded suite can launch the command once per unit, storing each unit's proof when its launch exits 0 and reads its own unit file. With `STOOP_SPLIT` off, that pass runs once per suite until `stoop forget --units <suite-id>` clears it. A launch that reads another unit's file, writes a unit's file or a path another unit's proof names, or exits 0 without reading its own file disables the suite instead. Otherwise the command runs in full, with the placeholder and its option removed. On Linux and macOS, `stoop explain` counts files matching the filter without launching the command or saving per-unit proofs. Windows reports an unknown unit universe. The [CLI reference](https://stoop.build/docs/cli.html#changed-hook) covers filters, quoting and option rules.
-
-A suite can set `unit_env` for unit launches while leaving the full command's environment unchanged. The overrides must preserve each test's result and repository file behavior apart from runner-cache effects. Python's bytecode cache can prevent a unit from reading its source; see the [pytest recipe and its limits](https://stoop.build/docs/blind-spots.html#unit-env). Attribution passes and completion learn proofs on local traced runs, not while `CI` is set.
+On a miss, stoop removes the placeholder and its owning option before running the full command. The environment spelling `'$STOOP_CHANGED'` is also accepted. An unchanged command can skip through its whole-command proof. Legacy `.stoop.toml` unit settings produce a warning; option arity declarations still guide placeholder removal. Use `--literal` to pass a placeholder as ordinary text.
 
 ## Inputs and blind spots
 

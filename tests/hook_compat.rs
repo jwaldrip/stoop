@@ -126,4 +126,86 @@ fn forget_units_is_rejected() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--units was removed with unit mode"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn environment_spelling_runs_the_whole_command() {
+    let work = Work::new();
+    let output = work
+        .command()
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--",
+            "./runner",
+            "--files",
+            "$STOOP_CHANGED",
+            "--tail",
+            "kept",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, b"<--tail><kept>|changed=[]");
+    assert!(
+        stderr.contains("removed") && stderr.contains("$STOOP_CHANGED"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn full_command_preserves_its_exit_status() {
+    let work = Work::new();
+    let output = work
+        .command()
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 37",
+            "sh",
+            "{changed}",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(37),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn literal_mode_preserves_placeholder_arguments() {
+    let work = Work::new();
+    let output = work
+        .command()
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--literal",
+            "--",
+            "./runner",
+            "{changed}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"<{changed}>|changed=[inherited]");
 }

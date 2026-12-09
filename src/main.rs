@@ -136,18 +136,17 @@ OPTIONS
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
   --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
-  --literal         treat placeholders as ordinary text (no changed-unit hooks)
+  --literal         treat legacy placeholders as ordinary text
   --quiet           print nothing about the decision
 
-CONFIGURATION
-  .stoop.toml       optional at the selected root; hook suites, option arity,
-                    full-verification policy, and `enabled = false` to turn off
-                    attribution passes. See https://stoop.build/docs/cli.html
+LEGACY PLACEHOLDERS
+  On a miss, stoop removes quoted {changed:...} and $STOOP_CHANGED arguments
+  and their owning options before running the full command. The hook variables
+  are empty for that command. Legacy .stoop.toml unit settings emit a warning;
+  declared option arities still guide placeholder removal.
 
 ENVIRONMENT
   STOOP_FULL=1      never skip; still record (nightly runs)
-  STOOP_RUN_NUMBER  positive run ordinal for configured verify_every
-  STOOP_DEFAULT_BRANCH  default branch override for hooked full verification
   STOOP_NO_RECORD=1 check proofs without recording or tracing a miss
   STOOP_SHADOW=1    run even when a proof matches
   STOOP_LOOKUP_TIMEOUT=300s  Limit proof loading, hashing, sync fetch and probes
@@ -1221,6 +1220,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
             "--no-learn-volatile" => o.no_learn_volatile = true,
             "--volatile" => o.volatile_forget = true,
+            "--units" => return Err("--units was removed with unit mode".into()),
             "--caller-skips" => o.caller_skips = true,
             "--no-metrics" => o.no_metrics = true,
             "--max-age" => o.max_age = Some(run::parse_age(&val("--max-age")?)?),
