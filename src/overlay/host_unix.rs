@@ -310,7 +310,29 @@ impl UnixHost {
     ) -> io::Result<Self> {
         let first = roots.first().ok_or_else(|| errno(libc::EINVAL))?;
         let root = std::fs::canonicalize(first)?;
-        let hidden = hidden.into_iter().collect();
+        let mut hidden_paths = HashSet::new();
+        for path in hidden {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
+            let mut normalized = PathBuf::new();
+            for part in path.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            if let Ok(physical) = std::fs::canonicalize(&normalized) {
+                hidden_paths.insert(physical);
+            }
+            hidden_paths.insert(normalized);
+        }
+        let hidden = hidden_paths;
         let mut table = Table::default();
         for path in roots {
             let path = std::fs::canonicalize(path)?;
@@ -1325,7 +1347,8 @@ mod host_tests {
         std::fs::write(f.0.join("dir/visible"), b"").unwrap();
         std::fs::write(f.0.join("dir/hidden"), b"").unwrap();
         let hidden = f.0.join("dir/hidden");
-        let host = UnixHost::new(std::slice::from_ref(&f.0), [hidden.clone()]).unwrap();
+        let host =
+            UnixHost::new(std::slice::from_ref(&f.0), [PathBuf::from("dir/hidden")]).unwrap();
         assert!(host.hidden().contains(&hidden));
         let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
         let listing = host.list(dir, false).unwrap();
