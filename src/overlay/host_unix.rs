@@ -1160,6 +1160,7 @@ mod host_tests {
         for name in ["data", "hard", "link", "folder", "pipe"] {
             host.lookup(root, OsStr::new(name)).unwrap();
         }
+        assert!(host.lookup(root, OsStr::new("missing")).is_err());
         let (folder, _) = host.lookup(root, OsStr::new("folder")).unwrap();
         drop(host.list(folder, false).unwrap());
         let trace = host.finish();
@@ -1172,12 +1173,20 @@ mod host_tests {
             &BTreeSet::new(),
         )
         .unwrap();
-        for input in inputs {
-            let expected =
-                crate::input::identify(&f.0.join(&input.path), true, input.path == "folder")
-                    .unwrap();
-            assert_eq!(input.id, expected, "{}", input.path);
-        }
+        let actual: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.path.clone(), input.id.clone()))
+            .collect();
+        let expected: Vec<_> = ["data", "folder", "folder/inside", "hard", "link", "missing"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    crate::input::identify(&f.0.join(name), true, name == "folder").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
         assert!(trace.touched.contains_key(&f.0.join("pipe")));
         assert_eq!(
             trace.listings[&f.0.join("folder")]
