@@ -1,12 +1,12 @@
-use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::ffi::{c_void, OsStr, OsString};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
-use super::{mapping, process, recovery, validate_roots};
+use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
 use crate::overlay::{Bind, Host, Server};
@@ -25,13 +25,12 @@ struct Version {
 extern "system" {
     fn RtlGetVersion(version: *mut Version) -> i32;
 }
-#[link(name = "shell32")]
-extern "system" {
-    fn IsUserAnAdmin() -> i32;
-}
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLogicalDrives() -> u32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 fn build_number() -> io::Result<u32> {
@@ -41,26 +40,6 @@ fn build_number() -> io::Result<u32> {
         return Err(io::Error::other("cannot determine Windows build"));
     }
     Ok(version.build)
-}
-
-fn setup_legacy_server() -> io::Result<()> {
-    if unsafe { IsUserAnAdmin() } == 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows builds before 26100 require elevation to stop the Server service and use SMB port 445"));
-    }
-    let status = Command::new("sc.exe")
-        .args(["config", "LanmanServer", "start=", "disabled"])
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(
-            "could not disable the Server service for SMB port 445",
-        ));
-    }
-    // A stopped service makes `net stop` exit nonzero; binding port 445 below is the
-    // authoritative check that the port is available.
-    let _ = Command::new("net.exe")
-        .args(["stop", "LanmanServer", "/y"])
-        .status()?;
-    Ok(())
 }
 
 fn stream(mode: StdioMode) -> Stdio {
@@ -93,9 +72,12 @@ pub(crate) fn sweep(roots: &[PathBuf]) -> io::Result<()> {
 }
 
 /// Start an SMB server for already-open host handles. Call `sweep` before constructing
-/// WindowsHost; this function also sweeps defensively before changing any paths.
-pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
-    launch_inner(&spec, host)
+/// WindowsHost; this function also sweeps defensively before mapping any drives.
+pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<LaunchOutcome, LaunchError> {
+    launch_inner(&spec, host).map(|status| LaunchOutcome {
+        status,
+        mode: PATH_MODE,
+    })
 }
 
 fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
@@ -121,9 +103,6 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         ));
     }
     let build = build_number().map_err(|e| error(e, false, false, None))?;
-    if build < 26100 {
-        setup_legacy_server().map_err(|e| error(e, false, false, None))?;
-    }
     let mut random = [0u8; 3];
     SystemRandom::new().fill(&mut random).map_err(|_| {
         error(
@@ -143,9 +122,17 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             random[2].clamp(1, 254),
         )
     };
-    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
-    let mut server =
-        SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
+    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
+        let source = if build < 26100 {
+            io::Error::new(
+                source.kind(),
+                format!("cannot bind SMB port 445; stop the Windows Server service and free the port: {source}"),
+            )
+        } else {
+            source
+        };
+        error(source, false, false, None)
+    })?;
     let port = server.endpoint().port.ok_or_else(|| {
         error(
             io::Error::other("SMB server did not return a port"),
@@ -171,32 +158,61 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     }
     let mut guard_command =
         Command::new(std::env::current_exe().map_err(|e| error(e, false, false, None))?);
+    let canonical_cwd =
+        std::fs::canonicalize(&spec.cwd).map_err(|e| error(e, false, false, None))?;
+    let command_cwd = roots
+        .iter()
+        .zip(&drives)
+        .find_map(|(root, drive)| {
+            contains_root(root, &canonical_cwd).then(|| {
+                let relative: PathBuf = canonical_cwd
+                    .components()
+                    .skip(root.components().count())
+                    .collect();
+                PathBuf::from(format!("{drive}\\")).join(relative)
+            })
+        })
+        .unwrap_or_else(|| spec.cwd.clone());
     guard_command
         .arg("__overlay_windows_guard")
+        .arg(std::process::id().to_string())
         .args(&roots)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(0x0100_0000);
     let mut guard = guard_command
         .spawn()
         .map_err(|e| error(e, false, false, None))?;
+    let mut ready = [0u8; 1];
+    let armed = guard
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing watchdog readiness pipe"))
+        .and_then(|mut output| output.read_exact(&mut ready));
+    if armed.is_err() || ready != [b'R'] {
+        let _ = guard.kill();
+        let _ = guard.wait();
+        return Err(error(
+            io::Error::other("overlay watchdog did not arm"),
+            false,
+            false,
+            None,
+        ));
+    }
     let setup = (|| -> io::Result<()> {
         for (index, root) in roots.iter().enumerate() {
             if guard.try_wait()?.is_some() {
                 return Err(io::Error::other("overlay watchdog failed to start"));
             }
             let remote = format!("\\\\{}\\{}", address, smb::share_name(index as u32));
-            let bind_link = build >= 26100;
-            recovery::mark(root, &drives[index], &remote, bind_link)?;
-            recovery::move_aside(root)?;
+            recovery::mark(root, &drives[index], &remote)?;
             mapping::connect(
                 OsStr::new(&drives[index]),
                 OsStr::new(&remote),
                 port,
                 &server.endpoint().secret,
             )?;
-            recovery::link(root, OsStr::new(&format!("{}\\", drives[index])), bind_link)?;
         }
         Ok(())
     })();
@@ -207,7 +223,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             let mut command = Command::new(&spec.argv[0]);
             command
                 .args(&spec.argv[1..])
-                .current_dir(&spec.cwd)
+                .current_dir(&command_cwd)
                 .stdin(stream(spec.stdin))
                 .stdout(stream(spec.stdout))
                 .stderr(stream(spec.stderr));
@@ -250,13 +266,49 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     result.map_err(|e| error(e, child_started, false, None))
 }
 
-/// Watch the inherited pipe. EOF means the parent exited or completed its command.
+/// Wait on the parent's process handle or control-pipe EOF, then restore all roots.
 pub(crate) fn guard_main(args: &[OsString]) -> i32 {
-    let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
+    let Some(pid) = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.parse::<u32>().ok())
+    else {
+        return 1;
+    };
+    let roots: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+    let parent = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+    if parent.is_null() {
+        return if roots
+            .iter()
+            .rev()
+            .all(|root| recovery::restore(root, true).is_ok())
+        {
+            0
+        } else {
+            1
+        };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let parent_handle = parent as usize;
+    let process_tx = tx.clone();
+    std::thread::spawn(move || {
+        let handle = parent_handle as *mut c_void;
+        let result = unsafe { WaitForSingleObject(handle, u32::MAX) } == 0;
+        unsafe { CloseHandle(handle) };
+        let _ = process_tx.send(result);
+    });
+    std::thread::spawn(move || {
+        let mut input = Vec::new();
+        let _ = tx.send(io::stdin().read_to_end(&mut input).is_ok());
+    });
+    if io::stdout()
+        .write_all(b"R")
+        .and_then(|()| io::stdout().flush())
+        .is_err()
+        || rx.recv() != Ok(true)
+    {
         return 1;
     }
-    let roots: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     for root in roots.iter().rev() {
         if recovery::restore(root, true).is_err() {
             return 1;
