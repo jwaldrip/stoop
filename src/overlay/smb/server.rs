@@ -811,7 +811,65 @@ fn wait_request(
     let _ = send_frame(&mut output.lock().unwrap(), &reply);
     entries.lock().unwrap().remove(&wait.message);
 }
+struct WireTrace {
+    peer: Option<SocketAddr>,
+    direction: &'static str,
+    last_header: Vec<u8>,
+    last_len: usize,
+    negotiate_logged: bool,
+}
+
+impl WireTrace {
+    fn new(stream: &TcpStream) -> Option<Self> {
+        std::env::var_os("STOOP_SMB_TRACE")?;
+        let peer = stream.peer_addr().ok();
+        eprintln!("stoop: SMB {peer:?} connected");
+        Some(Self {
+            peer,
+            direction: "none",
+            last_header: Vec::new(),
+            last_len: 0,
+            negotiate_logged: false,
+        })
+    }
+
+    fn frame(&mut self, direction: &'static str, frame: &[u8]) {
+        self.direction = direction;
+        self.last_header.clear();
+        self.last_header
+            .extend_from_slice(&frame[..frame.len().min(64)]);
+        self.last_len = frame.len();
+    }
+
+    fn exchange(&mut self, request: &[u8], reply: &[u8]) {
+        let command = le16(request, 12);
+        eprintln!(
+            "stoop: SMB {:?} command={command:?} message={:?} status={:?} request_body={} response_body={}",
+            self.peer,
+            le64(request, 24),
+            le32(reply, 8),
+            request.len().saturating_sub(64),
+            reply.len().saturating_sub(64),
+        );
+        if command == Some(0) && !self.negotiate_logged {
+            self.negotiate_logged = true;
+            eprintln!("stoop: SMB negotiate request {:02x?}", request);
+            eprintln!("stoop: SMB negotiate response {:02x?}", reply);
+        }
+    }
+}
+
+impl Drop for WireTrace {
+    fn drop(&mut self) {
+        eprintln!(
+            "stoop: SMB {:?} closed, last {} frame {} bytes, header {:02x?}; body redacted",
+            self.peer, self.direction, self.last_len, self.last_header
+        );
+    }
+}
+
 fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
+    let mut wire_trace = WireTrace::new(&stream);
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut preauth = Some(preauth);
     let mut connection = Connection::new(Arc::clone(&shared.locks));
@@ -867,6 +925,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         let mut packet = vec![0; len];
         if read_deadline(&mut stream, &mut packet, deadline).is_err() {
             break;
+        }
+        if let Some(trace) = &mut wire_trace {
+            trace.frame("received", &packet);
         }
         let mut spans = Vec::new();
         let mut pos = 0usize;
@@ -1133,6 +1194,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                     }
                 }
             }
+            if let Some(trace) = &mut wire_trace {
+                trace.exchange(&resolved, &reply);
+            }
             chain_session = le64(&reply, 40).unwrap();
             chain_tree = le32(&reply, 36).unwrap();
             let status = le32(&reply, 8).unwrap();
@@ -1160,6 +1224,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 return;
             }
             out.extend(reply);
+        }
+        if let Some(trace) = &mut wire_trace {
+            trace.frame("sent", &out);
         }
         if send_frame(&mut output.lock().unwrap(), &out).is_err() {
             break;
