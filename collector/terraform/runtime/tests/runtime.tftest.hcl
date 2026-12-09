@@ -111,3 +111,15 @@ run "reject_bad_commit" {
   }
   expect_failures = [var.commit_sha]
 }
+
+run "passes_off_after_owner_provisions" {
+  command = plan
+  variables {
+    passes_provisioned = true
+    project_number     = "123456"
+  }
+  assert {
+    condition     = output.passes_origin == "https://stoop-passes-123456.us-central1.run.app" && !output.passes_enabled
+    error_message = "The first passes deployment must publish its expected origin with sharing off."
+  }
+}

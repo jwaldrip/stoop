@@ -93,6 +93,21 @@ jobs:
           done
           cat "$RUNNER_TEMP/firestore.log"
           exit 1
+      - name: Start local storage emulator
+        if: steps.scope.outputs.run == 'true'
+        shell: bash
+        # stoop: unwrapped -- installs and starts the local test emulator
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP" go install github.com/fsouza/fake-gcs-server@v1.52.3
+          "$RUNNER_TEMP/fake-gcs-server" -scheme http -host 127.0.0.1 -port 18548 -backend memory -external-url http://127.0.0.1:18548 -public-host 127.0.0.1:18548 > "$RUNNER_TEMP/storage.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/storage.pid"
+          for ((n=0; n<60; n++)); do
+            if nc -z 127.0.0.1 18548; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/storage.log"
+          exit 1
       - name: Format and vet
         if: steps.scope.outputs.run == 'true'
         working-directory: collector
@@ -107,6 +122,7 @@ jobs:
         working-directory: collector
         env:
           FIRESTORE_EMULATOR_HOST: 127.0.0.1:18547
+          STORAGE_EMULATOR_HOST: http://127.0.0.1:18548
           STORE_REQUIRE_EMULATOR: '1'
         # The test talks to the emulator started above; the probe pins its component version.
         run: >-
@@ -124,6 +140,7 @@ jobs:
         if: always() && steps.scope.outputs.run == 'true'
         run: |
           if test -f "$RUNNER_TEMP/firestore.pid"; then kill "$(cat "$RUNNER_TEMP/firestore.pid")" || true; fi
+          if test -f "$RUNNER_TEMP/storage.pid"; then kill "$(cat "$RUNNER_TEMP/storage.pid")" || true; fi
 
   test_main:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
