@@ -1,0 +1,441 @@
+//! macOS mount and command supervision for the overlay observer.
+//!
+//! The guard is a separate process: the filesystem server lives in the invoking
+//! process, while the guard watches its control socket and owns mount cleanup.
+
+#![cfg(target_os = "macos")]
+
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::{Bind, Running};
+
+pub(crate) struct MacLauncher;
+
+fn stream(mode: StdioMode) -> Stdio {
+    match mode {
+        StdioMode::Inherit => Stdio::inherit(),
+        StdioMode::Null => Stdio::null(),
+    }
+}
+
+impl Launcher for MacLauncher {
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+        server: &mut dyn Running,
+    ) -> Result<ExitStatus, LaunchError> {
+        let fail = |source, child_started, teardown_failed, status| LaunchError {
+            source,
+            child_started,
+            teardown_failed,
+            status,
+        };
+        let Bind::UnixSocket(socket) = &server.endpoint().bind else {
+            return Err(fail(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "macOS NFS requires a Unix socket",
+                ),
+                false,
+                false,
+                None,
+            ));
+        };
+        if spec.argv.is_empty() || spec.roots.is_empty() {
+            return Err(fail(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing command or observed root",
+                ),
+                false,
+                false,
+                None,
+            ));
+        }
+        let (control, child_control) =
+            UnixStream::pair().map_err(|e| fail(e, false, false, None))?;
+        let fd = child_control.as_raw_fd();
+        let mut guard =
+            Command::new(std::env::current_exe().map_err(|e| fail(e, false, false, None))?);
+        guard
+            .arg("__overlay_guard")
+            .arg(fd.to_string())
+            .arg(socket)
+            .arg(&server.endpoint().secret)
+            .arg(spec.roots.len().to_string());
+        for root in &spec.roots {
+            guard.arg(root.export.to_string()).arg(&root.path);
+        }
+        guard
+            .arg(&spec.cwd)
+            .arg(&spec.argv[0])
+            .args(&spec.argv[1..]);
+        for (name, value) in &spec.env {
+            match value {
+                Some(value) => {
+                    guard.env(name, value);
+                }
+                None => {
+                    guard.env_remove(name);
+                }
+            }
+        }
+        guard
+            .stdin(stream(spec.stdin))
+            .stdout(stream(spec.stdout))
+            .stderr(stream(spec.stderr));
+        // Only the guard receives this descriptor. EOF means the invoking process died.
+        unsafe {
+            guard.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut intermediate = guard.spawn().map_err(|e| fail(e, false, false, None))?;
+        drop(child_control);
+        let _ = intermediate.wait();
+        let reader = control
+            .try_clone()
+            .map_err(|e| fail(e, false, false, None))?;
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        let mut started = false;
+        let mut status = None;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    return Err(fail(
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "overlay watchdog exited without confirming teardown",
+                        ),
+                        started,
+                        true,
+                        status,
+                    ))
+                }
+                Err(e) => return Err(fail(e, started, true, status)),
+                Ok(_) => {}
+            }
+            if line == "started\n" {
+                started = true;
+                continue;
+            }
+            if line == "not_started\n" {
+                started = false;
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix("status ") {
+                status = raw.trim().parse::<i32>().ok().map(ExitStatus::from_raw);
+                continue;
+            }
+            if line == "done\n" {
+                return status.ok_or_else(|| {
+                    fail(
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "overlay watchdog omitted command status",
+                        ),
+                        started,
+                        false,
+                        None,
+                    )
+                });
+            }
+            if let Some(reason) = line.strip_prefix("error ") {
+                return Err(fail(
+                    io::Error::other(reason.trim().to_owned()),
+                    started,
+                    false,
+                    status,
+                ));
+            }
+            if let Some(reason) = line.strip_prefix("teardown ") {
+                return Err(fail(
+                    io::Error::other(reason.trim().to_owned()),
+                    started,
+                    true,
+                    status,
+                ));
+            }
+        }
+    }
+}
+
+/// Entered before stoop starts threads or installs application state.
+pub(crate) fn guard_main(args: &[OsString]) -> i32 {
+    match guard(args) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+fn arg<'a>(args: &'a [OsString], index: &mut usize) -> io::Result<&'a OsStr> {
+    let value = args
+        .get(*index)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "incomplete guard arguments"))?;
+    *index += 1;
+    Ok(value)
+}
+
+fn guard(args: &[OsString]) -> io::Result<()> {
+    let mut index = 0;
+    let fd: i32 = arg(args, &mut index)?
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid control descriptor"))?;
+    let socket = PathBuf::from(arg(args, &mut index)?);
+    let secret = arg(args, &mut index)?.to_string_lossy().into_owned();
+    let count: usize = arg(args, &mut index)?
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid root count"))?;
+    let mut roots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let export: u32 = arg(args, &mut index)?
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid export"))?;
+        let path = PathBuf::from(arg(args, &mut index)?);
+        roots.push((export, path));
+    }
+    let cwd = PathBuf::from(arg(args, &mut index)?);
+    let argv = &args[index..];
+    if argv.is_empty() || roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing guard command or roots",
+        ));
+    }
+    // The intermediate exits immediately; the detached grandchild retains the control socket.
+    unsafe {
+        let first = libc::fork();
+        if first < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if first > 0 {
+            libc::_exit(0);
+        }
+        if libc::setsid() < 0 {
+            libc::_exit(1);
+        }
+        let second = libc::fork();
+        if second < 0 {
+            libc::_exit(1);
+        }
+        if second > 0 {
+            libc::_exit(0);
+        }
+    }
+    let mut control = unsafe { UnixStream::from_raw_fd(fd) };
+    control.set_nonblocking(true)?;
+    let mut mounted = Vec::new();
+    let mut command_status = None;
+    let mut failure = None;
+    for (export, root) in &roots {
+        let source = format!("<{}>:{}{}{}", socket.display(), secret, "/", export);
+        let options = format!("vers=3,port={},mountport={},locallocks,nobrowse,nordirplus,intr,rwsize=1048576,noatime", socket.display(), socket.display());
+        let mut child = match Command::new("/sbin/mount_nfs")
+            .arg("-o")
+            .arg(options)
+            .arg(source)
+            .arg(root)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                failure = Some(e.to_string());
+                break;
+            }
+        };
+        let result = wait_child(&mut child, &control, Duration::from_secs(15), false);
+        // A mount may have succeeded even when the helper died before reporting it.
+        mounted.push(root.clone());
+        match result {
+            Ok(Some(status)) if status.success() => {}
+            Ok(Some(status)) => {
+                failure = Some(format!("mount exited {status}"));
+                break;
+            }
+            Ok(None) => {
+                failure = Some("owner exited during mount".into());
+                break;
+            }
+            Err(e) => {
+                failure = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        let may_start = match owner_alive(&control) {
+            Ok(true) => match control.write_all(b"started\n") {
+                Ok(()) => true,
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    false
+                }
+            },
+            Ok(false) => {
+                failure = Some("owner exited before command".into());
+                false
+            }
+            Err(e) => {
+                failure = Some(e.to_string());
+                false
+            }
+        };
+        if may_start {
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]).current_dir(cwd).process_group(0);
+            match command.spawn() {
+                Ok(mut child) => match wait_child(&mut child, &control, Duration::MAX, true) {
+                    Ok(Some(status)) => {
+                        command_status = Some(status);
+                        let _ = writeln!(control, "status {}", status.into_raw());
+                    }
+                    Ok(None) => failure = Some("owner exited during command".into()),
+                    Err(e) => failure = Some(e.to_string()),
+                },
+                Err(e) => {
+                    let _ = control.write_all(b"not_started\n");
+                    failure = Some(e.to_string());
+                }
+            }
+        }
+    }
+    let mut teardown_failed = false;
+    for root in mounted.iter().rev() {
+        if let Err(e) = unmount(root, &socket) {
+            teardown_failed = true;
+            let _ = writeln!(control, "teardown {e}");
+        }
+    }
+    if !teardown_failed {
+        if let Some(reason) = failure {
+            let _ = writeln!(control, "error {reason}");
+        } else if command_status.is_some() {
+            let _ = control.write_all(b"done\n");
+        }
+    }
+    Ok(())
+}
+
+fn owner_alive(control: &UnixStream) -> io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd: control.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Ok(false);
+    }
+    if pollfd.revents & libc::POLLIN != 0 {
+        let mut byte = 0u8;
+        let received = unsafe {
+            libc::recv(
+                control.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if received == 0 {
+            return Ok(false);
+        }
+        if received < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn wait_child(
+    child: &mut std::process::Child,
+    control: &UnixStream,
+    timeout: Duration,
+    process_group: bool,
+) -> io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if !owner_alive(control)? || start.elapsed() >= timeout {
+            if process_group {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn unmount(root: &Path, socket: &Path) -> io::Result<()> {
+    // Read only the kernel mount table: never issue an I/O request to a dead mount.
+    for _ in 0..5 {
+        if !is_our_mount(root, socket)? {
+            return Ok(());
+        }
+        let _ = Command::new("/sbin/umount").arg("-f").arg(root).status();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if is_our_mount(root, socket)? {
+        Err(io::Error::other(
+            "overlay mount remains after force-unmount",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut entries = Vec::<libc::statfs>::with_capacity(count as usize + 16);
+    let capacity = entries.capacity();
+    let size = capacity
+        .checked_mul(std::mem::size_of::<libc::statfs>())
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("mount table too large"))?;
+    let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        entries.set_len((got as usize).min(capacity));
+    }
+    use std::os::unix::ffi::OsStrExt;
+    Ok(entries.iter().any(|entry| {
+        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
+        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
+        target == root.as_os_str().as_bytes()
+            && from
+                .windows(socket.as_os_str().as_bytes().len())
+                .any(|window| window == socket.as_os_str().as_bytes())
+    }))
+}

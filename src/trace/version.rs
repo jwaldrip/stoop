@@ -5,6 +5,7 @@
 /// Increment when a change to the tracer invalidates existing observations.
 pub const TRACER_VERSION: u32 = 15;
 /// Version of the overlay observer's recording semantics.
+#[allow(dead_code)] // Integration tests include this module without every recorder.
 pub const OVERLAY_VERSION: u32 = 1;
 /// Proof file format. Older files stay cold: they load, list and import, but no planner reads them.
 /// A version bump must revisit which older proofs prune treats as unreferenced.

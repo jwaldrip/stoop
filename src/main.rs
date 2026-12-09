@@ -272,6 +272,12 @@ fn doctor_command(args: &[OsString]) -> i32 {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__overlay_guard")) {
+        std::process::exit(overlay::launch_unix::guard_main(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        ));
+    }
     let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();

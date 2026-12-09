@@ -6588,7 +6588,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 cwd: Some(rel_cwd.clone()),
                 scope: scope.clone(),
                 shell_identity: o.shell_identity.clone(),
-                provenance: Some(trace::Provenance::current()),
+                provenance: Some(if trace.overlay_view.is_some() {
+                    trace::Provenance::overlay()
+                } else {
+                    trace::Provenance::current()
+                }),
                 env,
                 env_relevance: Some(relevance),
                 env_excluded: policy.excluded,
@@ -6599,7 +6603,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 removed,
                 ignore: Some(ignore.patterns()),
                 allow_network: Some(o.allow_network),
-                view: None,
+                view: trace.overlay_view.clone(),
                 priors: Some(priors),
                 unplannable: merge_reasons(
                     &trace.unplannable,
