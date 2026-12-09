@@ -21,6 +21,7 @@ struct TempHost {
     list_calls: std::sync::atomic::AtomicUsize,
     root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     read_calls: std::sync::atomic::AtomicUsize,
+    write_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 impl TempHost {
     fn new() -> Self {
@@ -39,6 +40,7 @@ impl TempHost {
             root_block: Mutex::new(None),
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
             aliases: Mutex::new(HashMap::new()),
+            write_block: Mutex::new(None),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -143,6 +145,11 @@ impl Host for TempHost {
         Ok((count, off + count as u64 >= file.metadata()?.len()))
     }
     fn write(&self, n: Node, off: u64, b: &[u8]) -> io::Result<Attr> {
+        let block = self.write_block.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let mut file = OpenOptions::new().write(true).open(self.path(n)?)?;
         file.seek(SeekFrom::Start(off))?;
         file.write_all(b)?;
@@ -2227,4 +2234,53 @@ fn rename_waits_for_namespace_before_using_open_location() {
     second_worker.join().unwrap();
     assert!(host.root.join("after.txt").exists());
     assert!(!host.root.join("middle.txt").exists());
+}
+
+#[test]
+fn conflicting_lock_waits_for_inflight_write() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("concurrent.txt"), b"old").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut writer = security_client(server.endpoint());
+    let mut locker = security_client(server.endpoint());
+    let (status, writer_id) = open_named(&mut writer, "concurrent.txt", 1);
+    assert_eq!(status, 0);
+    let (status, locker_id) = open_named(&mut locker, "concurrent.txt", 1);
+    assert_eq!(status, 0);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, writer_id);
+    p64(&mut write, 24, writer_id);
+    write.push(b'X');
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.write_block.lock().unwrap() = Some((entered, resume));
+    let writer_thread = std::thread::spawn(move || u32at(&writer.call(9, &write), 8));
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, locker_id);
+    p64(&mut lock, 16, locker_id);
+    p64(&mut lock, 32, 1);
+    p32(&mut lock, 40, 0x12);
+    let (finished, done) = std::sync::mpsc::channel();
+    let lock_thread = std::thread::spawn(move || {
+        let _ = finished.send(u32at(&locker.call(10, &lock), 8));
+    });
+    let early = done.recv_timeout(std::time::Duration::from_millis(250));
+    release.send(()).unwrap();
+    assert_eq!(writer_thread.join().unwrap(), 0);
+    let result = if early.is_err() {
+        done.recv_timeout(std::time::Duration::from_secs(2))
+    } else {
+        early
+    };
+    lock_thread.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(early.is_err(), "lock was granted while write was in flight");
 }
