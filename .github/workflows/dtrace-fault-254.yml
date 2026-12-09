@@ -1,0 +1,52 @@
+name: DTrace fault investigation 254
+
+on:
+  push:
+    branches: [probe/dtrace-fault-254]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dtrace-fault-254-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  STOOP_REPORT: 'off'
+  STOOP_MACOS_TRACE: dtrace
+  STOOP_REQUIRE_DTRACE: '1'
+  STOOP_REQUIRE_SHIM_NODE: '1'
+  STOOP_STORE: ${{ runner.temp }}/dtrace-fault-254-store
+
+jobs:
+  probe:
+    name: DTrace fault diagnostics
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Build the existing traced fixtures
+        # stoop: unwrapped -- this investigation measures the tracer itself
+        run: |
+          cargo build --locked --bin stoop
+          cargo test --locked --features fault-injection --bin stoop shim::pathshim::tests --no-run
+          cargo test --locked --features fault-injection --test shim_node --no-run
+          cc -O0 -o "$RUNNER_TEMP/dtprobe" .github/dtrace-fault-254/probe.c
+      - name: Reproduce and observe the fault
+        # stoop: unwrapped -- the sidecar and fixtures launch their own DTrace consumers
+        run: bash .github/dtrace-fault-254/run.sh
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtrace-fault-254-${{ github.run_id }}
+          path: ${{ runner.temp }}/dtrace-fault-254/
+          if-no-files-found: warn
+          retention-days: 7
