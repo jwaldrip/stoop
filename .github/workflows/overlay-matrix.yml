@@ -1,0 +1,1743 @@
+name: Overlay comparison matrix
+on:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Repetitions per workload
+        default: "5"
+        type: string
+      tiers:
+        description: Comma-separated Linux overlay tiers
+        default: "auto"
+        type: string
+      linux_extra_a:
+        description: Optional Linux runner label
+        default: ""
+        type: string
+      linux_extra_b:
+        description: Optional Linux runner label
+        default: ""
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/overlay-matrix.yml'
+      - 'scripts/matrix/**'
+permissions:
+  contents: read
+concurrency:
+  group: overlay-matrix-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      linux: ${{ steps.matrix.outputs.linux }}
+      portable: ${{ steps.matrix.outputs.portable }}
+      expected: ${{ steps.matrix.outputs.expected }}
+      repeats: ${{ steps.matrix.outputs.repeats }}
+      tiers: ${{ steps.matrix.outputs.tiers }}
+      seed: ${{ steps.matrix.outputs.seed }}
+      reuse: ${{ steps.matrix.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          MATRIX_REPEATS: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
+          MATRIX_TIERS: ${{ github.event_name == 'pull_request' && 'auto' || inputs.tiers }}
+          MATRIX_EXTRA_A: ${{ inputs.linux_extra_a }}
+          MATRIX_EXTRA_B: ${{ inputs.linux_extra_b }}
+        run: python3 scripts/matrix/select.py
+  build:
+    name: Release binary (${{ matrix.target.runner }})
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {runner: ubuntu-24.04, artifact: matrix-bin-linux-x86_64, binary: stoop}
+          - {runner: ubuntu-24.04-arm, artifact: matrix-bin-linux-arm64, binary: stoop}
+          - {runner: macos-latest, artifact: matrix-bin-macos-arm64, binary: stoop}
+          - {runner: macos-15-intel, artifact: matrix-bin-macos-x86_64, binary: stoop}
+          - {runner: windows-2025, artifact: matrix-bin-windows-x86_64, binary: stoop.exe}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --locked --release --bin stoop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: target/release/${{ matrix.target.binary }}
+          if-no-files-found: error
+          overwrite: true
+  linux:
+    name: Linux corpus (${{ matrix.target.runner }})
+    needs: [select, build]
+    if: always() && needs.select.result == 'success'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.linux) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - name: Install pinned pytest
+        shell: bash
+        run: python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - name: Warm Cargo dependencies
+        run: cargo build --locked --release --bin stoop
+      - name: Measure Linux corpus
+        shell: bash
+        env:
+          MATRIX_RUNNER: ${{ matrix.target.runner }}
+          MATRIX_TIERS: ${{ needs.select.outputs.tiers }}
+          MATRIX_REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
+        run: python scripts/matrix/linux.py --binary "$MATRIX_BINARY" --runner "$MATRIX_RUNNER" --tiers "$MATRIX_TIERS" --repeats "$MATRIX_REPEAT_COUNT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-linux-${{ matrix.target.runner }}
+          path: ${{ runner.temp }}/matrix-evidence/
+          if-no-files-found: error
+          overwrite: true
+  slim:
+    name: Slim corpus (${{ matrix.workload }})
+    needs: [select, build]
+    if: always() && needs.select.result == 'success'
+    runs-on: ubuntu-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: [cargo, npm, pytest, make, walk, nested]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.workload == 'cargo'
+      - uses: actions/download-artifact@v4
+        with:
+          name: matrix-bin-linux-x86_64
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/stoop"
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/stoop" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - name: Install pinned pytest
+        shell: bash
+        run: python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - name: Warm Cargo dependencies
+        if: matrix.workload == 'cargo'
+        run: cargo build --locked --release --bin stoop
+      - name: Measure slim workload
+        shell: bash
+        env:
+          MATRIX_WORKLOAD: ${{ matrix.workload }}
+          MATRIX_TIERS: ${{ needs.select.outputs.tiers }}
+          MATRIX_REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
+        run: |
+          extra=()
+          if [[ "$MATRIX_WORKLOAD" != make ]]; then extra+=(--no-supplemental); fi
+          python scripts/matrix/linux.py --binary "$MATRIX_BINARY" --runner ubuntu-slim --tiers "$MATRIX_TIERS" --repeats "$MATRIX_REPEAT_COUNT" --workloads "$MATRIX_WORKLOAD" "${extra[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-slim-${{ matrix.workload }}
+          path: ${{ runner.temp }}/matrix-evidence/
+          if-no-files-found: error
+          overwrite: true
+  portable:
+    name: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
+    needs: [select, build]
+    if: always() && needs.select.result == 'success'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.portable) }}
+        repeat: ${{ fromJSON(needs.select.outputs.repeats) }}
+    env:
+      MATRIX_RUNNER: ${{ matrix.target.runner }}
+      MATRIX_REPEAT: ${{ matrix.repeat }}
+      MATRIX_JOB_NAME: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - name: Set up stoop Action
+        uses: ./
+        with:
+          binary: ${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}
+          scope: matrix-${{ github.run_id }}-${{ matrix.target.runner }}-${{ matrix.repeat }}
+      - name: Check DTrace
+        id: dtrace_probe
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if sudo -n dtrace -V >/dev/null 2>&1; then echo "available=true" >> "$GITHUB_OUTPUT"; else echo "available=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Prepare make on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [[ ! -f /c/msys64/usr/bin/make.exe ]]; then /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed make; fi
+          echo 'C:\msys64\usr\bin' >> "$GITHUB_PATH"
+      - name: Install pinned pytest
+        shell: bash
+        run: python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - name: Warm Cargo dependencies
+        run: cargo build --locked --release --bin stoop
+      - name: Prepare portable fixtures
+        run: python scripts/matrix/portable.py prepare
+      - name: Clean native cargo
+        if: ${{ true }}
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
+        run: cargo clean --release -p stoop
+      - name: native cargo record
+        id: native_cargo_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-cargo
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py cargo
+      - name: native cargo skip
+        id: native_cargo_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-cargo
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py cargo
+      - name: native npm record
+        id: native_npm_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-npm
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py npm
+      - name: native npm skip
+        id: native_npm_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-npm
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py npm
+      - name: native pytest record
+        id: native_pytest_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-pytest
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py pytest
+      - name: native pytest skip
+        id: native_pytest_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-pytest
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py pytest
+      - name: native make record
+        id: native_make_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-make
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py make
+      - name: native make skip
+        id: native_make_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-make
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py make
+      - name: native walk record
+        id: native_walk_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-walk
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py walk
+      - name: native walk skip
+        id: native_walk_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-walk
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py walk
+      - name: native nested record
+        id: native_nested_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-nested
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested
+      - name: native nested skip
+        id: native_nested_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-nested
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested
+      - name: Clean dtrace cargo
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/cargo
+        run: cargo clean --release -p stoop
+      - name: dtrace cargo record
+        id: dtrace_cargo_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-cargo
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py cargo
+      - name: dtrace cargo skip
+        id: dtrace_cargo_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-cargo
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py cargo
+      - name: dtrace npm record
+        id: dtrace_npm_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-npm
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py npm
+      - name: dtrace npm skip
+        id: dtrace_npm_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-npm
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py npm
+      - name: dtrace pytest record
+        id: dtrace_pytest_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-pytest
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py pytest
+      - name: dtrace pytest skip
+        id: dtrace_pytest_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-pytest
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py pytest
+      - name: dtrace make record
+        id: dtrace_make_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-make
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py make
+      - name: dtrace make skip
+        id: dtrace_make_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-make
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py make
+      - name: dtrace walk record
+        id: dtrace_walk_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-walk
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py walk
+      - name: dtrace walk skip
+        id: dtrace_walk_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-walk
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py walk
+      - name: dtrace nested record
+        id: dtrace_nested_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py nested
+      - name: dtrace nested skip
+        id: dtrace_nested_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py nested
+      - name: Clean overlay cargo
+        if: ${{ true }}
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
+        run: cargo clean --release -p stoop
+      - name: overlay cargo record
+        id: overlay_cargo_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-cargo
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py cargo
+      - name: overlay cargo skip
+        id: overlay_cargo_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-cargo
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-cargo
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-cargo
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py cargo
+      - name: overlay npm record
+        id: overlay_npm_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-npm
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py npm
+      - name: overlay npm skip
+        id: overlay_npm_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-npm
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-npm
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-npm
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py npm
+      - name: overlay pytest record
+        id: overlay_pytest_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-pytest
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py pytest
+      - name: overlay pytest skip
+        id: overlay_pytest_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-pytest
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-pytest
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-pytest
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py pytest
+      - name: overlay make record
+        id: overlay_make_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-make
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py make
+      - name: overlay make skip
+        id: overlay_make_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-make
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-make
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-make
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py make
+      - name: overlay walk record
+        id: overlay_walk_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-walk
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py walk
+      - name: overlay walk skip
+        id: overlay_walk_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-walk
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-walk
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-walk
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py walk
+      - name: overlay nested record
+        id: overlay_nested_record
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested
+      - name: overlay nested skip
+        id: overlay_nested_skip
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested
+      - name: Unsupported Windows fallback
+        if: always() && matrix.target.runner == 'windows-2022'
+        run: python scripts/matrix/portable.py refusal --binary "${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}"
+      - name: Collect portable results
+        if: always()
+        env:
+          MATRIX_STEPS_JSON: ${{ toJSON(steps) }}
+        run: python scripts/matrix/portable.py collect
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-portable-${{ matrix.target.runner }}-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/matrix-portable/evidence/
+          if-no-files-found: error
+          overwrite: true
+  startup:
+    name: Startup ${{ matrix.target.runner }}
+    needs: [select, build]
+    if: always() && needs.select.result == 'success'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.portable) }}
+    env:
+      MATRIX_RUNNER: ${{ matrix.target.runner }}
+      MATRIX_JOB_NAME: Startup ${{ matrix.target.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - name: Set up stoop Action
+        uses: ./
+        with:
+          binary: ${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}
+          scope: matrix-startup-${{ github.run_id }}-${{ matrix.target.runner }}
+      - name: Check DTrace
+        id: dtrace_probe
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if sudo -n dtrace -V >/dev/null 2>&1; then echo "available=true" >> "$GITHUB_OUTPUT"; else echo "available=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Prepare startup fixtures
+        run: python scripts/matrix/startup.py prepare
+      - name: startup native 01
+        id: startup_native_01
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-01
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 02
+        id: startup_native_02
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-02
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 03
+        id: startup_native_03
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-03
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 04
+        id: startup_native_04
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-04
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 05
+        id: startup_native_05
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-05
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 06
+        id: startup_native_06
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-06
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 07
+        id: startup_native_07
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-07
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 08
+        id: startup_native_08
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-08
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 09
+        id: startup_native_09
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-09
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 10
+        id: startup_native_10
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-10
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 11
+        id: startup_native_11
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-11
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 12
+        id: startup_native_12
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-12
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 13
+        id: startup_native_13
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-13
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 14
+        id: startup_native_14
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-14
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 15
+        id: startup_native_15
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-15
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 16
+        id: startup_native_16
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-16
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 17
+        id: startup_native_17
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-17
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 18
+        id: startup_native_18
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-18
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 19
+        id: startup_native_19
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-19
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup native 20
+        id: startup_native_20
+        if: ${{ true }}
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/native-20
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup dtrace 01
+        id: startup_dtrace_01
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-01
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 02
+        id: startup_dtrace_02
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-02
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 03
+        id: startup_dtrace_03
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-03
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 04
+        id: startup_dtrace_04
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-04
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 05
+        id: startup_dtrace_05
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-05
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 06
+        id: startup_dtrace_06
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-06
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 07
+        id: startup_dtrace_07
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-07
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 08
+        id: startup_dtrace_08
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-08
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 09
+        id: startup_dtrace_09
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-09
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 10
+        id: startup_dtrace_10
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-10
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 11
+        id: startup_dtrace_11
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-11
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 12
+        id: startup_dtrace_12
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-12
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 13
+        id: startup_dtrace_13
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-13
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 14
+        id: startup_dtrace_14
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-14
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 15
+        id: startup_dtrace_15
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-15
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 16
+        id: startup_dtrace_16
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-16
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 17
+        id: startup_dtrace_17
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-17
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 18
+        id: startup_dtrace_18
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-18
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 19
+        id: startup_dtrace_19
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-19
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup dtrace 20
+        id: startup_dtrace_20
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/dtrace-20
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: "true"
+      - name: startup overlay 01
+        id: startup_overlay_01
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-01
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 02
+        id: startup_overlay_02
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-02
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 03
+        id: startup_overlay_03
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-03
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 04
+        id: startup_overlay_04
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-04
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 05
+        id: startup_overlay_05
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-05
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 06
+        id: startup_overlay_06
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-06
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 07
+        id: startup_overlay_07
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-07
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 08
+        id: startup_overlay_08
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-08
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 09
+        id: startup_overlay_09
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-09
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 10
+        id: startup_overlay_10
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-10
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 11
+        id: startup_overlay_11
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-11
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 12
+        id: startup_overlay_12
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-12
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 13
+        id: startup_overlay_13
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-13
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 14
+        id: startup_overlay_14
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-14
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 15
+        id: startup_overlay_15
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-15
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 16
+        id: startup_overlay_16
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-16
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 17
+        id: startup_overlay_17
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-17
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 18
+        id: startup_overlay_18
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-18
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 19
+        id: startup_overlay_19
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-19
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: startup overlay 20
+        id: startup_overlay_20
+        if: ${{ true }}
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-startup/root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-startup/stores/overlay-20
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: "true"
+      - name: Collect startup results
+        if: always()
+        env:
+          MATRIX_STEPS_JSON: ${{ toJSON(steps) }}
+        run: python scripts/matrix/startup.py collect
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-startup-${{ matrix.target.runner }}
+          path: ${{ runner.temp }}/matrix-startup/evidence/
+          if-no-files-found: error
+          overwrite: true
+  reuse_seed:
+    name: Reuse seed (${{ matrix.target.runner }})
+    needs: [select, build]
+    if: always() && needs.select.result == 'success'
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.seed) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - name: Record reuse seed
+        shell: bash
+        env:
+          MATRIX_MODES: ${{ matrix.target.modes }}
+        run: python scripts/matrix/reuse.py seed --binary "$MATRIX_BINARY" --folder "$RUNNER_TEMP/matrix-reuse" --modes "$MATRIX_MODES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-seed-${{ matrix.target.runner }}
+          path: ${{ runner.temp }}/reuse-seed.tar.gz
+          if-no-files-found: error
+          overwrite: true
+  reuse_read:
+    name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
+    needs: [select, build, reuse_seed]
+    if: always() && needs.select.result == 'success'
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.reuse) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare release binary
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-cargo-target" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: matrix-seed-${{ matrix.target.runner }}
+          path: ${{ runner.temp }}
+      - name: Replay reuse proof
+        shell: bash
+        env:
+          MATRIX_RUNNER: ${{ matrix.target.runner }}
+          MATRIX_SCENARIO: ${{ matrix.target.scenario }}
+          MATRIX_MODES: ${{ matrix.target.modes }}
+        run: python scripts/matrix/reuse.py "$MATRIX_SCENARIO" --binary "$MATRIX_BINARY" --folder "$RUNNER_TEMP/matrix-reuse" --archive "$RUNNER_TEMP/reuse-seed.tar.gz" --modes "$MATRIX_MODES" --output "$RUNNER_TEMP/reuse-evidence/reuse.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-reuse-${{ matrix.target.runner }}-${{ matrix.target.scenario }}
+          path: ${{ runner.temp }}/reuse-evidence/
+          if-no-files-found: error
+          overwrite: true
+  summary:
+    name: Matrix report and correctness gate
+    needs: [select, linux, slim, portable, startup, reuse_read]
+    if: always() && needs.select.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: matrix-*
+          path: ${{ runner.temp }}/matrix-artifacts
+      - name: Join results and render report
+        shell: bash
+        env:
+          MATRIX_EXPECTED: ${{ needs.select.outputs.expected }}
+        run: |
+          set -euo pipefail
+          python scripts/matrix/aggregate.py --artifacts "$RUNNER_TEMP/matrix-artifacts" --output "$RUNNER_TEMP/matrix-final" --expected "$MATRIX_EXPECTED" --repository "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          python scripts/matrix/report.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee "$RUNNER_TEMP/matrix-report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check correctness
+        shell: bash
+        env:
+          MATRIX_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$MATRIX_EVENT" == pull_request ]]; then
+            python scripts/matrix/gate.py --report-only "$RUNNER_TEMP"/matrix-final/runner-*/results.json
+          else
+            python scripts/matrix/gate.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-report
+          path: |
+            ${{ runner.temp }}/matrix-final/
+            ${{ runner.temp }}/matrix-report.md
+          if-no-files-found: error
+          overwrite: true
