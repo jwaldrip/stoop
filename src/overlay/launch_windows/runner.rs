@@ -9,7 +9,6 @@ use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOut
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
 use crate::overlay::{Bind, Host, Server};
-use ring::rand::{SecureRandom, SystemRandom};
 
 #[repr(C)]
 struct Version {
@@ -41,6 +40,17 @@ fn build_number() -> io::Result<u32> {
     Ok(version.build)
 }
 
+pub(crate) fn require_supported_build() -> io::Result<()> {
+    let build = build_number()?;
+    if build < 26100 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported Windows build {build}; overlay requires build 26100 or later"),
+        ));
+    }
+    Ok(())
+}
+
 fn stream(mode: StdioMode) -> Stdio {
     match mode {
         StdioMode::Inherit => Stdio::inherit(),
@@ -51,6 +61,18 @@ fn stream(mode: StdioMode) -> Stdio {
 fn debug(message: std::fmt::Arguments<'_>) {
     if std::env::var_os("STOOP_DEBUG").is_some() {
         eprintln!("stoop: windows overlay: {message}");
+    }
+}
+
+pub(super) fn guard_debug(message: std::fmt::Arguments<'_>) {
+    if let Some(path) = std::env::var_os("STOOP_GUARD_DEBUG_FILE") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{message}");
+        }
     }
 }
 
@@ -86,6 +108,7 @@ pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<LaunchOutc
 }
 
 fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
+    require_supported_build().map_err(|e| error(e, false, false, None))?;
     debug(format_args!("launch starting"));
     let roots: Vec<PathBuf> = spec.roots.iter().map(|root| root.path.clone()).collect();
     sweep(&roots)
@@ -109,38 +132,10 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         ));
     }
-    let build = build_number().map_err(|e| error(e, false, false, None))?;
-    let mut random = [0u8; 3];
-    SystemRandom::new().fill(&mut random).map_err(|_| {
-        error(
-            io::Error::other("could not generate SMB address"),
-            false,
-            false,
-            None,
-        )
-    })?;
-    let address = if build < 26100 {
-        Ipv4Addr::LOCALHOST
-    } else {
-        Ipv4Addr::new(
-            127,
-            random[0].max(1),
-            random[1].max(1),
-            random[2].clamp(1, 254),
-        )
-    };
-    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
-    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
-        let source = if build < 26100 {
-            io::Error::new(
-                source.kind(),
-                format!("cannot bind SMB port 445; stop the Windows Server service and free the port: {source}"),
-            )
-        } else {
-            source
-        };
-        error(source, false, false, None)
-    })?;
+    let address = Ipv4Addr::LOCALHOST;
+    let bind = SocketAddr::from((address, 0));
+    let mut server =
+        SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
     let port = server.endpoint().port.ok_or_else(|| {
         error(
             io::Error::other("SMB server did not return a port"),
@@ -197,7 +192,11 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         .args(&roots)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if std::env::var_os("STOOP_DEBUG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
     let mut guard = guard_command.spawn().map_err(|source| {
         error(
             io::Error::new(
@@ -310,6 +309,11 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
         return 1;
     };
     let roots: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+    debug(format_args!(
+        "watchdog {} opening parent {pid}",
+        std::process::id()
+    ));
+    guard_debug(format_args!("opening parent {pid}"));
     let parent = unsafe { OpenProcess(0x0010_0000, 0, pid) };
     if parent.is_null() {
         return if roots
@@ -322,18 +326,26 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
             1
         };
     }
+    guard_debug(format_args!("opened parent handle"));
+    debug(format_args!("watchdog opened parent handle"));
     let (tx, rx) = std::sync::mpsc::channel();
     let parent_handle = parent as usize;
     let process_tx = tx.clone();
     std::thread::spawn(move || {
         let handle = parent_handle as *mut c_void;
-        let result = unsafe { WaitForSingleObject(handle, u32::MAX) } == 0;
+        let wait = unsafe { WaitForSingleObject(handle, u32::MAX) };
+        debug(format_args!("watchdog parent wait returned {wait}"));
+        guard_debug(format_args!("parent wait returned {wait}"));
+        let result = wait == 0;
         unsafe { CloseHandle(handle) };
         let _ = process_tx.send(result);
     });
     std::thread::spawn(move || {
         let mut input = Vec::new();
-        let _ = tx.send(io::stdin().read_to_end(&mut input).is_ok());
+        let result = io::stdin().read_to_end(&mut input);
+        debug(format_args!("watchdog control pipe closed: {result:?}"));
+        guard_debug(format_args!("control pipe closed: {result:?}"));
+        let _ = tx.send(result.is_ok());
     });
     if io::stdout()
         .write_all(b"R")
@@ -343,10 +355,18 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
     {
         return 1;
     }
+    guard_debug(format_args!("restoring roots"));
+    debug(format_args!("watchdog restoring {} roots", roots.len()));
     for root in roots.iter().rev() {
-        if recovery::restore(root, true).is_err() {
+        if let Err(error) = recovery::restore(root, true) {
+            debug(format_args!(
+                "watchdog restore {} failed: {error}",
+                root.display()
+            ));
             return 1;
         }
     }
+    guard_debug(format_args!("restore complete"));
+    debug(format_args!("watchdog restore complete"));
     0
 }

@@ -1,9 +1,10 @@
 //! Persistent recovery markers for per-run drive mappings.
 
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{c_void, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::mapping;
 
@@ -92,6 +93,26 @@ pub(super) fn restore(root: &Path, owner_is_dead: bool) -> io::Result<()> {
             "observed root is in use by another launcher",
         ));
     }
-    mapping::disconnect(OsStr::new(drive), OsStr::new(remote))?;
+    super::runner::guard_debug(format_args!("disconnecting {drive} from {remote}"));
+    let drive = OsString::from(drive);
+    let remote = OsString::from(remote);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(mapping::disconnect(&drive, &remote));
+    });
+    match receive.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            super::runner::guard_debug(format_args!("disconnect timed out; marker retained"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SMB drive disconnect timed out",
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(io::Error::other("SMB drive disconnect worker exited"));
+        }
+    }
+    super::runner::guard_debug(format_args!("disconnected"));
     fs::remove_file(marker)
 }

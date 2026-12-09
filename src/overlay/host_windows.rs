@@ -18,6 +18,12 @@ use super::recorder::Recorder;
 use super::{Attr, DirEntry, Host, Kind, Listing, NewKind, Node, SetAttr, Statfs};
 use crate::trace::identity::{self, Seen};
 
+const NAMESPACE_SOURCE_ACCESS: u32 = 0x0001_0000 | 0x0010_0000 | 0x0000_0080 | 0x0000_0001;
+const RENAME_PARENT_ACCESS: u32 =
+    0x0010_0000 | 0x0000_0080 | 0x0000_0020 | 0x0000_0004 | 0x0000_0002;
+const RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -200,7 +206,7 @@ fn open_relative(
             &mut status,
             null(),
             0,
-            7,
+            7, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
             disposition,
             options | 0x0020_0000 | 0x0000_4000,
             null(),
@@ -502,6 +508,30 @@ fn named_info(file: &File, dir: &File, name: &OsStr, class: i32, flags: u32) -> 
     }
 }
 
+fn rename_native(
+    file: &File,
+    parent: &File,
+    source: &Path,
+    target: &Path,
+    name: &OsStr,
+) -> io::Result<()> {
+    let flags = RENAME_POSIX_SEMANTICS | RENAME_REPLACE_IF_EXISTS;
+    if let Err(error) = named_info(file, parent, name, 65, flags) {
+        if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+            eprintln!(
+                "stoop: Windows Host rename class=65 {} -> {} failed: {error}",
+                source.display(),
+                target.display()
+            );
+        }
+        if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+            return named_info(file, parent, name, 10, RENAME_REPLACE_IF_EXISTS);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn native_link(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
     let name = name.encode_wide().collect::<Vec<_>>();
     let len = name
@@ -564,6 +594,7 @@ struct Table {
 struct FirstAccess {
     alias: Alias,
     identity: ObservedIdentity,
+    own_entries_changed: bool,
 }
 
 struct PendingChange {
@@ -784,9 +815,148 @@ impl WindowsHost {
                         write_time: current.write_time,
                         change_time: current.change_time,
                     },
+                    own_entries_changed: false,
                 });
         }
         Ok(())
+    }
+
+    /// NTFS refuses to rename a directory while any descendant has an open handle,
+    /// including handles retained by this host after the client closes a file.
+    fn rename_directory(
+        &self,
+        source: &Alias,
+        target: &Alias,
+        file: &File,
+        target_directory: &File,
+    ) -> io::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        let mut first = self.first.lock().unwrap();
+        let mut detached = table
+            .entries
+            .iter()
+            .filter_map(|(&node, entry)| {
+                let depth = entry
+                    .aliases
+                    .iter()
+                    .filter(|alias| {
+                        alias.path != source.path && alias.path.starts_with(&source.path)
+                    })
+                    .map(|alias| alias.path.components().count())
+                    .min()?;
+                Some((node, Arc::as_ptr(&entry.handle) as usize, entry.kind, depth))
+            })
+            .collect::<Vec<_>>();
+        detached.sort_by_key(|entry| entry.3);
+        let directories = detached
+            .iter()
+            .filter_map(|entry| (entry.2 == Kind::Dir).then_some(entry.1))
+            .collect::<HashSet<_>>();
+        let mut alias_parents = HashMap::new();
+        for (&node, entry) in &mut table.entries {
+            for (index, alias) in entry.aliases.iter_mut().enumerate() {
+                let parent = Arc::as_ptr(&alias.parent) as usize;
+                if directories.contains(&parent) {
+                    alias_parents.insert((node, index), parent);
+                    alias.parent = Arc::clone(&source.parent);
+                }
+            }
+        }
+        let mut first_parents = HashMap::new();
+        for (path, observed) in &mut *first {
+            let parent = Arc::as_ptr(&observed.alias.parent) as usize;
+            if directories.contains(&parent) {
+                first_parents.insert(path.clone(), parent);
+                observed.alias.parent = Arc::clone(&source.parent);
+            }
+        }
+        for (node, _, _, _) in &detached {
+            table.entries.get_mut(node).unwrap().handle = Arc::clone(&source.parent);
+        }
+
+        let result = rename_native(
+            file,
+            target_directory,
+            &source.path,
+            &target.path,
+            &target.name,
+        );
+        let moved = result.is_ok();
+        let mut reopened_directories = HashMap::<usize, Arc<File>>::new();
+        let mut lost = Vec::new();
+        for (node, original, kind, _) in detached {
+            let entry = table.entries.get_mut(&node).unwrap();
+            let reopened = entry.aliases.iter().enumerate().find_map(|(index, alias)| {
+                let parent = match alias_parents.get(&(node, index)) {
+                    Some(original) => reopened_directories.get(original)?,
+                    None => &alias.parent,
+                };
+                let handle = open_relative(parent, &alias.name, 0x0010_0081, 1, 0).ok()?;
+                (file_id(&handle).ok()? == entry.id).then(|| Arc::new(handle))
+            });
+            match reopened {
+                Some(handle) => {
+                    if kind == Kind::Dir {
+                        reopened_directories.insert(original, Arc::clone(&handle));
+                    }
+                    entry.handle = handle;
+                }
+                None => lost.push(node),
+            }
+        }
+        let mut recovery_failed = !lost.is_empty();
+        for (&node, entry) in &mut table.entries {
+            let mut index = 0;
+            entry.aliases.retain_mut(|alias| {
+                let parent = alias_parents.get(&(node, index));
+                index += 1;
+                if let Some(original) = parent {
+                    let Some(handle) = reopened_directories.get(original) else {
+                        recovery_failed = true;
+                        return false;
+                    };
+                    alias.parent = Arc::clone(handle);
+                }
+                if moved {
+                    if alias.path == source.path {
+                        *alias = target.clone();
+                    } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
+                        alias.path = target.path.join(suffix);
+                    }
+                }
+                true
+            });
+        }
+        first.retain(|path, observed| {
+            if let Some(original) = first_parents.get(path) {
+                let Some(handle) = reopened_directories.get(original) else {
+                    recovery_failed = true;
+                    return false;
+                };
+                observed.alias.parent = Arc::clone(handle);
+            }
+            if moved {
+                if observed.alias.path == source.path {
+                    observed.alias = target.clone();
+                } else if let Ok(suffix) = observed.alias.path.strip_prefix(&source.path) {
+                    observed.alias.path = target.path.join(suffix);
+                }
+            }
+            true
+        });
+        for node in lost {
+            if let Some(entry) = table.entries.remove(&node) {
+                if table.identities.get(&(entry.export, entry.id)) == Some(&node) {
+                    table.identities.remove(&(entry.export, entry.id));
+                }
+            }
+        }
+        if recovery_failed {
+            self.recorder
+                .veto("overlay could not reopen a renamed directory's descendants");
+            return Err(io::Error::other("could not reopen directory descendants"));
+        }
+        result
     }
 
     fn prior(&self, path: &Path, file: Option<&File>) -> Option<String> {
@@ -918,11 +1088,23 @@ impl WindowsHost {
         let mut first = self.first.lock().unwrap();
         if let Some(first) = first.get_mut(path) {
             match observe_identity(&alias.parent) {
-                Ok(current) if after => first.identity = current,
+                Ok(current) if after => {
+                    first.identity = current;
+                    first.own_entries_changed = true;
+                }
                 Ok(current) if current == first.identity => {}
-                _ => self
-                    .recorder
-                    .veto(format!("overlay directory changed: {}", path.display())),
+                current => {
+                    if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+                        eprintln!(
+                            "stoop: Windows Host directory identity mismatch {} expected={:?} actual={current:?} written={}",
+                            path.display(),
+                            first.identity,
+                            self.recorder.was_written(path)
+                        );
+                    }
+                    self.recorder
+                        .veto(format!("overlay directory changed: {}", path.display()));
+                }
             }
         }
     }
@@ -938,7 +1120,14 @@ impl WindowsHost {
                 open_relative(&first.alias.parent, &first.alias.name, 0x0010_0080, 1, 0)
                     .and_then(|file| observe_identity(&file))
             };
-            if current.as_ref().ok() != Some(&first.identity) {
+            let unchanged = current.as_ref().ok().is_some_and(|current| {
+                if first.own_entries_changed {
+                    current.id == first.identity.id
+                } else {
+                    current == &first.identity
+                }
+            });
+            if !unchanged {
                 self.recorder
                     .veto(format!("overlay input changed: {}", path.display()));
             }
@@ -1305,7 +1494,7 @@ impl Host for WindowsHost {
 
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
         let (alias, export, parent) = self.alias(dir, name)?;
-        let file = open_relative(&alias.parent, &alias.name, 0x0011_0081, 1, 0)?;
+        let file = open_relative(&alias.parent, &alias.name, NAMESPACE_SOURCE_ACCESS, 1, 0)?;
         let meta = file.metadata()?;
         let is_directory = meta.file_attributes() & 0x10 != 0;
         if is_directory != rmdir {
@@ -1322,6 +1511,7 @@ impl Host for WindowsHost {
             }
         }
         self.commit_change(change);
+        drop(file);
         self.parent_change(&alias, true);
         let mut table = self.table.lock().unwrap();
         if let Some(node) = table.identities.get(&(export, id)).copied() {
@@ -1334,6 +1524,7 @@ impl Host for WindowsHost {
         Ok(())
     }
 
+    /// Uses native replacement semantics; filesystem support for replacing directories varies.
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let (source, export, source_parent) = self.alias(from_dir, from)?;
         let (target, target_export, target_parent) = self.alias(to_dir, to)?;
@@ -1343,7 +1534,7 @@ impl Host for WindowsHost {
         if source.path == target.path {
             return Ok(());
         }
-        let file = open_relative(&source.parent, &source.name, 0x0011_0081, 1, 0)?;
+        let file = open_relative(&source.parent, &source.name, NAMESPACE_SOURCE_ACCESS, 1, 0)?;
         let previous = match open_relative(&target.parent, &target.name, 0x0010_0081, 1, 0) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1354,6 +1545,22 @@ impl Host for WindowsHost {
         if previous_id == Some(source_id) {
             return Ok(());
         }
+        let target_directory = {
+            let table = self.table.lock().unwrap();
+            let entry = table.get(to_dir)?;
+            let alias = entry
+                .aliases
+                .first()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            if alias.name == "." {
+                OpenOptions::new()
+                    .access_mode(RENAME_PARENT_ACCESS)
+                    .custom_flags(0x0200_0000)
+                    .open(&alias.path)?
+            } else {
+                open_relative(&alias.parent, &alias.name, RENAME_PARENT_ACCESS, 1, 1)?
+            }
+        };
         self.parent_change(&source, false);
         if source.path.parent() != target.path.parent() {
             self.parent_change(&target, false);
@@ -1361,12 +1568,16 @@ impl Host for WindowsHost {
         let source_change = self.before_change(&source, Some(&file), Some(source_parent), false);
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
-        if let Err(error) = named_info(&file, &target.parent, &target.name, 65, 3) {
-            if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
-                named_info(&file, &target.parent, &target.name, 10, 1)?;
-            } else {
-                return Err(error);
-            }
+        if file.metadata()?.is_dir() {
+            self.rename_directory(&source, &target, &file, &target_directory)?;
+        } else {
+            rename_native(
+                &file,
+                &target_directory,
+                &source.path,
+                &target.path,
+                &target.name,
+            )?;
         }
         self.commit_change(source_change);
         self.parent_change(&source, true);
@@ -1701,6 +1912,122 @@ mod tests {
     }
 
     #[test]
+    fn rename_directory_with_open_child_and_file_replacement() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("from")).unwrap();
+        fs::write(fixture.0.join("from").join("child"), b"child").unwrap();
+        fs::write(fixture.0.join("first"), b"first").unwrap();
+        fs::write(fixture.0.join("second"), b"second").unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (directory, _) = host.lookup(root, OsStr::new("from")).unwrap();
+        let (child, _) = host.lookup(directory, OsStr::new("child")).unwrap();
+        host.read(child, 0, &mut [0; 5]).unwrap();
+        host.rename(root, OsStr::new("from"), root, OsStr::new("to"))
+            .unwrap();
+        assert_eq!(
+            fs::read(fixture.0.join("to").join("child")).unwrap(),
+            b"child"
+        );
+        host.rename(root, OsStr::new("first"), root, OsStr::new("second"))
+            .unwrap();
+        assert_eq!(fs::read(fixture.0.join("second")).unwrap(), b"first");
+    }
+
+    #[test]
+    fn windows_rename_files_with_and_without_replacement_and_open_source() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("source"), b"source").unwrap();
+        fs::write(fixture.0.join("destination"), b"old").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(fixture.0.join("source"))
+            .unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        host.rename(root, OsStr::new("source"), root, OsStr::new("new"))
+            .unwrap();
+        assert!(!fixture.0.join("source").exists());
+        assert_eq!(fs::read(fixture.0.join("new")).unwrap(), b"source");
+        let mut data = [0; 6];
+        held.seek_read(&mut data, 0).unwrap();
+        assert_eq!(&data, b"source");
+        host.rename(root, OsStr::new("new"), root, OsStr::new("destination"))
+            .unwrap();
+        assert!(!fixture.0.join("new").exists());
+        assert_eq!(fs::read(fixture.0.join("destination")).unwrap(), b"source");
+        held.seek_read(&mut data, 0).unwrap();
+        assert_eq!(&data, b"source");
+    }
+
+    #[test]
+    fn windows_rename_directory_restores_open_descendants() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.0.join("source/deep")).unwrap();
+        fs::write(fixture.0.join("source/deep/child"), b"child").unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (source, _) = host.lookup(root, OsStr::new("source")).unwrap();
+        let (deep, _) = host.lookup(source, OsStr::new("deep")).unwrap();
+        let (child, _) = host.lookup(deep, OsStr::new("child")).unwrap();
+        host.read(child, 0, &mut [0; 5]).unwrap();
+        host.rename(root, OsStr::new("source"), root, OsStr::new("destination"))
+            .unwrap();
+        assert!(!fixture.0.join("source").exists());
+        assert_eq!(
+            fs::read(fixture.0.join("destination/deep/child")).unwrap(),
+            b"child"
+        );
+        let mut data = [0; 5];
+        host.read(child, 0, &mut data).unwrap();
+        assert_eq!(&data, b"child");
+        assert_eq!(host.lookup(deep, OsStr::new("child")).unwrap().0, child);
+        host.rename(root, OsStr::new("destination"), root, OsStr::new("again"))
+            .unwrap();
+        host.read(child, 0, &mut data).unwrap();
+        assert_eq!(&data, b"child");
+        assert_eq!(
+            fs::read(fixture.0.join("again/deep/child")).unwrap(),
+            b"child"
+        );
+    }
+
+    #[test]
+    fn windows_delete_unlinks_open_file_and_directory() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("file"), b"old").unwrap();
+        fs::create_dir(fixture.0.join("directory")).unwrap();
+        let held_file = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(fixture.0.join("file"))
+            .unwrap();
+        let held_directory = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(0x0200_0000)
+            .open(fixture.0.join("directory"))
+            .unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("file")).unwrap();
+        host.remove(root, OsStr::new("file"), false).unwrap();
+        host.remove(root, OsStr::new("directory"), true).unwrap();
+        assert!(!fixture.0.join("file").exists());
+        assert!(!fixture.0.join("directory").exists());
+        fs::write(fixture.0.join("file"), b"new").unwrap();
+        fs::create_dir(fixture.0.join("directory")).unwrap();
+        let mut data = [0; 3];
+        held_file.seek_read(&mut data, 0).unwrap();
+        assert_eq!(&data, b"old");
+        host.read(node, 0, &mut data).unwrap();
+        assert_eq!(&data, b"old");
+        assert!(held_directory.metadata().unwrap().is_dir());
+        assert_eq!(fs::read(fixture.0.join("file")).unwrap(), b"new");
+    }
+
+    #[test]
     fn namespace_operations_write_through() {
         let fixture = Fixture::new();
         let host = fixture.host();
@@ -1716,6 +2043,70 @@ mod tests {
         host.remove(root, OsStr::new("three"), false).unwrap();
         assert!(!fixture.0.join("three").exists());
         assert_eq!(fs::read(fixture.0.join("one")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn own_namespace_changes_do_not_veto_a_recorded_directory() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("nested")).unwrap();
+        fs::write(fixture.0.join("nested").join("source"), b"source").unwrap();
+        let host = fixture.host();
+        let (directory, _) = host.lookup(host.root(0), OsStr::new("nested")).unwrap();
+        host.list(directory, true).unwrap();
+        let (created, _) = host
+            .create(
+                directory,
+                OsStr::new("created"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(created, 0, b"created").unwrap();
+        host.rename(
+            directory,
+            OsStr::new("created"),
+            directory,
+            OsStr::new("renamed"),
+        )
+        .unwrap();
+        host.remove(directory, OsStr::new("renamed"), false)
+            .unwrap();
+        let trace = host.finish();
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+        assert!(trace.listings.contains_key(&fixture.0.join("nested")));
+        assert!(trace
+            .footprint
+            .entries
+            .contains(&fixture.0.join("nested").join("created")));
+    }
+
+    #[test]
+    fn external_input_change_still_vetoes_after_own_directory_change() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("nested")).unwrap();
+        let source = fixture.0.join("nested").join("source");
+        fs::write(&source, b"source").unwrap();
+        let host = fixture.host();
+        let (directory, _) = host.lookup(host.root(0), OsStr::new("nested")).unwrap();
+        let (input, _) = host.lookup(directory, OsStr::new("source")).unwrap();
+        host.read(input, 0, &mut [0; 6]).unwrap();
+        host.create(
+            directory,
+            OsStr::new("created"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        fs::write(source, b"externally changed").unwrap();
+        let trace = host.finish();
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("overlay input changed")),
+            "{:?}",
+            trace.unsound
+        );
     }
 
     #[test]
@@ -1797,5 +2188,59 @@ mod tests {
         drop(opened);
         drop(directory);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn windows_rename_replaces_empty_directory_and_preserves_nonempty_target() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("source")).unwrap();
+        fs::create_dir(fixture.0.join("empty")).unwrap();
+        fs::create_dir(fixture.0.join("nonempty")).unwrap();
+        fs::write(fixture.0.join("nonempty/child"), b"old").unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (source, _) = host.lookup(root, OsStr::new("source")).unwrap();
+        host.rename(root, OsStr::new("source"), root, OsStr::new("empty"))
+            .unwrap();
+        assert!(!fixture.0.join("source").exists());
+        assert_eq!(host.lookup(root, OsStr::new("empty")).unwrap().0, source);
+        let error = host
+            .rename(root, OsStr::new("empty"), root, OsStr::new("nonempty"))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(145)); // ERROR_DIR_NOT_EMPTY
+        assert!(fixture.0.join("empty").is_dir());
+        assert_eq!(fs::read(fixture.0.join("nonempty/child")).unwrap(), b"old");
+    }
+    #[test]
+    fn windows_remove_temporary_directory_then_create_sibling() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("output")).unwrap();
+        let host = fixture.host();
+        let (output, _) = host.lookup(host.root(0), OsStr::new("output")).unwrap();
+        let (temporary, _) = host
+            .create(
+                output,
+                OsStr::new("temporary"),
+                NewKind::Dir { mode: 0o755 },
+                true,
+            )
+            .unwrap();
+        host.create(
+            temporary,
+            OsStr::new("child"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        host.remove(temporary, OsStr::new("child"), false).unwrap();
+        host.remove(output, OsStr::new("temporary"), true).unwrap();
+        host.create(
+            output,
+            OsStr::new("sibling"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        let trace = host.finish();
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
     }
 }

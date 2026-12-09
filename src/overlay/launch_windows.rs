@@ -1,11 +1,11 @@
-//! Windows SMB launcher support.
+//! Windows SMB launcher support, requiring Windows build 26100 or later.
 
 mod mapping;
 mod process;
 mod recovery;
 mod runner;
 
-pub(crate) use runner::{guard_main, launch, sweep};
+pub(crate) use runner::{guard_main, launch, require_supported_build, sweep};
 
 use std::ffi::OsStr;
 use std::io;
@@ -103,5 +103,52 @@ mod tests {
         assert!(validate_roots(&[root.clone(), root.clone()]).is_err());
         assert!(validate_roots(&[root.clone(), child.clone()]).is_err());
         assert!(validate_roots(&[child, root]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the Windows SMB redirector"]
+    fn maps_windows_loopback_smb() {
+        use crate::overlay::smb::server::SmbServer;
+        use crate::overlay::{Bind, Host, Server};
+        use std::ffi::OsStr;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("stoop-smb-address-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("source.txt"), b"source").unwrap();
+        let host: Arc<dyn Host> = Arc::new(
+            crate::overlay::host_windows::WindowsHost::new(std::slice::from_ref(&root), [])
+                .unwrap(),
+        );
+        let mut server = SmbServer::start(
+            Arc::clone(&host),
+            Bind::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        )
+        .unwrap();
+        let port = server.endpoint().port.unwrap();
+        let remote = r"\\127.0.0.1\ovnfs";
+        let result = super::mapping::connect(
+            OsStr::new("Z:"),
+            OsStr::new(remote),
+            port,
+            &server.endpoint().secret,
+        )
+        .and_then(|()| {
+            let read = std::fs::read("Z:\\source.txt");
+            let disconnected = super::mapping::disconnect(OsStr::new("Z:"), OsStr::new(remote));
+            let bytes = read?;
+            disconnected?;
+            if bytes != b"source" {
+                return Err(std::io::Error::other("mapped file contents differ"));
+            }
+            Ok(())
+        });
+        eprintln!("SMB address probe 127.0.0.1:{port}: {result:?}");
+        server.shutdown().unwrap();
+        drop(server);
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
     }
 }

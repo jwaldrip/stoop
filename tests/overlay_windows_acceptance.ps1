@@ -39,7 +39,7 @@ $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalPropertie
 if ($listeners.Count -ne 1) { throw "Expected one listener on $address, got $($listeners.Count)" }
 if ($env:STOOP_ACCEPTANCE_LEGACY -eq '1') {
     if ($address -ne '127.0.0.1' -or $listeners[0].Port -ne 445) { throw "Wrong legacy SMB endpoint: $($listeners[0])" }
-} elseif ($address -eq '127.0.0.1' -or $listeners[0].Port -eq 445) {
+} elseif ($address -ne '127.0.0.1' -or $listeners[0].Port -eq 445) {
     throw "Wrong per-run SMB endpoint: $($listeners[0])"
 }
 Write-Output "Observed SMB endpoint $($listeners[0])"
@@ -72,6 +72,7 @@ $start.Environment['STOOP_ACCEPTANCE_ROOT'] = $checkout
 $start.Environment['STOOP_ACCEPTANCE_LEGACY'] = if ($env:RUNNER_LABEL -eq 'windows-2022') { '1' } else { '0' }
 $start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_DEBUG'] = '1'
+$start.Environment['STOOP_SMB_TRACE'] = '1'
 $start.Environment['STOOP_REPORT'] = 'off'
 $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
 $start.Environment.Remove('RUNNER_TOOL_CACHE') | Out-Null
