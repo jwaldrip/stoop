@@ -2432,3 +2432,71 @@ fn disconnect_and_shutdown_preserve_replaced_delete_target() {
         assert_eq!(fs::read(old_path).unwrap(), b"replacement");
     }
 }
+
+#[test]
+fn synchronous_cancel_only_cancels_matching_message() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let root = security_root(&mut client);
+    let mut notify = vec![0; 32];
+    p16(&mut notify, 0, 32);
+    p32(&mut notify, 4, 1024);
+    p64(&mut notify, 8, root);
+    p64(&mut notify, 16, root);
+    p32(&mut notify, 24, 1);
+    assert_eq!(u32at(&client.call(15, &notify), 8), 0x103);
+    let first_message = client.id - 1;
+    let second = client.call(15, &notify);
+    assert_eq!(u32at(&second, 8), 0x103);
+    let second_message = client.id - 1;
+    let send_sync = |client: &mut Client, message| {
+        let mut packet = vec![0; 68];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, 12);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, message);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        p16(&mut packet, 64, 4);
+        signature(&mut packet, &client.key.unwrap());
+        client.stream.write_all(&[0, 0, 0, 68]).unwrap();
+        client.stream.write_all(&packet).unwrap();
+    };
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+    send_sync(&mut client, second_message + 100);
+    let mut byte = [0];
+    assert!(matches!(
+        client.stream.read(&mut byte),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    ));
+    send_sync(&mut client, first_message);
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let canceled = receive_async(&mut client);
+    assert_eq!(u64at(&canceled, 24), first_message);
+    assert_eq!(u32at(&canceled, 8), 0xc0000120);
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+    assert!(matches!(
+        client.stream.read(&mut byte),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    ));
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    cancel(&mut client, second_message, u64at(&second, 32));
+    let canceled = receive_async(&mut client);
+    assert_eq!(u64at(&canceled, 24), second_message);
+    assert_eq!(u32at(&canceled, 8), 0xc0000120);
+    assert_eq!(u32at(&client.call(13, &[4, 0, 0, 0]), 8), 0);
+}

@@ -1013,11 +1013,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
             pos = end;
         }
         if spans.len() == 1 && le16(&packet, 12) == Some(12) {
-            if packet.len() != 68
-                || le16(&packet, 64) != Some(4)
-                || le16(&packet, 66) != Some(0)
-                || le32(&packet, 16).unwrap_or(0) & 2 == 0
-            {
+            if packet.len() != 68 || le16(&packet, 64) != Some(4) || le16(&packet, 66) != Some(0) {
                 return;
             }
             let Some(key) = connection.key else {
@@ -1033,7 +1029,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 .unwrap()
                 .get(&le64(&packet, 24).unwrap())
             {
-                if le64(&packet, 32) == Some(*async_id) {
+                if le32(&packet, 16).unwrap_or(0) & 2 == 0 || le64(&packet, 32) == Some(*async_id) {
                     cancel.store(true, Ordering::Release);
                 }
             }
