@@ -118,6 +118,13 @@ impl Recorder {
         }
     }
 
+    pub(crate) fn unplannable(&self, reason: String) {
+        let mut trace = self.trace.lock().unwrap();
+        if trace.unplannable.len() < 16 && !trace.unplannable.contains(&reason) {
+            trace.unplannable.push(reason);
+        }
+    }
+
     /// Detect a changed input before a write makes the ordinary post-run comparison ineligible.
     pub(crate) fn verify_before_change(&self, path: &Path, current: &Seen) {
         let mut trace = self.trace.lock().unwrap();

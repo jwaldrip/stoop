@@ -421,7 +421,13 @@ impl UnixHost {
             Kind::File => {
                 let mut file = match open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0) {
                     Ok(file) => file,
-                    Err(_) => return Some("u".into()),
+                    Err(_) => {
+                        self.recorder.unplannable(format!(
+                            "could not read the prior for {}",
+                            alias.path.display()
+                        ));
+                        return None;
+                    }
                 };
                 let before = stat_fd(&file).ok()?;
                 if (before.st_dev, before.st_ino) != (stat.st_dev, stat.st_ino) {
@@ -446,14 +452,25 @@ impl UnixHost {
             }
             Kind::Dir => Some("d".into()),
             Kind::Symlink => match read_link_at(&alias.parent, &alias.name) {
-                Ok(target) => Some(format!("l:{}", target.to_string_lossy())),
+                Ok(target) => match target.into_string() {
+                    Ok(target) => Some(format!("l:{target}")),
+                    Err(_) => {
+                        self.recorder
+                            .veto("overlay symlink target is not valid UTF-8");
+                        None
+                    }
+                },
                 Err(_) => {
                     self.recorder
                         .veto("overlay could not capture a symlink prior");
                     None
                 }
             },
-            _ => None,
+            _ => {
+                self.recorder
+                    .unplannable(format!("{} is a special file", alias.path.display()));
+                None
+            }
         }
     }
 
@@ -624,45 +641,7 @@ impl Host for UnixHost {
     }
 
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
-        let mut table = self.table.lock().unwrap();
-        let (parent, path) = table.directory(dir)?;
-        let alias = Self::alias(parent, path, name)?;
-        if self.is_hidden(&alias.path) {
-            return Err(errno(libc::ENOENT));
-        }
-        let stat = match stat_at(&alias.parent, &alias.name) {
-            Ok(stat) => stat,
-            Err(err) => {
-                if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
-                    self.recorder.touch(&alias.path, Seen::Absent, false);
-                }
-                return Err(err);
-            }
-        };
-        let entry_kind = kind(&stat)?;
-        let handle = match entry_kind {
-            Kind::Dir => Some(Arc::new(open_at(
-                &alias.parent,
-                &alias.name,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            )?)),
-            Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
-                .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
-                .ok()
-                .map(Arc::new),
-            _ => None,
-        };
-        if let Some(fd) = &handle {
-            let opened = stat_fd(fd)?;
-            if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
-                self.recorder.veto("overlay entry changed during lookup");
-                return Err(errno(libc::ESTALE));
-            }
-        }
-        let node = table.intern(alias, stat, handle)?;
-        self.record(table.get(node)?, &stat, false);
-        Ok((node, attrs(&stat)?))
+        self.lookup_entry(dir, name, true)
     }
 
     fn getattr(&self, node: Node) -> io::Result<Attr> {
@@ -802,7 +781,7 @@ impl Host for UnixHost {
         drop(table);
         let mut result = Vec::with_capacity(entries.len());
         for (name, _) in entries {
-            match self.lookup(dir, &name) {
+            match self.lookup_entry(dir, &name, with_attrs) {
                 Ok((node, attr)) => result.push(DirEntry {
                     name,
                     node,
@@ -1179,6 +1158,7 @@ mod host_tests {
         assert!(host.lookup(root, OsStr::new("missing")).is_err());
         let (folder, _) = host.lookup(root, OsStr::new("folder")).unwrap();
         drop(host.list(folder, false).unwrap());
+        host.lookup(folder, OsStr::new("inside")).unwrap();
         let trace = host.finish();
         let mut physical = Physical::new(&f.0, &f.0);
         let (inputs, _) = build_inputs(
@@ -1347,5 +1327,51 @@ mod host_tests {
         let mut buffer = [0u8; 5];
         assert_eq!(host.read(node, 0, &mut buffer).unwrap().0, 5);
         assert_eq!(&buffer, b"other");
+    }
+}
+
+impl UnixHost {
+    fn lookup_entry(&self, dir: Node, name: &OsStr, record: bool) -> io::Result<(Node, Attr)> {
+        let mut table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) {
+            return Err(errno(libc::ENOENT));
+        }
+        let stat = match stat_at(&alias.parent, &alias.name) {
+            Ok(stat) => stat,
+            Err(err) => {
+                if record && matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
+                {
+                    self.recorder.touch(&alias.path, Seen::Absent, false);
+                }
+                return Err(err);
+            }
+        };
+        let handle = match kind(&stat)? {
+            Kind::Dir => Some(Arc::new(open_at(
+                &alias.parent,
+                &alias.name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )?)),
+            Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
+                .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
+                .ok()
+                .map(Arc::new),
+            _ => None,
+        };
+        if let Some(fd) = &handle {
+            let opened = stat_fd(fd)?;
+            if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+                self.recorder.veto("overlay entry changed during lookup");
+                return Err(errno(libc::ESTALE));
+            }
+        }
+        let node = table.intern(alias, stat, handle)?;
+        if record {
+            self.record(table.get(node)?, &stat, false);
+        }
+        Ok((node, attrs(&stat)?))
     }
 }
