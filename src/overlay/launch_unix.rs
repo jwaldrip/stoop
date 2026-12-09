@@ -397,7 +397,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             eprintln!("stoop: overlay mount helper returned");
         }
         // A mount may have succeeded even when the helper died before reporting it.
-        mounted.push(root.clone());
+        let reported_mounted = matches!(&result, Ok(Some(status)) if status.success());
+        mounted.push((root.clone(), reported_mounted));
         match result {
             Ok(Some(status)) if status.success() => {}
             Ok(Some(status)) => {
@@ -458,8 +459,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         eprintln!("stoop: overlay unmounting");
     }
     let mut teardown_failed = false;
-    for root in mounted.iter().rev() {
-        if let Err(e) = unmount(root, &socket) {
+    for (root, reported_mounted) in mounted.iter().rev() {
+        if let Err(e) = unmount(root, &socket, *reported_mounted) {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
         }
@@ -573,10 +574,19 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
     }
 }
 
-fn unmount(root: &Path, socket: &Path) -> io::Result<()> {
+/// macOS 15 has no fd-based unmount. A foreign mount at the same root can race
+/// the mount-table check and the path-based unmount.
+fn unmount(root: &Path, socket: &Path, expected: bool) -> io::Result<()> {
     // Never send an I/O request through a dead mount to identify it.
+    let mut attempted = false;
     for _ in 0..5 {
         match mount_position(&mount_table()?, root, socket) {
+            MountPosition::Absent if expected && !attempted => {
+                return Err(io::Error::other(format!(
+                    "overlay mount at {} disappeared before teardown",
+                    root.display()
+                )));
+            }
             MountPosition::Absent => return Ok(()),
             MountPosition::Covered => {
                 return Err(io::Error::other(format!(
@@ -587,6 +597,7 @@ fn unmount(root: &Path, socket: &Path) -> io::Result<()> {
             MountPosition::Top => {}
         }
         let _ = Command::new("/sbin/umount").arg("-f").arg(root).status();
+        attempted = true;
         std::thread::sleep(Duration::from_millis(100));
     }
     match mount_position(&mount_table()?, root, socket) {
@@ -694,7 +705,7 @@ pub(crate) fn cleanup_stale() -> io::Result<()> {
             continue;
         }
         for root in roots.iter().rev() {
-            unmount(root, &socket)?;
+            unmount(root, &socket, true)?;
         }
         let _ = std::fs::remove_file(&socket);
         if let Some(dir) = socket.parent() {
@@ -742,6 +753,17 @@ mod tests {
             mount_position(&[ours(), entry("/other", "foreign")], root, socket),
             MountPosition::Top
         );
+    }
+
+    #[test]
+    fn a_reported_mount_must_still_exist_at_teardown() {
+        let root = Path::new("/stoop-unmounted-test-root");
+        let socket = Path::new("/tmp/stoop-test-socket");
+        assert!(unmount(root, socket, true)
+            .unwrap_err()
+            .to_string()
+            .contains("disappeared before teardown"));
+        assert!(unmount(root, socket, false).is_ok());
     }
 
     #[test]
