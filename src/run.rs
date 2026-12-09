@@ -7901,32 +7901,28 @@ fn build_inputs_with(
         // The same entry reached under its physical name, when that differs from the spelled one.
         if let Some(pp) = &physical {
             if let Some(rel) = phys.repo_rel(pp) {
-                match rel.to_str() {
-                    None => {
-                        return Err(
-                            "it used a path in the repository that is not valid UTF-8".into()
-                        )
-                    }
-                    Some(pkey) if pkey != key => {
-                        if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                            if !ignore.is_ignored(pkey) {
-                                reads_git = true;
-                            }
-                        } else if ignore.is_ignored(pkey) {
-                        } else if written.contains(pkey) {
-                            reasons.push(format!("it read {pkey} through {key} and also wrote it"));
-                        } else {
-                            cands.push((
-                                pp.clone(),
-                                pkey.to_string(),
-                                true,
-                                touch.listed,
-                                Some(pkey.to_string()),
-                                touch.content,
-                            ));
+                if rel.to_str().is_none() {
+                    return Err("it used a path in the repository that is not valid UTF-8".into());
+                }
+                let pkey = to_key(root, pp);
+                if pkey != key {
+                    if rel.components().any(|c| is_git_name(c.as_os_str())) {
+                        if !ignore.is_ignored(&pkey) {
+                            reads_git = true;
                         }
+                    } else if ignore.is_ignored(&pkey) {
+                    } else if written.contains(&pkey) {
+                        reasons.push(format!("it read {pkey} through {key} and also wrote it"));
+                    } else {
+                        cands.push((
+                            pp.clone(),
+                            pkey.clone(),
+                            true,
+                            touch.listed,
+                            Some(pkey),
+                            touch.content,
+                        ));
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -7962,9 +7958,8 @@ fn build_inputs_with(
         }
         let written_physically = physical
             .as_deref()
-            .and_then(|pp| phys.repo_rel(pp))
-            .and_then(|r| r.to_str())
-            .is_some_and(|k| written.contains(k));
+            .filter(|pp| phys.repo_rel(pp).is_some())
+            .is_some_and(|pp| written.contains(&to_key(root, pp)));
         if trace.is_output(lex) || written_physically {
             continue;
         }
@@ -7974,10 +7969,8 @@ fn build_inputs_with(
         }
         let physical_key = physical
             .as_deref()
-            .and_then(|p| phys.repo_rel(p))
-            .and_then(Path::to_str)
-            .filter(|_| inside)
-            .map(str::to_owned);
+            .filter(|p| inside && phys.repo_rel(p).is_some())
+            .map(|p| to_key(root, p));
         cands.push((
             lex.clone(),
             key,
