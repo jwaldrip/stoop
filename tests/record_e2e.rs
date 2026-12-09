@@ -230,6 +230,8 @@ impl Ws {
         let file = self.store().join("proofs").join("t.json");
         let v: Value = serde_json::from_slice(&fs::read(&file).expect("a proof was recorded"))
             .expect("the proof file is JSON");
+        // Probe branch only: show what the observer recorded when a test fails.
+        eprintln!("PROBE-PROOF {}", v["proofs"][0]);
         v["proofs"][0].clone()
     }
 }
@@ -237,6 +239,7 @@ impl Ws {
 /// Run `script` and return the newest proof, asserting the run passed and was recorded.
 fn recorded(w: &Ws, script: &str) -> Value {
     let (code, err) = w.sh(script);
+    eprintln!("PROBE-STDERR {}", err.replace('\n', " | "));
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("stoop: recorded"), "not recorded: {err}");
     w.proof()
