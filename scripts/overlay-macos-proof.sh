@@ -53,7 +53,8 @@ run_expected() {
   local label=$1 expected=$2 root=$3 store=$4 key=$5
   shift 5
   local out="$T/$label.out"
-  (cd "$root" && STOOP_STORE="$store" "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") >"$out" 2>&1 || {
+  # exec: a subshell left waiting in the checkout would make the overlay stand down.
+  (cd "$root" && STOOP_STORE="$store" exec "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") >"$out" 2>&1 || {
     cat "$out" >&2
     die "$label failed"
   }
@@ -120,6 +121,8 @@ CHILD=""
 start_long_run "$W1" "$T/store-stale" stale "$T/stale-ready" "$T/stale-release" "$T/stale.out"
 WATCHDOG=$(ps -axo pid=,args= | awk -v exe="$BIN" -v tmp="$TMPDIR/" '$2 == exe && $3 == "__overlay_guard" && index($0, tmp) {print $1}')
 [[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the watchdog for the test socket"
+# A stopped owner cannot remove the mounts itself in the instant before it is killed.
+kill -STOP "$OWNER"
 kill -KILL "$WATCHDOG" "$OWNER"
 wait "$OWNER" 2>/dev/null || true
 OWNER="" WATCHDOG=""
@@ -128,6 +131,88 @@ CHILD=""
 [[ -n "$(own_mounts)" ]] || die "killing the watchdog did not leave a stale mount"
 "$BIN" --version >"$T/recovery.out" 2>&1 || { cat "$T/recovery.out" >&2; die "stale mount recovery failed"; }
 wait_clean stale-recovery
+
+guard_pid() {
+  ps -axo pid=,args= | awk -v exe="$BIN" -v tmp="$TMPDIR/" '$2 == exe && $3 == "__overlay_guard" && index($0, tmp) {print $1}'
+}
+
+# A stale mount is repaired even when its socket directory is gone and the repairing
+# stoop uses another temporary directory.
+start_long_run "$W1" "$T/store-orphan" orphan "$T/orphan-ready" "$T/orphan-release" "$T/orphan.out"
+WATCHDOG=$(guard_pid)
+[[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the guard for the orphan run"
+kill -STOP "$OWNER"
+kill -KILL "$WATCHDOG" "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER="" WATCHDOG=""
+kill -KILL "$CHILD" 2>/dev/null || true
+CHILD=""
+[[ -n "$(own_mounts)" ]] || die "killing the guard did not leave a stale mount"
+rm -rf "$TMPDIR"/stoop-*
+mkdir -p "$T/other-tmp"
+TMPDIR="$T/other-tmp" "$BIN" --version >"$T/orphan-recovery.out" 2>&1 || {
+  cat "$T/orphan-recovery.out" >&2; die "repair without a socket directory failed";
+}
+wait_clean stale-without-socket
+
+# When only the guard dies, the owner stops the command and removes the mounts itself.
+start_long_run "$W1" "$T/store-guard" guardless "$T/guard-ready" "$T/guard-release" "$T/guard.out"
+WATCHDOG=$(guard_pid)
+[[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the guard for the guardless run"
+kill -KILL "$WATCHDOG"
+WATCHDOG=""
+for ((i=0; i<150; i++)); do
+  kill -0 "$OWNER" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$OWNER" 2>/dev/null; then cat "$T/guard.out" >&2; die "owner kept running after its guard died"; fi
+rc=0
+wait "$OWNER" || rc=$?
+OWNER=""
+[[ $rc -ne 0 ]] || { cat "$T/guard.out" >&2; die "owner reported success after its guard died"; }
+if grep -Fq recorded "$T/guard.out"; then cat "$T/guard.out" >&2; die "a proof was recorded without a guard"; fi
+wait_clean guard-killed
+if kill -0 "$CHILD" 2>/dev/null; then die "command survived the death of its guard"; fi
+CHILD=""
+
+# When the direct unmount is refused, Disk Arbitration removes the mounts.
+STOOP_TEST_OVERLAY_UMOUNT_REFUSED=1 run_expected refused-unmount recorded "$W1" "$T/store-refused" refused /usr/bin/make
+
+# A shell waiting in the checkout would lose its working folder to the mount, so the
+# overlay stands down, the command still runs, and the shell carries on afterwards.
+(cd "$W1" && STOOP_STORE="$T/store-waiting" "$BIN" run --root "$W1" --observer overlay --key waiting -- \
+  /bin/sh -c 'printf "run\n" >> "$1"' sh "$T/waiting-runs" && /bin/cat in) >"$T/waiting.out" 2>&1 || {
+    cat "$T/waiting.out" >&2; die "a shell waiting in the checkout lost its working folder";
+  }
+contains "$T/waiting.out" 'is working in' waiting-shell
+contains "$T/waiting.out" 'running without a proof' waiting-shell
+contains "$T/waiting.out" input-one-changed waiting-shell
+[[ $(wc -l < "$T/waiting-runs" | tr -d ' ') == 1 ]] || die "the command did not run exactly once beside a waiting shell"
+assert_clean waiting-shell
+
+# The owner dies while the guard is about to start the command. The command lives in the
+# checkout, so starting it needs the server. A guard that makes that start itself waits
+# on the dead mount for good and never removes it.
+printf '#!/bin/sh\nprintf "ran\\n" > "$1"\n' > "$W1/start.sh"
+chmod +x "$W1/start.sh"
+(cd "$W1" && exec env STOOP_STORE="$T/store-start" STOOP_DEBUG=1 STOOP_TEST_OVERLAY_SPAWN_DELAY_MS=2000 \
+  "$BIN" run --root "$W1" --observer overlay --key starting -- \
+  "$W1/start.sh" "$T/start-ran") >"$T/start.out" 2>&1 &
+OWNER=$!
+for ((i=0; i<200; i++)); do
+  grep -Fq 'overlay starting command' "$T/start.out" && break
+  kill -0 "$OWNER" 2>/dev/null || { cat "$T/start.out" >&2; die "owner exited before the command start"; }
+  sleep 0.05
+done
+grep -Fq 'overlay starting command' "$T/start.out" || { cat "$T/start.out" >&2; die "guard never reached the command start"; }
+kill -KILL "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER=""
+wait_clean owner-died-during-start
+sleep 3
+[[ ! -e "$T/start-ran" ]] || die "command started after its owner died"
+[[ -z "$(guard_pid)" ]] || die "guard kept running after its owner died"
+echo "PASS owner-died-during-start: command never started and the guard exited"
 
 start_long_run "$W1" "$T/store-active" active "$T/active-ready" "$T/active-release" "$T/active.out"
 for variant in same-root shared-cargo; do

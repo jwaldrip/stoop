@@ -45,7 +45,8 @@ jobs:
         env:
           # The proof must use the current binary even if a previous build was recorded.
           STOOP_FULL: '1'
-        run: cargo build --locked --bin stoop
+        # The proof injects a refused unmount and a delayed command start.
+        run: cargo build --locked --features fault-injection --bin stoop
       - name: Exercise mounts and watchdog recovery
         # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
         run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"

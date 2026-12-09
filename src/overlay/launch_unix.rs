@@ -12,7 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 static COMMAND_GROUP: AtomicI32 = AtomicI32::new(0);
@@ -143,6 +144,9 @@ impl Launcher for MacLauncher {
             teardown_failed,
             status,
         };
+        // The mount moves this process onto it, and removing the mount leaves it in a
+        // folder that no longer exists.
+        let _working_folder = RestoreWorkingFolder(std::env::current_dir().ok());
         let Bind::UnixSocket(socket) = &server.endpoint().bind else {
             return Err(fail(
                 io::Error::new(
@@ -177,10 +181,12 @@ impl Launcher for MacLauncher {
             .arg(socket)
             .arg(&server.endpoint().secret)
             .arg(spec.roots.len().to_string());
+        let mut guard_roots = Vec::with_capacity(spec.roots.len());
         for root in &spec.roots {
             let path =
                 std::fs::canonicalize(&root.path).map_err(|e| fail(e, false, false, None))?;
-            guard.arg(root.export.to_string()).arg(path);
+            guard.arg(root.export.to_string()).arg(&path);
+            guard_roots.push(path);
         }
         guard
             .arg(&spec.cwd)
@@ -223,17 +229,22 @@ impl Launcher for MacLauncher {
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => {
+                    // Nothing else will stop the command or remove the mounts now.
+                    let teardown_failed = abandon(&guard_roots, socket);
                     return Err(fail(
                         io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "overlay watchdog exited without confirming teardown",
+                            "overlay guard exited without confirming teardown",
                         ),
                         started,
-                        true,
+                        teardown_failed,
                         status,
-                    ))
+                    ));
                 }
-                Err(e) => return Err(fail(e, started, true, status)),
+                Err(e) => {
+                    let teardown_failed = abandon(&guard_roots, socket);
+                    return Err(fail(e, started, teardown_failed, status));
+                }
                 Ok(_) => {}
             }
             if line == "started\n" {
@@ -307,6 +318,89 @@ fn arg<'a>(args: &'a [OsString], index: &mut usize) -> io::Result<&'a OsStr> {
     Ok(value)
 }
 
+/// Puts the invoking process back in its working folder once the mounts are gone.
+struct RestoreWorkingFolder(Option<PathBuf>);
+
+impl Drop for RestoreWorkingFolder {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = std::env::set_current_dir(folder);
+        }
+    }
+}
+
+/// One process that is working in an observed folder.
+struct Occupant {
+    pid: i32,
+    name: String,
+    folder: PathBuf,
+}
+
+/// Processes other than `ours` whose working folder is exactly one of `roots`.
+///
+/// Mounting over a folder moves every process working in it onto the mount. Removing the
+/// mount then leaves each of them in a folder that no longer exists, and their relative
+/// paths fail until they change folder again. Nothing can move them back.
+fn working_in(roots: &[PathBuf], ours: &[i32]) -> io::Result<Vec<Occupant>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut pids: Vec<i32> = Vec::new();
+    loop {
+        let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if estimate <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        pids.resize(estimate as usize + 64, 0);
+        let bytes = i32::try_from(pids.len() * std::mem::size_of::<i32>())
+            .map_err(|_| io::Error::other("process table too large"))?;
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if listed <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (listed as usize) < pids.len() {
+            pids.truncate(listed as usize);
+            break;
+        }
+    }
+    let mut occupants = Vec::new();
+    for pid in pids {
+        if pid <= 0 || ours.contains(&pid) {
+            continue;
+        }
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        // Another user's process, or one that has exited, reports nothing.
+        if got != size {
+            continue;
+        }
+        let raw: &[u8; 1024] = unsafe { &*info.pvi_cdir.vip_path.as_ptr().cast() };
+        let path = &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())];
+        let Some(root) = roots
+            .iter()
+            .find(|root| root.as_os_str().as_bytes() == path)
+        else {
+            continue;
+        };
+        let mut name = [0u8; 64];
+        let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        occupants.push(Occupant {
+            pid,
+            name: String::from_utf8_lossy(&name[..length.clamp(0, 64) as usize]).into_owned(),
+            folder: root.clone(),
+        });
+    }
+    Ok(occupants)
+}
+
 fn guard(args: &[OsString]) -> io::Result<()> {
     let mut index = 0;
     let fd: i32 = arg(args, &mut index)?
@@ -336,6 +430,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             "missing guard command or roots",
         ));
     }
+    // The processes of this run. Each of them may be working in an observed folder.
+    let mut ours = vec![unsafe { libc::getppid() }, unsafe { libc::getpid() }];
     // The intermediate exits immediately; the detached grandchild retains the control socket.
     unsafe {
         let first = libc::fork();
@@ -348,6 +444,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         if libc::setsid() < 0 {
             libc::_exit(1);
         }
+        ours.push(libc::getpid());
         let second = libc::fork();
         if second < 0 {
             libc::_exit(1);
@@ -355,6 +452,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         if second > 0 {
             libc::_exit(0);
         }
+        ours.push(libc::getpid());
     }
     let mut control = unsafe { UnixStream::from_raw_fd(fd) };
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
@@ -369,6 +467,27 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             return Ok(());
         }
     };
+    match working_in(&root_paths, &ours) {
+        Ok(occupants) => {
+            if let Some(occupant) = occupants.first() {
+                let _ = writeln!(
+                    control,
+                    "error {} (pid {}) is working in {}, and a mount over that folder would leave it in a folder that no longer exists",
+                    occupant.name,
+                    occupant.pid,
+                    occupant.folder.display()
+                );
+                return Ok(());
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(
+                control,
+                "error cannot tell which processes are working in the observed folders: {error}"
+            );
+            return Ok(());
+        }
+    }
     let mut mounted = Vec::new();
     let mut command_status = None;
     let mut failure = None;
@@ -415,6 +534,18 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             }
         }
     }
+    // Opening a root is the first access macOS privacy controls can refuse. Like the
+    // command start below, it blocks for as long as the server stays silent.
+    if failure.is_none() {
+        let roots: Vec<PathBuf> = mounted.iter().map(|(root, _)| root.clone()).collect();
+        match run_watched(&control, move |_| probe(&roots)) {
+            Ok(Watched::Done(Ok(()))) => {}
+            Ok(Watched::Done(Err(reason))) => failure = Some(reason),
+            Ok(Watched::OwnerExited(_)) => failure = Some("owner exited before command".into()),
+            Err(e) => failure = Some(e.to_string()),
+        }
+    }
+    let mut late_child = None;
     if failure.is_none() {
         let may_start = match owner_alive(&control) {
             Ok(true) => match control.write_all(b"started\n") {
@@ -436,8 +567,21 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         if may_start {
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]).current_dir(cwd).process_group(0);
-            match command.spawn() {
-                Ok(mut child) => {
+            let start = move |abandoned: &AtomicBool| {
+                #[cfg(feature = "fault-injection")]
+                pause_for_test("STOOP_TEST_OVERLAY_SPAWN_DELAY_MS");
+                // Once abandoned, the mounts are being removed, and a command started
+                // now would run outside them.
+                if abandoned.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("owner exited before the command started"));
+                }
+                command.spawn()
+            };
+            if debug {
+                eprintln!("stoop: overlay starting command");
+            }
+            match run_watched(&control, start) {
+                Ok(Watched::Done(Ok(mut child))) => {
                     let _ = writeln!(control, "pid {}", child.id());
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
@@ -447,6 +591,14 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                         Ok(None) => failure = Some("owner exited during command".into()),
                         Err(e) => failure = Some(e.to_string()),
                     }
+                }
+                Ok(Watched::Done(Err(e))) => {
+                    let _ = control.write_all(b"not_started\n");
+                    failure = Some(e.to_string());
+                }
+                Ok(Watched::OwnerExited(pending)) => {
+                    failure = Some("owner exited while the command was starting".into());
+                    late_child = Some(pending);
                 }
                 Err(e) => {
                     let _ = control.write_all(b"not_started\n");
@@ -465,7 +617,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             let _ = writeln!(control, "teardown {e}");
         }
     }
-    if !owner_alive(&control).unwrap_or(false) {
+    // While a mount remains, its socket directory is kept as the record of who made it.
+    if !teardown_failed && !owner_alive(&control).unwrap_or(false) {
         let _ = std::fs::remove_file(&socket);
         if let Some(directory) = socket.parent() {
             let _ = std::fs::remove_dir(directory);
@@ -476,6 +629,15 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             let _ = writeln!(control, "error {reason}");
         } else if command_status.is_some() {
             let _ = control.write_all(b"done\n");
+        }
+    }
+    // Removing the mounts releases a command start that was blocked on them. If that
+    // start then succeeds, the command is running outside the mount with no owner.
+    if let Some(pending) = late_child {
+        if let Ok(Ok(mut child)) = pending.recv_timeout(Duration::from_secs(5)) {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
     Ok(())
@@ -528,7 +690,8 @@ fn wait_child(
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if !owner_alive(control)? || start.elapsed() >= timeout {
+        // A control socket that cannot be polled is treated as a departed owner.
+        if !owner_alive(control).unwrap_or(false) || start.elapsed() >= timeout {
             if process_group {
                 unsafe {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -539,6 +702,93 @@ fn wait_child(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Outcome of work that touches a mounted root.
+enum Watched<T> {
+    Done(T),
+    /// The invoking process exited first. The receiver yields the result once removing
+    /// the mounts has released the worker.
+    OwnerExited(mpsc::Receiver<T>),
+}
+
+/// Runs `work` on another thread while this thread keeps watching the invoking process.
+///
+/// The mounts are hard: once the server stops answering, any access below a root blocks
+/// until the mount is removed, and only this thread removes it.
+fn run_watched<T: Send + 'static>(
+    control: &UnixStream,
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> io::Result<Watched<T>> {
+    let (sender, receiver) = mpsc::channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let seen = abandoned.clone();
+    std::thread::Builder::new()
+        .name("overlay-mount-io".into())
+        .spawn(move || {
+            let _ = sender.send(work(&seen));
+        })?;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(value) => return Ok(Watched::Done(value)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !owner_alive(control).unwrap_or(false) {
+                    abandoned.store(true, Ordering::SeqCst);
+                    return Ok(Watched::OwnerExited(receiver));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("overlay mount worker stopped"));
+            }
+        }
+    }
+}
+
+/// Every mounted root must open before the command starts. `stat` still succeeds when
+/// macOS privacy controls deny a network volume, so only an open shows the denial.
+fn probe(roots: &[PathBuf]) -> Result<(), String> {
+    for root in roots {
+        match std::fs::File::open(root) {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                return Err(format!(
+                    "macOS denied access to the overlay mount at {}; allow this terminal or agent app to access Network Volumes under Privacy & Security, Files and Folders",
+                    root.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "overlay mount at {} cannot be opened: {error}",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+fn pause_for_test(variable: &str) {
+    if let Some(millis) = std::env::var(variable)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(millis));
+    }
+}
+
+/// The guard is gone, so the invoking process stops the command and removes the mounts
+/// itself. Returns whether a mount may remain.
+fn abandon(roots: &[PathBuf], socket: &Path) -> bool {
+    let group = COMMAND_GROUP.load(Ordering::Relaxed);
+    if group > 0 {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let mut failed = false;
+    for root in roots.iter().rev() {
+        failed |= unmount(root, socket, false).is_err();
+    }
+    failed
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -579,6 +829,7 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
 fn unmount(root: &Path, socket: &Path, expected: bool) -> io::Result<()> {
     // Never send an I/O request through a dead mount to identify it.
     let mut attempted = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
     for _ in 0..5 {
         match mount_position(&mount_table()?, root, socket) {
             MountPosition::Absent if expected && !attempted => {
@@ -596,14 +847,86 @@ fn unmount(root: &Path, socket: &Path, expected: bool) -> io::Result<()> {
             }
             MountPosition::Top => {}
         }
-        let _ = Command::new("/sbin/umount").arg("-f").arg(root).status();
+        force_unmount(root);
         attempted = true;
+        if Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     match mount_position(&mount_table()?, root, socket) {
         MountPosition::Absent => Ok(()),
         _ => Err(io::Error::other("overlay mount remains after teardown")),
     }
+}
+
+/// `umount -f` is refused with EPERM when macOS privacy controls deny the invoking app
+/// network volumes. Disk Arbitration performs the same unmount on the user's behalf.
+fn force_unmount(root: &Path) {
+    #[cfg(feature = "fault-injection")]
+    let refused = std::env::var_os("STOOP_TEST_OVERLAY_UMOUNT_REFUSED").is_some();
+    #[cfg(not(feature = "fault-injection"))]
+    let refused = false;
+    if !refused
+        && run_quiet(
+            Command::new("/sbin/umount").arg("-f").arg(root),
+            Duration::from_secs(15),
+        )
+    {
+        return;
+    }
+    run_quiet(
+        Command::new("/usr/sbin/diskutil")
+            .args(["unmount", "force"])
+            .arg(root),
+        Duration::from_secs(30),
+    );
+}
+
+/// Runs a helper with its output discarded, because the guard shares the command's
+/// streams. Returns whether the helper reported success within the limit.
+fn run_quiet(command: &mut Command, limit: Duration) -> bool {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// The server socket named by a stoop mount source, `<DIR/stoop-HEX/nfs>:/SECRET/EXPORT`.
+fn stoop_socket(from: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let end = from.windows(2).position(|pair| pair == b">:")?;
+    let socket = from.get(1..end).filter(|_| from.first() == Some(&b'<'))?;
+    let socket = PathBuf::from(OsStr::from_bytes(socket));
+    let hex = socket
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .strip_prefix("stoop-")?;
+    (socket.is_absolute()
+        && socket.file_name() == Some(OsStr::new("nfs"))
+        && hex.len() == 24
+        && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(socket)
 }
 
 fn mount_table() -> io::Result<Vec<libc::statfs>> {
@@ -634,44 +957,35 @@ fn mount_table() -> io::Result<Vec<libc::statfs>> {
     }
 }
 
-/// Repair dead stoop mounts without opening anything below a mounted root.
-pub(crate) fn cleanup_stale() -> io::Result<()> {
+/// Removes dead stoop mounts without opening anything below a mounted root.
+///
+/// Returns the roots still covered by a dead mount that could not be removed.
+pub(crate) fn cleanup_stale() -> io::Result<Vec<PathBuf>> {
     use std::collections::BTreeMap;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    let temp = std::env::temp_dir();
     let uid = unsafe { libc::geteuid() };
     let mut mounts: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for entry in mount_table()? {
         if entry.f_owner != uid {
             continue;
         }
-        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
-        let Some(end) = from.windows(2).position(|pair| pair == b">:") else {
-            continue;
-        };
-        let Some(socket) = from.get(1..end).filter(|_| from.first() == Some(&b'<')) else {
-            continue;
-        };
-        let socket = PathBuf::from(OsStr::from_bytes(socket));
-        let Some(dir) = socket.parent() else { continue };
-        let Some(name) = dir.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-        if dir.parent() != Some(temp.as_path())
-            || socket.file_name() != Some(OsStr::new("nfs"))
-            || !name
-                .strip_prefix("stoop-")
-                .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        let kind = unsafe { std::ffi::CStr::from_ptr(entry.f_fstypename.as_ptr()) }.to_bytes();
+        if kind != b"nfs" {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
+        let Some(socket) = stoop_socket(from) else {
             continue;
         };
-        if !meta.is_dir() || meta.uid() != uid {
-            continue;
+        // A socket directory that still exists must be ours. A missing one means the
+        // server is gone: the guard removes it only after its owner has exited, and a
+        // run started under another temporary directory left it somewhere unknown.
+        match socket.parent().map(std::fs::symlink_metadata) {
+            Some(Ok(meta)) if meta.is_dir() && meta.uid() == uid => {}
+            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
         }
         let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
         mounts
@@ -680,39 +994,79 @@ pub(crate) fn cleanup_stale() -> io::Result<()> {
             .push(PathBuf::from(OsStr::from_bytes(target)));
     }
 
+    let mut remaining = Vec::new();
     for (socket, roots) in mounts {
-        let dead = || match UnixStream::connect(&socket) {
-            Ok(_) => Ok(false),
-            Err(error)
-                if matches!(
+        // Only a refused or missing socket proves the server is gone.
+        let dead = || {
+            matches!(
+                UnixStream::connect(&socket),
+                Err(error) if matches!(
                     error.kind(),
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(error) => Err(error),
+                )
+            )
         };
-        if !dead()? {
+        if !dead() {
             continue;
         }
-        let _locks = match lock_roots(&roots) {
-            Ok(locks) => locks,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
+        // A guard that is still tearing these roots down holds their locks.
+        let Ok(_locks) = lock_roots(&roots) else {
+            continue;
         };
-        if !dead()? {
+        if !dead() {
             continue;
         }
+        let mut removed = true;
         for root in roots.iter().rev() {
-            unmount(root, &socket, true)?;
+            if unmount(root, &socket, false).is_err() {
+                removed = false;
+                remaining.push(root.clone());
+            }
         }
-        let _ = std::fs::remove_file(&socket);
-        if let Some(dir) = socket.parent() {
-            let _ = std::fs::remove_dir(dir);
+        if removed {
+            let _ = std::fs::remove_file(&socket);
+            if let Some(dir) = socket.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
-    Ok(())
+    Ok(remaining)
+}
+
+/// Repairs stale mounts when stoop starts. A dead mount somewhere else must not stop
+/// this run. One that covers the current folder would hang it, so that is refused with
+/// the remedy.
+pub(crate) fn repair_stale_at_startup() {
+    let remaining = match cleanup_stale() {
+        Ok(remaining) => remaining,
+        Err(error) => {
+            eprintln!("stoop: cannot check for stale overlay mounts: {error}");
+            return;
+        }
+    };
+    for root in &remaining {
+        eprintln!(
+            "stoop: a dead overlay mount remains at {0}; remove it with: diskutil unmount force '{0}'",
+            root.display()
+        );
+    }
+    // PWD is read instead of asking the kernel, which would block inside a dead mount.
+    let here = std::env::var_os("PWD").map(PathBuf::from);
+    if here.is_some_and(|here| covers(&remaining, &here)) {
+        eprintln!(
+            "stoop: this folder is inside that mount; nothing can run here until it is removed"
+        );
+        std::process::exit(1);
+    }
+}
+
+/// Whether `path` lies under one of `roots`. Roots come from the mount table, where
+/// macOS spells `/tmp`, `/var` and `/etc` with their `/private` prefix.
+fn covers(roots: &[PathBuf], path: &Path) -> bool {
+    let private = Path::new("/private").join(path.strip_prefix("/").unwrap_or(path));
+    roots
+        .iter()
+        .any(|root| path.starts_with(root) || private.starts_with(root))
 }
 
 #[cfg(test)]
@@ -778,5 +1132,127 @@ mod tests {
         drop(lock_roots(&[other]).unwrap());
         drop(locks);
         drop(lock_roots(&[root]).unwrap());
+    }
+
+    #[test]
+    fn only_stoop_mount_sources_name_a_socket() {
+        let socket = "/private/var/folders/ab/T/stoop-0123456789abcdef01234567/nfs";
+        assert_eq!(
+            stoop_socket(format!("<{socket}>:/secret/0").as_bytes()),
+            Some(PathBuf::from(socket))
+        );
+        for foreign in [
+            "</Users/me/.local/state/ovnfs/nfs.sock>:/",
+            "</tmp/stoop-0123456789abcdef0123456/nfs>:/secret/0",
+            "</tmp/stoop-0123456789abcdef0123456z/nfs>:/secret/0",
+            "</tmp/stoop-0123456789abcdef01234567/other>:/secret/0",
+            "<stoop-0123456789abcdef01234567/nfs>:/secret/0",
+            "/tmp/stoop-0123456789abcdef01234567/nfs>:/secret/0",
+            "server:/export",
+        ] {
+            assert_eq!(stoop_socket(foreign.as_bytes()), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn watched_work_reports_its_result_while_the_owner_lives() {
+        let (control, _owner) = UnixStream::pair().unwrap();
+        match run_watched(&control, |_| 7).unwrap() {
+            Watched::Done(value) => assert_eq!(value, 7),
+            Watched::OwnerExited(_) => panic!("owner is alive"),
+        }
+    }
+
+    #[test]
+    fn blocked_work_does_not_hold_the_guard_after_the_owner_exits() {
+        let (control, owner) = UnixStream::pair().unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        drop(owner);
+        let started = Instant::now();
+        let pending = match run_watched(&control, move |abandoned| {
+            let _ = blocked.recv();
+            abandoned.load(Ordering::SeqCst)
+        })
+        .unwrap()
+        {
+            Watched::OwnerExited(pending) => pending,
+            Watched::Done(_) => panic!("work was still blocked"),
+        };
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Teardown is what releases the worker. It then learns it was abandoned, and its
+        // late result is still delivered.
+        release.send(()).unwrap();
+        assert_eq!(pending.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_opened_stops_the_launch() {
+        let missing = PathBuf::from(format!("/stoop-probe-test-{}", std::process::id()));
+        let error = probe(std::slice::from_ref(&missing)).unwrap_err();
+        assert!(error.contains("cannot be opened"), "{error}");
+        assert!(probe(&[std::env::temp_dir()]).is_ok());
+    }
+
+    #[test]
+    fn a_silent_helper_is_stopped_at_its_limit() {
+        let started = Instant::now();
+        assert!(!run_quiet(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(200)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(run_quiet(
+            &mut Command::new("/usr/bin/true"),
+            Duration::from_secs(5)
+        ));
+        assert!(!run_quiet(
+            &mut Command::new("/usr/bin/false"),
+            Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn a_dead_mount_covers_folders_below_it_under_either_spelling() {
+        let roots = [
+            PathBuf::from("/private/tmp/work"),
+            PathBuf::from("/Users/me/repo"),
+        ];
+        assert!(covers(&roots, Path::new("/private/tmp/work")));
+        assert!(covers(&roots, Path::new("/tmp/work/src")));
+        assert!(covers(&roots, Path::new("/Users/me/repo/src/lib")));
+        assert!(!covers(&roots, Path::new("/tmp/workshop")));
+        assert!(!covers(&roots, Path::new("/Users/me/other")));
+        assert!(!covers(&[], Path::new("/tmp/work")));
+    }
+
+    #[test]
+    fn only_a_process_working_exactly_in_a_root_occupies_it() {
+        let folder = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("stoop-occupant-test-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("below")).unwrap();
+        let sleeper = |at: &Path| {
+            Command::new("/bin/sleep")
+                .arg("30")
+                .current_dir(at)
+                .spawn()
+                .unwrap()
+        };
+        let mut inside = sleeper(&folder);
+        let mut below = sleeper(&folder.join("below"));
+        let roots = [folder.clone()];
+        let found = working_in(&roots, &[]);
+        let excluded = working_in(&roots, &[inside.id() as i32]);
+        for child in [&mut inside, &mut below] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1, "exactly the process in the root itself");
+        assert_eq!(found[0].pid, inside.id() as i32);
+        assert_eq!(found[0].name, "sleep");
+        assert_eq!(found[0].folder, folder);
+        assert!(excluded.unwrap().is_empty());
     }
 }
