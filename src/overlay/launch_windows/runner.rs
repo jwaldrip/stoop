@@ -1,4 +1,4 @@
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::process::CommandExt;
