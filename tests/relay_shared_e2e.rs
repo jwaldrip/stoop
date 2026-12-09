@@ -1,0 +1,670 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct FakeService {
+    origin: String,
+    stop: Arc<AtomicBool>,
+    corrupt: Arc<Mutex<Option<String>>>,
+    reservation_status: Arc<AtomicU16>,
+    find_status: Arc<AtomicU16>,
+    candidate_requests: Arc<Mutex<Vec<Value>>>,
+    candidate_contested: Arc<AtomicBool>,
+    contradiction_requests: Arc<Mutex<Vec<Value>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeService {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let address = origin.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let corrupt = Arc::new(Mutex::new(None::<String>));
+        let server_corrupt = Arc::clone(&corrupt);
+        let reservation_status = Arc::new(AtomicU16::new(0));
+        let server_reservation_status = Arc::clone(&reservation_status);
+        let find_status = Arc::new(AtomicU16::new(0));
+        let server_find_status = Arc::clone(&find_status);
+        let candidate_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_candidate_requests = Arc::clone(&candidate_requests);
+        let candidate_contested = Arc::new(AtomicBool::new(false));
+        let server_candidate_contested = Arc::clone(&candidate_contested);
+        let contradiction_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_contradiction_requests = Arc::clone(&contradiction_requests);
+        let thread = thread::spawn(move || {
+            let mut staged = HashMap::<String, Vec<u8>>::new();
+            let mut blobs = HashMap::<String, Vec<u8>>::new();
+            let mut passes = Vec::<Value>::new();
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("fake service accept: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let Some((method, path, headers, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                let authenticated = headers.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: Bearer header.payload.signature")
+                });
+                if path.starts_with("/v1/") && !authenticated {
+                    reply(&mut stream, 401, b"");
+                    continue;
+                }
+                let parsed = || serde_json::from_slice::<Value>(&body).unwrap();
+                let (status, output) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/v1/blobs:missing") => {
+                        let status = server_reservation_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            (status, Vec::new())
+                        } else {
+                            let request = parsed();
+                            let hash = request["hash"].as_str().unwrap();
+                            let size = request["size"].as_u64().unwrap();
+                            let result = if blobs.contains_key(hash) {
+                                json!({"exists":true,"url":null,"headers":{}})
+                            } else {
+                                json!({"exists":false,"url":format!("{address}/upload/{hash}"),"headers":{"Content-Length":size.to_string(),"x-goog-if-generation-match":"0"}})
+                            };
+                            (200, serde_json::to_vec(&result).unwrap())
+                        }
+                    }
+                    ("POST", "/v1/blobs:finalize") => {
+                        let request = parsed();
+                        let hash = request["hash"].as_str().unwrap();
+                        match staged.remove(hash) {
+                            Some(bytes) if blake3::hash(&bytes).to_hex().as_str() == hash => {
+                                blobs.insert(hash.into(), bytes);
+                                (204, Vec::new())
+                            }
+                            _ => (422, Vec::new()),
+                        }
+                    }
+                    ("POST", "/v1/blobs:get") => {
+                        let request = parsed();
+                        let hash = request["hash"].as_str().unwrap();
+                        if blobs.contains_key(hash) {
+                            (
+                                200,
+                                serde_json::to_vec(
+                                    &json!({"url":format!("{address}/object/{hash}"),"headers":{}}),
+                                )
+                                .unwrap(),
+                            )
+                        } else {
+                            (404, Vec::new())
+                        }
+                    }
+                    ("POST", "/v1/pathsets") => {
+                        let request = parsed();
+                        let key = request["key"].as_str().unwrap();
+                        let mut references: Vec<Value> = passes
+                            .iter()
+                            .filter(|pass| pass["key"].as_str() == Some(key))
+                            .map(|pass| pass["pathset"].clone())
+                            .collect();
+                        references.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                        references.dedup();
+                        if references.is_empty() {
+                            (404, Vec::new())
+                        } else {
+                            (
+                                200,
+                                serde_json::to_vec(&json!({"pathsets":references})).unwrap(),
+                            )
+                        }
+                    }
+                    ("POST", "/v1/passes:candidates") => {
+                        let request = parsed();
+                        server_candidate_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.clone());
+                        let key = request["key"].as_str().unwrap();
+                        let after = request["cursor"].as_str();
+                        let mut rows: Vec<Value> = passes.iter()
+                            .filter(|pass| pass["key"].as_str() == Some(key))
+                            .filter(|pass| after.is_none_or(|cursor| pass["signature"].as_str().unwrap() > cursor))
+                            .map(|pass| json!({
+                                "signature":pass["signature"],"proof_hash":pass["proof_hash"],
+                                "origin":{"run_id":"42","run_attempt":1},
+                                "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
+                                    json!({"run_id":"43","run_attempt":1})
+                                } else { Value::Null },
+                                "pathset":pass["pathset"],"content":pass["content"]
+                            }))
+                            .collect();
+                        rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+                        let next_cursor = if rows.len() > 16 {
+                            rows.truncate(16);
+                            rows.last().map(|row| row["signature"].clone())
+                        } else {
+                            None
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(
+                                &json!({"candidates":rows,"next_cursor":next_cursor}),
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    ("POST", "/v1/contradictions") => {
+                        let request = parsed();
+                        server_contradiction_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.clone());
+                        if passes.iter().any(|pass| {
+                            pass["key"] == request["key"]
+                                && pass["signature"] == request["signature"]
+                        }) {
+                            server_candidate_contested.store(true, Ordering::Release);
+                            (204, Vec::new())
+                        } else {
+                            (404, Vec::new())
+                        }
+                    }
+                    ("POST", "/v1/passes:find") => {
+                        let status = server_find_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            (status, Vec::new())
+                        } else {
+                            let request = parsed();
+                            let key = request["key"].as_str().unwrap();
+                            let probes = request["probes"].as_array().unwrap();
+                            let found: Vec<Value> = passes.iter().filter(|pass| {
+                                pass["key"].as_str() == Some(key) && probes.iter().any(|probe| {
+                                    probe["pathset"] == pass["pathset"]["id"] && probe["content"] == pass["content"]
+                                })
+                            }).map(|pass| json!({
+                                "signature":pass["signature"],"proof_hash":pass["proof_hash"],
+                                "origin":{"run_id":"42","run_attempt":1},
+                                "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
+                                    json!({"run_id":"43","run_attempt":1})
+                                } else { Value::Null }
+                            })).collect();
+                            (200, serde_json::to_vec(&json!({"passes":found})).unwrap())
+                        }
+                    }
+                    ("PUT", "/v1/passes") => {
+                        let envelope = parsed();
+                        let proof = envelope["proof_hash"].as_str().unwrap();
+                        let pathset = envelope["pathset"]["blob_hash"].as_str().unwrap();
+                        if !blobs.contains_key(proof) || !blobs.contains_key(pathset) {
+                            (422, Vec::new())
+                        } else {
+                            passes.push(envelope);
+                            (204, Vec::new())
+                        }
+                    }
+                    ("PUT", path) if path.starts_with("/upload/") => {
+                        let hash = path.trim_start_matches("/upload/");
+                        if !headers
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case("x-goog-if-generation-match: 0"))
+                        {
+                            (400, Vec::new())
+                        } else {
+                            staged.insert(hash.into(), body);
+                            (200, Vec::new())
+                        }
+                    }
+                    ("GET", path) if path.starts_with("/object/") => {
+                        let hash = path.trim_start_matches("/object/");
+                        match blobs.get(hash) {
+                            Some(bytes) => {
+                                let mut bytes = bytes.clone();
+                                if server_corrupt.lock().unwrap().as_deref() == Some(hash)
+                                    && !bytes.is_empty()
+                                {
+                                    bytes[0] ^= 1;
+                                }
+                                (200, bytes)
+                            }
+                            None => (404, Vec::new()),
+                        }
+                    }
+                    _ => (404, Vec::new()),
+                };
+                reply(&mut stream, status, &output);
+            }
+        });
+        Self {
+            origin,
+            stop,
+            corrupt,
+            reservation_status,
+            find_status,
+            candidate_requests,
+            candidate_contested,
+            contradiction_requests,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let end = loop {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let headers = String::from_utf8(bytes[..end].to_vec()).ok()?;
+    let mut words = headers.lines().next()?.split_whitespace();
+    let method = words.next()?.to_owned();
+    let path = words.next()?.to_owned();
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while bytes.len() - end < length {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Some((method, path, headers, bytes[end..end + length].to_vec()))
+}
+
+fn reply(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+}
+
+struct Fixture {
+    root: PathBuf,
+    socket: PathBuf,
+}
+
+impl Fixture {
+    fn start(origin: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-relay-shared-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let curl = bin.join("curl");
+        fs::write(&curl, "#!/bin/sh\nconfig=$(/bin/cat)\ncase \"$config\" in\n  *actions.githubusercontent.com*) printf '%s\\n200' '{\"value\":\"header.payload.signature\"}' ;;\n  *) printf '%s\\n' \"$config\" | /usr/bin/curl \"$@\" ;;\nesac\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = Self {
+            socket: root.join("stoop/relay.sock"),
+            root,
+        };
+        fixture.launch(origin);
+        fixture
+    }
+
+    fn launch(&self, origin: &str) {
+        let output = self
+            .cli()
+            .args(["relay", "start", "--url", origin])
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+            )
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://example.actions.githubusercontent.com/token",
+            )
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn restart(&self, origin: &str) {
+        let output = self.cli().args(["relay", "stop"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.launch(origin);
+    }
+
+    fn cli(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("RUNNER_TEMP", &self.root)
+            .env("STOOP_PASS", &self.socket)
+            .env("STOOP_PASS_MODE", "on");
+        command
+    }
+
+    fn request(&self, request: Value) -> Value {
+        let mut stream = UnixStream::connect(&self.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = serde_json::to_vec(&request).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+        let mut size = [0u8; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut response).unwrap();
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    fn queue_pass(&self) -> (String, String, String) {
+        let pathset_hash = blake3::hash(b"[]").to_hex().to_string();
+        let proof_hash = blake3::hash(b"proof").to_hex().to_string();
+        for (hash, bytes, encoded) in [
+            (&pathset_hash, b"[]".as_slice(), "W10"),
+            (&proof_hash, b"proof".as_slice(), "cHJvb2Y"),
+        ] {
+            let result = self.request(json!({
+                "op":"blob_put","hash":hash,"offset":0,"total":bytes.len(),"data":encoded
+            }));
+            assert_eq!(result["type"], "ok");
+        }
+        let mut required = vec![pathset_hash.clone(), proof_hash.clone()];
+        required.sort();
+        let content = format!("c-{}", "3".repeat(64));
+        let result = self.request(json!({
+            "op":"publish", "publication_id":"1".repeat(32), "offset":0,
+            "total":required.len(), "required_blobs":required,
+            "envelope":{
+                "key":"key", "signature":format!("s-{}", "2".repeat(64)),
+                "pathset":{"id":format!("ps-{pathset_hash}"),"blob_hash":pathset_hash},
+                "content":content, "proof_hash":proof_hash, "created":1, "duration_ms":null
+            }
+        }));
+        assert_eq!(result["type"], "queued");
+        (pathset_hash, proof_hash, content)
+    }
+
+    fn run(&self, root: &Path) -> Output {
+        self.cli()
+            .current_dir(root)
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--",
+                "sh",
+                "-c",
+                "cat input >/dev/null; printf ran",
+            ])
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self
+            .cli()
+            .args(["relay", "flush", "--deadline-ms", "3000"])
+            .output();
+        let _ = self.cli().args(["relay", "stop"]).output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn real_relay_roundtrips_verified_blobs_and_pass_index() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let (pathset_hash, proof_hash, content) = fixture.queue_pass();
+    let flushed = fixture
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(
+        flushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flushed.stderr)
+    );
+    fixture.restart(&service.origin);
+    let indexed = fixture.request(json!({"op":"pathsets","key":"key","cursor":null}));
+    assert_eq!(indexed["pathsets"][0]["blob_hash"], pathset_hash);
+    let candidate_request = json!({"op":"candidates","key":"key","cursor":null});
+    let candidates = fixture.request(candidate_request.clone());
+    assert_eq!(candidates["type"], "candidates");
+    assert_eq!(candidates["candidates"][0]["proof_hash"], proof_hash);
+    assert_eq!(
+        candidates["candidates"][0]["pathset"]["blob_hash"],
+        pathset_hash
+    );
+    assert_eq!(candidates["candidates"][0]["content"], content);
+    assert_eq!(candidates["candidates"][0]["contested_by"], Value::Null);
+    service.candidate_contested.store(true, Ordering::Release);
+    let contested = fixture.request(candidate_request);
+    assert_eq!(contested["candidates"][0]["contested_by"]["run_id"], "43");
+    assert_eq!(
+        *service.candidate_requests.lock().unwrap(),
+        vec![
+            json!({"key":"key","cursor":null}),
+            json!({"key":"key","cursor":null})
+        ]
+    );
+    let found = fixture.request(json!({
+        "op":"find","key":"key",
+        "probes":[{"pathset":format!("ps-{pathset_hash}"),"content":content}]
+    }));
+    assert_eq!(found["type"], "found");
+    assert_eq!(found["passes"][0]["proof_hash"], proof_hash);
+    *service.corrupt.lock().unwrap() = Some(proof_hash.clone());
+    let damaged =
+        fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
+    assert_eq!(damaged["type"], "error");
+    assert_eq!(damaged["message"], "blob hash mismatch");
+    *service.corrupt.lock().unwrap() = None;
+    let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
+    assert_eq!(blob["type"], "blob");
+    assert_eq!(blob["data"], "cHJvb2Y");
+}
+
+#[test]
+fn real_relay_redelivers_contradictions_after_expiry() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let (pathset_hash, _, content) = fixture.queue_pass();
+    let flush = || {
+        let result = fixture
+            .cli()
+            .args(["relay", "flush", "--deadline-ms", "10000"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    flush();
+    let signature = format!("s-{}", "2".repeat(64));
+    let contradiction = json!({"op":"contradict","key":"key","signature":signature});
+    let find = json!({
+        "op":"find","key":"key",
+        "probes":[{"pathset":format!("ps-{pathset_hash}"),"content":content}]
+    });
+    assert_eq!(
+        fixture.request(find.clone())["passes"][0]["contested_by"],
+        Value::Null
+    );
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // The fake service advances past the previous contest's expiry.
+            service.candidate_contested.store(false, Ordering::Release);
+            assert_eq!(
+                fixture.request(find.clone())["passes"][0]["contested_by"],
+                Value::Null
+            );
+        }
+        assert_eq!(fixture.request(contradiction.clone())["type"], "queued");
+        flush();
+        assert_eq!(
+            fixture.request(find.clone())["passes"][0]["contested_by"]["run_id"],
+            "43"
+        );
+    }
+    assert_eq!(
+        *service.contradiction_requests.lock().unwrap(),
+        vec![
+            json!({"key":"key","signature":signature}),
+            json!({"key":"key","signature":signature})
+        ]
+    );
+}
+
+#[test]
+fn real_relay_find_distinguishes_an_admitted_miss_from_denial() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let request = json!({"op":"find","key":"key","probes":[]});
+    let missing = fixture.request(request.clone());
+    assert_eq!(missing["type"], "found");
+    assert_eq!(missing["passes"], json!([]));
+
+    for status in [403, 404, 500] {
+        service.find_status.store(status, Ordering::Release);
+        let denied = fixture.request(request.clone());
+        assert_eq!(denied["type"], "error", "HTTP {status}: {denied}");
+        assert_eq!(denied["code"], "unavailable", "HTTP {status}: {denied}");
+    }
+}
+
+#[test]
+fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
+    for (status, wording) in [
+        (413, "pass blob exceeds 64 MiB"),
+        (429, "pass service rate limit or pass store quota reached"),
+    ] {
+        let service = FakeService::start();
+        service.reservation_status.store(status, Ordering::Release);
+        let fixture = Fixture::start(&service.origin);
+        fixture.queue_pass();
+        let flushed = fixture
+            .cli()
+            .args(["relay", "flush", "--deadline-ms", "10000"])
+            .output()
+            .unwrap();
+        assert!(!flushed.status.success());
+        let stderr = String::from_utf8_lossy(&flushed.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "1 passes not shared; a delivery reported: {wording}"
+            )),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
+    let service = FakeService::start();
+    let fixture = Fixture::start(&service.origin);
+    let a = fixture.root.join("a");
+    let b = fixture.root.join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(a.join("input"), b"same bytes").unwrap();
+    fs::write(b.join("input"), b"same bytes").unwrap();
+    let first = fixture.run(&a);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"ran");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    let flushed = fixture
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(
+        flushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flushed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&flushed.stdout).contains("published 1"));
+    fixture.restart(&service.origin);
+    let second = fixture.run(&b);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stderr).contains("stoop: skip"));
+    assert!(second.stdout.is_empty());
+    fs::write(b.join("input"), b"changed bytes").unwrap();
+    let changed = fixture.run(&b);
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(changed.stdout, b"ran");
+}

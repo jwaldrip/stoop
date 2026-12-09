@@ -8,7 +8,7 @@ mod job;
 pub(crate) mod measure;
 pub(crate) mod place;
 #[cfg(unix)]
-mod send;
+pub(crate) mod send;
 pub(crate) mod stats;
 
 use measure::Measure;

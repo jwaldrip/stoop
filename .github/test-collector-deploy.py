@@ -58,6 +58,7 @@ class WorkflowTest(unittest.TestCase):
             METRICS_GCP_PROJECT_NUMBER="123456",
             METRICS_WIF_PROVIDER="projects/123456/locations/global/workloadIdentityPools/stoop-github/providers/stoop-main",
             METRICS_TF_STATE_BUCKET="stoop-state-example",
+            STOOP_PASSES_PROVISIONED="false",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
             MOCK_SERVICES="[]",
@@ -479,7 +480,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         self._fake("sleep", "#!/bin/sh\nexit 0\n")
         fields = [
             {"name": f"projects/p/databases/(default)/collectionGroups/{group}/fields/expire_at", "ttlConfig": {"state": "ACTIVE"}}
-            for group in ("jobs", "projects")
+            for group in ("jobs", "projects", "passes", "pathsets", "reservations")
         ]
         name = "Verify Firestore TTL policies"
         result = self.run_step(name, MOCK_TTLS=json.dumps(fields))
