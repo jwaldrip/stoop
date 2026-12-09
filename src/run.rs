@@ -6935,7 +6935,8 @@ fn set_launch_kind(kind: Launch) {
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
         || (options.observer == Observer::Auto
-            && cfg!(any(target_os = "macos", target_os = "linux", windows)))
+            && cfg!(any(target_os = "macos", target_os = "linux", windows))
+            && units::engine::switch() != Some(true))
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {

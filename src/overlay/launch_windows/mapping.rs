@@ -46,17 +46,57 @@ extern "system" {
     fn WNetGetConnectionW(local: *const u16, remote: *mut u16, length: *mut u32) -> u32;
 }
 
-#[link(name = "sspicli")]
 extern "system" {
-    fn SspiEncodeStringsAsAuthIdentity(
-        user: *const u16,
-        domain: *const u16,
-        password: *const u16,
-        identity: *mut *mut c_void,
-    ) -> u32;
-    fn SspiMarshalAuthIdentity(identity: *mut c_void, len: *mut u32, bytes: *mut *mut u8) -> u32;
-    fn SspiFreeAuthIdentity(identity: *mut c_void);
-    fn SspiLocalFree(buffer: *mut c_void);
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+type EncodeFn =
+    unsafe extern "system" fn(*const u16, *const u16, *const u16, *mut *mut c_void) -> u32;
+type MarshalFn = unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut u8) -> u32;
+type FreeFn = unsafe extern "system" fn(*mut c_void);
+
+/// The Sspi identity functions live in sspicli.dll. They are resolved at run time so the
+/// binary never links sspicli.lib, which some Windows SDK installs do not provide.
+struct Sspi {
+    encode: EncodeFn,
+    marshal: MarshalFn,
+    free: FreeFn,
+    local_free: FreeFn,
+}
+
+impl Sspi {
+    fn load() -> Option<Self> {
+        let name = wide(OsStr::new("sspicli.dll")).ok()?;
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        let symbol = |name: &[u8]| {
+            let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+            (!address.is_null()).then_some(address)
+        };
+        unsafe {
+            Some(Self {
+                encode: std::mem::transmute::<*mut c_void, EncodeFn>(symbol(
+                    b"SspiEncodeStringsAsAuthIdentity\0",
+                )?),
+                marshal: std::mem::transmute::<*mut c_void, MarshalFn>(symbol(
+                    b"SspiMarshalAuthIdentity\0",
+                )?),
+                free: std::mem::transmute::<*mut c_void, FreeFn>(symbol(
+                    b"SspiFreeAuthIdentity\0",
+                )?),
+                local_free: std::mem::transmute::<*mut c_void, FreeFn>(symbol(b"SspiLocalFree\0")?),
+            })
+        }
+    }
+}
+
+fn sspi() -> io::Result<&'static Sspi> {
+    static SSPI: std::sync::LazyLock<Option<Sspi>> = std::sync::LazyLock::new(Sspi::load);
+    SSPI.as_ref()
+        .ok_or_else(|| io::Error::other("sspicli.dll does not export the Sspi identity functions"))
 }
 
 fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -76,17 +116,17 @@ fn result(code: u32) -> io::Result<()> {
     }
 }
 
-struct Identity(*mut c_void);
+struct Identity(*mut c_void, FreeFn);
 impl Drop for Identity {
     fn drop(&mut self) {
-        unsafe { SspiFreeAuthIdentity(self.0) }
+        unsafe { (self.1)(self.0) }
     }
 }
 
-struct Marshalled(*mut u8);
+struct Marshalled(*mut u8, FreeFn);
 impl Drop for Marshalled {
     fn drop(&mut self) {
-        unsafe { SspiLocalFree(self.0.cast()) }
+        unsafe { (self.1)(self.0.cast()) }
     }
 }
 
@@ -97,16 +137,15 @@ pub(super) fn connect(drive: &OsStr, remote: &OsStr, port: u16, password: &str) 
     let user = wide(OsStr::new("ovnfs"))?;
     let mut secret = wide(OsStr::new(password))?;
     let mut identity = null_mut();
-    let status = unsafe {
-        SspiEncodeStringsAsAuthIdentity(user.as_ptr(), null(), secret.as_ptr(), &mut identity)
-    };
+    let sspi = sspi().inspect_err(|_| secret.fill(0))?;
+    let status = unsafe { (sspi.encode)(user.as_ptr(), null(), secret.as_ptr(), &mut identity) };
     secret.fill(0);
     result(status)?;
-    let identity = Identity(identity);
+    let identity = Identity(identity, sspi.free);
     let mut auth_len = 0;
     let mut auth = null_mut();
-    result(unsafe { SspiMarshalAuthIdentity(identity.0, &mut auth_len, &mut auth) })?;
-    let auth = Marshalled(auth);
+    result(unsafe { (sspi.marshal)(identity.0, &mut auth_len, &mut auth) })?;
+    let auth = Marshalled(auth, sspi.local_free);
     let resource = NetResource {
         scope: 0,
         resource_type: 1,
