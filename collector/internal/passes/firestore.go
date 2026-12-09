@@ -137,6 +137,9 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		if err := doc.DataTo(&item); err != nil {
 			return CandidatePage{}, err
 		}
+		if err := requireStoredFields(doc.Data()); err != nil {
+			return CandidatePage{}, err
+		}
 		if !item.ExpireAt.After(now) {
 			continue
 		}
@@ -182,6 +185,10 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 				it.Stop()
 				return nil, err
 			}
+			if err = requireStoredFields(doc.Data()); err != nil {
+				it.Stop()
+				return nil, err
+			}
 			if seenPass[item.Pass.Signature] {
 				continue
 			}
@@ -196,6 +203,20 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 	}
 	return out, nil
 }
+
+// requireStoredFields refuses a pass row whose expiry or contest field is absent. DataTo leaves an absent field at its Go zero value, so
+// a veto missing expire_at would read as expired and drop out, and a row missing contested_by would read as explicitly uncontested. Publish
+// always writes both (contested_by as null), so an absent one means the row was damaged or written by something else.
+func requireStoredFields(data map[string]interface{}) error {
+	if expires, ok := data["expire_at"].(time.Time); !ok || expires.IsZero() {
+		return ErrInvalid
+	}
+	if _, ok := data["contested_by"]; !ok {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func notFound(err error) bool { return status.Code(err) == codes.NotFound }
 func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, origin Origin, now time.Time) error {
 	var duration *int64
