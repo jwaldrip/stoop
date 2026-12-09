@@ -61,6 +61,22 @@ class AggregateTests(unittest.TestCase):
             self.assertEqual({item["proof_artifact"] for item in result["checks"]["dominance"]},
                              {"matrix-slim-cargo", "matrix-slim-make"})
 
+    def test_nested_startup_proofs_are_not_startup_results(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            corpus = root / "matrix-linux-ubuntu"
+            corpus.mkdir()
+            (corpus / "results.json").write_text(json.dumps({
+                "runner": "ubuntu", "measurements": {}, "startup": {}, "observations": {}, "failures": [],
+                "checks": {"dominance": [], "reuse": [], "file_command": [], "teardown": []}}))
+            (corpus / "startup.json").write_text(json.dumps({
+                "runner": "ubuntu", "modes": {"native": {"p50_ms": 2, "p95_ms": 3}}}))
+            nested = corpus / "startup-stores" / "native-1" / "proofs"
+            nested.mkdir(parents=True)
+            (nested / "startup.json").write_text(json.dumps({"key": "startup", "proofs": [{}]}))
+            result = aggregate.combine(root, ["ubuntu"], {})[0]
+            self.assertEqual(result["startup"]["native"]["p50_ms"], 2)
+
     def test_portable_steps_use_actions_api_timestamps(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -61,7 +61,7 @@ def _load(path):
 
 def combine(artifacts, expected, jobs):
     groups, startups, reuses = {}, {}, {}
-    for path in sorted(artifacts.rglob("results.json")):
+    for path in sorted(artifacts.glob("*/results.json")):
         data = _load(path)
         runner = data.get("runner")
         if not isinstance(runner, str):
@@ -69,12 +69,12 @@ def combine(artifacts, expected, jobs):
         if data.get("infrastructure_error"):
             raise ValueError(f"{runner}: {data['infrastructure_error']}")
         groups.setdefault(runner, []).append((path, data))
-    for path in sorted(artifacts.rglob("startup.json")):
+    for path in sorted(artifacts.glob("*/startup.json")):
         data = _load(path)
         if data.get("runner") in startups:
             raise ValueError(f"duplicate startup result for {data['runner']}")
         startups[data.get("runner")] = (path, data)
-    for path in sorted(artifacts.rglob("reuse.json")):
+    for path in sorted(artifacts.glob("*/reuse.json")):
         data = _load(path)
         runner = data.get("runner")
         reuses.setdefault(runner, []).extend(data.get("checks", {}).get("reuse", []))
