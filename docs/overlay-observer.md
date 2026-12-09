@@ -102,7 +102,7 @@ pub trait Host: Send + Sync {
 - A lookup that finds the path, a getattr or access check, or an SMB create or query-info sets `touched[p].read`.
 - A read also sets `.content`.
 - A readlink marks the link itself.
-- A listing sets `.listed` and stores `listings[dir]` from the names the server actually returned.
+- A listing sets `.listed` and stores `listings[dir]` from every name in the snapshot `Host::list` returns, recorded at call time even if a protocol client pages through only part of it. This is a dependency on the full directory content: it can only over-invalidate, never under-record. Protocol servers page the returned snapshot without further `Host` calls.
 - An SMB listing also marks every returned entry `.read`, because Windows can answer later stats from it.
 - A failed lookup inside a root is still recorded as touched, so the path is recorded as absent (`a`).
 - On first access, `seen[p]` stores the server's own fstat of the path.
@@ -219,6 +219,7 @@ pub trait Host: Send + Sync {
 **S4. run.rs integration.** Depends on S1.
 - Owns: trace/mod.rs, version.rs, proof.rs, run.rs, main.rs (doctor) and README.
 - Covers: observer selection (`auto`, `overlay`, `ptrace`, `dtrace`), the `view` and `contract` fields, the network contract, unit-mode refusal, and the shim footprint built from server-side writes (compose.rs:230-252).
+- Must apply the Unix `Host`'s hidden-name filter (its exported `hidden()` set) when validating overlay listings through `identity::matches`. `Host::list` omits those names from recorded listings, so comparing against the raw directory listing returns Changed: a safe false veto that S4 removes.
 - Done when:
   - record then skip works;
   - editing a recorded input forces a run, while editing an unrecorded file still skips;
