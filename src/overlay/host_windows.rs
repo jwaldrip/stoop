@@ -514,9 +514,8 @@ fn rename_native(
     source: &Path,
     target: &Path,
     name: &OsStr,
-    replace: bool,
 ) -> io::Result<()> {
-    let flags = RENAME_POSIX_SEMANTICS | if replace { RENAME_REPLACE_IF_EXISTS } else { 0 };
+    let flags = RENAME_POSIX_SEMANTICS | RENAME_REPLACE_IF_EXISTS;
     if let Err(error) = named_info(file, parent, name, 65, flags) {
         if std::env::var_os("STOOP_SMB_TRACE").is_some() {
             eprintln!(
@@ -526,7 +525,7 @@ fn rename_native(
             );
         }
         if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
-            return named_info(file, parent, name, 10, u32::from(replace));
+            return named_info(file, parent, name, 10, RENAME_REPLACE_IF_EXISTS);
         }
         return Err(error);
     }
@@ -830,7 +829,6 @@ impl WindowsHost {
         target: &Alias,
         file: &File,
         target_directory: &File,
-        replace: bool,
     ) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         let mut first = self.first.lock().unwrap();
@@ -882,7 +880,6 @@ impl WindowsHost {
             &source.path,
             &target.path,
             &target.name,
-            replace,
         );
         let moved = result.is_ok();
         let mut reopened_directories = HashMap::<usize, Arc<File>>::new();
@@ -1517,6 +1514,7 @@ impl Host for WindowsHost {
         Ok(())
     }
 
+    /// Uses native replacement semantics; filesystem support for replacing directories varies.
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let (source, export, source_parent) = self.alias(from_dir, from)?;
         let (target, target_export, target_parent) = self.alias(to_dir, to)?;
@@ -1561,13 +1559,7 @@ impl Host for WindowsHost {
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
         if file.metadata()?.is_dir() {
-            self.rename_directory(
-                &source,
-                &target,
-                &file,
-                &target_directory,
-                previous.is_some(),
-            )?;
+            self.rename_directory(&source, &target, &file, &target_directory)?;
         } else {
             rename_native(
                 &file,
@@ -1575,7 +1567,6 @@ impl Host for WindowsHost {
                 &source.path,
                 &target.path,
                 &target.name,
-                previous.is_some(),
             )?;
         }
         self.commit_change(source_change);
@@ -2189,68 +2180,24 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn windows_rename_native_respects_replace_flags() {
+    fn windows_rename_replaces_empty_directory_and_preserves_nonempty_target() {
         let fixture = Fixture::new();
-        fs::write(fixture.0.join("file"), b"source").unwrap();
-        fs::write(fixture.0.join("file-target"), b"old").unwrap();
-        fs::create_dir(fixture.0.join("directory")).unwrap();
-        fs::create_dir(fixture.0.join("directory-target")).unwrap();
-        let parent = OpenOptions::new()
-            .access_mode(RENAME_PARENT_ACCESS)
-            .custom_flags(0x0200_0000)
-            .open(&fixture.0)
+        fs::create_dir(fixture.0.join("source")).unwrap();
+        fs::create_dir(fixture.0.join("empty")).unwrap();
+        fs::create_dir(fixture.0.join("nonempty")).unwrap();
+        fs::write(fixture.0.join("nonempty/child"), b"old").unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (source, _) = host.lookup(root, OsStr::new("source")).unwrap();
+        host.rename(root, OsStr::new("source"), root, OsStr::new("empty"))
             .unwrap();
-        for name in ["file", "directory"] {
-            let source = fixture.0.join(name);
-            let target = fixture.0.join(format!("{name}-target"));
-            let file =
-                open_relative(&parent, OsStr::new(name), NAMESPACE_SOURCE_ACCESS, 1, 0).unwrap();
-            assert!(rename_native(
-                &file,
-                &parent,
-                &source,
-                &target,
-                target.file_name().unwrap(),
-                false,
-            )
-            .is_err());
-            assert!(source.exists());
-            assert!(target.exists());
-            if name == "file" {
-                rename_native(
-                    &file,
-                    &parent,
-                    &source,
-                    &target,
-                    target.file_name().unwrap(),
-                    true,
-                )
-                .unwrap();
-                assert_eq!(fs::read(&target).unwrap(), b"source");
-            } else {
-                assert!(rename_native(
-                    &file,
-                    &parent,
-                    &source,
-                    &target,
-                    target.file_name().unwrap(),
-                    true,
-                )
-                .is_err());
-                let new_target = fixture.0.join("directory-new");
-                rename_native(
-                    &file,
-                    &parent,
-                    &source,
-                    &new_target,
-                    new_target.file_name().unwrap(),
-                    true,
-                )
-                .unwrap();
-                assert!(new_target.is_dir());
-                assert!(target.is_dir());
-            }
-            assert!(!source.exists());
-        }
+        assert!(!fixture.0.join("source").exists());
+        assert_eq!(host.lookup(root, OsStr::new("empty")).unwrap().0, source);
+        let error = host
+            .rename(root, OsStr::new("empty"), root, OsStr::new("nonempty"))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(145)); // ERROR_DIR_NOT_EMPTY
+        assert!(fixture.0.join("empty").is_dir());
+        assert_eq!(fs::read(fixture.0.join("nonempty/child")).unwrap(), b"old");
     }
 }
