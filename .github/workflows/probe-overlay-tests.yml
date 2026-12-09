@@ -1,0 +1,70 @@
+name: Probe overlay tests (never merge)
+
+# One-off discovery for slice S3-T: which tests fail when STOOP_OBSERVER=overlay.
+# Runs only on its own probe branch. The branch is deleted after the result is read.
+on:
+  push:
+    branches: [probe/s3-overlay-tests]
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: "off"
+
+jobs:
+  overlay-tests:
+    name: overlay tests shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NFS client utilities and the shells the hook tests run under
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make zsh fish dash jq
+      - name: Build every test target
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin stoop
+          cargo test --locked --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
+                 | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.json" | sort > "$RUNNER_TEMP/targets.tsv"
+          cat "$RUNNER_TEMP/targets.tsv"
+      - name: Run this shard under the overlay
+        env:
+          STOOP_OBSERVER: overlay
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -u
+          export CARGO_MANIFEST_DIR="$PWD"
+          CARGO="$(rustup which cargo)"
+          export CARGO
+          mkdir -p "$RUNNER_TEMP/logs"
+          index=0
+          while IFS=$'\t' read -r name exe; do
+            mine=$(( index % 4 ))
+            index=$(( index + 1 ))
+            [ "$mine" -eq "$SHARD" ] || continue
+            log="$RUNNER_TEMP/logs/$name.log"
+            start=$(date +%s)
+            timeout --kill-after=30 1500 "$exe" > "$log" 2>&1 < /dev/null
+            rc=$?
+            echo "TARGET $name exit=$rc seconds=$(( $(date +%s) - start )) $(grep -E '^test result:' "$log" | tail -1)"
+            grep -E '^test .* \.\.\. FAILED$' "$log" | sed "s/^/  FAILED[$name] /" || true
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              echo "  TIMEOUT[$name]"
+              grep -E 'has been running for over' "$log" | sort -u | tail -20 | sed 's/^/    /' || true
+            fi
+            echo "  loopback mounts left: $(grep -c '127.0.0.1' /proc/self/mountinfo || true)"
+          done < "$RUNNER_TEMP/targets.tsv"
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlay-test-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 3
