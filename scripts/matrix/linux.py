@@ -144,7 +144,7 @@ def _failed(results, message):
 
 
 def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
-    work = evidence.parent / "work"
+    work = evidence.parent / "matrix-work"
     work.mkdir(parents=True, exist_ok=True)
     modes = [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]
     for workload in workloads:
@@ -232,7 +232,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
 
 
 def startup(binary, evidence, results, env, tiers):
-    root = evidence.parent / "startup-root"
+    root = evidence.parent / "matrix-startup-root"
     root.mkdir(parents=True, exist_ok=True)
     for observer, tier in [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]:
         label = observer if observer != "overlay" else tier
@@ -263,8 +263,8 @@ def startup(binary, evidence, results, env, tiers):
 
 
 def network_observation(binary, evidence, results, env):
-    root = evidence.parent / "network-root"
-    source = evidence.parent / "network-source"
+    root = evidence.parent / "matrix-network-root"
+    source = evidence.parent / "matrix-network-source"
     root.mkdir(parents=True, exist_ok=True)
     source.mkdir(parents=True, exist_ok=True)
     (source / "payload.txt").write_text("loopback payload\n", encoding="utf-8")
@@ -302,7 +302,7 @@ def network_observation(binary, evidence, results, env):
 
 
 def fallback_control(binary, evidence, results, env, tiers):
-    root = evidence.parent / "exit-root"
+    root = evidence.parent / "matrix-exit-root"
     root.mkdir(parents=True, exist_ok=True)
     for observer, tier in [("ptrace", None)] + [("overlay", tier) for tier in tiers]:
         label = observer if observer == "ptrace" else tier
@@ -320,7 +320,7 @@ def fallback_control(binary, evidence, results, env, tiers):
 
 
 def file_command(binary, evidence, results, env, tiers):
-    root = evidence.parent / "file-command-root"
+    root = evidence.parent / "matrix-file-command-root"
     root.mkdir(parents=True, exist_ok=True)
     for tier in tiers:
         output = evidence / f"gha-output-{tier}"
@@ -376,7 +376,7 @@ def main():
             fallback_control(binary, evidence, results, env, tiers)
             file_command(binary, evidence, results, env, tiers)
         mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-        remaining = [line for line in mounts.splitlines() if str(evidence.parent / "work") in line]
+        remaining = [line for line in mounts.splitlines() if str(evidence.parent / "matrix-work") in line]
         results["checks"]["teardown"].append({"name": "normal exit mount cleanup", "passed": not remaining,
                                                "detail": "\n".join(remaining)})
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
