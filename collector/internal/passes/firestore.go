@@ -302,8 +302,8 @@ func reservationCharge(size int64) int64 {
 	return size
 }
 
-func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, now time.Time) (UploadReservation, error) {
-	if size < 0 || size > MaxBlobSize {
+func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size, limit int64, now time.Time) (UploadReservation, error) {
+	if size < 0 || size > MaxBlobSize || limit <= 0 {
 		return UploadReservation{}, ErrInvalid
 	}
 	var random [16]byte
@@ -353,17 +353,20 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 		var total int64
 		for key, value := range q.Days {
 			d, parseErr := strconv.ParseInt(key, 10, 64)
-			if parseErr != nil || d > day || value < 0 || value > RepoQuota {
+			if parseErr != nil || d > day || value < 0 {
 				return ErrInvalid
 			}
 			if d < day-9 {
 				delete(q.Days, key)
 			} else {
+				if total > 1<<63-1-value {
+					return ErrInvalid
+				}
 				total += value
 			}
 		}
 		charge := reservationCharge(size)
-		if total > RepoQuota-charge {
+		if total > limit-charge {
 			return ErrQuota
 		}
 		q.Days[strconv.FormatInt(day, 10)] += charge

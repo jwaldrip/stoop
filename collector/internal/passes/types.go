@@ -90,7 +90,7 @@ type Index interface {
 	Find(context.Context, string, string, []Probe, time.Time) ([]Pass, error)
 	Publish(context.Context, string, Envelope, Origin, time.Time) error
 	Contradict(context.Context, string, string, string, Origin, time.Time) error
-	Reserve(context.Context, string, string, int64, time.Time) (UploadReservation, error)
+	Reserve(context.Context, string, string, int64, int64, time.Time) (UploadReservation, error)
 	Reservation(context.Context, string, string, time.Time) (UploadReservation, error)
 }
 type SignedURL struct {

@@ -112,14 +112,46 @@ run "reject_bad_commit" {
   expect_failures = [var.commit_sha]
 }
 
-run "passes_off_after_owner_provisions" {
+run "passes_on_with_repository_quotas" {
   command = plan
   variables {
     passes_provisioned = true
     project_number     = "123456"
+    passes_repositories = {
+      "1278135054" = {}
+      "1461965814" = { quota_bytes = 2147483648 }
+    }
   }
   assert {
-    condition     = output.passes_origin == "https://stoop-passes-123456.us-central1.run.app" && !output.passes_enabled
-    error_message = "The first passes deployment must publish its expected origin with sharing off."
+    condition     = output.passes_origin == "https://stoop-passes-123456.us-central1.run.app" && output.passes_enabled
+    error_message = "The enabled passes service must publish its expected origin."
   }
+  assert {
+    condition     = jsondecode(module.passes[0].repositories_env)["1461965814"] == 2147483648
+    error_message = "Repository-specific quotas must reach the passes runtime."
+  }
+}
+
+run "reject_invalid_repository_id" {
+  command = plan
+  variables {
+    passes_repositories = { "0123" = {} }
+  }
+  expect_failures = [var.passes_repositories]
+}
+
+run "reject_nonpositive_repository_quota" {
+  command = plan
+  variables {
+    passes_repositories = { "123" = { quota_bytes = 0 } }
+  }
+  expect_failures = [var.passes_repositories]
+}
+
+run "reject_fractional_repository_quota" {
+  command = plan
+  variables {
+    passes_repositories = { "123" = { quota_bytes = 1.5 } }
+  }
+  expect_failures = [var.passes_repositories]
 }
