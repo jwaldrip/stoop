@@ -564,6 +564,7 @@ struct Table {
 struct FirstAccess {
     alias: Alias,
     identity: ObservedIdentity,
+    own_entries_changed: bool,
 }
 
 struct PendingChange {
@@ -784,6 +785,7 @@ impl WindowsHost {
                         write_time: current.write_time,
                         change_time: current.change_time,
                     },
+                    own_entries_changed: false,
                 });
         }
         Ok(())
@@ -918,7 +920,10 @@ impl WindowsHost {
         let mut first = self.first.lock().unwrap();
         if let Some(first) = first.get_mut(path) {
             match observe_identity(&alias.parent) {
-                Ok(current) if after => first.identity = current,
+                Ok(current) if after => {
+                    first.identity = current;
+                    first.own_entries_changed = true;
+                }
                 Ok(current) if current == first.identity => {}
                 _ => self
                     .recorder
@@ -938,7 +943,14 @@ impl WindowsHost {
                 open_relative(&first.alias.parent, &first.alias.name, 0x0010_0080, 1, 0)
                     .and_then(|file| observe_identity(&file))
             };
-            if current.as_ref().ok() != Some(&first.identity) {
+            let unchanged = current.as_ref().ok().is_some_and(|current| {
+                if first.own_entries_changed {
+                    current.id == first.identity.id
+                } else {
+                    current == &first.identity
+                }
+            });
+            if !unchanged {
                 self.recorder
                     .veto(format!("overlay input changed: {}", path.display()));
             }
@@ -1716,6 +1728,70 @@ mod tests {
         host.remove(root, OsStr::new("three"), false).unwrap();
         assert!(!fixture.0.join("three").exists());
         assert_eq!(fs::read(fixture.0.join("one")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn own_namespace_changes_do_not_veto_a_recorded_directory() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("nested")).unwrap();
+        fs::write(fixture.0.join("nested").join("source"), b"source").unwrap();
+        let host = fixture.host();
+        let (directory, _) = host.lookup(host.root(0), OsStr::new("nested")).unwrap();
+        host.list(directory, true).unwrap();
+        let (created, _) = host
+            .create(
+                directory,
+                OsStr::new("created"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(created, 0, b"created").unwrap();
+        host.rename(
+            directory,
+            OsStr::new("created"),
+            directory,
+            OsStr::new("renamed"),
+        )
+        .unwrap();
+        host.remove(directory, OsStr::new("renamed"), false)
+            .unwrap();
+        let trace = host.finish();
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+        assert!(trace.listings.contains_key(&fixture.0.join("nested")));
+        assert!(trace
+            .footprint
+            .entries
+            .contains(&fixture.0.join("nested").join("created")));
+    }
+
+    #[test]
+    fn external_input_change_still_vetoes_after_own_directory_change() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("nested")).unwrap();
+        let source = fixture.0.join("nested").join("source");
+        fs::write(&source, b"source").unwrap();
+        let host = fixture.host();
+        let (directory, _) = host.lookup(host.root(0), OsStr::new("nested")).unwrap();
+        let (input, _) = host.lookup(directory, OsStr::new("source")).unwrap();
+        host.read(input, 0, &mut [0; 6]).unwrap();
+        host.create(
+            directory,
+            OsStr::new("created"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        fs::write(source, b"externally changed").unwrap();
+        let trace = host.finish();
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("overlay input changed")),
+            "{:?}",
+            trace.unsound
+        );
     }
 
     #[test]
