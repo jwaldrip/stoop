@@ -2,7 +2,9 @@ use super::{server::NfsServer, test_host::TestHost};
 use crate::overlay::{Bind, Running, Server};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,8 +62,14 @@ fn rpc_export_secret_readdirplus_and_shutdown() {
 
     let root = PathBuf::from("/tmp").join(format!("stoop-nfs-rpc-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
+    let first_root = root.join("first");
+    let second_root = root.join("second");
+    fs::create_dir(&first_root).unwrap();
+    fs::create_dir(&second_root).unwrap();
+    fs::write(first_root.join("shared"), b"first").unwrap();
+    fs::write(second_root.join("shared"), b"second").unwrap();
     let mut server = NfsServer::start(
-        Arc::new(TestHost::new(root.clone())),
+        Arc::new(TestHost::with_roots(vec![first_root, second_root])),
         Bind::Loopback { port: None },
     )
     .unwrap();
@@ -79,11 +87,66 @@ fn rpc_export_secret_readdirplus_and_shutdown() {
         13
     );
     let mut args = Encoder::default();
-    args.opaque(server.endpoint().secret.as_bytes()).unwrap();
+    args.opaque(format!("{}/0", server.endpoint().secret).as_bytes())
+        .unwrap();
     let mount = call(&mut socket, 100005, 1, &args.data);
     let mut decoded = Decoder::new(&mount);
     assert_eq!(decoded.u32().unwrap(), 0);
     let root_handle = decoded.opaque(64).unwrap().to_vec();
+    let mut args = Encoder::default();
+    args.opaque(format!("{}/1", server.endpoint().secret).as_bytes())
+        .unwrap();
+    let second_mount = call(&mut socket, 100005, 1, &args.data);
+    let mut decoded = Decoder::new(&second_mount);
+    assert_eq!(decoded.u32().unwrap(), 0);
+    let second_handle = decoded.opaque(64).unwrap().to_vec();
+    assert_ne!(root_handle, second_handle);
+    for (handle, expected) in [
+        (&root_handle, &b"first"[..]),
+        (&second_handle, &b"second"[..]),
+    ] {
+        let mut lookup = Encoder::default();
+        lookup.opaque(handle).unwrap();
+        lookup.opaque(b"shared").unwrap();
+        let response = call(&mut socket, 100003, 3, &lookup.data);
+        let mut decoded = Decoder::new(&response);
+        assert_eq!(decoded.u32().unwrap(), 0);
+        let file_handle = decoded.opaque(64).unwrap();
+        let mut read = Encoder::default();
+        read.opaque(file_handle).unwrap();
+        read.u64(0);
+        read.u32(100);
+        let response = call(&mut socket, 100003, 6, &read.data);
+        let mut decoded = Decoder::new(&response);
+        assert_eq!(decoded.u32().unwrap(), 0);
+        if decoded.boolean().unwrap() {
+            decoded.fixed(84).unwrap();
+        }
+        assert_eq!(decoded.u32().unwrap() as usize, expected.len());
+        assert!(decoded.boolean().unwrap());
+        assert_eq!(decoded.opaque(100).unwrap(), expected);
+    }
+    let mut args = Encoder::default();
+    args.opaque(format!("{}/2", server.endpoint().secret).as_bytes())
+        .unwrap();
+    assert_eq!(
+        Decoder::new(&call(&mut socket, 100005, 1, &args.data))
+            .u32()
+            .unwrap(),
+        2
+    );
+    for bad_export in [0u32, 2] {
+        let mut forged = second_handle.clone();
+        forged[60..].copy_from_slice(&bad_export.to_be_bytes());
+        let mut args = Encoder::default();
+        args.opaque(&forged).unwrap();
+        assert_eq!(
+            Decoder::new(&call(&mut socket, 100003, 1, &args.data))
+                .u32()
+                .unwrap(),
+            10001
+        );
+    }
     let mut exclusive = Encoder::default();
     exclusive.opaque(&root_handle).unwrap();
     exclusive.opaque(b"exclusive").unwrap();
@@ -148,10 +211,21 @@ struct Fixture {
     root: PathBuf,
     mount: PathBuf,
     server: Option<Box<dyn Running>>,
+    extra_mount: Option<PathBuf>,
     mounted: bool,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(mount) = &self.extra_mount {
+            let _ = timed(
+                Command::new("/sbin/umount").arg(mount),
+                Duration::from_secs(5),
+            );
+            let _ = timed(
+                Command::new("/sbin/umount").arg("-f").arg(mount),
+                Duration::from_secs(5),
+            );
+        }
         if self.mounted {
             let _ = timed(
                 Command::new("/sbin/umount").arg(&self.mount),
@@ -173,7 +247,7 @@ impl Drop for Fixture {
                     return false;
                 }
                 let table = String::from_utf8_lossy(&output.stdout);
-                let direct = self.mount.to_string_lossy();
+                let direct = self.root.to_string_lossy();
                 let physical = format!("/private{}", direct);
                 !table.contains(direct.as_ref()) && !table.contains(&physical)
             });
@@ -220,14 +294,18 @@ fn mount_conformance() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let host = root.join("host");
+    let second_host = root.join("host2");
     let native = root.join("native");
     let mount = root.join("mnt");
+    let second_mount = root.join("mnt2");
     let socket = root.join("sock");
-    for dir in [&host, &native, &mount] {
+    for dir in [&host, &second_host, &native, &mount, &second_mount] {
         fs::create_dir(dir).unwrap();
     }
+    fs::write(host.join("export-marker"), b"first").unwrap();
+    fs::write(second_host.join("export-marker"), b"second").unwrap();
     let server = NfsServer::start(
-        Arc::new(TestHost::new(host.clone())),
+        Arc::new(TestHost::with_roots(vec![host.clone(), second_host])),
         Bind::UnixSocket(socket.clone()),
     )
     .unwrap();
@@ -236,6 +314,7 @@ fn mount_conformance() {
         root: root.clone(),
         mount: mount.clone(),
         server: Some(server),
+        extra_mount: None,
         mounted: false,
     };
     let options = format!(
@@ -243,7 +322,7 @@ fn mount_conformance() {
         socket.display(),
         socket.display()
     );
-    let source = format!("<{}>:{}", socket.display(), secret);
+    let source = format!("<{}>:{}/0", socket.display(), secret);
     // Treat the mount as potentially present even if the command fails or times out.
     fixture.mounted = true;
     let result = timed(
@@ -258,6 +337,33 @@ fn mount_conformance() {
         "mount_nfs: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+    fixture.extra_mount = Some(second_mount.clone());
+    let second_source = format!("<{}>:{}/1", socket.display(), secret);
+    let result = timed(
+        Command::new("/sbin/mount_nfs")
+            .args(["-o", &options, &second_source])
+            .arg(&second_mount),
+        Duration::from_secs(15),
+    )
+    .expect("second mount_nfs timed out");
+    assert!(
+        result.status.success(),
+        "second mount_nfs: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for (dir, expected) in [(&mount, &b"first"[..]), (&second_mount, &b"second"[..])] {
+        let result = timed(
+            Command::new("/bin/cat").arg(dir.join("export-marker")),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "export read: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, expected);
+    }
     fn run(path: &Path) -> Output {
         timed(
             Command::new("/usr/bin/python3")
@@ -281,6 +387,17 @@ fn mount_conformance() {
         String::from_utf8_lossy(&observed.stderr)
     );
     assert_eq!(observed.stdout, expected.stdout);
+    let second_unmounted = timed(
+        Command::new("/sbin/umount").arg(&second_mount),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(
+        second_unmounted.status.success(),
+        "second unmount: {}",
+        String::from_utf8_lossy(&second_unmounted.stderr)
+    );
+    fixture.extra_mount = None;
     let unmounted = timed(
         Command::new("/sbin/umount").arg(&mount),
         Duration::from_secs(10),

@@ -182,7 +182,7 @@ pub(crate) mod host_unix;
 pub(crate) mod launch;
 #[cfg(target_os = "macos")]
 pub(crate) mod launch_unix;
-mod nfs;
+pub(crate) mod nfs;
 mod recorder;
 #[cfg(unix)]
 pub(crate) mod trace_adapter;

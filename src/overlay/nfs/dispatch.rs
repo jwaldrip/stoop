@@ -1,6 +1,6 @@
 //! Dispatch for NFSv3 operations and paged directory snapshots.
 
-use crate::overlay::Node;
+use crate::overlay::{Host, Node};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
