@@ -178,10 +178,10 @@ pub trait Server {
 }
 
 #[cfg(unix)]
-mod host_unix;
+pub(crate) mod host_unix;
 #[cfg(windows)]
 mod host_windows;
 mod nfs;
 mod recorder;
 #[cfg(unix)]
-mod trace_adapter;
+pub(crate) mod trace_adapter;

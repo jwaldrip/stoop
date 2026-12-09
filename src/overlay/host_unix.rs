@@ -182,6 +182,7 @@ struct Entry {
     aliases: Vec<Alias>,
     handle: Option<Directory>,
     identity: (u64, u64),
+    export: u32,
     kind: Kind,
 }
 
@@ -197,7 +198,7 @@ struct PendingChange {
 struct Table {
     next: u64,
     roots: Vec<Node>,
-    by_inode: HashMap<(u64, u64), Node>,
+    by_inode: HashMap<(u32, u64, u64), Node>,
     entries: HashMap<Node, Entry>,
 }
 
@@ -308,34 +309,41 @@ impl UnixHost {
         roots: &[PathBuf],
         hidden: impl IntoIterator<Item = PathBuf>,
     ) -> io::Result<Self> {
-        let first = roots.first().ok_or_else(|| errno(libc::EINVAL))?;
-        let root = std::fs::canonicalize(first)?;
+        if roots.is_empty() || roots.len() > u32::MAX as usize {
+            return Err(errno(libc::EINVAL));
+        }
+        let roots: Vec<PathBuf> = roots
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<io::Result<_>>()?;
+        let root = roots[0].clone();
         let mut hidden_paths = HashSet::new();
         for path in hidden {
-            let path = if path.is_absolute() {
-                path
+            let paths: Vec<_> = if path.is_absolute() {
+                vec![path]
             } else {
-                root.join(path)
+                roots.iter().map(|root| root.join(&path)).collect()
             };
-            let mut normalized = PathBuf::new();
-            for part in path.components() {
-                match part {
-                    std::path::Component::ParentDir => {
-                        normalized.pop();
+            for path in paths {
+                let mut normalized = PathBuf::new();
+                for part in path.components() {
+                    match part {
+                        std::path::Component::ParentDir => {
+                            normalized.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => normalized.push(other.as_os_str()),
                     }
-                    std::path::Component::CurDir => {}
-                    other => normalized.push(other.as_os_str()),
                 }
+                if let Ok(physical) = std::fs::canonicalize(&normalized) {
+                    hidden_paths.insert(physical);
+                }
+                hidden_paths.insert(normalized);
             }
-            if let Ok(physical) = std::fs::canonicalize(&normalized) {
-                hidden_paths.insert(physical);
-            }
-            hidden_paths.insert(normalized);
         }
         let hidden = hidden_paths;
         let mut table = Table::default();
-        for path in roots {
-            let path = std::fs::canonicalize(path)?;
+        for (export, path) in roots.into_iter().enumerate() {
             let handle = Arc::new(File::open(&path)?);
             let stat = stat_fd(&handle)?;
             if kind(&stat)? != Kind::Dir {
@@ -346,7 +354,7 @@ impl UnixHost {
                 name: CString::new(".").unwrap(),
                 path,
             };
-            let node = table.intern(alias, stat, Some(handle))?;
+            let node = table.intern(alias, stat, Some(handle), export as u32)?;
             table.roots.push(node);
         }
         Ok(Self {
@@ -394,9 +402,11 @@ impl Table {
         alias: Alias,
         stat: libc::stat,
         handle: Option<Directory>,
+        export: u32,
     ) -> io::Result<Node> {
         let identity = (stat.st_dev as u64, stat.st_ino);
-        if let Some(node) = self.by_inode.get(&identity).copied() {
+        let scoped_identity = (export, identity.0, identity.1);
+        if let Some(node) = self.by_inode.get(&scoped_identity).copied() {
             let entry = self.entries.get_mut(&node).unwrap();
             if !entry.aliases.iter().any(|a| a.path == alias.path) {
                 entry.aliases.push(alias);
@@ -408,7 +418,7 @@ impl Table {
             .checked_add(1)
             .ok_or_else(|| errno(libc::EOVERFLOW))?;
         let node = Node(self.next);
-        self.by_inode.insert(identity, node);
+        self.by_inode.insert(scoped_identity, node);
         self.entries.insert(
             node,
             Entry {
@@ -416,6 +426,7 @@ impl Table {
                 handle,
                 identity,
                 kind: kind(&stat)?,
+                export,
             },
         );
         Ok(node)
@@ -664,6 +675,10 @@ unsafe fn errno_pointer() -> *mut libc::c_int {
 }
 
 impl Host for UnixHost {
+    fn export_count(&self) -> u32 {
+        self.table.lock().unwrap().roots.len() as u32
+    }
+
     fn root(&self, export: u32) -> Node {
         self.table
             .lock()
@@ -1005,7 +1020,7 @@ impl Host for UnixHost {
             )
         })?;
         self.commit_changes(vec![change]);
-        let identity = (stat.st_dev as u64, stat.st_ino);
+        let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
             let entry = table.entries.get_mut(&node).unwrap();
             entry.aliases.retain(|item| item.path != alias.path);
@@ -1018,6 +1033,9 @@ impl Host for UnixHost {
 
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
+        if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            return Err(errno(libc::EXDEV));
+        }
         let (source, source_path) = table.directory(from_dir)?;
         let (target, target_path) = table.directory(to_dir)?;
         let source = Self::alias(source, source_path, from)?;
@@ -1058,7 +1076,11 @@ impl Host for UnixHost {
         }
         self.commit_changes(vec![source_change, target_change]);
         if let Some(replaced) = target_stat {
-            let identity = (replaced.st_dev as u64, replaced.st_ino);
+            let identity = (
+                table.get(to_dir)?.export,
+                replaced.st_dev as u64,
+                replaced.st_ino,
+            );
             if let Some(node) = table.by_inode.get(&identity).copied() {
                 table
                     .entries
@@ -1071,7 +1093,11 @@ impl Host for UnixHost {
                 }
             }
         }
+        let export = table.get(from_dir)?.export;
         for entry in table.entries.values_mut() {
+            if entry.export != export {
+                continue;
+            }
             for alias in &mut entry.aliases {
                 if alias.path == source.path {
                     *alias = target.clone();
@@ -1085,6 +1111,9 @@ impl Host for UnixHost {
 
     fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
         let mut table = self.table.lock().unwrap();
+        if table.get(node)?.export != table.get(dir)?.export {
+            return Err(errno(libc::EXDEV));
+        }
         let entry = table.get(node)?;
         let (stat, source) = self.current(entry)?;
         let (parent, path) = table.directory(dir)?;
@@ -1467,6 +1496,58 @@ mod host_tests {
         host.remove(root, OsStr::new("sock"), false).unwrap();
         host.remove(root, OsStr::new("fifo"), false).unwrap();
     }
+
+    #[test]
+    fn exports_have_distinct_nodes_canonical_paths_and_boundaries() {
+        let f = Fixture::new();
+        let checkout = f.0.join("checkout");
+        let tools = f.0.join("tools");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(checkout.join("file"), b"shared").unwrap();
+        hard_link(checkout.join("file"), tools.join("file")).unwrap();
+        std::fs::write(checkout.join("state"), b"hidden").unwrap();
+        std::fs::write(tools.join("state"), b"hidden").unwrap();
+        symlink("tools", f.0.join("tool-alias")).unwrap();
+        let host = UnixHost::new(
+            &[checkout.clone(), f.0.join("tool-alias"), checkout.clone()],
+            [PathBuf::from("state")],
+        )
+        .unwrap();
+        assert_eq!(host.export_count(), 3);
+        assert_ne!(host.root(0), host.root(1));
+        assert_ne!(host.root(0), host.root(2));
+        let (first, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        let (second, _) = host.lookup(host.root(1), OsStr::new("file")).unwrap();
+        let (third, _) = host.lookup(host.root(2), OsStr::new("file")).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(
+            host.rename(
+                host.root(0),
+                OsStr::new("file"),
+                host.root(1),
+                OsStr::new("moved")
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert_eq!(
+            host.link(first, host.root(1), OsStr::new("linked"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert!(host.lookup(host.root(0), OsStr::new("state")).is_err());
+        assert!(host.lookup(host.root(1), OsStr::new("state")).is_err());
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&checkout.join("file")));
+        assert!(trace.touched.contains_key(&tools.join("file")));
+        assert!(!trace.touched.contains_key(&f.0.join("tool-alias/file")));
+        assert!(!trace.touched.contains_key(&checkout.join("state")));
+        assert!(!trace.touched.contains_key(&tools.join("state")));
+    }
 }
 
 impl UnixHost {
@@ -1507,7 +1588,8 @@ impl UnixHost {
                 return Err(errno(libc::ESTALE));
             }
         }
-        let node = table.intern(alias, stat, handle)?;
+        let export = table.get(dir)?.export;
+        let node = table.intern(alias, stat, handle, export)?;
         if record {
             self.record(table.get(node)?, &stat, false);
         }
