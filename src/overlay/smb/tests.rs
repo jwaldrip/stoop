@@ -2718,3 +2718,82 @@ fn reparse_handle_refuses_allocation_size_truncate() {
 fn reparse_handle_refuses_end_of_file_truncate() {
     assert_reparse_handle_refuses_truncate(20);
 }
+
+#[test]
+fn disconnect_and_shutdown_delete_unchanged_target() {
+    for disconnect in [true, false] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let mut client = security_client(server.endpoint());
+        let (status, handle) = open_named(&mut client, "delete.txt", 3);
+        assert_eq!(status, 0);
+        assert_eq!(delete_on_close_named(&mut client, handle), 0);
+        let path = host.root.join("delete.txt");
+        assert!(path.exists());
+        if disconnect {
+            let (seen, observed) = std::sync::mpsc::channel();
+            *host.lookup_probe.lock().unwrap() = Some((path.clone(), seen));
+            drop(client);
+            observed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            server.shutdown().unwrap();
+        } else {
+            server.shutdown().unwrap();
+            drop(client);
+        }
+        assert!(!path.exists(), "disconnect={disconnect}");
+    }
+}
+
+#[test]
+fn synchronous_cancel_refuses_other_sessions_request() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut owner = security_client(server.endpoint());
+    let mut other = security_client(server.endpoint());
+    let root = security_root(&mut owner);
+    let mut notify = vec![0; 32];
+    p16(&mut notify, 0, 32);
+    p32(&mut notify, 4, 1024);
+    p64(&mut notify, 8, root);
+    p64(&mut notify, 16, root);
+    p32(&mut notify, 24, 1);
+    let pending = owner.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let message = owner.id - 1;
+
+    let mut packet = vec![0; 68];
+    packet[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut packet, 4, 64);
+    p16(&mut packet, 12, 12);
+    p32(&mut packet, 16, 8);
+    p64(&mut packet, 24, message);
+    p32(&mut packet, 36, other.tree);
+    p64(&mut packet, 40, other.session);
+    p16(&mut packet, 64, 4);
+    signature(&mut packet, &other.key.unwrap());
+    other.stream.write_all(&[0, 0, 0, 68]).unwrap();
+    other.stream.write_all(&packet).unwrap();
+
+    let timeout = Some(std::time::Duration::from_millis(250));
+    owner.stream.set_read_timeout(timeout).unwrap();
+    other.stream.set_read_timeout(timeout).unwrap();
+    let mut byte = [0];
+    for client in [&mut owner, &mut other] {
+        assert!(matches!(
+            client.stream.read(&mut byte),
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        ));
+    }
+    owner
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    cancel(&mut owner, message, u64at(&pending, 32));
+    let canceled = receive_async(&mut owner);
+    assert_eq!(u64at(&canceled, 24), message);
+    assert_eq!(u32at(&canceled, 8), 0xc0000120);
+    other.stream.set_read_timeout(None).unwrap();
+    assert_eq!(u32at(&other.call(13, &[4, 0, 0, 0]), 8), 0);
+}
