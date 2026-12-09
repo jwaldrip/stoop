@@ -949,6 +949,13 @@ impl Host for UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        if matches!(&kind, NewKind::File { .. })
+            && old
+                .as_ref()
+                .is_some_and(|stat| stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return Err(errno(libc::EEXIST));
+        }
         let parent_id = table.get(dir)?.identity;
         let change = self.before_change(
             &alias,

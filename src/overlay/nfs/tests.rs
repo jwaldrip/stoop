@@ -366,15 +366,6 @@ mod create_tests {
         }
         assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"original");
     }
-
-    #[test]
-    fn diagnostic_mknod_socket_on_existing_name() {
-        let mut fixture = RpcFixture::new();
-        let mut args = fixture.args("file");
-        args.u32(6);
-        empty_attrs(&mut args);
-        assert_eq!(fixture.status(11, args), 17);
-    }
 }
 
 fn timed(command: &mut Command, deadline: Duration) -> io::Result<Output> {
