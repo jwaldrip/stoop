@@ -7,13 +7,35 @@ use std::sync::{
     Mutex,
 };
 
-#[derive(Clone)]
 struct Lock {
     node: Node,
     owner: u64,
     offset: u64,
     length: u64,
     exclusive: bool,
+}
+#[cfg(test)]
+thread_local! {
+    static LOCK_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Clone for Lock {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        LOCK_CLONES.with(|count| count.set(count.get() + 1));
+        Self {
+            node: self.node,
+            owner: self.owner,
+            offset: self.offset,
+            length: self.length,
+            exclusive: self.exclusive,
+        }
+    }
+}
+#[derive(Default)]
+struct Held {
+    by_node: HashMap<Node, Vec<Lock>>,
+    count: usize,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Element {
@@ -70,7 +92,7 @@ fn link_pending(opens: &Opens, link: u64) -> bool {
 pub(super) struct Locks {
     next: AtomicU64,
     generation: AtomicU64,
-    held: Mutex<Vec<Lock>>,
+    held: Mutex<Held>,
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
     events: Mutex<VecDeque<(u64, u32, String, u32)>>,
@@ -80,7 +102,7 @@ impl Locks {
         Self {
             next: AtomicU64::new(1),
             generation: AtomicU64::new(0),
-            held: Mutex::new(Vec::new()),
+            held: Mutex::new(Held::default()),
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
             events: Mutex::new(VecDeque::new()),
@@ -191,7 +213,9 @@ impl Locks {
     }
     pub(super) fn rebind(&self, owner: u64, node: Node) {
         let mut opens = self.opens.lock().unwrap();
+        let mut old_node = None;
         if let Some(open) = opens.entries.iter_mut().find(|open| open.owner == owner) {
+            old_node = Some(open.node);
             open.node = node;
             let link = open.link;
             if let Some(value) = opens.links.get_mut(&link) {
@@ -199,23 +223,45 @@ impl Locks {
             }
         }
         drop(opens);
-        for lock in self
-            .held
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .filter(|lock| lock.owner == owner)
-        {
-            lock.node = node;
+        let Some(old_node) = old_node.filter(|old| *old != node) else {
+            return;
+        };
+        let mut held = self.held.lock().unwrap();
+        let mut remaining = Vec::new();
+        let mut moved = Vec::new();
+        for mut lock in held.by_node.remove(&old_node).unwrap_or_default() {
+            if lock.owner == owner {
+                lock.node = node;
+                moved.push(lock);
+            } else {
+                remaining.push(lock);
+            }
+        }
+        if !remaining.is_empty() {
+            held.by_node.insert(old_node, remaining);
+        }
+        if !moved.is_empty() {
+            held.by_node.entry(node).or_default().extend(moved);
         }
     }
     pub(super) fn release(&self, owner: u64) -> Vec<Pending> {
-        self.held.lock().unwrap().retain(|lock| lock.owner != owner);
         let mut opens = self.opens.lock().unwrap();
         let Some(index) = opens.entries.iter().position(|open| open.owner == owner) else {
             return Vec::new();
         };
         let open = opens.entries.remove(index);
+        let mut held = self.held.lock().unwrap();
+        if let Some(locks) = held.by_node.get_mut(&open.node) {
+            let before = locks.len();
+            locks.retain(|lock| lock.owner != owner);
+            let removed = before - locks.len();
+            let empty = locks.is_empty();
+            held.count -= removed;
+            if empty {
+                held.by_node.remove(&open.node);
+            }
+        }
+        drop(held);
         if open.disposition || open.delete_on_close {
             if let Some(link) = opens.links.get_mut(&open.link) {
                 link.committed = true;
@@ -362,16 +408,23 @@ impl Locks {
         length: u64,
         write: bool,
     ) -> bool {
-        self.held.lock().unwrap().iter().any(|l| {
-            l.node == node
-                && ((l.owner != owner && (write || l.exclusive))
-                    || (l.owner == owner && write && !l.exclusive))
-                && overlap(l.offset, l.length, offset, length)
-        })
+        self.held
+            .lock()
+            .unwrap()
+            .by_node
+            .get(&node)
+            .is_some_and(|locks| {
+                locks.iter().any(|lock| {
+                    ((lock.owner != owner && (write || lock.exclusive))
+                        || (lock.owner == owner && write && !lock.exclusive))
+                        && overlap(lock.offset, lock.length, offset, length)
+                })
+            })
     }
     pub(super) fn apply(&self, node: Node, owner: u64, elements: &[Element]) -> Result<(), u32> {
         let mut held = self.held.lock().unwrap();
-        let mut next = held.clone();
+        let mut next = held.by_node.get(&node).cloned().unwrap_or_default();
+        let others = held.count - next.len();
         for e in elements {
             if e.unlock {
                 let Some(i) = next.iter().position(|l| {
@@ -384,7 +437,7 @@ impl Locks {
                 };
                 next.remove(i);
             } else {
-                if next.len() >= 4096 {
+                if others + next.len() >= 4096 {
                     return Err(0xc000009a);
                 }
                 if next.iter().any(|l| {
@@ -403,7 +456,12 @@ impl Locks {
                 });
             }
         }
-        *held = next;
+        held.count = others + next.len();
+        if next.is_empty() {
+            held.by_node.remove(&node);
+        } else {
+            held.by_node.insert(node, next);
+        }
         Ok(())
     }
 }
@@ -431,5 +489,51 @@ mod tests {
         events.emit(0, "a\\sibling", 1);
         assert!(events.matches(after, 0, "a", 1, false));
         assert!(!events.matches(after, 0, "a\\nested", 1, true));
+    }
+
+    #[test]
+    fn locking_one_node_does_not_copy_other_nodes_locks() {
+        let locks = Locks::new();
+        let element = Element {
+            offset: 0,
+            length: 1,
+            exclusive: true,
+            unlock: false,
+        };
+        for node in 0..256 {
+            locks.apply(Node(node), node, &[element]).unwrap();
+        }
+        LOCK_CLONES.with(|count| count.set(0));
+        locks.apply(Node(1000), 1000, &[element]).unwrap();
+        assert_eq!(LOCK_CLONES.with(|count| count.get()), 0);
+        assert!(locks.conflicts(Node(1000), 2000, 0, 1, true));
+    }
+
+    #[test]
+    fn lock_budget_is_global_and_failed_batches_are_atomic() {
+        let locks = Locks::new();
+        let lock = Element {
+            offset: 0,
+            length: 1,
+            exclusive: true,
+            unlock: false,
+        };
+        for node in 0..4096 {
+            locks.apply(Node(node), node, &[lock]).unwrap();
+        }
+        assert_eq!(locks.apply(Node(5000), 5000, &[lock]), Err(0xc000009a));
+        let unlock = Element {
+            unlock: true,
+            ..lock
+        };
+        let missing = Element {
+            offset: 2,
+            ..unlock
+        };
+        assert_eq!(locks.apply(Node(0), 0, &[unlock, missing]), Err(0xc000007e));
+        assert!(locks.conflicts(Node(0), 5000, 0, 1, true));
+        locks.apply(Node(0), 0, &[unlock]).unwrap();
+        locks.apply(Node(5000), 5000, &[lock]).unwrap();
+        assert!(locks.conflicts(Node(5000), 0, 0, 1, true));
     }
 }
