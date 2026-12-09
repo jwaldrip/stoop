@@ -219,6 +219,13 @@ impl Proof {
             &self.provenance,
         ))
         .expect("proof fields serialize");
+        if let Some(view) = &self.view {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"view\":");
+            serde_json::to_writer(&mut bytes, view).expect("overlay view serializes");
+            bytes.extend_from_slice(b"}]");
+        }
         if let Some(relevance) = &self.env_relevance {
             let closing = bytes.pop();
             debug_assert_eq!(closing, Some(b']'));
@@ -1765,6 +1772,21 @@ mod tests {
             2,
             "network options were not kept separately"
         );
+    }
+
+    #[test]
+    fn overlay_view_is_bound_to_proof_identity() {
+        let legacy = legacy_proof();
+        let mut overlay = legacy.clone();
+        overlay.view = Some("view-a".into());
+        let mut other = overlay.clone();
+        other.view = Some("view-b".into());
+        assert_ne!(legacy.digest(), overlay.digest());
+        assert_ne!(overlay.digest(), other.digest());
+        assert_ne!(legacy.signature("key"), overlay.signature("key"));
+        assert_ne!(overlay.signature("key"), other.signature("key"));
+        assert!(!same_proof(&legacy, &overlay));
+        assert!(!same_proof(&overlay, &other));
     }
 
     #[test]

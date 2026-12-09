@@ -44,6 +44,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 ## How it works
 
 1. Watch: The command runs through an overlay filesystem on Linux or macOS, or under a system-call tracer when selected or when automatic overlay startup fails. The overlay records reads through its observed roots.
+   The observed view includes the checkout and selected tool-cache roots; reads outside those roots, network traffic, time, and randomness are not tracked. Unit-mode execution uses the existing tracer.
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
 4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, or a read of `.git` makes the command run without recording a proof. Network use is untracked by the overlay.

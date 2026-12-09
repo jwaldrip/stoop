@@ -498,20 +498,27 @@ fn mount_table() -> io::Result<Vec<libc::statfs>> {
     if count < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut entries = Vec::<libc::statfs>::with_capacity(count as usize + 16);
-    let capacity = entries.capacity();
-    let size = capacity
-        .checked_mul(std::mem::size_of::<libc::statfs>())
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| io::Error::other("mount table too large"))?;
-    let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-    if got < 0 {
-        return Err(io::Error::last_os_error());
+    let mut wanted = count as usize + 16;
+    loop {
+        let mut entries = Vec::<libc::statfs>::with_capacity(wanted);
+        let capacity = entries.capacity();
+        let size = capacity
+            .checked_mul(std::mem::size_of::<libc::statfs>())
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| io::Error::other("mount table too large"))?;
+        let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if got as usize >= capacity {
+            wanted = capacity
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::other("mount table too large"))?;
+            continue;
+        }
+        unsafe { entries.set_len(got as usize) };
+        return Ok(entries);
     }
-    unsafe {
-        entries.set_len((got as usize).min(capacity));
-    }
-    Ok(entries)
 }
 
 fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
