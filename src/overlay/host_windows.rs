@@ -38,6 +38,25 @@ struct FileIdInfo {
     file_id: [u8; 16],
 }
 
+#[repr(C)]
+struct FileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    attributes: u32,
+}
+
+/// The shared Windows `identity::file_stat` has no file ID. The host must compare these
+/// handle-based identities before writes and at finish, and veto changed inputs itself.
+#[derive(Debug, Eq, PartialEq)]
+struct ObservedIdentity {
+    id: FileIdInfo,
+    size: u64,
+    write_time: i64,
+    change_time: i64,
+}
+
 #[link(name = "ntdll")]
 extern "system" {
     fn NtCreateFile(
@@ -155,6 +174,33 @@ fn file_id(file: &File) -> io::Result<FileIdInfo> {
     }
 }
 
+fn observe_identity(file: &File) -> io::Result<ObservedIdentity> {
+    let mut basic = FileBasicInfo {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        attributes: 0,
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            0,
+            (&mut basic as *mut FileBasicInfo).cast(),
+            size_of::<FileBasicInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ObservedIdentity {
+        id: file_id(file)?,
+        size: file.metadata()?.len(),
+        write_time: basic.last_write_time,
+        change_time: basic.change_time,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +226,8 @@ mod tests {
             .unwrap();
         let opened = open_relative(&directory, OsStr::new("a"), 0x0010_0080, 1, 0).unwrap();
         let before = file_id(&opened).unwrap();
+        let first = observe_identity(&opened).unwrap();
+        assert_eq!(observe_identity(&opened).unwrap(), first);
         fs::rename(root.join("a"), root.join("b")).unwrap();
         assert_eq!(file_id(&opened).unwrap(), before);
         assert!(open_relative(&directory, OsStr::new("../b"), 0x0010_0080, 1, 0).is_err());
