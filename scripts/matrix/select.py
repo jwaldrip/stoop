@@ -34,14 +34,15 @@ def selection(event, repeats, tiers, extra_a, extra_b):
     names = [item["runner"] for item in linux + portable]
     if len(names) != len(set(names)):
         raise ValueError("runner labels must be distinct")
+    seed = [{**item, "modes": "ptrace,overlay" if item in linux else "overlay"}
+            for item in linux + [portable[0], portable[2]]]
     reuse = []
-    for item in linux + [portable[0], portable[2]]:
-        scenarios = ("fresh", "moved", "recloned") if item in linux else ("fresh",)
+    for item in seed:
+        scenarios = ("fresh", "moved", "recloned") if item["modes"] == "ptrace,overlay" else ("fresh",)
         for scenario in scenarios:
-            reuse.append({**item, "scenario": scenario,
-                          "modes": "ptrace,overlay" if item in linux else "overlay"})
+            reuse.append({**item, "scenario": scenario})
     return {"linux": linux, "portable": portable, "expected": names, "repeats": list(range(1, count + 1)),
-            "tiers": ",".join(values), "reuse": reuse}
+            "tiers": ",".join(values), "seed": seed, "reuse": reuse}
 
 
 def main():
