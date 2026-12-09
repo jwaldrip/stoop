@@ -112,7 +112,13 @@ pub struct Statfs {
 /// the host, so a failed or killed run leaves the real checkout as the command left it, which is
 /// what `Trace::priors` needs.
 pub trait Host: Send + Sync {
+    /// How many exports this host serves. Valid `root` arguments are `0..export_count()`;
+    /// protocol servers must reject any other index before calling `root`.
+    fn export_count(&self) -> u32 {
+        1
+    }
     /// The root of an export. Export 0 is the checkout; further exports are extra observed roots.
+    /// Callers pass an index below `export_count()`.
     fn root(&self, export: u32) -> Node;
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)>;
     fn getattr(&self, node: Node) -> io::Result<Attr>;
@@ -120,7 +126,9 @@ pub trait Host: Send + Sync {
     fn readlink(&self, node: Node) -> io::Result<OsString>;
     /// Reads up to `buf.len()` bytes at `offset`; the bool is true at end of file.
     fn read(&self, node: Node, offset: u64, buf: &mut [u8]) -> io::Result<(usize, bool)>;
-    /// Synchronous and write-through: the bytes are on the host when this returns.
+    /// Synchronous and write-through: the bytes are visible to every later host read when this
+    /// returns. It is not fsynced; the view lives for one stoop command, so crash durability is
+    /// not a goal and protocol servers may reply with the strongest stability class.
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr>;
     fn create(
         &self,
