@@ -122,6 +122,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             random[2].clamp(1, 254),
         )
     };
+    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
     let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
         let source = if build < 26100 {
             io::Error::new(
