@@ -219,6 +219,7 @@ pub trait Host: Send + Sync {
 **S4. run.rs integration.** Depends on S1.
 - Owns: trace/mod.rs, version.rs, proof.rs, run.rs, main.rs (doctor) and README.
 - Covers: observer selection (`auto`, `overlay`, `ptrace`, `dtrace`), the `view` and `contract` fields, the network contract, unit-mode refusal, and the shim footprint built from server-side writes (compose.rs:230-252).
+- Must apply the Unix `Host`'s hidden-name filter (its exported `hidden()` set) when validating overlay listings through `identity::matches`. `Host::list` omits those names from recorded listings, so comparing against the raw directory listing returns Changed: a safe false veto that S4 removes.
 - Done when:
   - record then skip works;
   - editing a recorded input forces a run, while editing an unrecorded file still skips;
