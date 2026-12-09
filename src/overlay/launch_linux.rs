@@ -121,11 +121,20 @@ impl Launcher for LinuxLauncher {
             .set_nonblocking(true)
             .map_err(|e| failure(e, false, false))?;
         let exe = std::env::current_exe().map_err(|e| failure(e, false, false))?;
+        // sudo resets the environment, so a test helper's control path travels as an argument of env.
+        #[cfg(test)]
+        let helper_env = format!(
+            "STOOP_LINUX_HELPER_PATH={}",
+            dir.0.join("control").display()
+        );
         let mut command = if unsafe { libc::geteuid() } == 0 {
             Command::new(&exe)
         } else {
             let mut c = Command::new("sudo");
-            c.arg("-n").arg(&exe);
+            c.arg("-n");
+            #[cfg(test)]
+            c.arg("env").arg(helper_env);
+            c.arg(&exe);
             c
         };
         #[cfg(test)]
