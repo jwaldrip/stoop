@@ -6935,7 +6935,7 @@ fn set_launch_kind(kind: Launch) {
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
         || (options.observer == Observer::Auto
-            && cfg!(any(target_os = "macos", target_os = "linux")))
+            && cfg!(any(target_os = "macos", target_os = "linux", windows)))
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -6951,8 +6951,10 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => cfg!(any(target_os = "macos", target_os = "linux")) || trace::supported(),
-        Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux")),
+        Observer::Auto => {
+            cfg!(any(target_os = "macos", target_os = "linux", windows)) || trace::supported()
+        }
+        Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {
             #[cfg(target_os = "macos")]
@@ -6969,14 +6971,14 @@ fn observer_available(options: &Opts) -> bool {
 
 fn observer_matches(cx: &RunCx<'_>, proof: &Proof) -> bool {
     if overlay_requested(cx.o) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             return proof.provenance.as_ref() == Some(&trace::Provenance::overlay())
                 && overlay_view(cx.root, cx.store.path())
                     .ok()
                     .is_some_and(|view| proof.view.as_deref() == Some(view.hash.as_str()));
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             return false;
         }
@@ -6997,14 +6999,14 @@ fn observer_matches(cx: &RunCx<'_>, proof: &Proof) -> bool {
     proof.provenance.as_ref().is_some_and(|p| p.is_current()) && observer_available(cx.o)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct OverlayView {
     roots: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
     hash: String,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
     if roots
         .iter()
@@ -7022,9 +7024,12 @@ fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
     true
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])?;
     let root = std::fs::canonicalize(root)?;
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -7084,8 +7089,22 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         let metadata = std::fs::metadata(path)?;
         hash.update(&(path.as_os_str().as_encoded_bytes().len() as u64).to_le_bytes());
         hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&metadata.dev().to_le_bytes());
-        hash.update(&metadata.ino().to_le_bytes());
+        #[cfg(unix)]
+        {
+            hash.update(&metadata.dev().to_le_bytes());
+            hash.update(&metadata.ino().to_le_bytes());
+        }
+        #[cfg(windows)]
+        let _ = metadata;
+    }
+    #[cfg(windows)]
+    {
+        crate::overlay::launch_windows::sweep(&roots)?;
+        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone())?;
+        for (volume, id) in host.root_identities() {
+            hash.update(&volume.to_le_bytes());
+            hash.update(&id);
+        }
     }
     for path in &hidden {
         hash.update(&(path.as_os_str().as_encoded_bytes().len() as u64).to_le_bytes());
@@ -7098,7 +7117,7 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn overlay_result(
     result: Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
     shutdown: std::io::Result<()>,
@@ -7215,6 +7234,65 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     Ok(trace)
 }
 
+#[cfg(windows)]
+fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
+    use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
+    use crate::overlay::Host;
+
+    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])?;
+    let view = overlay_view(real_root, cx.store.path())?;
+    crate::overlay::launch_windows::sweep(&view.roots)?;
+    let host = Arc::new(crate::overlay::host_windows::WindowsHost::new(
+        &view.roots,
+        view.hidden.clone(),
+    )?);
+    let server_host: Arc<dyn Host> = host.clone();
+    let spec = LaunchSpec {
+        argv: argv.to_vec(),
+        env: vec![],
+        cwd: cx.cwd.to_path_buf(),
+        roots: view
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(i, path)| ObservedRoot {
+                path: path.clone(),
+                export: i as u32,
+            })
+            .collect(),
+        hidden_paths: view.hidden,
+        stdin: StdioMode::Inherit,
+        stdout: StdioMode::Inherit,
+        stderr: StdioMode::Inherit,
+    };
+    let result = crate::overlay::launch_windows::launch(spec, server_host);
+    let hidden = host.hidden().clone();
+    let (status, mut refusal) = overlay_result(result, Ok(()))?;
+    let code = status.and_then(|status| status.code()).unwrap_or(1);
+    let mut trace = match Arc::try_unwrap(host) {
+        Ok(host) => host.finish(),
+        Err(_) => {
+            refusal = Some("overlay host remained in use after shutdown".into());
+            Trace::default()
+        }
+    };
+    trace.status = code;
+    trace.exit_kind = if status.is_some() {
+        trace::ExitKind::Exited
+    } else {
+        trace::ExitKind::Unknown
+    };
+    trace.overlay_hidden = hidden;
+    trace.overlay_roots = view.roots;
+    trace.overlay_view = Some(view.hash);
+    if let Some(reason) = refusal {
+        trace
+            .unsound
+            .push(format!("overlay teardown or observation failed: {reason}"));
+    }
+    Ok(trace)
+}
+
 /// One traced launch of `argv`; units omit the Git attribute snapshot.
 pub(crate) fn launch_traced(
     cx: &RunCx<'_>,
@@ -7273,7 +7351,7 @@ pub(crate) fn launch_traced(
                 )
             }
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) && matches!(kind, Launch::Whole) {
                 match launch_overlay(cx, argv, real_root) {
@@ -7289,7 +7367,7 @@ pub(crate) fn launch_traced(
                 legacy()
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             legacy()
         }
