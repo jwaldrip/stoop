@@ -2034,3 +2034,114 @@ fn clearing_one_disposition_preserves_other_open_delete_intents() {
         assert!(!host.root.join("shared.txt").exists());
     }
 }
+
+#[test]
+fn mixed_file_id_halves_cannot_close_an_open_handle() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("id.txt"), b"data").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, handle) = open_named(&mut client, "id.txt", 1);
+    assert_eq!(status, 0);
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, handle);
+    p64(&mut close, 16, handle ^ 1);
+    assert_eq!(u32at(&client.call(6, &close), 8), 0xc0000008);
+    assert_eq!(close_named(&mut client, handle), 0);
+}
+
+#[test]
+fn owner_cannot_write_through_its_own_shared_range_lock() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("locked.txt"), b"old").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, handle) = open_named(&mut client, "locked.txt", 1);
+    assert_eq!(status, 0);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, handle);
+    p64(&mut lock, 16, handle);
+    p64(&mut lock, 32, 1);
+    p32(&mut lock, 40, 0x11);
+    assert_eq!(u32at(&client.call(10, &lock), 8), 0);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, handle);
+    p64(&mut write, 24, handle);
+    write.push(b'X');
+    assert_eq!(u32at(&client.call(9, &write), 8), 0xc0000054);
+    assert_eq!(fs::read(host.root.join("locked.txt")).unwrap(), b"old");
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&client.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&client.call(9, &write), 8), 0);
+}
+
+#[test]
+fn rename_replacement_respects_destination_deny_delete() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("source.txt"), b"source").unwrap();
+    fs::write(host.root.join("destination.txt"), b"destination").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut source = security_client(server.endpoint());
+    let mut protected = security_client(server.endpoint());
+    let name = utf16("destination.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 1);
+    p32(&mut create, 32, 3);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend_from_slice(&name);
+    let reply = protected.call(5, &create);
+    assert_eq!(u32at(&reply, 8), 0);
+    let destination_id = u64at(&reply, 128);
+    let (status, source_id) = open_named(&mut source, "source.txt", 1);
+    assert_eq!(status, 0);
+    let mut set = vec![0; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 10;
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, source_id);
+    p64(&mut set, 24, source_id);
+    let mut body = vec![0; 20];
+    body[0] = 1;
+    p32(&mut body, 16, name.len() as u32);
+    body.extend(name);
+    p32(&mut set, 4, body.len() as u32);
+    set.extend(body);
+    assert_eq!(u32at(&source.call(17, &set), 8), 0xc0000043);
+    assert_eq!(
+        fs::read(host.root.join("destination.txt")).unwrap(),
+        b"destination"
+    );
+    assert_eq!(close_named(&mut protected, destination_id), 0);
+    assert_eq!(u32at(&source.call(17, &set), 8), 0);
+    assert_eq!(
+        fs::read(host.root.join("destination.txt")).unwrap(),
+        b"source"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn absolute_symlink_cannot_switch_exports() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.second.join("outside.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(host.second.join("outside.txt"), host.root.join("cross")).unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, _) = open_named(&mut client, "cross", 1);
+    assert_eq!(status, 0xc000003a);
+    assert_eq!(
+        fs::read(host.second.join("outside.txt")).unwrap(),
+        b"outside"
+    );
+}
