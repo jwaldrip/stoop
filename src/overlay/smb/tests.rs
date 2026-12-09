@@ -1103,3 +1103,102 @@ fn explicit_loopback_bind_uses_requested_address() {
     let _stream = TcpStream::connect(actual).unwrap();
     server.shutdown().unwrap();
 }
+
+fn open_named(c: &mut Client, name: &str, disposition: u32) -> (u32, u64) {
+    let name = utf16(name);
+    let mut body = vec![0; 56];
+    p16(&mut body, 0, 57);
+    body[3] = 9;
+    p32(&mut body, 24, 0x001f01ff);
+    p32(&mut body, 32, 7);
+    p32(&mut body, 36, disposition);
+    p32(&mut body, 40, 0x40);
+    p16(&mut body, 44, 120);
+    p16(&mut body, 46, name.len() as u16);
+    body.extend(name);
+    let reply = c.call(5, &body);
+    let status = u32at(&reply, 8);
+    (status, if status == 0 { u64at(&reply, 128) } else { 0 })
+}
+fn close_named(c: &mut Client, id: u64) -> u32 {
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, id);
+    p64(&mut close, 16, id);
+    u32at(&c.call(6, &close), 8)
+}
+fn rename_named(c: &mut Client, id: u64, target: &str) -> u32 {
+    let target = utf16(target);
+    let mut set = vec![0u8; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 10;
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, id);
+    p64(&mut set, 24, id);
+    let mut body = vec![0u8; 20];
+    p32(&mut body, 16, target.len() as u32);
+    body.extend(target);
+    p32(&mut set, 4, body.len() as u32);
+    set.extend(body);
+    u32at(&c.call(17, &set), 8)
+}
+fn delete_on_close_named(c: &mut Client, id: u64) -> u32 {
+    let mut set = vec![0u8; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 13;
+    p32(&mut set, 4, 1);
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, id);
+    p64(&mut set, 24, id);
+    set.push(1);
+    u32at(&c.call(17, &set), 8)
+}
+
+#[test]
+fn rename_updates_every_open_handle_on_the_node() {
+    let host = Arc::new(TempHost::new());
+    let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        };
+        assert!(client.setup(&endpoint.secret));
+        let path = utf16("\\\\localhost\\ovnfs");
+        let mut tree = vec![0; 8];
+        p16(&mut tree, 0, 9);
+        p16(&mut tree, 4, 72);
+        p16(&mut tree, 6, path.len() as u16);
+        tree.extend(path);
+        let reply = client.call(3, &tree);
+        assert_eq!(u32at(&reply, 8), 0);
+        client.tree = u32at(&reply, 36);
+        client
+    };
+    let mut a = connect();
+    let mut b = connect();
+    let (status, a_id) = open_named(&mut a, "old.txt", 5);
+    assert_eq!(status, 0);
+    let (status, b_id) = open_named(&mut b, "old.txt", 1);
+    assert_eq!(status, 0);
+    assert_eq!(rename_named(&mut b, b_id, "new.txt"), 0);
+    // A still holds the node that is now new.txt. Its delete-on-close must follow the node, and
+    // must not reach the unrelated file that now occupies the old name.
+    assert_eq!(delete_on_close_named(&mut a, a_id), 0);
+    fs::write(host.root.join("old.txt"), b"other").unwrap();
+    assert_eq!(close_named(&mut a, a_id), 0);
+    assert_eq!(close_named(&mut b, b_id), 0);
+    assert!(!host.root.join("new.txt").exists());
+    assert_eq!(fs::read(host.root.join("old.txt")).unwrap(), b"other");
+    server.shutdown().unwrap();
+}

@@ -435,6 +435,17 @@ impl Connection {
                         {
                             (0xc00000cc, error_body())
                         } else {
+                            if self.trees.len() >= 128 {
+                                return Ok(response(
+                                    raw,
+                                    0xc000009a,
+                                    &error_body(),
+                                    out_session,
+                                    out_tree,
+                                    self.key.as_ref(),
+                                    grant as u16,
+                                ));
+                            }
                             let Some(next) = self.next_tree.checked_add(1) else {
                                 return Err(io::Error::other("SMB tree identifier exhausted"));
                             };

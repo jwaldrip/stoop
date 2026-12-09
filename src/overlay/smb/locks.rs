@@ -42,6 +42,15 @@ struct Opens {
     pending: HashMap<Node, Pending>,
 }
 
+/// The name a node has in the shared namespace. Every tree's handles on one node read this, so a
+/// rename through one connection is seen by every other connection's handles.
+#[derive(Clone)]
+pub(super) struct Location {
+    pub parent: Node,
+    pub name: String,
+    pub path: String,
+}
+
 pub(super) struct Locks {
     next: AtomicU64,
     generation: AtomicU64,
@@ -49,6 +58,7 @@ pub(super) struct Locks {
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
     events: Mutex<VecDeque<(u64, u32, String, u32)>>,
+    locations: Mutex<HashMap<Node, Location>>,
 }
 impl Locks {
     pub(super) fn new() -> Self {
@@ -59,7 +69,14 @@ impl Locks {
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
             events: Mutex::new(VecDeque::new()),
+            locations: Mutex::new(HashMap::new()),
         }
+    }
+    pub(super) fn location(&self, node: Node) -> Option<Location> {
+        self.locations.lock().unwrap().get(&node).cloned()
+    }
+    pub(super) fn set_location(&self, node: Node, location: Location) {
+        self.locations.lock().unwrap().insert(node, location);
     }
     pub(super) fn allocate(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
@@ -173,6 +190,9 @@ impl Locks {
         share: u32,
     ) -> Result<(), u32> {
         let mut opens = self.opens.lock().unwrap();
+        if opens.entries.len() >= 4096 {
+            return Err(0xc000009a);
+        }
         if opens.pending.contains_key(&node) {
             return Err(0xc0000056);
         }
@@ -246,6 +266,9 @@ impl Locks {
                 };
                 next.remove(i);
             } else {
+                if next.len() >= 4096 {
+                    return Err(0xc000009a);
+                }
                 if next.iter().any(|l| {
                     l.node == node
                         && (l.exclusive || e.exclusive)

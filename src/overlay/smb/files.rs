@@ -1,4 +1,4 @@
-use super::locks::{Element, Locks, Pending};
+use super::locks::{Element, Location, Locks, Pending};
 use crate::overlay::{Attr, Host, Kind, Listing, NewKind, Node, SetAttr};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -194,6 +194,13 @@ impl Files {
             let id = get64(b, offset).ok_or(INVALID)?;
             if get64(b, offset + 8) != Some(id) {
                 return Err(BAD_HANDLE);
+            }
+            if let Some(o) = self.opened.get_mut(&id) {
+                if let Some(location) = self.locks.location(o.node) {
+                    o.parent = location.parent;
+                    o.name = location.name;
+                    o.path = location.path;
+                }
             }
         }
         match command {
@@ -1087,6 +1094,14 @@ impl Files {
                             }),
                         );
                     }
+                    self.locks.set_location(
+                        o.node,
+                        Location {
+                            parent: target,
+                            name: name.to_owned(),
+                            path: parts.join("\\"),
+                        },
+                    );
                 } else {
                     host.link(o.node, target, OsStr::new(name)).map_err(err)?;
                     manager.emit(o.export, &parts.join("\\"), if o.dir { 2 } else { 1 });
