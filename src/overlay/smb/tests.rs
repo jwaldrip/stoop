@@ -959,6 +959,24 @@ fn shared_open_and_delete_pending() {
     let message = a.id - 1;
     cancel(&mut a, message, u64at(&pending, 32));
     assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
+    p32(&mut notify, 24, 1);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    assert_eq!(u32at(&b.call(9, &write), 8), 0);
+    a.stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+        .unwrap();
+    let mut probe = [0; 1];
+    assert!(matches!(
+        a.stream.read(&mut probe).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    a.stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let message = a.id - 1;
+    cancel(&mut a, message, u64at(&pending, 32));
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
     let mut disposition_ex = vec![0; 32];
     p16(&mut disposition_ex, 0, 33);
     disposition_ex[2] = 1;

@@ -522,9 +522,6 @@ impl Connection {
             15 => (NOT_SUPPORTED, error_body()),
             _ => (NOT_SUPPORTED, error_body()),
         };
-        if status == 0 && matches!(command, 5 | 6 | 9 | 10 | 17) {
-            shared.locks.changed();
-        }
         Ok(response(
             raw,
             status,
@@ -584,6 +581,10 @@ enum WaitKind {
     },
     Notify {
         generation: u64,
+        export: u32,
+        directory: String,
+        filter: u32,
+        tree: bool,
     },
 }
 struct WaitRequest {
@@ -635,7 +636,16 @@ fn wait_request(
             break (0xc0000120, error_body());
         }
         match &wait.kind {
-            WaitKind::Notify { generation } if shared.locks.generation() != *generation => {
+            WaitKind::Notify {
+                generation,
+                export,
+                directory,
+                filter,
+                tree,
+            } if shared
+                .locks
+                .matches(*generation, *export, directory, *filter, *tree) =>
+            {
                 break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
             }
             WaitKind::Lock {
@@ -652,7 +662,6 @@ fn wait_request(
                 }
                 match shared.locks.apply(*node, *owner, elements) {
                     Ok(()) => {
-                        shared.locks.changed();
                         break (0, vec![4, 0, 0, 0]);
                     }
                     Err(0xc0000055) => {}
@@ -842,7 +851,13 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                             files,
                         }),
                     ) => match files.notify_node(&resolved[64..]) {
-                        Ok(_) => Some(WaitKind::Notify { generation }),
+                        Ok((export, directory, filter, tree)) => Some(WaitKind::Notify {
+                            generation,
+                            export,
+                            directory,
+                            filter,
+                            tree,
+                        }),
                         Err(error) => {
                             let credits = le16(&reply, 14).unwrap();
                             reply = response(

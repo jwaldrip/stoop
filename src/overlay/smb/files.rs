@@ -188,6 +188,11 @@ impl Files {
                 if let Some(pending) = manager.release(id) {
                     host.remove(pending.parent, &pending.name, pending.directory)
                         .map_err(err)?;
+                    manager.emit(
+                        pending.export,
+                        &pending.path,
+                        if pending.directory { 2 } else { 1 },
+                    );
                 }
                 let mut r = vec![0; 60];
                 p16(&mut r, 0, 60);
@@ -264,7 +269,15 @@ impl Files {
                 {
                     return Err(0xc0000054);
                 }
-                host.write(o.node, off, data).map_err(err)?;
+                let old = host.getattr(o.node).map_err(err)?;
+                let updated = host.write(o.node, off, data).map_err(err)?;
+                if n != 0 {
+                    self.locks.emit(
+                        o.export,
+                        &o.path,
+                        0x10 | if old.size != updated.size { 0x8 } else { 0 },
+                    );
+                }
                 let mut r = vec![0; 16];
                 p16(&mut r, 0, 17);
                 p32(&mut r, 4, n as u32);
@@ -320,7 +333,7 @@ impl Files {
         }
         Ok((o.node, owner, elements, immediate))
     }
-    pub(super) fn notify_node(&self, b: &[u8]) -> Result<Node, u32> {
+    pub(super) fn notify_node(&self, b: &[u8]) -> Result<(u32, String, u32, bool), u32> {
         if b.len() < 32 || get16(b, 0) != Some(32) || get32(b, 4).unwrap_or(0) == 0 {
             return Err(INVALID);
         }
@@ -331,7 +344,12 @@ impl Files {
         if open.access & 1 == 0 {
             return Err(0xc0000022);
         }
-        Ok(open.node)
+        let flags = get16(b, 2).ok_or(INVALID)?;
+        let filter = get32(b, 24).ok_or(INVALID)?;
+        if flags & !1 != 0 || filter == 0 || filter & !0xfff != 0 {
+            return Err(INVALID);
+        }
+        Ok((open.export, open.path.clone(), filter, flags & 1 != 0))
     }
     fn create(&mut self, raw: &[u8], host: &dyn Host, export: u32) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
@@ -445,8 +463,20 @@ impl Files {
                     parent,
                     name: name.into(),
                     directory: attr.kind == Kind::Dir,
+                    export: resolved.export,
+                    path: resolved.canonical.clone(),
                 }),
             );
+        }
+        if action == 2 {
+            manager.emit(
+                resolved.export,
+                &resolved.canonical,
+                if attr.kind == Kind::Dir { 2 } else { 1 },
+            );
+        }
+        if truncate {
+            manager.emit(resolved.export, &resolved.canonical, 0x18);
         }
         self.opened.insert(
             id,
@@ -569,6 +599,7 @@ impl Files {
                 }
                 manager.rebind(id, node);
                 o.node = node;
+                manager.emit(o.export, &o.path, 0x4);
                 Vec::new()
             }
             _ => return Err(NOT_SUPPORTED),
@@ -921,6 +952,7 @@ impl Files {
                     },
                 )
                 .map_err(err)?;
+                manager.emit(o.export, &o.path, 0x3c);
             }
             10 | 11 | 65 => {
                 if o.access & 0x10000 == 0 {
@@ -961,9 +993,11 @@ impl Files {
                 if matches!(b[3], 10 | 65) {
                     host.rename(o.parent, OsStr::new(&o.name), target, OsStr::new(name))
                         .map_err(err)?;
+                    manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
                     o.parent = target;
                     o.name = name.to_owned();
                     o.path = parts.join("\\");
+                    manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
                     if manager.is_pending(o.node) {
                         manager.pending(
                             o.node,
@@ -971,11 +1005,14 @@ impl Files {
                                 parent: target,
                                 name: name.into(),
                                 directory: o.dir,
+                                export: o.export,
+                                path: o.path.clone(),
                             }),
                         );
                     }
                 } else {
                     host.link(o.node, target, OsStr::new(name)).map_err(err)?;
+                    manager.emit(o.export, &parts.join("\\"), if o.dir { 2 } else { 1 });
                 }
             }
             13 => {
@@ -992,6 +1029,8 @@ impl Files {
                             parent: o.parent,
                             name: o.name.clone().into(),
                             directory: o.dir,
+                            export: o.export,
+                            path: o.path.clone(),
                         })
                     } else {
                         None
@@ -1009,6 +1048,7 @@ impl Files {
                 if flags & 1 != 0 && flags & 2 != 0 {
                     host.remove(o.parent, OsStr::new(&o.name), o.dir)
                         .map_err(err)?;
+                    manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
                     manager.pending(o.node, None);
                 } else {
                     manager.pending(
@@ -1018,6 +1058,8 @@ impl Files {
                                 parent: o.parent,
                                 name: o.name.clone().into(),
                                 directory: o.dir,
+                                export: o.export,
+                                path: o.path.clone(),
                             })
                         } else {
                             None
@@ -1041,6 +1083,7 @@ impl Files {
                     },
                 )
                 .map_err(err)?;
+                manager.emit(o.export, &o.path, 0x18);
             }
             _ => return Err(NOT_SUPPORTED),
         }
@@ -1054,9 +1097,17 @@ impl Drop for Files {
         let _guard = manager.namespace.lock().unwrap();
         for id in self.opened.keys() {
             if let Some(pending) = manager.release(*id) {
-                let _ = self
+                if self
                     .host
-                    .remove(pending.parent, &pending.name, pending.directory);
+                    .remove(pending.parent, &pending.name, pending.directory)
+                    .is_ok()
+                {
+                    manager.emit(
+                        pending.export,
+                        &pending.path,
+                        if pending.directory { 2 } else { 1 },
+                    );
+                }
             }
         }
     }

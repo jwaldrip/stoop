@@ -1,5 +1,6 @@
 use crate::overlay::Node;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -26,6 +27,8 @@ pub(super) struct Pending {
     pub parent: Node,
     pub name: OsString,
     pub directory: bool,
+    pub export: u32,
+    pub path: String,
 }
 struct Open {
     node: Node,
@@ -45,6 +48,7 @@ pub(super) struct Locks {
     held: Mutex<Vec<Lock>>,
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
+    events: Mutex<VecDeque<(u64, u32, String, u32)>>,
 }
 impl Locks {
     pub(super) fn new() -> Self {
@@ -54,6 +58,7 @@ impl Locks {
             held: Mutex::new(Vec::new()),
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
+            events: Mutex::new(VecDeque::new()),
         }
     }
     pub(super) fn allocate(&self) -> u64 {
@@ -62,8 +67,47 @@ impl Locks {
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-    pub(super) fn changed(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
+    pub(super) fn emit(&self, export: u32, path: &str, filter: u32) {
+        let mut events = self.events.lock().unwrap();
+        let sequence = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        events.push_back((sequence, export, path.to_owned(), filter));
+        if events.len() > 4096 {
+            events.pop_front();
+        }
+    }
+    pub(super) fn matches(
+        &self,
+        since: u64,
+        export: u32,
+        directory: &str,
+        filter: u32,
+        tree: bool,
+    ) -> bool {
+        let events = self.events.lock().unwrap();
+        if events
+            .front()
+            .is_some_and(|e| since.saturating_add(1) < e.0)
+        {
+            return true;
+        }
+        events
+            .iter()
+            .any(|(sequence, event_export, path, event_filter)| {
+                if *sequence <= since || *event_export != export || filter & event_filter == 0 {
+                    return false;
+                }
+                let rest = if directory.is_empty() {
+                    path.as_str()
+                } else if let Some(rest) = path
+                    .strip_prefix(directory)
+                    .and_then(|s| s.strip_prefix('\\'))
+                {
+                    rest
+                } else {
+                    return false;
+                };
+                !rest.is_empty() && (tree || !rest.contains('\\'))
+            })
     }
     pub(super) fn owns(&self, node: Node, owner: u64) -> bool {
         self.opens
@@ -216,4 +260,27 @@ impl Locks {
 }
 fn overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
     al != 0 && bl != 0 && if a <= b { b - a < al } else { a - b < bl }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifications_filter_export_directory_depth_and_kind() {
+        let events = Locks::new();
+        let start = events.generation();
+        events.emit(0, "a\\nested\\file", 0x18);
+        assert!(!events.matches(start, 1, "a", 0x18, true));
+        assert!(!events.matches(start, 0, "b", 0x18, true));
+        assert!(!events.matches(start, 0, "a", 1, true));
+        assert!(!events.matches(start, 0, "a", 0x18, false));
+        assert!(events.matches(start, 0, "a", 0x18, true));
+        assert!(events.matches(start, 0, "a\\nested", 0x18, false));
+        let after = events.generation();
+        assert!(!events.matches(after, 0, "a", 0x18, true));
+        events.emit(0, "a\\sibling", 1);
+        assert!(events.matches(after, 0, "a", 1, false));
+        assert!(!events.matches(after, 0, "a\\nested", 1, true));
+    }
 }
