@@ -1,6 +1,6 @@
 //! NFSv3 namespace operations.
 
-use crate::overlay::{NewKind, Node, SetAttr};
+use crate::overlay::{Host, NewKind, Node, SetAttr};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
