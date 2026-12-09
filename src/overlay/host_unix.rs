@@ -817,7 +817,7 @@ impl Host for UnixHost {
             self.commit_once(&mut changes);
             pos += n as usize;
         }
-        file.sync_all()?;
+        // Completed pwrite calls are visible to host reads; crash durability is not required.
         attrs(&stat_fd(&file)?)
     }
 
@@ -1053,8 +1053,23 @@ impl Host for UnixHost {
         Ok(())
     }
 
-    #[allow(clippy::unnecessary_cast)]
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
+        self.rename_flags(from_dir, from, to_dir, to, 0)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn rename_flags(
+        &self,
+        from_dir: Node,
+        from: &OsStr,
+        to_dir: Node,
+        to: &OsStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        // Linux RENAME_EXCHANGE cannot be combined with NOREPLACE or WHITEOUT.
+        if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) {
+            return Err(errno(libc::EINVAL));
+        }
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
             return Err(errno(libc::EXDEV));
@@ -1084,35 +1099,78 @@ impl Host for UnixHost {
             Some(table.get(to_dir)?.identity),
             false,
         );
-        syscall_result(unsafe {
-            libc::renameat(
-                source.parent.as_raw_fd(),
-                source.name.as_ptr(),
-                target.parent.as_raw_fd(),
-                target.name.as_ptr(),
-            )
-        })?;
+        let result = if flags == 0 {
+            unsafe {
+                libc::renameat(
+                    source.parent.as_raw_fd(),
+                    source.name.as_ptr(),
+                    target.parent.as_raw_fd(),
+                    target.name.as_ptr(),
+                )
+            }
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                unsafe {
+                    libc::renameat2(
+                        source.parent.as_raw_fd(),
+                        source.name.as_ptr(),
+                        target.parent.as_raw_fd(),
+                        target.name.as_ptr(),
+                        flags,
+                    )
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if flags & 4 != 0 {
+                    return Err(errno(libc::EOPNOTSUPP));
+                }
+                let native = if flags == 1 {
+                    libc::RENAME_EXCL
+                } else {
+                    libc::RENAME_SWAP
+                };
+                unsafe {
+                    libc::renameatx_np(
+                        source.parent.as_raw_fd(),
+                        source.name.as_ptr(),
+                        target.parent.as_raw_fd(),
+                        target.name.as_ptr(),
+                        native,
+                    )
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                return Err(errno(libc::EOPNOTSUPP));
+            }
+        };
+        syscall_result(result)?;
         if target_stat.as_ref().is_some_and(|target| {
             (target.st_dev, target.st_ino) == (source_stat.st_dev, source_stat.st_ino)
         }) {
             return Ok(());
         }
         self.commit_changes(vec![source_change, target_change]);
-        if let Some(replaced) = target_stat {
-            let identity = (
-                table.get(to_dir)?.export,
-                replaced.st_dev as u64,
-                replaced.st_ino,
-            );
-            if let Some(node) = table.by_inode.get(&identity).copied() {
-                table
-                    .entries
-                    .get_mut(&node)
-                    .unwrap()
-                    .aliases
-                    .retain(|a| a.path != target.path);
-                if replaced.st_nlink <= 1 {
-                    table.by_inode.remove(&identity);
+        let exchange = flags & 2 != 0;
+        if !exchange {
+            if let Some(replaced) = target_stat {
+                let identity = (
+                    table.get(to_dir)?.export,
+                    replaced.st_dev as u64,
+                    replaced.st_ino,
+                );
+                if let Some(node) = table.by_inode.get(&identity).copied() {
+                    table
+                        .entries
+                        .get_mut(&node)
+                        .unwrap()
+                        .aliases
+                        .retain(|a| a.path != target.path);
+                    if replaced.st_nlink <= 1 {
+                        table.by_inode.remove(&identity);
+                    }
                 }
             }
         }
@@ -1124,8 +1182,14 @@ impl Host for UnixHost {
             for alias in &mut entry.aliases {
                 if alias.path == source.path {
                     *alias = target.clone();
+                } else if exchange && alias.path == target.path {
+                    *alias = source.clone();
                 } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
                     alias.path = target.path.join(suffix);
+                } else if exchange {
+                    if let Ok(suffix) = alias.path.strip_prefix(&target.path) {
+                        alias.path = source.path.join(suffix);
+                    }
                 }
             }
         }
@@ -1322,6 +1386,61 @@ mod host_tests {
         let trace = host.finish();
         assert_eq!(trace.priors["data"], expected);
         assert_eq!(std::fs::read(path).unwrap(), b"againal");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_no_replace_preserves_existing_target_and_records_success() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("source"), b"source").unwrap();
+        std::fs::write(f.0.join("target"), b"target").unwrap();
+        let original = crate::input::identify(&f.0.join("source"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("source")).unwrap();
+        let error = host
+            .rename_flags(root, OsStr::new("source"), root, OsStr::new("target"), 1)
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(f.0.join("source")).unwrap(), b"source");
+        assert_eq!(std::fs::read(f.0.join("target")).unwrap(), b"target");
+        host.rename_flags(root, OsStr::new("source"), root, OsStr::new("new"), 1)
+            .unwrap();
+        assert_eq!(host.lookup(root, OsStr::new("new")).unwrap().0, node);
+        assert_eq!(std::fs::read(f.0.join("new")).unwrap(), b"source");
+        let trace = host.finish();
+        assert_eq!(trace.priors["source"], original);
+        assert_eq!(trace.priors["new"], "a");
+        assert!(!trace.priors.contains_key("target"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_exchange_updates_both_directory_subtrees_and_priors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("left")).unwrap();
+        std::fs::create_dir(f.0.join("right")).unwrap();
+        std::fs::write(f.0.join("left/file"), b"left").unwrap();
+        std::fs::write(f.0.join("right/file"), b"right").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let left = host.lookup(root, OsStr::new("left")).unwrap().0;
+        let right = host.lookup(root, OsStr::new("right")).unwrap().0;
+        let left_file = host.lookup(left, OsStr::new("file")).unwrap().0;
+        let right_file = host.lookup(right, OsStr::new("file")).unwrap().0;
+        host.rename_flags(root, OsStr::new("left"), root, OsStr::new("right"), 2)
+            .unwrap();
+        assert_eq!(host.lookup(root, OsStr::new("left")).unwrap().0, right);
+        assert_eq!(host.lookup(root, OsStr::new("right")).unwrap().0, left);
+        host.write(left_file, 0, b"L").unwrap();
+        host.write(right_file, 0, b"R").unwrap();
+        assert_eq!(std::fs::read(f.0.join("right/file")).unwrap(), b"Left");
+        assert_eq!(std::fs::read(f.0.join("left/file")).unwrap(), b"Right");
+        let trace = host.finish();
+        assert_eq!(trace.priors["left"], "d");
+        assert_eq!(trace.priors["right"], "d");
+        assert!(trace.file_command_writes.contains(&f.0.join("left")));
+        assert!(trace.file_command_writes.contains(&f.0.join("right")));
     }
 
     #[test]

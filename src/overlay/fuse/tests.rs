@@ -306,6 +306,58 @@ fn separate_devices_serve_their_own_exports() {
 }
 
 #[test]
+fn rename2_preserves_atomic_flags_and_updates_exchanged_parents() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.0.join("left/source")).unwrap();
+    fs::create_dir_all(fixture.0.join("right/target")).unwrap();
+    fs::write(fixture.0.join("left/source/file"), b"left").unwrap();
+    fs::write(fixture.0.join("right/target/file"), b"right").unwrap();
+    let mut kernel = Kernel::new(fixture.host());
+    kernel.init();
+    let left = kernel.lookup(1, "left");
+    let right = kernel.lookup(1, "right");
+    let source = kernel.lookup(left, "source");
+    let target = kernel.lookup(right, "target");
+    let rename = |flags: u32| {
+        let mut body = words64(&[right]);
+        wire::put_u32(&mut body, flags);
+        wire::put_u32(&mut body, 0);
+        body.extend_from_slice(b"source\0target\0");
+        body
+    };
+    let id = kernel.send(45, left, &rename(1));
+    assert_eq!(kernel.recv(id).0, -libc::EEXIST);
+    assert_eq!(
+        fs::read(fixture.0.join("left/source/file")).unwrap(),
+        b"left"
+    );
+    assert_eq!(
+        fs::read(fixture.0.join("right/target/file")).unwrap(),
+        b"right"
+    );
+    kernel.call(45, left, &rename(2));
+    assert_eq!(kernel.lookup(right, "target"), source);
+    assert_eq!(kernel.lookup(left, "source"), target);
+    assert_eq!(
+        fs::read(fixture.0.join("left/source/file")).unwrap(),
+        b"right"
+    );
+    assert_eq!(
+        fs::read(fixture.0.join("right/target/file")).unwrap(),
+        b"left"
+    );
+    for (node, parent) in [(source, right), (target, left)] {
+        let handle = wire::get_u64(&kernel.call(27, node, &open_body()), 0).unwrap();
+        let page = kernel.call(28, node, &read_body(handle, 1, 32));
+        assert_eq!(dir_names(&page)[0].0, "..");
+        assert_eq!(wire::get_u64(&page, 0).unwrap(), parent);
+    }
+    let id = kernel.send(45, left, &rename(8));
+    assert_eq!(kernel.recv(id).0, -libc::EINVAL);
+    kernel.server.shutdown().unwrap();
+}
+
+#[test]
 fn kernel_reads_and_partial_directory_pages_reach_the_recorder() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("data"), b"recorded").unwrap();

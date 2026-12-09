@@ -339,13 +339,10 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         12 | 45 => {
             let target = get_u64(req.body, 0)?;
-            let offset = if req.opcode == 45 {
-                if get_u32(req.body, 8)? != 0 {
-                    return Err(errno(libc::EINVAL));
-                }
-                16
+            let (flags, offset) = if req.opcode == 45 {
+                (get_u32(req.body, 8)?, 16)
             } else {
-                8
+                (0, 8)
             };
             let names = wire::names(req.body.get(offset..).ok_or_else(wire::invalid)?, 2)?;
             let from = component(names[0])?;
@@ -353,9 +350,17 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             let from_dir = state.node(req.nodeid)?;
             let to_dir = state.node(target)?;
             let moved = state.host.lookup(from_dir, from).ok().map(|(node, _)| node);
-            state.host.rename(from_dir, from, to_dir, to)?;
+            let swapped = if flags & 2 != 0 {
+                state.host.lookup(to_dir, to).ok().map(|(node, _)| node)
+            } else {
+                None
+            };
+            state.host.rename_flags(from_dir, from, to_dir, to, flags)?;
             if let Some(node) = moved {
                 state.move_parent(node, target);
+            }
+            if let Some(node) = swapped {
+                state.move_parent(node, req.nodeid);
             }
             Ok(Vec::new())
         }

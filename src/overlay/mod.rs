@@ -147,6 +147,22 @@ pub trait Host: Send + Sync {
     ) -> io::Result<(Node, Attr)>;
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()>;
+    /// Atomically rename with Linux RENAME_NOREPLACE, RENAME_EXCHANGE or RENAME_WHITEOUT flags.
+    /// Hosts that do not implement flagged renames reject them without changing either path.
+    fn rename_flags(
+        &self,
+        from_dir: Node,
+        from: &OsStr,
+        to_dir: Node,
+        to: &OsStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        if flags == 0 {
+            self.rename(from_dir, from, to_dir, to)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+    }
     fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr>;
     fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>>;
     fn statfs(&self) -> io::Result<Statfs>;
