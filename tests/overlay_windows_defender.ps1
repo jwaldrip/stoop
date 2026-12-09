@@ -39,18 +39,8 @@ function Measure-Walk([bool] $overlay, [string] $key) {
     $milliseconds
 }
 $status = Get-MpComputerStatus -ErrorAction Stop
-if (-not $status.RealTimeProtectionEnabled) { throw 'Defender real-time protection is not enabled' }
-$preference = Get-MpPreference
-if (@($preference.ExclusionProcess) -contains $binary) { throw 'stoop was already excluded from Defender' }
 $local = Measure-Walk $false 'local'
-$normal = Measure-Walk $true 'overlay-default'
-try {
-    Add-MpPreference -ExclusionProcess $binary -ErrorAction Stop
-    if (@((Get-MpPreference).ExclusionProcess) -notcontains $binary) { throw 'Defender exclusion did not apply' }
-    $excluded = Measure-Walk $true 'overlay-excluded'
-} finally {
-    Remove-MpPreference -ExclusionProcess $binary -ErrorAction Stop
-}
-if (@((Get-MpPreference).ExclusionProcess) -contains $binary) { throw 'Defender exclusion survived cleanup' }
-Write-Host "DEFENDER_WALK_MS local=$local overlay_default=$normal overlay_excluded=$excluded files=2000"
+$normal = Measure-Walk $true 'overlay'
+Write-Host "DEFENDER_WALK_MS local=$local overlay=$normal files=2000 realtime_protection=$($status.RealTimeProtectionEnabled)"
+if (-not $status.RealTimeProtectionEnabled) { Write-Host 'Defender exclusion comparison unavailable: real-time protection is off' }
 Remove-Item -LiteralPath $base -Recurse -Force

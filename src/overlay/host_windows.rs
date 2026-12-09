@@ -1366,6 +1366,22 @@ impl Host for WindowsHost {
         if previous_id == Some(source_id) {
             return Ok(());
         }
+        let target_directory = {
+            let table = self.table.lock().unwrap();
+            let entry = table.get(to_dir)?;
+            let alias = entry
+                .aliases
+                .first()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            if alias.name == "." {
+                OpenOptions::new()
+                    .access_mode(0x0010_00a6)
+                    .custom_flags(0x0200_0000)
+                    .open(&alias.path)?
+            } else {
+                open_relative(&alias.parent, &alias.name, 0x0010_00a6, 1, 1)?
+            }
+        };
         self.parent_change(&source, false);
         if source.path.parent() != target.path.parent() {
             self.parent_change(&target, false);
@@ -1373,7 +1389,7 @@ impl Host for WindowsHost {
         let source_change = self.before_change(&source, Some(&file), Some(source_parent), false);
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
-        if let Err(error) = named_info(&file, &target.parent, &target.name, 65, 3) {
+        if let Err(error) = named_info(&file, &target_directory, &target.name, 65, 3) {
             if std::env::var_os("STOOP_SMB_TRACE").is_some() {
                 eprintln!(
                     "stoop: Windows Host rename class=65 {} -> {} failed: {error}",
@@ -1382,7 +1398,7 @@ impl Host for WindowsHost {
                 );
             }
             if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
-                named_info(&file, &target.parent, &target.name, 10, 1).map_err(|fallback| {
+                named_info(&file, &target_directory, &target.name, 10, 1).map_err(|fallback| {
                     if std::env::var_os("STOOP_SMB_TRACE").is_some() {
                         eprintln!("stoop: Windows Host rename class=10 failed: {fallback}");
                     }
@@ -1722,6 +1738,29 @@ mod tests {
         let (node, attr) = host.lookup(host.root(0), OsStr::new("junction")).unwrap();
         assert_eq!(attr.kind, Kind::Symlink);
         assert!(!host.readlink(node).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_directory_with_open_child_and_file_replacement() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("from")).unwrap();
+        fs::write(fixture.0.join("from").join("child"), b"child").unwrap();
+        fs::write(fixture.0.join("first"), b"first").unwrap();
+        fs::write(fixture.0.join("second"), b"second").unwrap();
+        let host = fixture.host();
+        let root = host.root(0);
+        let (directory, _) = host.lookup(root, OsStr::new("from")).unwrap();
+        let (child, _) = host.lookup(directory, OsStr::new("child")).unwrap();
+        host.read(child, 0, &mut [0; 5]).unwrap();
+        host.rename(root, OsStr::new("from"), root, OsStr::new("to"))
+            .unwrap();
+        assert_eq!(
+            fs::read(fixture.0.join("to").join("child")).unwrap(),
+            b"child"
+        );
+        host.rename(root, OsStr::new("first"), root, OsStr::new("second"))
+            .unwrap();
+        assert_eq!(fs::read(fixture.0.join("second")).unwrap(), b"first");
     }
 
     #[test]
