@@ -295,6 +295,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         return 0;
     };
     let cmd = match first.to_str() {
+        #[cfg(target_os = "linux")]
+        Some("__sandbox") => return overlay::launch_linux::helper_main(),
         Some("-h") | Some("--help") | Some("help") => {
             print!("{HELP}");
             return 0;
