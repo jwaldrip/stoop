@@ -46,8 +46,18 @@ def selection(event, repeats, tiers, extra_a, extra_b):
         scenarios = ("fresh", "moved", "recloned") if item["modes"] == "ptrace,overlay" else ("fresh",)
         for scenario in scenarios:
             reuse.append({**item, "scenario": scenario})
-    return {"linux": linux, "portable": portable, "expected": names, "repeats": list(range(1, count + 1)),
-            "tiers": ",".join(values), "seed": seed, "reuse": reuse}
+    result = {"linux": linux, "portable": portable, "expected": names, "repeats": list(range(1, count + 1)),
+              "tiers": ",".join(values), "seed": seed, "reuse": reuse}
+    platforms = {"linux_x86": "matrix-bin-linux-x86_64", "linux_arm": "matrix-bin-linux-arm64",
+                 "mac_arm": "matrix-bin-macos-arm64", "mac_x86": "matrix-bin-macos-x86_64",
+                 "windows": "matrix-bin-windows-x86_64"}
+    for name, artifact in platforms.items():
+        if name.startswith("linux_"):
+            result[name] = [item for item in linux if item["artifact"] == artifact]
+        result["portable_" + name] = [item for item in portable if item["artifact"] == artifact]
+        result["seed_" + name] = [item for item in seed if item["artifact"] == artifact]
+        result["reuse_" + name] = [item for item in reuse if item["artifact"] == artifact]
+    return result
 
 
 def main():
