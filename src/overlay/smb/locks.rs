@@ -1,4 +1,6 @@
 use crate::overlay::Node;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
@@ -19,22 +21,103 @@ pub(super) struct Element {
     pub exclusive: bool,
     pub unlock: bool,
 }
+#[derive(Clone)]
+pub(super) struct Pending {
+    pub parent: Node,
+    pub name: OsString,
+    pub directory: bool,
+}
+struct Open {
+    node: Node,
+    owner: u64,
+    access: u32,
+    share: u32,
+}
+#[derive(Default)]
+struct Opens {
+    entries: Vec<Open>,
+    pending: HashMap<Node, Pending>,
+}
+
 pub(super) struct Locks {
     next: AtomicU64,
     held: Mutex<Vec<Lock>>,
+    pub namespace: Mutex<()>,
+    opens: Mutex<Opens>,
 }
 impl Locks {
     pub(super) fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
             held: Mutex::new(Vec::new()),
+            namespace: Mutex::new(()),
+            opens: Mutex::new(Opens::default()),
         }
     }
     pub(super) fn allocate(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
-    pub(super) fn release(&self, owner: u64) {
-        self.held.lock().unwrap().retain(|x| x.owner != owner)
+    pub(super) fn release(&self, owner: u64) -> Option<Pending> {
+        self.held.lock().unwrap().retain(|x| x.owner != owner);
+        let mut opens = self.opens.lock().unwrap();
+        let index = opens.entries.iter().position(|x| x.owner == owner)?;
+        let node = opens.entries.remove(index).node;
+        if opens.entries.iter().any(|x| x.node == node) {
+            None
+        } else {
+            opens.pending.remove(&node)
+        }
+    }
+    pub(super) fn reserve(
+        &self,
+        node: Node,
+        owner: u64,
+        access: u32,
+        share: u32,
+    ) -> Result<(), u32> {
+        let mut opens = self.opens.lock().unwrap();
+        if opens.pending.contains_key(&node) {
+            return Err(0xc0000056);
+        }
+        fn mask(access: u32) -> u32 {
+            let mut mask = 0;
+            if access & (1 | 0x20) != 0 {
+                mask |= 1;
+            }
+            if access & (2 | 4) != 0 {
+                mask |= 2;
+            }
+            if access & 0x10000 != 0 {
+                mask |= 4;
+            }
+            mask
+        }
+        let requested = mask(access);
+        if opens
+            .entries
+            .iter()
+            .any(|o| o.node == node && (requested & !o.share != 0 || mask(o.access) & !share != 0))
+        {
+            return Err(0xc0000043);
+        }
+        opens.entries.push(Open {
+            node,
+            owner,
+            access,
+            share,
+        });
+        Ok(())
+    }
+    pub(super) fn pending(&self, node: Node, value: Option<Pending>) {
+        let mut opens = self.opens.lock().unwrap();
+        if let Some(value) = value {
+            opens.pending.insert(node, value);
+        } else {
+            opens.pending.remove(&node);
+        }
+    }
+    pub(super) fn is_pending(&self, node: Node) -> bool {
+        self.opens.lock().unwrap().pending.contains_key(&node)
     }
     pub(super) fn conflicts(
         &self,

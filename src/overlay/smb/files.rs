@@ -1,4 +1,4 @@
-use super::locks::{Element, Locks};
+use super::locks::{Element, Locks, Pending};
 use crate::overlay::{Attr, Host, Kind, Listing, NewKind, Node, SetAttr};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -138,6 +138,7 @@ fn response(data: &[u8]) -> Vec<u8> {
 }
 struct Open {
     node: Node,
+    export: u32,
     parent: Node,
     name: String,
     path: String,
@@ -146,16 +147,17 @@ struct Open {
     cursor: usize,
     listing: Option<Arc<Listing>>,
     pattern: String,
-    delete: bool,
 }
 pub(super) struct Files {
     locks: Arc<Locks>,
+    host: Arc<dyn Host>,
     opened: HashMap<u64, Open>,
 }
 impl Files {
-    pub(super) fn new(locks: Arc<Locks>) -> Self {
+    pub(super) fn new(locks: Arc<Locks>, host: Arc<dyn Host>) -> Self {
         Self {
             locks,
+            host,
             opened: HashMap::new(),
         }
     }
@@ -167,20 +169,22 @@ impl Files {
         &mut self,
         command: u16,
         raw: &[u8],
+        export: u32,
         host: &dyn Host,
     ) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
         match command {
-            5 => self.create(raw, host),
+            5 => self.create(raw, host, export),
             6 => {
                 if b.len() < 24 || get16(b, 0) != Some(24) {
                     return Err(INVALID);
                 }
                 let id = get64(b, 8).ok_or(INVALID)?;
-                let o = self.opened.remove(&id).ok_or(BAD_HANDLE)?;
-                self.locks.release(id);
-                if o.delete {
-                    host.remove(o.parent, OsStr::new(&o.name), o.dir)
+                let manager = Arc::clone(&self.locks);
+                let _guard = manager.namespace.lock().unwrap();
+                self.opened.remove(&id).ok_or(BAD_HANDLE)?;
+                if let Some(pending) = manager.release(id) {
+                    host.remove(pending.parent, &pending.name, pending.directory)
                         .map_err(err)?;
                 }
                 let mut r = vec![0; 60];
@@ -308,7 +312,7 @@ impl Files {
             _ => Err(NOT_SUPPORTED),
         }
     }
-    fn create(&mut self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
+    fn create(&mut self, raw: &[u8], host: &dyn Host, export: u32) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
         if b.len() < 56 || get16(b, 0) != Some(57) {
             return Err(INVALID);
@@ -333,7 +337,9 @@ impl Files {
         {
             return Err(INVALID);
         }
-        let mut parent = host.root(0);
+        let manager = Arc::clone(&self.locks);
+        let _guard = manager.namespace.lock().unwrap();
+        let mut parent = host.root(export);
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
             let (node, attr) = host.lookup(parent, OsStr::new(part)).map_err(err)?;
             if attr.kind != Kind::Dir {
@@ -344,6 +350,10 @@ impl Files {
         let name = parts.last().copied().unwrap_or("");
         let options = get32(b, 40).ok_or(INVALID)?;
         let disposition = get32(b, 36).ok_or(INVALID)?;
+        let share = get32(b, 32).ok_or(INVALID)?;
+        if share & !7 != 0 {
+            return Err(INVALID);
+        }
         let mut access = get32(b, 24).ok_or(INVALID)?;
         if access & (0x1000_0000 | 0x0200_0000) != 0 {
             access |= 0x001f_01ff;
@@ -367,7 +377,8 @@ impl Files {
             return Err(INVALID);
         }
         let mut action = 1u32;
-        let (node, attr) = if name.is_empty() {
+        let mut truncate = false;
+        let (node, mut attr) = if name.is_empty() {
             (parent, host.getattr(parent).map_err(err)?)
         } else {
             match host.lookup(parent, OsStr::new(name)) {
@@ -379,17 +390,9 @@ impl Files {
                         if attr.kind == Kind::Dir {
                             return Err(0xc00000ba);
                         }
-                        let a = host
-                            .setattr(
-                                node,
-                                &SetAttr {
-                                    size: Some(0),
-                                    ..Default::default()
-                                },
-                            )
-                            .map_err(err)?;
+                        truncate = true;
                         action = 3;
-                        (node, a)
+                        (node, attr)
                     } else {
                         (node, attr)
                     }
@@ -416,11 +419,41 @@ impl Files {
         if options & 0x40 != 0 && attr.kind == Kind::Dir {
             return Err(0xc00000ba);
         }
+        if name.is_empty() && options & 0x1000 != 0 {
+            return Err(0xc0000121);
+        }
         let id = self.locks.allocate();
+        manager.reserve(node, id, access, share)?;
+        if truncate {
+            match host.setattr(
+                node,
+                &SetAttr {
+                    size: Some(0),
+                    ..Default::default()
+                },
+            ) {
+                Ok(value) => attr = value,
+                Err(error) => {
+                    manager.release(id);
+                    return Err(err(error));
+                }
+            }
+        }
+        if options & 0x1000 != 0 {
+            manager.pending(
+                node,
+                Some(Pending {
+                    parent,
+                    name: name.into(),
+                    directory: attr.kind == Kind::Dir,
+                }),
+            );
+        }
         self.opened.insert(
             id,
             Open {
                 node,
+                export,
                 parent,
                 name: name.to_owned(),
                 path: parts.join("\\"),
@@ -429,7 +462,6 @@ impl Files {
                 cursor: 0,
                 listing: None,
                 pattern: "*".to_owned(),
-                delete: options & 0x1000 != 0,
             },
         );
         let mut out = vec![0; 88];
@@ -628,6 +660,7 @@ impl Files {
                 p64(&mut x, 0, a.used);
                 p64(&mut x, 8, a.size);
                 p32(&mut x, 16, a.nlink);
+                x[20] = u8::from(self.locks.is_pending(o.node));
                 x[21] = u8::from(o.dir);
                 x
             }
@@ -743,6 +776,8 @@ impl Files {
             .get(pos..pos.checked_add(n).ok_or(INVALID)?)
             .ok_or(INVALID)?;
         let id = get64(b, 16).ok_or(INVALID)?;
+        let manager = Arc::clone(&self.locks);
+        let _guard = manager.namespace.lock().unwrap();
         let o = self.opened.get_mut(&id).ok_or(BAD_HANDLE)?;
         if b[2] != 1 {
             return Err(NOT_SUPPORTED);
@@ -797,7 +832,7 @@ impl Files {
                 {
                     return Err(INVALID);
                 }
-                let mut target = host.root(0);
+                let mut target = host.root(o.export);
                 for part in &parts[..parts.len() - 1] {
                     let (node, attr) = host.lookup(target, OsStr::new(part)).map_err(err)?;
                     if attr.kind != Kind::Dir {
@@ -819,6 +854,16 @@ impl Files {
                     o.parent = target;
                     o.name = name.to_owned();
                     o.path = parts.join("\\");
+                    if manager.is_pending(o.node) {
+                        manager.pending(
+                            o.node,
+                            Some(Pending {
+                                parent: target,
+                                name: name.into(),
+                                directory: o.dir,
+                            }),
+                        );
+                    }
                 } else {
                     host.link(o.node, target, OsStr::new(name)).map_err(err)?;
                 }
@@ -830,7 +875,18 @@ impl Files {
                 if data.is_empty() {
                     return Err(INVALID);
                 }
-                o.delete = data[0] != 0
+                manager.pending(
+                    o.node,
+                    if data[0] != 0 {
+                        Some(Pending {
+                            parent: o.parent,
+                            name: o.name.clone().into(),
+                            directory: o.dir,
+                        })
+                    } else {
+                        None
+                    },
+                );
             }
             19 | 20 => {
                 let size = get64(data, 0).ok_or(INVALID)?;
@@ -857,8 +913,14 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
+        let manager = Arc::clone(&self.locks);
+        let _guard = manager.namespace.lock().unwrap();
         for id in self.opened.keys() {
-            self.locks.release(*id);
+            if let Some(pending) = manager.release(*id) {
+                let _ = self
+                    .host
+                    .remove(pending.parent, &pending.name, pending.directory);
+            }
         }
     }
 }

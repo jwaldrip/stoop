@@ -4,6 +4,7 @@ use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -166,13 +167,19 @@ fn signed(packet: &[u8], key: &[u8]) -> bool {
     #[allow(deprecated)]
     ring::constant_time::verify_slices_are_equal(&copy[48..64], &packet[48..64]).is_ok()
 }
+struct Tree {
+    export: Option<u32>,
+    files: super::files::Files,
+}
+
 struct Connection {
     negotiated: bool,
     pending: Option<Exchange>,
     session: u64,
     key: Option<[u8; 16]>,
-    tree: bool,
-    files: super::files::Files,
+    trees: HashMap<u32, Tree>,
+    next_tree: u32,
+    locks: Arc<super::locks::Locks>,
     credits: u32,
 }
 impl Connection {
@@ -182,8 +189,9 @@ impl Connection {
             pending: None,
             session: 0,
             key: None,
-            tree: false,
-            files: super::files::Files::new(locks),
+            trees: HashMap::new(),
+            next_tree: 1,
+            locks,
             credits: 1,
         }
     }
@@ -336,37 +344,78 @@ impl Connection {
                             .chunks_exact(2)
                             .map(|b| u16::from_le_bytes([b[0], b[1]]))
                             .collect();
-                        let path = String::from_utf16_lossy(&words);
-                        let share = path.rsplit('\\').next().unwrap_or("");
-                        if !path.starts_with("\\\\")
-                            || !(share.eq_ignore_ascii_case("ovnfs")
-                                || share.eq_ignore_ascii_case("IPC$"))
+                        let Ok(path) = String::from_utf16(&words) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid share name",
+                            ));
+                        };
+                        let parts: Vec<_> = path.split('\\').collect();
+                        let share = parts.last().copied().unwrap_or("");
+                        let lower = share.to_ascii_lowercase();
+                        let export = if lower == "ovnfs" {
+                            Some(0)
+                        } else {
+                            lower
+                                .strip_prefix("ovnfs-")
+                                .and_then(|n| n.parse::<u32>().ok())
+                                .filter(|&n| n > 0 && super::share_name(n) == lower)
+                        };
+                        let ipc = share.eq_ignore_ascii_case("IPC$");
+                        if parts.len() != 4
+                            || !parts[0].is_empty()
+                            || !parts[1].is_empty()
+                            || parts[2].is_empty()
+                            || (!ipc && export.is_none_or(|n| n >= shared.host.export_count()))
                         {
                             (0xc00000cc, error_body())
                         } else {
-                            self.tree = true;
-                            out_tree = if share.eq_ignore_ascii_case("IPC$") {
-                                2
-                            } else {
-                                1
+                            let Some(next) = self.next_tree.checked_add(1) else {
+                                return Err(io::Error::other("SMB tree identifier exhausted"));
                             };
+                            out_tree = self.next_tree;
+                            self.next_tree = next;
+                            self.trees.insert(
+                                out_tree,
+                                Tree {
+                                    export: if ipc { None } else { export },
+                                    files: super::files::Files::new(
+                                        Arc::clone(&self.locks),
+                                        Arc::clone(&shared.host),
+                                    ),
+                                },
+                            );
                             let mut b = vec![0; 16];
                             put16(&mut b, 0, 16);
-                            b[2] = if out_tree == 2 { 2 } else { 1 };
+                            b[2] = if ipc { 2 } else { 1 };
                             put32(&mut b, 12, 0x001f01ff);
                             (0, b)
                         }
                     }
                 }
             }
-            5..=11 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
-                match self.files.dispatch(command, raw, shared.host.as_ref()) {
-                    Ok(body) => (0, body),
-                    Err(status) => (status, error_body()),
+            4 => {
+                if body.len() < 4 || le16(body, 0) != Some(4) {
+                    (INVALID, error_body())
+                } else if self.trees.remove(&out_tree).is_some() {
+                    (0, vec![4, 0, 0, 0])
+                } else {
+                    (0xc00000c9, error_body())
                 }
             }
-            13 if self.tree => (0, vec![4, 0, 0, 0]),
-            15 if self.tree => (NOT_SUPPORTED, error_body()),
+            5..=11 | 14 | 16 | 17 => match self.trees.get_mut(&out_tree) {
+                Some(Tree {
+                    export: Some(export),
+                    files,
+                }) => match files.dispatch(command, raw, *export, shared.host.as_ref()) {
+                    Ok(body) => (0, body),
+                    Err(status) => (status, error_body()),
+                },
+                Some(_) => (NOT_SUPPORTED, error_body()),
+                None => (0xc00000c9, error_body()),
+            },
+            13 => (0, vec![4, 0, 0, 0]),
+            15 => (NOT_SUPPORTED, error_body()),
             _ => (NOT_SUPPORTED, error_body()),
         };
         Ok(response(

@@ -386,6 +386,13 @@ fn loopback_session_and_io() {
     drop(wrong);
     let mut c = new_client();
     assert!(c.setup(&endpoint.secret));
+    let invalid_name = utf16("\\\\localhost\\ovnfs-1");
+    let mut invalid_tree = vec![0; 8];
+    p16(&mut invalid_tree, 0, 9);
+    p16(&mut invalid_tree, 4, 72);
+    p16(&mut invalid_tree, 6, invalid_name.len() as u16);
+    invalid_tree.extend(invalid_name);
+    assert_eq!(u32at(&c.call(3, &invalid_tree), 8), 0xc00000cc);
     let name = utf16("\\\\localhost\\ovnfs");
     let mut tree = vec![0; 8];
     p16(&mut tree, 0, 9);
@@ -582,4 +589,79 @@ fn loopback_session_and_io() {
         .unwrap();
     drop(idle);
     drop(c);
+}
+
+#[test]
+fn shared_open_and_delete_pending() {
+    let host = Arc::new(TempHost::new());
+    let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        };
+        assert!(client.setup(&endpoint.secret));
+        let path = utf16("\\\\localhost\\ovnfs");
+        let mut tree = vec![0; 8];
+        p16(&mut tree, 0, 9);
+        p16(&mut tree, 4, 72);
+        p16(&mut tree, 6, path.len() as u16);
+        tree.extend(path);
+        let reply = client.call(3, &tree);
+        assert_eq!(u32at(&reply, 8), 0);
+        client.tree = u32at(&reply, 36);
+        client
+    };
+    let mut a = connect();
+    let mut b = connect();
+    let name = utf16("shared.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let first = a.call(5, &create);
+    assert_eq!(u32at(&first, 8), 0);
+    let first_id = u64at(&first, 128);
+    let mut conflicting = create.clone();
+    p32(&mut conflicting, 32, 0);
+    p32(&mut conflicting, 36, 4);
+    assert_eq!(u32at(&b.call(5, &conflicting), 8), 0xc0000043);
+    let second = b.call(5, &create);
+    assert_eq!(u32at(&second, 8), 0);
+    let second_id = u64at(&second, 128);
+    let mut disposition = vec![0; 32];
+    p16(&mut disposition, 0, 33);
+    disposition[2] = 1;
+    disposition[3] = 13;
+    p32(&mut disposition, 4, 1);
+    p16(&mut disposition, 8, 96);
+    p64(&mut disposition, 16, first_id);
+    p64(&mut disposition, 24, first_id);
+    disposition.push(1);
+    assert_eq!(u32at(&a.call(17, &disposition), 8), 0);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, first_id);
+    p64(&mut close, 16, first_id);
+    assert_eq!(u32at(&a.call(6, &close), 8), 0);
+    assert!(host.root.join("shared.txt").exists());
+    p64(&mut close, 8, second_id);
+    p64(&mut close, 16, second_id);
+    assert_eq!(u32at(&b.call(6, &close), 8), 0);
+    assert!(!host.root.join("shared.txt").exists());
+    server.shutdown().unwrap();
 }
