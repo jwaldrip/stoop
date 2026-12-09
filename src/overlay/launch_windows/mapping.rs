@@ -46,7 +46,7 @@ extern "system" {
     fn WNetGetConnectionW(local: *const u16, remote: *mut u16, length: *mut u32) -> u32;
 }
 
-#[link(name = "sspicli")]
+#[link(name = "secur32")]
 extern "system" {
     fn SspiEncodeStringsAsAuthIdentity(
         user: *const u16,
