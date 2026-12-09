@@ -88,6 +88,13 @@ impl Host for TempHost {
     fn export_count(&self) -> u32 {
         2
     }
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        match export {
+            0 => Some(self.root.clone()),
+            1 => Some(self.second.clone()),
+            _ => None,
+        }
+    }
     fn root(&self, export: u32) -> Node {
         assert!(export < 2);
         Node(u64::from(export) + 1)
@@ -490,10 +497,13 @@ fn loopback_session_and_io() {
     assert_eq!(u32at(&ipc, 8), 0);
     c.tree = u32at(&ipc, 36);
     assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc000019c);
+    p32(&mut ioctl, 4, 0x0011c017);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc00000bb);
     c.tree = old_tree;
     let name = utf16("sample.txt");
     let mut create = vec![0; 56];
     p16(&mut create, 0, 57);
+    create[3] = 9;
     p32(&mut create, 24, 0x001f01ff);
     p32(&mut create, 32, 7);
     p32(&mut create, 36, 3);
@@ -503,6 +513,7 @@ fn loopback_session_and_io() {
     create.extend(name);
     let r = c.call(5, &create);
     assert_eq!(u32at(&r, 8), 0);
+    assert_eq!(r[66], 0);
     let id = u64at(&r, 128);
     let mut write = vec![0; 48];
     p16(&mut write, 0, 49);
@@ -600,6 +611,28 @@ fn loopback_session_and_io() {
         p64(&mut close, 8, root_id);
         p64(&mut close, 16, root_id);
         assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        std::os::unix::fs::symlink(host.root.join("dir"), host.root.join("abslink")).unwrap();
+        let mut absolute = create[..56].to_vec();
+        let abs_name = utf16("abslink");
+        p32(&mut absolute, 40, 1);
+        p16(&mut absolute, 46, abs_name.len() as u16);
+        absolute.extend(abs_name);
+        let abs = c.call(5, &absolute);
+        assert_eq!(u32at(&abs, 8), 0);
+        assert_eq!(u32at(&abs, 120) & 0x410, 0x410);
+        let abs_id = u64at(&abs, 128);
+        p64(&mut close, 8, abs_id);
+        p64(&mut close, 16, abs_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        fs::remove_file(host.root.join("abslink")).unwrap();
+        std::os::unix::fs::symlink("/outside-stoop-export", host.root.join("outside")).unwrap();
+        let mut outside = create[..56].to_vec();
+        let outside_name = utf16("outside");
+        p32(&mut outside, 40, 1);
+        p16(&mut outside, 46, outside_name.len() as u16);
+        outside.extend(outside_name);
+        assert_eq!(u32at(&c.call(5, &outside), 8), 0xc000003a);
+        fs::remove_file(host.root.join("outside")).unwrap();
         fs::remove_file(host.root.join("dirlink")).unwrap();
         fs::remove_dir(host.root.join("dir")).unwrap();
     }

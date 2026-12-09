@@ -26,8 +26,9 @@ struct Shared {
     stop: AtomicBool,
     host: Arc<dyn Host>,
     secret: String,
-    clients: Mutex<Vec<TcpStream>>,
+    clients: Mutex<HashMap<u64, TcpStream>>,
     guid: [u8; 16],
+    next_client: std::sync::atomic::AtomicU64,
     locks: Arc<super::locks::Locks>,
 }
 struct SmbRunning {
@@ -62,14 +63,23 @@ impl Server for SmbServer {
             stop: AtomicBool::new(false),
             host,
             secret: secret.clone(),
-            clients: Mutex::new(Vec::new()),
+            clients: Mutex::new(HashMap::new()),
             guid,
+            next_client: std::sync::atomic::AtomicU64::new(1),
             locks: Arc::new(super::locks::Locks::new()),
         });
         let state = Arc::clone(&shared);
         let thread = thread::spawn(move || {
-            let mut workers = Vec::new();
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !state.stop.load(Ordering::Acquire) {
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        let _ = workers.swap_remove(index).join();
+                    } else {
+                        index += 1;
+                    }
+                }
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if stream.set_nonblocking(false).is_err() {
@@ -83,14 +93,14 @@ impl Server for SmbServer {
                             let _ = handle.shutdown(Shutdown::Both);
                             break;
                         }
-                        clients.push(handle);
+                        let id = state.next_client.fetch_add(1, Ordering::Relaxed);
+                        clients.insert(id, handle);
                         drop(clients);
                         let shared = Arc::clone(&state);
                         workers.push(thread::spawn(move || {
-                            let guard = stream.try_clone().ok();
-                            serve(stream, shared);
-                            if let Some(guard) = guard {
-                                let _ = guard.shutdown(Shutdown::Both);
+                            serve(stream, Arc::clone(&shared));
+                            if let Some(handle) = shared.clients.lock().unwrap().remove(&id) {
+                                let _ = handle.shutdown(Shutdown::Both);
                             }
                         }));
                     }
@@ -121,7 +131,7 @@ impl Running for SmbRunning {
     }
     fn shutdown(&mut self) -> io::Result<()> {
         self.shared.stop.store(true, Ordering::Release);
-        for client in self.shared.clients.lock().unwrap().drain(..) {
+        for (_, client) in self.shared.clients.lock().unwrap().drain() {
             let _ = client.shutdown(Shutdown::Both);
         }
         if let Some(thread) = self.thread.take() {
@@ -657,6 +667,14 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         workers: Vec::new(),
     };
     while !shared.stop.load(Ordering::Acquire) {
+        let mut i = 0;
+        while i < pending.workers.len() {
+            if pending.workers[i].is_finished() {
+                let _ = pending.workers.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
         let mut frame = [0u8; 4];
         if stream.read_exact(&mut frame).is_err() {
             break;

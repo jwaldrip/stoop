@@ -56,11 +56,12 @@ fn from_filetime(value: u64) -> Option<SystemTime> {
     }
 }
 fn attrs(a: &Attr) -> u32 {
-    match a.kind {
+    let kind = match a.kind {
         Kind::Dir => 0x10,
         Kind::Symlink => 0x400,
         _ => 0x80,
-    }
+    };
+    kind | if a.mode & 0o222 == 0 { 1 } else { 0 }
 }
 fn put_attrs(b: &mut [u8], a: &Attr) {
     p64(b, 0, time(a.birthtime.unwrap_or(a.ctime)));
@@ -451,10 +452,10 @@ impl Files {
             id,
             Open {
                 node,
-                export,
+                export: resolved.export,
                 parent,
                 name: name.to_owned(),
-                path: path.trim_matches(['\\', '/']).to_owned(),
+                path: resolved.canonical,
                 followed_link: resolved.followed,
                 access,
                 dir: attr.kind == Kind::Dir,
