@@ -3007,19 +3007,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Untraced,
         };
     }
-    #[cfg(windows)]
-    if o.observer == Observer::Overlay {
-        if let Err(error) = crate::overlay::launch_windows::require_supported_build() {
-            eprintln!("stoop: {error}");
-            return Outcome {
-                status: 2,
-                key: initial_key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Untraced,
-            };
-        }
-    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(&o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
@@ -6945,20 +6932,8 @@ fn set_launch_kind(kind: Launch) {
     RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = matches!(kind, Launch::Unit));
 }
 
-fn overlay_platform_supported() -> bool {
-    #[cfg(windows)]
-    {
-        crate::overlay::launch_windows::require_supported_build().is_ok()
-    }
-    #[cfg(not(windows))]
-    {
-        cfg!(any(target_os = "macos", target_os = "linux"))
-    }
-}
-
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
-        || (options.observer == Observer::Auto && overlay_platform_supported())
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -6974,7 +6949,7 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => overlay_platform_supported() || trace::supported(),
+        Observer::Auto => trace::supported(),
         Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {
@@ -7050,7 +7025,8 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(windows)]
-    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])?;
+    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view root sweep: {e}")))?;
     let root = std::fs::canonicalize(root)?;
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -7121,8 +7097,11 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     #[cfg(windows)]
     {
         hash.update(crate::overlay::launch_windows::PATH_MODE.policy_text());
-        crate::overlay::launch_windows::sweep(&roots)?;
-        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone())?;
+        crate::overlay::launch_windows::sweep(&roots)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view roots sweep: {e}")))?;
+        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone()).map_err(
+            |e| std::io::Error::new(e.kind(), format!("overlay view host creation: {e}")),
+        )?;
         for (volume, id) in host.root_identities() {
             hash.update(&volume.to_le_bytes());
             hash.update(&id);
@@ -7261,13 +7240,16 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
 
-    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])?;
+    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch root sweep: {e}")))?;
     let view = overlay_view(real_root, cx.store.path())?;
-    crate::overlay::launch_windows::sweep(&view.roots)?;
-    let host = Arc::new(crate::overlay::host_windows::WindowsHost::new(
-        &view.roots,
-        view.hidden.clone(),
-    )?);
+    crate::overlay::launch_windows::sweep(&view.roots)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch roots sweep: {e}")))?;
+    let host = Arc::new(
+        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone()).map_err(
+            |e| std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}")),
+        )?,
+    );
     let server_host: Arc<dyn Host> = host.clone();
     let spec = LaunchSpec {
         argv: argv.to_vec(),
@@ -7355,7 +7337,17 @@ pub(crate) fn launch_traced(
         let legacy = || {
             #[cfg(target_os = "macos")]
             if cx.o.observer == Observer::Dtrace && !trace::macos::requested() {
-                return trace::macos::record(argv, cx.cwd, allow_network, trace_scope.as_ref());
+                return if let Some(shims) = &launch {
+                    trace::macos::record_with_shim(
+                        argv,
+                        cx.cwd,
+                        allow_network,
+                        trace_scope.as_ref(),
+                        shims.events(),
+                    )
+                } else {
+                    trace::macos::record(argv, cx.cwd, allow_network, trace_scope.as_ref())
+                };
             }
             if let Some(shims) = &launch {
                 trace::run_with_shim(
@@ -7379,15 +7371,7 @@ pub(crate) fn launch_traced(
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) && matches!(kind, Launch::Whole) {
-                match launch_overlay(cx, argv, real_root) {
-                    Err(error) if cx.o.observer == Observer::Auto => {
-                        if !cx.o.quiet {
-                            eprintln!("stoop: overlay unavailable ({error}); falling back to the system tracer");
-                        }
-                        legacy()
-                    }
-                    result => result,
-                }
+                launch_overlay(cx, argv, real_root)
             } else {
                 legacy()
             }
@@ -7901,28 +7885,32 @@ fn build_inputs_with(
         // The same entry reached under its physical name, when that differs from the spelled one.
         if let Some(pp) = &physical {
             if let Some(rel) = phys.repo_rel(pp) {
-                if rel.to_str().is_none() {
-                    return Err("it used a path in the repository that is not valid UTF-8".into());
-                }
-                let pkey = to_key(root, pp);
-                if pkey != key {
-                    if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                        if !ignore.is_ignored(&pkey) {
-                            reads_git = true;
-                        }
-                    } else if ignore.is_ignored(&pkey) {
-                    } else if written.contains(&pkey) {
-                        reasons.push(format!("it read {pkey} through {key} and also wrote it"));
-                    } else {
-                        cands.push((
-                            pp.clone(),
-                            pkey.clone(),
-                            true,
-                            touch.listed,
-                            Some(pkey),
-                            touch.content,
-                        ));
+                match rel.to_str() {
+                    None => {
+                        return Err(
+                            "it used a path in the repository that is not valid UTF-8".into()
+                        )
                     }
+                    Some(pkey) if pkey != key => {
+                        if rel.components().any(|c| is_git_name(c.as_os_str())) {
+                            if !ignore.is_ignored(pkey) {
+                                reads_git = true;
+                            }
+                        } else if ignore.is_ignored(pkey) {
+                        } else if written.contains(pkey) {
+                            reasons.push(format!("it read {pkey} through {key} and also wrote it"));
+                        } else {
+                            cands.push((
+                                pp.clone(),
+                                pkey.to_string(),
+                                true,
+                                touch.listed,
+                                Some(pkey.to_string()),
+                                touch.content,
+                            ));
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -7958,8 +7946,9 @@ fn build_inputs_with(
         }
         let written_physically = physical
             .as_deref()
-            .filter(|pp| phys.repo_rel(pp).is_some())
-            .is_some_and(|pp| written.contains(&to_key(root, pp)));
+            .and_then(|pp| phys.repo_rel(pp))
+            .and_then(|r| r.to_str())
+            .is_some_and(|k| written.contains(k));
         if trace.is_output(lex) || written_physically {
             continue;
         }
@@ -7969,8 +7958,10 @@ fn build_inputs_with(
         }
         let physical_key = physical
             .as_deref()
-            .filter(|p| inside && phys.repo_rel(p).is_some())
-            .map(|p| to_key(root, p));
+            .and_then(|p| phys.repo_rel(p))
+            .and_then(Path::to_str)
+            .filter(|_| inside)
+            .map(str::to_owned);
         cands.push((
             lex.clone(),
             key,

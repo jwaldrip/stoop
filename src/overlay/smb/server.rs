@@ -953,7 +953,9 @@ impl WireTrace {
                 .map(|bytes| {
                     String::from_utf16_lossy(
                         &bytes
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                             .collect::<Vec<_>>(),
                     )
@@ -978,7 +980,9 @@ impl WireTrace {
                     let bytes = data.get(20..20usize.checked_add(len)?)?;
                     Some(String::from_utf16_lossy(
                         &bytes
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                             .collect::<Vec<_>>(),
                     ))
