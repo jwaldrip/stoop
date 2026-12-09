@@ -41,6 +41,16 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
+/// How a finished command ended. A normal exit keeps its own code, however high; only a kill by
+/// a signal is `Signaled`. Windows has no signals.
+pub fn exit_kind(status: ExitStatus) -> crate::trace::ExitKind {
+    if status.code().is_some() {
+        crate::trace::ExitKind::Exited
+    } else {
+        crate::trace::ExitKind::Signaled
+    }
+}
+
 /// The `bash` a `stoop sh` step runs under. On Unix, the one the shell finds. Windows searches
 /// System32 before `PATH`, where `bash.exe` is the WSL launcher and runs nothing without a
 /// distribution installed, so look through `PATH` ourselves and skip Windows' own copies. Only
@@ -65,4 +75,26 @@ pub fn bash() -> std::ffi::OsString {
         }
     }
     std::ffi::OsString::from("bash")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn finished(script: &str) -> ExitStatus {
+        Command::new("sh").args(["-c", script]).status().unwrap()
+    }
+
+    #[test]
+    fn a_high_exit_code_is_a_normal_exit_and_a_signal_is_not() {
+        for code in [1, 127, 128, 130, 200, 255] {
+            let status = finished(&format!("exit {code}"));
+            assert_eq!(exit_code(status), code);
+            assert_eq!(exit_kind(status), crate::trace::ExitKind::Exited, "{code}");
+        }
+        let killed = finished("kill -INT $$");
+        assert_eq!(exit_code(killed), 128 + libc::SIGINT);
+        assert_eq!(exit_kind(killed), crate::trace::ExitKind::Signaled);
+    }
 }

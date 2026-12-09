@@ -798,6 +798,7 @@ mod tests {
             argv: vec![],
             cwd: Some(String::new()),
             scope: None,
+            shell_identity: None,
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),

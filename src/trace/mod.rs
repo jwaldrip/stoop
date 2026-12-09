@@ -174,6 +174,19 @@ pub(crate) struct ShimActivity {
     pub uncertain: bool,
 }
 
+/// How a traced command's root process finished.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExitKind {
+    /// The root's completion was not observed to be an ordinary exit: killed by a signal the
+    /// tracer could not tell from its own, never reaped, or its exec failed.
+    #[default]
+    Unknown,
+    /// The root called `exit` after a successful exec, so its status is its own code.
+    Exited,
+    /// The root was killed by a signal.
+    Signaled,
+}
+
 #[derive(Default)]
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
@@ -226,6 +239,9 @@ pub struct Trace {
     pub link_misses: BTreeMap<PathBuf, PathBuf>,
     /// Exit status of the command (128 + signal when killed).
     pub status: i32,
+    /// How the root finished. `status` alone cannot say: a normal exit with code 130 and a
+    /// kill by signal 2 both report 130.
+    pub exit_kind: ExitKind,
     /// The root exited before any successful exec because the tracer child's execvp failed.
     /// Its status remains the one reported by the root, normally 127.
     pub exec_failed: bool,

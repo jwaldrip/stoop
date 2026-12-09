@@ -706,6 +706,19 @@ pub fn model_current_guard(s: &Suite, bundle: &Value, extra: &[(&str, &str)]) ->
             values.insert(name.to_owned(), value.to_owned());
         }
     }
+    // Suite::hook uses no --ignore-env. The launcher appends two Git pairs
+    // after a valid caller count, overwriting any caller values at those slots.
+    let count = values
+        .get("GIT_CONFIG_COUNT")
+        .map_or(Some(0), |value| value.parse::<u32>().ok())
+        .filter(|count| count.checked_add(2).is_some());
+    if let Some(count) = count {
+        for (offset, key, value) in [(0, "maintenance.auto", "false"), (1, "gc.auto", "0")] {
+            let index = count + offset;
+            values.insert(format!("GIT_CONFIG_KEY_{index}"), key.to_owned());
+            values.insert(format!("GIT_CONFIG_VALUE_{index}"), value.to_owned());
+        }
+    }
     let mut env_excluded: Vec<String> = guard["env_excluded"]
         .as_array()?
         .iter()

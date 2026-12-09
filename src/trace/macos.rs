@@ -41,7 +41,7 @@
 mod script;
 mod stderr;
 
-use super::{Scope, Touch, Trace};
+use super::{ExitKind, Scope, Touch, Trace};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -2099,13 +2099,12 @@ fn run_controlled(
     }
     // The command has started from here on. A failure is reported as unsound, never as `Err`:
     // the caller would run the command a second time.
-    let code = match command.wait() {
-        Ok(status) => Some(
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-        ),
-        Err(_) => None,
+    let (code, exit_kind) = match command.wait() {
+        Ok(status) => match status.code() {
+            Some(code) => (Some(code), ExitKind::Exited),
+            None => (Some(128 + status.signal().unwrap_or(0)), ExitKind::Signaled),
+        },
+        Err(_) => (None, ExitKind::Unknown),
     };
 
     let mut stopped_by_itself = true;
@@ -2155,6 +2154,7 @@ fn run_controlled(
         observer.push_reason(STATUS_UNKNOWN);
     }
     let mut diagnostic = observer.finish(code.unwrap_or(1));
+    diagnostic.trace.exit_kind = exit_kind;
     diagnostic.started = Some(started);
     Ok(diagnostic)
 }
