@@ -83,10 +83,51 @@ impl Work {
         )
     }
 
+    /// Run the command under DTrace without recording, returning its status and report.
+    fn diagnostic(&self, mode: &str, script: &str) -> (i32, String) {
+        let out = self
+            .command(&[
+                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .env("STOOP_DTRACE_DIAGNOSTIC", mode)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Report every DTrace reason, including the probe behind an unreadable argument.
+    fn diagnose(&self, script: &str) -> String {
+        self.diagnostic("1", script).1
+    }
+
+    fn assert_recorded(&self, script: &str, stderr: &str) {
+        assert!(
+            recorded(stderr) && !skipped(stderr),
+            "{stderr}\n--- DTrace diagnostic ---\n{}",
+            self.diagnose(script)
+        );
+    }
+
     fn write(&self, name: &str, body: &str) {
         let path = self.dir.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, body).unwrap();
+    }
+    fn compile_c(&self, name: &str) {
+        let source = format!("{name}.c");
+        let out = Command::new("cc")
+            .args(["-Wno-deprecated-declarations", "-o", name, &source])
+            .current_dir(&self.dir)
+            .output()
+            .expect("C compiler is required for the DTrace fixture");
+        assert!(
+            out.status.success(),
+            "compiling {source} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -104,6 +145,63 @@ fn skipped(stderr: &str) -> bool {
     stderr.contains("stoop: skip")
 }
 
+fn wrote(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter_map(|line| line.strip_prefix("stoop: dtrace wrote "))
+        .collect()
+}
+
+/// The file itself holds the pathname used to mutate it through a shared mapping.
+fn mapped_path_fixture(w: &Work) {
+    let mut file = vec![0; 64 * 1024];
+    file[100..111].copy_from_slice(b"mapped.bin\0");
+    fs::write(w.dir.join("mapped.bin"), file).unwrap();
+    w.write(
+        "mapped-path.c",
+        r#"#include <fcntl.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 1;
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0 || page_size > 65536 / 2) return 2;
+  int fd = open("mapped.bin", O_RDONLY);
+  if (fd < 0) return 3;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size != 65536) return 4;
+  size_t length = (size_t)page_size * 2;
+  const char *map = mmap(NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) return 5;
+  if (strcmp(map + 100, "mapped.bin") != 0) return 6;
+
+  const char *result;
+  if (strcmp(argv[1], "truncate") == 0) {
+    if (truncate(map + 100, 106) != 0) return 7;
+    if (fstat(fd, &st) != 0 || st.st_size != 106) return 8;
+    result = strcmp(map + 100, "mapped") == 0 ? "zeroed\n" : "intact\n";
+  } else if (strcmp(argv[1], "open") == 0) {
+    int out = open(map + 100, O_WRONLY | O_TRUNC);
+    if (out < 0) return 9;
+    if (fstat(out, &st) != 0 || st.st_size != 0) return 10;
+    if (close(out) != 0) return 11;
+    result = "emptied\n";
+  } else {
+    return 12;
+  }
+  /* The mapping may no longer be readable after O_TRUNC. */
+  if (munmap((void *)map, length) != 0 || close(fd) != 0) return 13;
+  size_t result_length = strlen(result);
+  return write(STDOUT_FILENO, result, result_length) == (ssize_t)result_length ? 0 : 14;
+}
+"#,
+    );
+    w.compile_c("mapped-path");
+}
+
 #[test]
 fn a_command_is_recorded_and_the_second_run_is_skipped() {
     if skip("a_command_is_recorded_and_the_second_run_is_skipped") {
@@ -117,6 +215,45 @@ fn a_command_is_recorded_and_the_second_run_is_skipped() {
     let (code, second) = w.sh("cat in.txt > out.txt; /usr/bin/true; mkdir -p built/sub");
     assert_eq!(code, 0, "{second}");
     assert!(skipped(&second), "{second}");
+}
+
+#[test]
+fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
+    if skip("a_proof_from_the_tracer_before_the_path_census_is_recorded_again") {
+        return;
+    }
+    let w = Work::new("old-tracer-proof");
+    let script = "cat in.txt > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    w.assert_recorded(script, &first);
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    let path = w.dir.join("store/proofs/t.json");
+    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(proof["proofs"].as_array().unwrap().len(), 1, "{proof}");
+    let provenance = &proof["proofs"][0]["provenance"];
+    assert!(
+        provenance["tracer"]
+            .as_str()
+            .is_some_and(|tracer| tracer.starts_with("dtrace-")),
+        "{proof}"
+    );
+    let version = provenance["version"].as_u64().unwrap();
+    assert!(
+        version > 1,
+        "expected a current macOS tracer, got {version}: {proof}"
+    );
+    proof["proofs"][0]["provenance"]["version"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+
+    let (code, third) = w.sh(script);
+    assert_eq!(code, 0, "{third}");
+    w.assert_recorded(script, &third);
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "in");
 }
 
 #[test]
@@ -376,6 +513,568 @@ int main(int argc, char **argv) {
     let (_, second) = w.sh(script);
     assert!(!skipped(&second), "{second}");
     assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "second");
+}
+
+#[test]
+fn never_touched_paths_are_recorded_and_invalidate() {
+    if skip("never_touched_paths_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-paths");
+    w.write("sub/in.txt", "first\n");
+    w.write(
+        "cold-paths.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char absent[16384] __attribute__((aligned(16384))) = "absent.txt";
+static const char sub[16384] __attribute__((aligned(16384))) = "sub";
+static const char input[16384] __attribute__((aligned(16384))) = "in.txt";
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    int present = access(absent, F_OK) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (chdir(sub) != 0) _exit(3);
+    int fd = open(input, O_RDONLY);
+    if (fd < 0) _exit(4);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(5);
+    char buffer[256];
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof(buffer))) > 0)
+      if (write(STDOUT_FILENO, buffer, (size_t)n) != n) _exit(6);
+    if (n < 0 || close(fd) != 0) _exit(7);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 8;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 9;
+}
+"#,
+    );
+    w.compile_c("cold-paths");
+    let script = "./cold-paths > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    w.assert_recorded(script, &first);
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    w.write("sub/in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    w.assert_recorded(script, &changed);
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nsecond\n"
+    );
+
+    w.write("absent.txt", "now present\n");
+    let (code, appeared) = w.sh(script);
+    assert_eq!(code, 0, "{appeared}");
+    w.assert_recorded(script, &appeared);
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "present\nsecond\n"
+    );
+}
+
+#[test]
+fn a_never_touched_stat_path_is_recorded_or_refused_without_a_proof() {
+    if skip("a_never_touched_stat_path_is_recorded_or_refused_without_a_proof") {
+        return;
+    }
+    let w = Work::new("cold-stat");
+    w.write(
+        "cold-stat.c",
+        r#"#include <errno.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char absent[16384] __attribute__((aligned(16384))) = "absent.txt";
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    struct stat st;
+    int present = stat(absent, &st) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(3);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 4;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
+}
+"#,
+    );
+    w.compile_c("cold-stat");
+    let script = "./cold-stat > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(!skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\n"
+    );
+
+    if recorded(&first) {
+        eprintln!("cold stat path on {}: recorded", std::env::consts::ARCH);
+        let (code, second) = w.sh(script);
+        assert_eq!(code, 0, "{second}");
+        assert!(skipped(&second), "{second}");
+        w.write("absent.txt", "now present\n");
+        let (code, changed) = w.sh(script);
+        assert_eq!(code, 0, "{changed}");
+        w.assert_recorded(script, &changed);
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "present\n"
+        );
+    } else {
+        assert!(
+            first.contains("the tracer could not read a syscall argument from user memory")
+                && first.contains("stat64:entry")
+                && first.contains("invalid address"),
+            "{first}\n--- DTrace diagnostic ---\n{}",
+            w.diagnose(script)
+        );
+        let (code, second) = w.sh(script);
+        assert_eq!(code, 0, "{second}");
+        assert!(!skipped(&second), "{second}");
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "missing\n"
+        );
+    }
+}
+
+#[test]
+fn never_touched_literal_paths_are_recorded_and_invalidate() {
+    if skip("never_touched_literal_paths_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-literal-paths");
+    w.write("sub/in.txt", "first\n");
+    w.write(
+        "cold-literals.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    int present = access("absent-literal.txt", F_OK) == 0;
+    if (!present && errno != ENOENT) _exit(2);
+    if (chdir("sub") != 0) _exit(3);
+    int fd = open("in.txt", O_RDONLY);
+    if (fd < 0) _exit(4);
+    if (write(STDOUT_FILENO, present ? "present\n" : "missing\n", 8) != 8) _exit(5);
+    char buffer[256];
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof(buffer))) > 0)
+      if (write(STDOUT_FILENO, buffer, (size_t)n) != n) _exit(6);
+    if (n < 0 || close(fd) != 0) _exit(7);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 8;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 9;
+}
+"#,
+    );
+    // Keep literals off the instruction page on both 4 KiB and 16 KiB hosts.
+    let cc = Command::new("cc")
+        .args([
+            "-Wl,-sectalign,__TEXT,__cstring,0x4000",
+            "-o",
+            "cold-literals",
+            "cold-literals.c",
+        ])
+        .current_dir(&w.dir)
+        .output()
+        .expect("C compiler is required for the DTrace fixture");
+    assert!(
+        cc.status.success(),
+        "compiling cold-literals.c failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let script = "./cold-literals > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nfirst\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    w.write("sub/in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "missing\nsecond\n"
+    );
+
+    w.write("absent-literal.txt", "now present\n");
+    let (code, appeared) = w.sh(script);
+    assert_eq!(code, 0, "{appeared}");
+    assert!(recorded(&appeared) && !skipped(&appeared), "{appeared}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "present\nsecond\n"
+    );
+}
+
+#[test]
+fn readlink_with_overlapping_path_and_output_tracks_the_link() {
+    if skip("readlink_with_overlapping_path_and_output_tracks_the_link") {
+        return;
+    }
+    let w = Work::new("readlink-overlap");
+    w.write("target-first", "first\n");
+    w.write("target-second", "second\n");
+    std::os::unix::fs::symlink("target-first", w.dir.join("lnk")).unwrap();
+    w.write(
+        "readlink-overlap.c",
+        r#"#include <unistd.h>
+
+int main(void) {
+  char buf[1024] = "lnk";
+  ssize_t n = readlink(buf, buf, sizeof(buf) - 1);
+  if (n < 0) return 1;
+  if (write(STDOUT_FILENO, buf, (size_t)n) != n) return 2;
+  return write(STDOUT_FILENO, "\n", 1) == 1 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("readlink-overlap");
+    let script = "./readlink-overlap > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "target-first\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+
+    fs::remove_file(w.dir.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("target-second", w.dir.join("lnk")).unwrap();
+    let (code, retargeted) = w.sh(script);
+    assert_eq!(code, 0, "{retargeted}");
+    assert!(
+        recorded(&retargeted) && !skipped(&retargeted),
+        "{retargeted}"
+    );
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "target-second\n"
+    );
+}
+
+#[test]
+fn a_null_path_is_refused_by_the_call_accounting() {
+    if skip("a_null_path_is_refused_by_the_call_accounting") {
+        return;
+    }
+    let w = Work::new("null-path");
+    w.write(
+        "null-path.c",
+        r#"#include <errno.h>
+#include <stddef.h>
+#include <unistd.h>
+
+int main(void) {
+  errno = 0;
+  int result = access(NULL, F_OK);
+  if (result != -1 || errno != EFAULT) return 1;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 2;
+}
+"#,
+    );
+    w.compile_c("null-path");
+    let script = "./null-path > out.txt";
+    for _ in 0..2 {
+        let (code, stderr) = w.sh(script);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!recorded(&stderr) && !skipped(&stderr), "{stderr}");
+        assert!(
+            stderr.contains("it made 1 call(s) to access whose path the tracer did not report"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "EFAULT\n"
+        );
+        let explanation = w
+            .command(&[
+                "explain", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&explanation.stderr);
+        assert!(stderr.contains("no proof yet"), "{stderr}");
+    }
+}
+
+#[test]
+fn never_touched_spawn_actions_are_recorded_and_invalidate() {
+    if skip("never_touched_spawn_actions_are_recorded_and_invalidate") {
+        return;
+    }
+    let w = Work::new("cold-spawn-actions");
+    w.write("in.txt", "first\n");
+    w.write(
+        "cold-spawn.c",
+        r#"#include <fcntl.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int main(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) return 1;
+  posix_spawn_file_actions_t actions[64];
+  int selected = -1;
+  for (int i = 0; i < 64; ++i) {
+    if (posix_spawn_file_actions_init(&actions[i]) != 0) return 2;
+    if (posix_spawn_file_actions_addopen(&actions[i], 0, "in.txt", O_RDONLY, 0) != 0) return 2;
+    for (int j = 0; j < 7; ++j)
+      if (posix_spawn_file_actions_addinherit_np(&actions[i], 1) != 0) return 2;
+    uintptr_t start = (uintptr_t)actions[i];
+    if (start / (uintptr_t)page != (start + 8328 - 1) / (uintptr_t)page) {
+      selected = i;
+      break;
+    }
+  }
+  if (selected < 0) return 4;
+  pid_t child = fork();
+  if (child < 0) return 5;
+  if (child == 0) {
+    char *args[] = {"/bin/cat", 0};
+    pid_t spawned;
+    if (posix_spawn(&spawned, "/bin/cat", &actions[selected], 0, args, environ) != 0) _exit(6);
+    int status;
+    if (waitpid(spawned, &status, 0) != spawned) _exit(7);
+    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 8);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) return 9;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 10;
+}
+"#,
+    );
+    w.compile_c("cold-spawn");
+    let script = "./cold-spawn > out.txt";
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(recorded(&first) && !skipped(&first), "{first}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "first\n"
+    );
+
+    let (code, second) = w.sh(script);
+    assert_eq!(code, 0, "{second}");
+    assert!(skipped(&second), "{second}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "first\n"
+    );
+
+    w.write("in.txt", "second\n");
+    let (code, changed) = w.sh(script);
+    assert_eq!(code, 0, "{changed}");
+    assert!(recorded(&changed) && !skipped(&changed), "{changed}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "second\n"
+    );
+}
+
+#[test]
+fn an_invalid_user_pointer_refuses_recording() {
+    if skip("an_invalid_user_pointer_refuses_recording") {
+        return;
+    }
+    let w = Work::new("invalid-pointer");
+    w.write(
+        "invalid-pointer.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+
+int main(void) {
+  int fd = open((const char *)(uintptr_t)8, O_RDONLY);
+  if (fd >= 0) { close(fd); return 1; }
+  if (errno != EFAULT) return 2;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("invalid-pointer");
+    let script = "./invalid-pointer > out.txt";
+    for _ in 0..2 {
+        let (code, stderr) = w.sh(script);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!recorded(&stderr) && !skipped(&stderr), "{stderr}");
+        assert!(
+            stderr.contains("the tracer could not read a syscall argument from user memory"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+            "EFAULT\n"
+        );
+    }
+    let (code, report) = w.diagnostic("raw", script);
+    assert_eq!(code, 0, "{report}");
+    let context = report
+        .lines()
+        .find(|line| line.contains("dtrace raw DFAULT") && line.contains("exec=invalid-pointer"))
+        .unwrap_or_else(|| panic!("invalid pointer fault context missing:\n{report}"));
+    assert!(
+        context.contains("errno=14")
+            && context.contains("address=0x8")
+            && context.contains("saved=0x8"),
+        "{context}"
+    );
+    eprintln!(
+        "invalid pointer fault on {}: {context}",
+        std::env::consts::ARCH
+    );
+}
+
+#[test]
+fn a_path_read_that_faults_leaves_nothing_for_the_next_call() {
+    if skip("a_path_read_that_faults_leaves_nothing_for_the_next_call") {
+        return;
+    }
+    let w = Work::new("fault-then-null");
+    w.write(
+        "fault-then-null.c",
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+
+int main(void) {
+  errno = 0;
+  if (open((const char *)(uintptr_t)8, O_RDONLY) >= 0 || errno != EFAULT) return 1;
+  errno = 0;
+  if (open(NULL, O_RDONLY) >= 0 || errno != EFAULT) return 2;
+  return write(STDOUT_FILENO, "EFAULT\n", 7) == 7 ? 0 : 3;
+}
+"#,
+    );
+    w.compile_c("fault-then-null");
+    let (code, report) = w.diagnostic("raw", "./fault-then-null > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "EFAULT\n"
+    );
+    let faults = report
+        .lines()
+        .filter(|line| line.starts_with("stoop: dtrace raw DFAULT"))
+        .count();
+    assert_eq!(faults, 1, "{report}");
+}
+
+#[test]
+fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
+    if skip("truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it") {
+        return;
+    }
+    let w = Work::new("mapped-truncate");
+    mapped_path_fixture(&w);
+    let (code, report) = w.diagnostic("list", "./mapped-path truncate > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "zeroed\n"
+    );
+    let paths = wrote(&report);
+    assert!(
+        paths.iter().any(|path| path.ends_with("/mapped.bin")),
+        "{report}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("/mapped")),
+        "{report}"
+    );
+    assert!(
+        !report.contains("could not read a syscall argument"),
+        "{report}"
+    );
+    assert!(
+        report.contains("DTrace diagnostic verdict: no loss announced"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it() {
+    if skip("a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it") {
+        return;
+    }
+    let w = Work::new("mapped-open-truncate");
+    mapped_path_fixture(&w);
+    let (code, report) = w.diagnostic("list", "./mapped-path open > out.txt");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        fs::read_to_string(w.dir.join("out.txt")).unwrap(),
+        "emptied\n"
+    );
+    let paths = wrote(&report);
+    assert!(
+        paths.iter().any(|path| path.ends_with("/mapped.bin")),
+        "{report}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("/mapped")),
+        "{report}"
+    );
+    assert!(
+        !report.contains("could not read a syscall argument"),
+        "{report}"
+    );
+    assert!(
+        report.contains("DTrace diagnostic verdict: no loss announced"),
+        "{report}"
+    );
 }
 
 #[test]

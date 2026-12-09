@@ -141,6 +141,14 @@ impl JobState {
         self.acquire_lock(true)
     }
 
+    /// Clone the verified job directory for descriptor-relative relay operations.
+    pub(crate) fn relay_directory(&self) -> Result<std::fs::File, String> {
+        self.ensure_directory()?;
+        self.directory
+            .try_clone()
+            .map_err(|_| "cannot clone job state directory".into())
+    }
+
     #[allow(clippy::unnecessary_cast)] // Unix stat field widths differ across targets.
     fn ensure_directory(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
@@ -1237,6 +1245,23 @@ mod security_tests {
     }
 
     #[test]
+    fn relay_directory_refuses_a_replaced_job_directory() {
+        let fixture = Fixture::new();
+        let pinned = fixture.state.relay_directory().unwrap();
+        assert_eq!(
+            pinned.metadata().unwrap().ino(),
+            fs::metadata(fixture.dir()).unwrap().ino()
+        );
+        fs::rename(fixture.dir(), fixture.temp.join("original")).unwrap();
+        fs::create_dir(fixture.dir()).unwrap();
+        assert!(fixture.state.relay_directory().is_err());
+        assert_eq!(
+            pinned.metadata().unwrap().ino(),
+            fs::metadata(fixture.temp.join("original")).unwrap().ino()
+        );
+    }
+
+    #[test]
     fn open_regular_rejects_symlink_swapped_after_stat() {
         let fixture = Fixture::new();
         let path = fixture.dir().join("candidate");
@@ -1517,6 +1542,34 @@ mod security_tests {
 
     #[test]
     fn lock_excludes_other_admissions_and_panic_block_is_nonblocking() {
+        // Another test in this process may spawn a child while the lock is held. The child keeps a
+        // copy of the lock descriptor until it execs or exits, so the lock can stay held after the
+        // guard drops (#185). The scenario therefore runs alone in its own process.
+        const CHILD: &str = "STOOP_TEST_LOCK_EXCLUSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "journal::security_tests::lock_excludes_other_admissions_and_panic_block_is_nonblocking",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
         let fixture = Fixture::new();
         let guard = fixture.state.lock().unwrap();
         assert!(fixture.state.try_lock().is_err());

@@ -48,7 +48,7 @@ impl Workspace {
             1
         };
         if let Some(provenance) = provenance {
-            let mention = format!("false:sh -c {SCRIPT} ");
+            let mention = format!("env-relevance-v2:false:sh -c {SCRIPT} ");
             proof["env_relevance"] = serde_json::json!({
                 "reasons": {"PATH": "allowlisted"},
                 "ignored": [],
@@ -194,6 +194,30 @@ fn version_14_unix_peer_proofs_are_cold() {
 #[test]
 fn legacy_proofs_without_provenance_are_cold() {
     assert_cold(None, "no proof yet");
+}
+
+#[test]
+fn version_eight_store_is_cold_to_a_version_nine_reader() {
+    let w = Workspace::new();
+    let file = w.proof("spike", Some(current()));
+    let current_list = w.stoop(&["ls"]);
+    assert!(current_list.status.success());
+    assert!(String::from_utf8_lossy(&current_list.stdout).contains("spike"));
+    let mut proof: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(proof["v"], 9);
+    proof["v"] = 8.into();
+    fs::write(&file, serde_json::to_vec(&proof).unwrap()).unwrap();
+    let old_list = w.stoop(&["ls"]);
+    assert!(old_list.status.success());
+    assert!(!String::from_utf8_lossy(&old_list.stdout).contains("spike"));
+    let result = run(&w);
+    assert_eq!(result.status.code(), Some(7), "{}", stderr(&result));
+    assert_eq!(fs::read_to_string(w.0.join("marker")).unwrap(), "x");
+    assert!(
+        !stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
 }
 
 #[cfg(not(all(

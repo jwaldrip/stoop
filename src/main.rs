@@ -22,10 +22,14 @@ mod mcp;
 mod metrics;
 mod oid_attrs;
 mod outputs;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod pass;
 mod pathutil;
 #[allow(dead_code)]
 mod plan;
 mod proof;
+#[cfg(unix)]
+mod relay;
 mod run;
 #[allow(dead_code)]
 mod shim;
@@ -93,6 +97,7 @@ USAGE
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
+  stoop relay start|flush|stop                  share passes within this job
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
@@ -198,12 +203,13 @@ BLIND SPOTS
   which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
-  By default only CI_, GITHUB_, ACTIONS_, RUNNER_, NSC_, and NAMESPACE_
-  names can be excluded by scanning traced inputs. STOOP_ENV_SCAN_ALL=1
-  extends this heuristic to other names. The scan cannot observe getenv:
-  dynamically assembled or encoded names, including NSC_VM_ID, can be missed
-  and a skip can leave stale output.
-  Use --env NAME for those dependencies. --ignore-env NAME exempts one.
+  Environment names count when the command or its inputs name them, a runtime
+  hook observes them, or they are implicit tool settings. In ordinary runs,
+  runner names only count as file mentions inside the repository. A tool can
+  read an unnamed variable and cause a stale skip; use --env NAME for it.
+  --ignore-env NAME exempts one, unless --env also names it.
+  STOOP_ENV_COUNT_ALL=1 restores counting unnamed non-runner names;
+  STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.
 ";
 
 /// `stoop doctor`: whether this host can trace, and what to change when it cannot. It changes
@@ -294,7 +300,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -302,6 +308,15 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         _ => "run".to_string(),
     };
+    if cmd == "relay" {
+        #[cfg(unix)]
+        return relay::command(&args);
+        #[cfg(not(unix))]
+        {
+            eprintln!("stoop: relay is not available on this platform");
+            return 2;
+        }
+    }
     if cmd == "doctor" {
         return doctor_command(&args);
     }
@@ -1257,13 +1272,25 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
             None
         }
     };
-    o.key = Some(stepkey::sh_key(
-        &body,
-        &std::env::var("GITHUB_WORKFLOW").unwrap_or_default(),
-        &std::env::var("GITHUB_JOB").unwrap_or_default(),
-        &pathutil::cwd_key(&root, &cwd),
+    let workflow = std::env::var("GITHUB_WORKFLOW").unwrap_or_default();
+    let job = std::env::var("GITHUB_JOB").unwrap_or_default();
+    let shell_cwd = pathutil::cwd_key(&root, &cwd);
+    let body_hash = blake3::hash(&body);
+    o.key = Some(stepkey::sh_key_from_hash(
+        &body_hash,
+        &workflow,
+        &job,
+        &shell_cwd,
         rest,
         matrix.as_deref(),
+    ));
+    o.shell_identity = Some(stepkey::ShellIdentity::new(
+        &body_hash,
+        workflow,
+        job,
+        shell_cwd,
+        rest,
+        matrix.clone(),
     ));
     o.shell_key = true;
     o.transient.push(script.to_string_lossy().into_owned());
@@ -1279,6 +1306,12 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     argv.push(script.to_os_string());
     argv.extend(rest.iter().cloned());
     o.argv = argv;
+    #[cfg(unix)]
+    if !script_unchanged(script, &body) {
+        eprintln!("stoop: shell script changed before launch; running without a proof");
+        set_panic_intent(PanicIntent::Run);
+        return run::plain(&o.argv, &o.pass_env);
+    }
     let remote = sync_for(o).ok();
     let publishing = run::env_switch("GITHUB_ACTIONS", true)
         && !o.no_record
@@ -1647,7 +1680,12 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
             return 2;
         }
     }
-    if let Some(error) = run::hook_refusal(&o) {
+    // Enabled sharing checks admission before reading hook records, including a missing socket.
+    #[cfg(unix)]
+    let precheck_hook = std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on");
+    #[cfg(not(unix))]
+    let precheck_hook = true;
+    if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
@@ -1733,9 +1771,9 @@ mod help_tests {
     #[test]
     fn the_help_names_relevance_and_the_conservative_fallback() {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(text.contains("STOOP_ENV_SCAN_ALL=1"), "{text}");
-        assert!(text.contains("dynamically assembled"), "{text}");
-        assert!(text.contains("--env NAME for those dependencies"), "{text}");
+        assert!(text.contains("STOOP_ENV_COUNT_ALL=1"), "{text}");
+        assert!(text.contains("STOOP_ENV_SCAN_ALL is accepted"), "{text}");
+        assert!(text.contains("use --env NAME"), "{text}");
     }
 }
 

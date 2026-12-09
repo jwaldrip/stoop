@@ -930,7 +930,12 @@ fn no_record_can_restore_and_changed_roots_cannot() {
         "{}",
         stderr(&explained)
     );
-    expect_run(&work, &["--restore", "other"], RESTORE_SCRIPT, "output out");
+    expect_run(
+        &work,
+        &["--restore", "other"],
+        RESTORE_SCRIPT,
+        "restore roots missing or changed",
+    );
     assert!(!work.0.join("out").exists());
     assert!(!work.0.join("other").exists());
 }

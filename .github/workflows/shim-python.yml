@@ -8,19 +8,71 @@ on:
       - 'src/run.rs'
       - 'src/env_relevance.rs'
       - 'src/ignore.rs'
+      - 'src/pathutil.rs'
       - 'src/units/attribution.rs'
       - 'tests/shim_python.rs'
       - 'tests/fixtures/shim/python/**'
+      - 'tests/shim_coverage.rs'
+      - 'tests/fixtures/shim/coverage/**'
+      - 'shims/COVERAGE.md'
       - 'tests/common/**'
+      - 'tests/support/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/shim-python.yml'
   push:
     branches: [main]
     paths: *shim_python_paths
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('shim-python-pr-{0}', github.ref) || format('shim-python-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
+  coverage:
+    name: CPython 3.14.6 coverage (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+      - name: Measure tracer and v1 hook
+        env:
+          STOOP_COVERAGE_ARTIFACT_DIR: ${{ runner.temp }}/stoop-shim-coverage
+        # stoop: unwrapped -- the fixture runs the real tracer and cannot nest in a tracer
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_python -- --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-python-${{ matrix.runner }}
+          path: ${{ runner.temp }}/stoop-shim-coverage/
+          if-no-files-found: warn
+
+  coverage-macos:
+    name: CPython unprivileged diagnostic
+    runs-on: macos-latest
+    env:
+      STOOP_REQUIRE_SHIM_PYTHON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+      - name: Exercise direct untraced diagnostic
+        # stoop: unwrapped -- verifies the no-DTrace diagnostic path directly
+        run: cargo test --locked --features fault-injection --test shim_coverage coverage_python -- --exact --nocapture
+
   linux:
     strategy:
       fail-fast: false
@@ -107,10 +159,13 @@ jobs:
         if: runner.os != 'macOS'
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --release --test shim_python -- --ignored --nocapture --test-threads=1
-      - name: Report blocked macOS budget (#254)
+      - name: Runtime budget (macOS DTrace)
         if: runner.os == 'macOS'
-        # stoop: unwrapped -- the test is ignored until the macOS tracer is fixed
-        run: cargo test --release --test shim_python python_budget -- --exact --nocapture
+        env:
+          STOOP_MACOS_TRACE: dtrace
+          STOOP_REQUIRE_DTRACE: '1'
+        # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
+        run: cargo test --release --test shim_python python_budget -- --ignored --exact --nocapture --test-threads=1
   legacy:
     strategy:
       fail-fast: false

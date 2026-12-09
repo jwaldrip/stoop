@@ -1,8 +1,18 @@
 name: Action
 on:
   pull_request:
+    paths:
+      - 'action.yml'
+      - 'action/**'
+      - 'prune/**'
+      - '.github/package-release.py'
+      - '.github/workflows/action.yml'
+      - '.github/workflows/action-witness.yml'
   push:
     branches: [main]
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('action-pr-{0}', github.ref) || format('action-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

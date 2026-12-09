@@ -218,6 +218,24 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		respond(w, page, err)
+	case "/v1/passes:candidates":
+		var req struct {
+			Key    string  `json:"key"`
+			Cursor *string `json:"cursor"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if !validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
+			bad(w)
+			return
+		}
+		cursor := ""
+		if req.Cursor != nil {
+			cursor = *req.Cursor
+		}
+		page, err := h.Index.Candidates(ctx, repo, req.Key, cursor, now)
+		respond(w, page, err)
 	case "/v1/passes:find":
 		var req struct {
 			Key    string  `json:"key"`
@@ -237,9 +255,8 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 		}
 		found, err := h.Index.Find(ctx, repo, req.Key, req.Probes, now)
-		if err == nil && len(found) == 0 {
-			w.WriteHeader(http.StatusNotFound)
-			return
+		if err == nil && found == nil {
+			found = []Pass{}
 		}
 		respond(w, struct {
 			Passes []Pass `json:"passes"`
