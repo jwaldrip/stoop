@@ -112,10 +112,23 @@ run "reject_bad_commit" {
   expect_failures = [var.commit_sha]
 }
 
+run "passes_off_by_default_when_provisioned" {
+  command = plan
+  variables {
+    passes_provisioned = true
+    project_number     = "123456"
+  }
+  assert {
+    condition     = !var.passes_enabled && !output.passes_enabled && output.passes_origin == "https://stoop-passes-123456.us-central1.run.app"
+    error_message = "A provisioned passes service must default to sharing off."
+  }
+}
+
 run "passes_on_with_repository_quotas" {
   command = plan
   variables {
     passes_provisioned = true
+    passes_enabled     = true
     project_number     = "123456"
     passes_repositories = {
       "1278135054" = {}
