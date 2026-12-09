@@ -7063,10 +7063,6 @@ impl OverlayLaunchEvidence {
     fn capture(real_root: &Path) -> Self {
         #[cfg(target_os = "linux")]
         let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
-        #[cfg(target_os = "linux")]
-        if oid_epoch.is_none() && std::env::var_os("STOOP_DEBUG").is_some() {
-            crate::oid_attrs::debug_snapshot(real_root);
-        }
         #[cfg(not(target_os = "linux"))]
         let _ = real_root;
         Self {
@@ -7084,25 +7080,6 @@ impl OverlayLaunchEvidence {
                 trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
                     epoch,
                     trace.written.iter().chain(&trace.created_dirs),
-                );
-            }
-            if std::env::var_os("STOOP_DEBUG").is_some() {
-                let (total, eligible) = self.oid_epoch.as_ref().map_or((0, 0), |epoch| {
-                    (
-                        epoch.basis.len(),
-                        epoch
-                            .basis
-                            .values()
-                            .filter(|basis| basis.allows_oid())
-                            .count(),
-                    )
-                });
-                eprintln!(
-                    "stoop: overlay OID evidence: captured={} changed={} basis={total} eligible={eligible} writes={} dirs={}",
-                    self.oid_epoch.is_some(),
-                    trace.oid_attrs_changed,
-                    trace.written.len(),
-                    trace.created_dirs.len(),
                 );
             }
             trace.oid_epoch = self.oid_epoch;

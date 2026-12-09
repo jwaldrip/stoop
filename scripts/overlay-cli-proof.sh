@@ -31,7 +31,7 @@ run_command() { # run_command <label> <expected> <root> <store> <key> <command>.
   local label="$1" expect="$2" root="$3" store="$4" key="$5"; shift 5
   local out="$T/$label.out"
   (cd "$root" && env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
-    GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" STOOP_DEBUG=1 \
+    GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" \
     "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") > "$out" 2>&1
   local rc=$?
   echo "--- $label exit=$rc"
@@ -117,16 +117,6 @@ if "${git_cmd[@]}" init -q --object-format=sha1 \
     echo "FAIL oid-matches-git-blob (expected $expected_oid)"
     cat "$T/oid-record.out"
     [ ! -f "$oid_proof" ] || jq '.proofs[0].inputs' "$oid_proof"
-    "${git_cmd[@]}" --version
-    if "${git_cmd[@]}" var -l > "$T/git-vars" 2>&1; then
-      grep -E '^GIT_(ATTR|CONFIG)_' "$T/git-vars" || true
-    else
-      cat "$T/git-vars"
-    fi
-    "${git_cmd[@]}" rev-parse --path-format=absolute --show-toplevel \
-      --absolute-git-dir --git-common-dir --show-object-format || true
-    "${git_cmd[@]}" config --null --list --no-includes --show-origin | tr '\0' '\n'
-    "${git_cmd[@]}" ls-files --stage || true
     fail=1
   fi
 

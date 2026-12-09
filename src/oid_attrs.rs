@@ -599,60 +599,6 @@ pub(crate) fn snapshot(root: &Path) -> Option<Epoch> {
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn debug_snapshot(root: &Path) {
-    macro_rules! stage {
-        ($value:expr, $name:literal) => {
-            match $value {
-                Some(value) => value,
-                None => {
-                    eprintln!("stoop: OID snapshot diagnostic: {}", $name);
-                    return;
-                }
-            }
-        };
-    }
-    if std::env::vars_os().any(|(key, _)| {
-        let key = key.as_encoded_bytes();
-        key.starts_with(b"GIT_") && !HARMLESS_GIT_ENV.contains(&key)
-    }) {
-        eprintln!("stoop: OID snapshot diagnostic: Git environment");
-        return;
-    }
-    if !safe_default_attributes() {
-        eprintln!("stoop: OID snapshot diagnostic: default attributes");
-        return;
-    }
-    let root = stage!(root.canonicalize().ok(), "canonical root");
-    let (git_dir, _) = stage!(repo_dirs(&root), "Git directories");
-    let autocrlf = stage!(config(&root), "Git configuration");
-    let sources = stage!(external_sources(&root), "external sources");
-    let _ = stage!(build_watch(&git_dir, &sources), "watch");
-    let paths = stage!(known_paths(&root), "known paths");
-    if !safe_worktree_sources(&root, &paths) {
-        eprintln!("stoop: OID snapshot diagnostic: worktree sources");
-        return;
-    }
-    let mut input = Vec::new();
-    let mut basis = HashMap::with_capacity(paths.len());
-    for path in paths {
-        input.extend_from_slice(path.as_bytes());
-        input.push(0);
-        basis.insert(path, empty_basis(&autocrlf));
-    }
-    let report = stage!(
-        crate::gitprobe::output(
-            &root,
-            &["check-attr", "--all", "-z", "--stdin"],
-            &input,
-            MAX_OUTPUT,
-        ),
-        "attribute probe"
-    );
-    let _ = stage!(attributes(basis, &report), "attribute report");
-    eprintln!("stoop: OID snapshot diagnostic: retry succeeded");
-}
-
 /// Observe conversion evidence even when it makes the path ineligible.
 #[cfg(all(test, unix))]
 pub fn observe(root: &Path, path: &str) -> Option<OidBasis> {
