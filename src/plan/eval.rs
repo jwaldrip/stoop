@@ -409,7 +409,7 @@ fn known_github(name: &str) -> bool {
     name == "GITHUB_JOB" || crate::gha::context::VERIFIED_VARS.contains(&name)
 }
 
-use crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
+use crate::trace::version::{MIN_PLANNABLE_OVERLAY_VERSION, MIN_PLANNABLE_RECORDER_VERSION};
 
 /// Resolve only runner labels whose platform is known without executing the job.
 fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'static str)> {
@@ -430,13 +430,26 @@ fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'sta
     }
 }
 
+fn is_overlay_proof(proof: &Proof) -> bool {
+    proof
+        .provenance
+        .as_ref()
+        .is_some_and(|p| p.tracer.starts_with("overlay-"))
+}
+
 fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(), &'static str> {
     let p = proof.provenance.as_ref().ok_or("proof lacks provenance")?;
-    if p.version < MIN_PLANNABLE_RECORDER_VERSION {
+    let overlay = p.tracer.starts_with("overlay-");
+    let floor = if overlay {
+        MIN_PLANNABLE_OVERLAY_VERSION
+    } else {
+        MIN_PLANNABLE_RECORDER_VERSION
+    };
+    if p.version < floor {
         return Err("recorder too old: re-record");
     }
     if p.os != "linux"
-        || p.tracer != "ptrace-seccomp"
+        || !(p.tracer == "ptrace-seccomp" || (overlay && p.contract == Some(2)))
         || !matches!(p.arch.as_str(), "x86_64" | "aarch64")
     {
         return Err("proof uses an unsupported platform or tracer");
@@ -719,12 +732,9 @@ fn evaluate(
     }
     let mut proofs: Vec<Proof> = Vec::new();
     for ((index, key, age, _), saved) in steps.iter().zip(&record.steps) {
-        let loaded = ctx.proofs.load(key);
-        let floor = crate::proof::environment_floor(&loaded);
-        let enumeration_floor = crate::proof::hook_enumeration_floor(&loaded);
-        let has_legacy = loaded.iter().any(|p| p.provenance.is_none());
-        let Some(proof) = loaded.into_iter().find(|p| p.digest() == saved.proof) else {
-            if has_legacy {
+        let mut loaded = ctx.proofs.load(key);
+        let Some(proof_index) = loaded.iter().position(|p| p.digest() == saved.proof) else {
+            if loaded.iter().any(|p| p.provenance.is_none()) {
                 return decision(
                     Code::ProofPlatform,
                     format!("step {index}: proof lacks provenance"),
@@ -732,7 +742,8 @@ fn evaluate(
             }
             return decision(Code::ProofMissing, format!("step {index}: proof missing"));
         };
-        if let Err(reason) = proof_platform(&proof, spec, record) {
+        let proof = &loaded[proof_index];
+        if let Err(reason) = proof_platform(proof, spec, record) {
             return decision(Code::ProofPlatform, format!("step {index}: {reason}"));
         }
         if proof.ignore.is_none() || proof.allow_network.is_none() {
@@ -760,13 +771,19 @@ fn evaluate(
                 format!("step {index}: probe cannot be evaluated"),
             );
         }
-        if !crate::proof::satisfies_environment_floor(&proof, &floor, enumeration_floor) {
+        if !is_overlay_proof(proof)
+            && !crate::proof::satisfies_environment_floor(
+                proof,
+                &crate::proof::environment_floor(&loaded),
+                crate::proof::hook_enumeration_floor(&loaded),
+            )
+        {
             return decision(
                 Code::Unplannable,
                 format!("step {index}: runtime hook dependencies are not bound by its proof"),
             );
         }
-        proofs.push(proof);
+        proofs.push(loaded.swap_remove(proof_index));
     }
     evidence.steps = steps.len();
     let mut assumed_env = BTreeSet::new();
@@ -854,20 +871,29 @@ fn evaluate(
                 return $result
             };
         }
-        if let Some(input) = proof
-            .inputs
-            .iter()
-            .find(|input| input.id == crate::input::SOCKET_ABSENT)
-        {
-            stop!(decision(
-                Code::Unplannable,
-                format!(
-                    "step {index}: socket absence {} is host state the planner cannot check",
-                    input.path
-                ),
-            ));
+        let overlay = is_overlay_proof(proof);
+        if !overlay {
+            if let Some(input) = proof
+                .inputs
+                .iter()
+                .find(|input| input.id == crate::input::SOCKET_ABSENT)
+            {
+                stop!(decision(
+                    Code::Unplannable,
+                    format!(
+                        "step {index}: socket absence {} is host state the planner cannot check",
+                        input.path
+                    ),
+                ));
+            }
         }
         for input in &proof.inputs {
+            if overlay
+                && (input.id == crate::input::SOCKET_ABSENT
+                    || input.id == crate::input::SOCKET_ROOT)
+            {
+                continue;
+            }
             if input.id == crate::input::SOCKET_ROOT {
                 stop!(decision(
                     Code::Unplannable,
@@ -1238,7 +1264,12 @@ fn evaluate(
     Decision {
         skip: true,
         code: Code::Proved,
-        detail: "repository inputs match; outside inputs and environment are assumed".into(),
+        detail: if proofs.iter().any(is_overlay_proof) {
+            "repository inputs match; outside inputs, environment, network and time are assumed"
+        } else {
+            "repository inputs match; outside inputs and environment are assumed"
+        }
+        .into(),
         evidence: None,
         mismatches: Vec::new(),
         refusals: Vec::new(),
@@ -1520,6 +1551,247 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    fn overlay_proof(inputs: Vec<Input>) -> Proof {
+        let mut p = proof(inputs);
+        let provenance = p.provenance.as_mut().unwrap();
+        provenance.tracer = "overlay-nfs".into();
+        provenance.version = 2;
+        provenance.contract = Some(2);
+        p.allow_network = Some(true);
+        p.view = Some("f".repeat(64));
+        p
+    }
+
+    #[test]
+    fn overlay_platform_checks_version_contract_and_os() {
+        let cases = [
+            (2, Some(2), "linux", Code::Proved, ""),
+            (3, Some(2), "linux", Code::Proved, ""),
+            (
+                1,
+                Some(2),
+                "linux",
+                Code::ProofPlatform,
+                "recorder too old: re-record",
+            ),
+            (
+                2,
+                None,
+                "linux",
+                Code::ProofPlatform,
+                "proof uses an unsupported platform or tracer",
+            ),
+            (
+                2,
+                Some(1),
+                "linux",
+                Code::ProofPlatform,
+                "proof uses an unsupported platform or tracer",
+            ),
+            (
+                2,
+                Some(2),
+                "macos",
+                Code::ProofPlatform,
+                "proof uses an unsupported platform or tracer",
+            ),
+        ];
+        for (version, contract, os, expected, reason) in cases {
+            let mut f = Fixture::new();
+            let mut p = overlay_proof(vec![]);
+            let provenance = p.provenance.as_mut().unwrap();
+            provenance.version = version;
+            provenance.contract = contract;
+            provenance.os = os.into();
+            f.install(vec![p]);
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(
+                result.code, expected,
+                "{version} {contract:?} {os}: {}",
+                result.detail
+            );
+            if expected == Code::Proved {
+                assert!(result.skip);
+                assert_eq!(
+                    result.detail,
+                    "repository inputs match; outside inputs, environment, network and time are assumed"
+                );
+            } else {
+                assert!(!result.skip);
+                assert!(result.detail.contains(reason), "{}", result.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_frontends_and_supported_linux_architectures_are_plannable() {
+        for tracer in ["overlay-nfs", "overlay-fuse", "overlay-smb"] {
+            for (arch, label) in [("x86_64", "ubuntu-latest"), ("aarch64", "ubuntu-24.04-arm")] {
+                let mut f = Fixture::new();
+                f.spec.runs_on = serde_json::json!(label);
+                let mut p = overlay_proof(vec![]);
+                let provenance = p.provenance.as_mut().unwrap();
+                provenance.tracer = tracer.into();
+                provenance.arch = arch.into();
+                f.install(vec![p]);
+                let result = f.decide(BTreeMap::new());
+                assert_eq!(
+                    result.code,
+                    Code::Proved,
+                    "{tracer} {arch}: {}",
+                    result.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ptrace_current_version_keeps_its_planning_detail() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.provenance.as_mut().unwrap().version = crate::trace::version::TRACER_VERSION;
+        f.install(vec![p]);
+        let result = f.decide(BTreeMap::new());
+        assert!(result.skip);
+        assert_eq!(result.code, Code::Proved);
+        assert_eq!(
+            result.detail,
+            "repository inputs match; outside inputs and environment are assumed"
+        );
+    }
+
+    #[test]
+    fn mixed_observers_report_overlay_assumptions() {
+        let mut f = Fixture::new();
+        f.install(vec![proof(vec![]), overlay_proof(vec![])]);
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::Proved);
+        assert_eq!(
+            result.detail,
+            "repository inputs match; outside inputs, environment, network and time are assumed"
+        );
+    }
+
+    #[test]
+    fn overlay_ignores_socket_markers_but_ptrace_refuses_them() {
+        for marker in [crate::input::SOCKET_ABSENT, crate::input::SOCKET_ROOT] {
+            for overlay in [false, true] {
+                let mut f = Fixture::new();
+                let mut p = if overlay {
+                    overlay_proof(vec![])
+                } else {
+                    proof(vec![])
+                };
+                f.install(vec![p.clone()]);
+                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+                p.inputs.push(input("socket", marker));
+                replace_first(&mut f, p);
+                let result = f.decide(BTreeMap::new());
+                assert_eq!(
+                    result.code,
+                    if overlay {
+                        Code::Proved
+                    } else {
+                        Code::Unplannable
+                    },
+                    "{marker} overlay={overlay}: {}",
+                    result.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_does_not_require_hook_floors_but_ptrace_does() {
+        for field in ["names", "enumeration", "legacy"] {
+            for overlay in [false, true] {
+                let mut f = Fixture::new();
+                let mut p = if overlay {
+                    overlay_proof(vec![])
+                } else {
+                    proof(vec![])
+                };
+                f.install(vec![p.clone()]);
+                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+                let relevance = p.env_relevance.as_mut().unwrap();
+                match field {
+                    "names" => relevance.hook_floor = None,
+                    "enumeration" => relevance.hook_enumeration_floor = None,
+                    "legacy" => relevance.hook_floor_legacy = true,
+                    _ => unreachable!(),
+                }
+                replace_first(&mut f, p);
+                let result = f.decide(BTreeMap::new());
+                assert_eq!(
+                    result.code,
+                    if overlay {
+                        Code::Proved
+                    } else {
+                        Code::Unplannable
+                    },
+                    "{field} overlay={overlay}: {}",
+                    result.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_ignores_hook_floors_from_other_proofs() {
+        let mut f = Fixture::new();
+        f.install(vec![overlay_proof(vec![])]);
+        let mut historical = proof(vec![]);
+        historical.created = 95;
+        let relevance = historical.env_relevance.as_mut().unwrap();
+        relevance.hook_floor = Some(BTreeSet::from(["GITHUB_HEAD_REF".into()]));
+        relevance.hook_enumeration_floor = Some(true);
+        relevance.full_environment = true;
+        relevance
+            .reasons
+            .insert("GITHUB_HEAD_REF".into(), "hook".into());
+        historical
+            .env
+            .insert("GITHUB_HEAD_REF".into(), crate::run::ENV_UNSET.into());
+        f.proofs.save("sh-0", historical).unwrap();
+        let result = f.decide(BTreeMap::new());
+        assert!(result.skip, "{}", result.detail);
+        assert_eq!(result.code, Code::Proved);
+    }
+
+    #[test]
+    fn overlay_requires_an_explicit_network_option() {
+        let mut f = Fixture::new();
+        let mut p = overlay_proof(vec![]);
+        f.install(vec![p.clone()]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        p.allow_network = None;
+        replace_first(&mut f, p);
+        let result = f.decide(BTreeMap::new());
+        assert!(!result.skip);
+        assert_eq!(result.code, Code::OldProof);
+    }
+
+    #[test]
+    fn overlay_without_blob_id_reads_blob_and_detects_changes() {
+        let mut f = Fixture::new();
+        let recorded = input("dir/a", &file_id(b"tracked"));
+        assert!(recorded.oid.is_none());
+        f.install(vec![overlay_proof(vec![recorded])]);
+        let matched = f.decide(BTreeMap::new());
+        assert!(matched.skip);
+        assert_eq!(matched.code, Code::Proved);
+        let evidence = matched.evidence.as_ref().unwrap();
+        assert_eq!(evidence.hashed, 1);
+        assert_eq!(evidence.declined.get("oid-unavailable"), Some(&1));
+        assert!(evidence.blob_reads >= 1);
+
+        fs::write(f.root.join("dir/a"), b"changed").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        let changed = f.decide(BTreeMap::new());
+        assert!(!changed.skip);
+        assert_eq!(changed.code, Code::InputChanged);
     }
 
     fn commit_paths(f: &mut Fixture, paths: &[&str]) {
