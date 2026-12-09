@@ -175,6 +175,7 @@ pub trait Server {
 mod host_unix;
 #[cfg(target_os = "linux")]
 pub(crate) mod launch_linux;
+pub(crate) mod launch;
 mod nfs;
 mod recorder;
 #[cfg(unix)]

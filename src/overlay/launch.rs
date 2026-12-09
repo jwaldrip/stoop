@@ -58,4 +58,6 @@ pub struct LaunchError {
     pub source: io::Error,
     pub child_started: bool,
     pub teardown_failed: bool,
+    /// Completed child status, retained even if teardown failed.
+    pub status: Option<ExitStatus>,
 }
