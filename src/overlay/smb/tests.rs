@@ -2184,3 +2184,47 @@ fn global_open_limit_rejects_before_creating_file() {
     assert_eq!(u32at(&clients[4].call(5, &create), 8), 0xc000009a);
     assert!(!host.root.join("must-not-exist").exists());
 }
+
+#[test]
+fn rename_waits_for_namespace_before_using_open_location() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "before.txt", 3);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "before.txt", 1);
+    assert_eq!(status, 0);
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.root_block.lock().unwrap() = Some((entered, resume));
+    let (first_done, first_result) = std::sync::mpsc::channel();
+    let first_worker = std::thread::spawn(move || {
+        let _ = first_done.send(rename_named(&mut first, first_id, "middle.txt"));
+    });
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let (second_done, second_result) = std::sync::mpsc::channel();
+    let second_worker = std::thread::spawn(move || {
+        let _ = second_done.send(rename_named(&mut second, second_id, "after.txt"));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release.send(()).unwrap();
+    assert_eq!(
+        first_result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        second_result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        0
+    );
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    assert!(host.root.join("after.txt").exists());
+    assert!(!host.root.join("middle.txt").exists());
+}

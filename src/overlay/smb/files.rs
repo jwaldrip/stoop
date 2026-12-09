@@ -650,6 +650,11 @@ impl Files {
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
         let o = self.opened.get_mut(&id).ok_or(BAD_HANDLE)?;
+        if let Some(location) = manager.location(o.link) {
+            o.parent = location.parent;
+            o.name = location.name;
+            o.path = location.path;
+        }
         let max = get32(b, 44).ok_or(INVALID)? as usize;
         let data = match code {
             0x000900a8 => {
@@ -1097,6 +1102,11 @@ impl Files {
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
         let o = self.opened.get_mut(&id).ok_or(BAD_HANDLE)?;
+        if let Some(location) = manager.location(o.link) {
+            o.parent = location.parent;
+            o.name = location.name;
+            o.path = location.path;
+        }
         if b[2] != 1 {
             return Err(NOT_SUPPORTED);
         }
