@@ -15,7 +15,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_FRAME: usize = 1024 * 1024;
+const MAX_PREAUTH_FRAME: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 64;
+const MAX_PREAUTH_CLIENTS: usize = 8;
+const MAX_PENDING_WORKERS: usize = 64;
+const MAX_COMPOUND_RESPONSE: usize = 4 * 1024 * 1024;
 const INVALID: u32 = 0xc000000d;
 const LOGON_FAILURE: u32 = 0xc000006d;
 const MORE: u32 = 0xc0000016;
@@ -31,6 +35,8 @@ struct Shared {
     guid: [u8; 16],
     next_client: std::sync::atomic::AtomicU64,
     locks: Arc<super::locks::Locks>,
+    pending_workers: Arc<std::sync::atomic::AtomicUsize>,
+    preauth: Arc<std::sync::atomic::AtomicUsize>,
 }
 struct SmbRunning {
     endpoint: Endpoint,
@@ -49,9 +55,23 @@ impl Server for SmbServer {
                 ))
             }
         };
-        let listener = TcpListener::bind(address)?;
+        Self::start_with_listener(host, TcpListener::bind(address)?)
+    }
+}
+impl SmbServer {
+    pub(crate) fn start_with_listener(
+        host: Arc<dyn Host>,
+        listener: TcpListener,
+    ) -> io::Result<Box<dyn Running>> {
+        let address = listener.local_addr()?;
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SMB requires TCP loopback",
+            ));
+        }
         listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
+        let port = address.port();
         let mut random = [0u8; 32];
         SystemRandom::new()
             .fill(&mut random)
@@ -69,9 +89,11 @@ impl Server for SmbServer {
             guid,
             next_client: std::sync::atomic::AtomicU64::new(1),
             locks: Arc::new(super::locks::Locks::new()),
+            pending_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            preauth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let state = Arc::clone(&shared);
-        let thread = thread::spawn(move || {
+        let thread = thread::Builder::new().spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !state.stop.load(Ordering::Acquire) {
                 let mut index = 0;
@@ -99,12 +121,16 @@ impl Server for SmbServer {
                             let _ = handle.shutdown(Shutdown::Both);
                             continue;
                         }
+                        let Some(slot) = Slot::acquire(&state.preauth, MAX_PREAUTH_CLIENTS) else {
+                            let _ = handle.shutdown(Shutdown::Both);
+                            continue;
+                        };
                         let id = state.next_client.fetch_add(1, Ordering::Relaxed);
                         clients.insert(id, handle);
                         drop(clients);
                         let shared = Arc::clone(&state);
                         match thread::Builder::new().spawn(move || {
-                            serve(stream, Arc::clone(&shared));
+                            serve(stream, Arc::clone(&shared), slot);
                             if let Some(handle) = shared.clients.lock().unwrap().remove(&id) {
                                 let _ = handle.shutdown(Shutdown::Both);
                             }
@@ -126,14 +152,10 @@ impl Server for SmbServer {
             for worker in workers {
                 let _ = worker.join();
             }
-        });
+        })?;
         Ok(Box::new(SmbRunning {
             endpoint: Endpoint {
-                bind: if matches!(bind, Bind::Loopback { .. }) {
-                    Bind::Loopback { port: Some(port) }
-                } else {
-                    Bind::Address(SocketAddr::new(address.ip(), port))
-                },
+                bind: Bind::Address(address),
                 port: Some(port),
                 secret,
             },
@@ -200,6 +222,20 @@ fn signed(packet: &[u8], key: &[u8]) -> bool {
     #[allow(deprecated)]
     ring::constant_time::verify_slices_are_equal(&copy[48..64], &packet[48..64]).is_ok()
 }
+
+fn response_bound(request: &[u8]) -> usize {
+    let command = le16(request, 12).unwrap();
+    let variable = match command {
+        // An NTLM challenge inside SESSION_SETUP is a few hundred bytes.
+        1 => return 1024,
+        8 => le32(request, 68).unwrap_or(0).min(65536) as usize,
+        11 => le32(request, 108).unwrap_or(0).min(65536) as usize,
+        14 => le32(request, 92).unwrap_or(0).min(65536) as usize,
+        16 => le32(request, 68).unwrap_or(0).min(65536) as usize,
+        _ => 0,
+    };
+    256 + variable
+}
 struct Tree {
     export: Option<u32>,
     files: super::files::Files,
@@ -217,6 +253,7 @@ struct Connection {
     trees: HashMap<u32, Tree>,
     next_tree: u32,
     locks: Arc<super::locks::Locks>,
+    listing_budget: Arc<Mutex<super::files::ListingBudget>>,
     credits: u32,
     credit_start: u64,
     credit_end: u64,
@@ -236,6 +273,7 @@ impl Connection {
             trees: HashMap::new(),
             next_tree: 1,
             locks,
+            listing_budget: Arc::new(Mutex::new(super::files::ListingBudget::default())),
             credits: 1,
             credit_start: 0,
             credit_end: 1,
@@ -393,6 +431,13 @@ impl Connection {
                     }
                 }
             }
+            2 => {
+                if body.len() != 4 || le16(body, 0) != Some(4) || le16(body, 2) != Some(0) {
+                    (INVALID, error_body())
+                } else {
+                    (0, vec![4, 0, 0, 0])
+                }
+            }
             3 => {
                 if body.len() < 8 || le16(body, 0) != Some(9) {
                     (INVALID, error_body())
@@ -406,8 +451,10 @@ impl Connection {
                         (INVALID, error_body())
                     } else {
                         let words: Vec<u16> = raw[off..off + n]
-                            .chunks_exact(2)
-                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| u16::from_le_bytes(*b))
                             .collect();
                         let Ok(path) = String::from_utf16(&words) else {
                             return Err(io::Error::new(
@@ -435,6 +482,17 @@ impl Connection {
                         {
                             (0xc00000cc, error_body())
                         } else {
+                            if self.trees.len() >= 128 {
+                                return Ok(response(
+                                    raw,
+                                    0xc000009a,
+                                    &error_body(),
+                                    out_session,
+                                    out_tree,
+                                    self.key.as_ref(),
+                                    grant as u16,
+                                ));
+                            }
                             let Some(next) = self.next_tree.checked_add(1) else {
                                 return Err(io::Error::other("SMB tree identifier exhausted"));
                             };
@@ -447,6 +505,7 @@ impl Connection {
                                     files: super::files::Files::new(
                                         Arc::clone(&self.locks),
                                         Arc::clone(&shared.host),
+                                        Arc::clone(&self.listing_budget),
                                     ),
                                 },
                             );
@@ -611,6 +670,34 @@ enum WaitKind {
         tree: bool,
     },
 }
+struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Slot {
+    fn acquire(count: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = count.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(count))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct WaitRequest {
     message: u64,
     async_id: u64,
@@ -618,14 +705,18 @@ struct WaitRequest {
     key: [u8; 16],
     kind: WaitKind,
     canceled: Arc<AtomicBool>,
+    _slot: Slot,
 }
+type PendingEntries = Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>;
 struct PendingSet {
-    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    entries: PendingEntries,
     workers: Vec<JoinHandle<()>>,
+    output: Arc<Mutex<TcpStream>>,
 }
 impl Drop for PendingSet {
     fn drop(&mut self) {
-        for value in self.entries.lock().unwrap().values() {
+        let _ = self.output.lock().unwrap().shutdown(Shutdown::Both);
+        for (_, value) in self.entries.lock().unwrap().values() {
             value.store(true, Ordering::Release);
         }
         for worker in self.workers.drain(..) {
@@ -671,7 +762,7 @@ fn wait_request(
     wait: WaitRequest,
     shared: Arc<Shared>,
     output: Arc<Mutex<TcpStream>>,
-    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    entries: PendingEntries,
 ) {
     let (status, body) = loop {
         if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
@@ -720,8 +811,9 @@ fn wait_request(
     let _ = send_frame(&mut output.lock().unwrap(), &reply);
     entries.lock().unwrap().remove(&wait.message);
 }
-fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
+fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut preauth = Some(preauth);
     let mut connection = Connection::new(Arc::clone(&shared.locks));
     let Ok(output_stream) = stream.try_clone() else {
         return;
@@ -731,8 +823,12 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
     let mut pending = PendingSet {
         entries: Arc::new(Mutex::new(HashMap::new())),
         workers: Vec::new(),
+        output: Arc::clone(&output),
     };
     while !shared.stop.load(Ordering::Acquire) {
+        if connection.key.is_some() {
+            drop(preauth.take());
+        }
         let mut i = 0;
         while i < pending.workers.len() {
             if pending.workers[i].is_finished() {
@@ -742,30 +838,30 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             }
         }
         let mut frame = [0u8; 4];
-        if stream
-            .set_read_timeout(if connection.key.is_none() {
-                Some(Duration::from_secs(10))
-            } else {
-                None
-            })
-            .is_err()
-            || stream.read_exact(&mut frame[..1]).is_err()
-        {
-            break;
-        }
         let deadline = if connection.key.is_none() {
             handshake_deadline
         } else {
+            if stream.set_read_timeout(None).is_err() || stream.read_exact(&mut frame[..1]).is_err()
+            {
+                break;
+            }
             std::time::Instant::now() + Duration::from_secs(10)
         };
-        if read_deadline(&mut stream, &mut frame[1..], deadline).is_err() {
-            break;
-        }
-        if frame[0] != 0 {
+        let header = if connection.key.is_none() {
+            &mut frame[..]
+        } else {
+            &mut frame[1..]
+        };
+        if read_deadline(&mut stream, header, deadline).is_err() || frame[0] != 0 {
             break;
         }
         let len = ((frame[1] as usize) << 16) | ((frame[2] as usize) << 8) | frame[3] as usize;
-        if !(64..=MAX_FRAME).contains(&len) {
+        let max_frame = if connection.key.is_none() {
+            MAX_PREAUTH_FRAME
+        } else {
+            MAX_FRAME
+        };
+        if !(64..=max_frame).contains(&len) {
             break;
         }
         let mut packet = vec![0; len];
@@ -805,6 +901,13 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             pos = end;
         }
         if spans.len() == 1 && le16(&packet, 12) == Some(12) {
+            if packet.len() != 68
+                || le16(&packet, 64) != Some(4)
+                || le16(&packet, 66) != Some(0)
+                || le32(&packet, 16).unwrap_or(0) & 2 == 0
+            {
+                return;
+            }
             let Some(key) = connection.key else {
                 return;
             };
@@ -812,21 +915,31 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                 return;
             }
             let _guard = shared.locks.namespace.lock().unwrap();
-            if let Some(cancel) = pending
+            if let Some((async_id, cancel)) = pending
                 .entries
                 .lock()
                 .unwrap()
                 .get(&le64(&packet, 24).unwrap())
             {
-                cancel.store(true, Ordering::Release);
+                if le64(&packet, 32) == Some(*async_id) {
+                    cancel.store(true, Ordering::Release);
+                }
             }
             continue;
         }
         if spans.len() > 64 {
             return;
         }
+        if spans.len() != 1
+            && spans
+                .iter()
+                .any(|(start, _)| le16(&packet[*start..], 12) == Some(2))
+        {
+            return;
+        }
         let mut staged = BTreeSet::new();
         let mut total = 0u32;
+        let mut response_budget = 0usize;
         for &(start, end) in &spans {
             let part = &packet[start..end];
             if let Some(key) = connection.key {
@@ -834,6 +947,10 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                     return;
                 }
             }
+            response_budget = match response_budget.checked_add(response_bound(part)) {
+                Some(n) if n <= MAX_COMPOUND_RESPONSE => n,
+                _ => return,
+            };
             let charge = u32::from(le16(part, 6).unwrap_or(0).max(1));
             total = match total.checked_add(charge) {
                 Some(n) => n,
@@ -862,7 +979,8 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         }
         let standalone = spans.len() == 1;
         let mut waits = Vec::new();
-        let mut responses = Vec::<Vec<u8>>::new();
+        let mut out = Vec::new();
+        let members = spans.len();
         let mut chain_session = 0;
         let mut chain_tree = 0;
         let mut chain_handle = None;
@@ -978,31 +1096,40 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                     if entries.contains_key(&message) {
                         return;
                     }
-                    if entries.len() >= 8 {
-                        let credits = le16(&reply, 14).unwrap();
-                        reply = response(
-                            &resolved,
-                            0xc000009a,
-                            &error_body(),
-                            connection.session,
-                            tree,
-                            Some(&key),
-                            credits,
-                        );
+                    let permit = if entries.len() < 8 {
+                        Slot::acquire(&shared.pending_workers, MAX_PENDING_WORKERS)
                     } else {
-                        entries.insert(message, Arc::clone(&canceled));
-                        drop(entries);
-                        let async_id = shared.locks.allocate();
-                        put32(&mut reply, 8, 0x103);
-                        mark_async(&mut reply, async_id, &key);
-                        waits.push(WaitRequest {
-                            message,
-                            async_id,
-                            request: resolved[..64].to_vec(),
-                            key,
-                            kind,
-                            canceled,
-                        });
+                        None
+                    };
+                    match permit {
+                        None => {
+                            let credits = le16(&reply, 14).unwrap();
+                            reply = response(
+                                &resolved,
+                                0xc000009a,
+                                &error_body(),
+                                connection.session,
+                                tree,
+                                Some(&key),
+                                credits,
+                            );
+                        }
+                        Some(permit) => {
+                            let async_id = shared.locks.allocate();
+                            entries.insert(message, (async_id, Arc::clone(&canceled)));
+                            drop(entries);
+                            put32(&mut reply, 8, 0x103);
+                            mark_async(&mut reply, async_id, &key);
+                            waits.push(WaitRequest {
+                                message,
+                                async_id,
+                                request: resolved[..64].to_vec(),
+                                key,
+                                kind,
+                                canceled,
+                                _slot: permit,
+                            });
+                        }
                     }
                 }
             }
@@ -1015,36 +1142,39 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             if status == 0 && le16(&resolved, 12) == Some(5) && reply.len() >= 144 {
                 chain_handle = le64(&reply, 128);
             }
-            responses.push(reply);
-        }
-        let mut out = Vec::new();
-        for i in 0..responses.len() {
-            let mut r = std::mem::take(&mut responses[i]);
-            if i + 1 < responses.len() {
-                let padded = (r.len() + 7) & !7;
-                r.resize(padded, 0);
-                put32(&mut r, 20, padded as u32);
+            if index + 1 < members {
+                let padded = (reply.len() + 7) & !7;
+                reply.resize(padded, 0);
+                put32(&mut reply, 20, padded as u32);
                 if let Some(key) = connection.key {
-                    if le32(&r, 16).unwrap() & 8 != 0 {
-                        sign(&mut r, &key);
+                    if le32(&reply, 16).unwrap() & 8 != 0 {
+                        sign(&mut reply, &key);
                     }
                 }
             }
-            out.extend(r);
-        }
-        if out.len() > 0xffffff {
-            break;
+            if out
+                .len()
+                .checked_add(reply.len())
+                .is_none_or(|n| n > response_budget)
+            {
+                return;
+            }
+            out.extend(reply);
         }
         if send_frame(&mut output.lock().unwrap(), &out).is_err() {
+            break;
+        }
+        if le16(&out, 12) == Some(2) && le32(&out, 8) == Some(0) {
             break;
         }
         for wait in waits {
             let state = Arc::clone(&shared);
             let writer = Arc::clone(&output);
             let entries = Arc::clone(&pending.entries);
-            pending.workers.push(thread::spawn(move || {
-                wait_request(wait, state, writer, entries)
-            }));
+            match thread::Builder::new().spawn(move || wait_request(wait, state, writer, entries)) {
+                Ok(worker) => pending.workers.push(worker),
+                Err(_) => return,
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ fn blocks(data: &[u8]) -> Vec<u8> {
 
 fn encode(state: [u32; 4]) -> [u8; 16] {
     let mut out = [0; 16];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     out
@@ -22,10 +22,10 @@ fn encode(state: [u32; 4]) -> [u8; 16] {
 
 pub(super) fn md4(data: &[u8]) -> [u8; 16] {
     let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for chunk in blocks(data).chunks_exact(64) {
+    for chunk in blocks(data).as_chunks::<64>().0 {
         let mut x = [0u32; 16];
-        for (word, bytes) in x.iter_mut().zip(chunk.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (word, bytes) in x.iter_mut().zip(chunk.as_chunks::<4>().0.iter()) {
+            *word = u32::from_le_bytes(*bytes);
         }
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..48 {
@@ -83,10 +83,10 @@ pub(super) fn md5(data: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
     let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for chunk in blocks(data).chunks_exact(64) {
+    for chunk in blocks(data).as_chunks::<64>().0 {
         let mut x = [0u32; 16];
-        for (word, bytes) in x.iter_mut().zip(chunk.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (word, bytes) in x.iter_mut().zip(chunk.as_chunks::<4>().0.iter()) {
+            *word = u32::from_le_bytes(*bytes);
         }
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
