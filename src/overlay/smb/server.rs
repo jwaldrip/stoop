@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_PREAUTH_FRAME: usize = 64 * 1024;
+const MAX_RECEIVE_BYTES: usize = 16 * MAX_FRAME;
 const MAX_CLIENTS: usize = 64;
 const MAX_PREAUTH_CLIENTS: usize = 8;
 const MAX_PENDING_WORKERS: usize = 64;
@@ -37,6 +38,7 @@ struct Shared {
     locks: Arc<super::locks::Locks>,
     pending_workers: Arc<std::sync::atomic::AtomicUsize>,
     preauth: Arc<std::sync::atomic::AtomicUsize>,
+    receive_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 struct SmbRunning {
     endpoint: Endpoint,
@@ -91,6 +93,7 @@ impl SmbServer {
             locks: Arc::new(super::locks::Locks::new()),
             pending_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             preauth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            receive_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let state = Arc::clone(&shared);
         let thread = thread::Builder::new().spawn(move || {
@@ -684,22 +687,23 @@ enum WaitKind {
         tree: bool,
     },
 }
-struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+struct Slot(Arc<std::sync::atomic::AtomicUsize>, usize);
 
 impl Slot {
     fn acquire(count: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
+        Self::acquire_amount(count, limit, 1)
+    }
+
+    fn acquire_amount(
+        count: &Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+        amount: usize,
+    ) -> Option<Self> {
         let mut current = count.load(Ordering::Acquire);
         loop {
-            if current >= limit {
-                return None;
-            }
-            match count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self(Arc::clone(count))),
+            let next = current.checked_add(amount).filter(|next| *next <= limit)?;
+            match count.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(count), amount)),
                 Err(observed) => current = observed,
             }
         }
@@ -708,7 +712,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
 
@@ -951,7 +955,16 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         if !(64..=max_frame).contains(&len) {
             break;
         }
-        let mut packet = vec![0; len];
+        let Some(_receive_slot) =
+            Slot::acquire_amount(&shared.receive_bytes, MAX_RECEIVE_BYTES, len)
+        else {
+            return;
+        };
+        let mut packet = Vec::new();
+        if packet.try_reserve_exact(len).is_err() {
+            return;
+        }
+        packet.resize(len, 0);
         if read_deadline(&mut stream, &mut packet, Some(deadline), &shared.stop).is_err() {
             break;
         }

@@ -1813,3 +1813,28 @@ fn query_info_requires_read_attributes_for_metadata_classes() {
         assert_eq!(u32at(&client.call(16, &query), 8), 0, "class {class}");
     }
 }
+
+#[test]
+fn aggregate_receive_budget_rejects_excess_and_releases_on_disconnect() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let mut clients: Vec<_> = (0..17).map(|_| security_client(&endpoint)).collect();
+    for client in clients.iter_mut().take(16) {
+        client.stream.write_all(&[0, 0x10, 0, 0, 0xfe]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let rejected = &mut clients[16];
+    rejected.stream.write_all(&[0, 0x10, 0, 0, 0xfe]).unwrap();
+    let mut byte = [0];
+    let result = rejected.stream.read(&mut byte);
+    assert!(
+        matches!(result, Ok(0))
+            || matches!(&result, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
+        "frame over the aggregate receive budget was accepted: {result:?}"
+    );
+    drop(clients.remove(0));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let mut resumed = security_client(&endpoint);
+    assert_eq!(u32at(&resumed.call(13, &[4, 0, 0, 0]), 8), 0);
+}
