@@ -7,7 +7,11 @@ use std::os::unix::net::UnixStream;
 
 /// A single byte associates one SCM_RIGHTS descriptor with one message.
 pub(crate) fn send_fd(socket: &UnixStream, fd: RawFd) -> io::Result<()> {
-    let mut byte = *b"F";
+    send_fd_with_marker(socket, fd, b'F')
+}
+
+fn send_fd_with_marker(socket: &UnixStream, fd: RawFd, marker: u8) -> io::Result<()> {
+    let mut byte = [marker];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: byte.len(),
@@ -46,6 +50,15 @@ pub(crate) fn send_fd(socket: &UnixStream, fd: RawFd) -> io::Result<()> {
 
 /// Receive exactly one descriptor, already close-on-exec. Every received fd is owned even on error.
 pub(crate) fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
+    receive_fd_with_marker(socket, b'F')
+}
+
+/// fusermount3 sends a NUL byte instead of the marker used by stoop helpers.
+pub(crate) fn receive_fusermount_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
+    receive_fd_with_marker(socket, 0)
+}
+
+fn receive_fd_with_marker(socket: &UnixStream, marker: u8) -> io::Result<OwnedFd> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -68,7 +81,7 @@ pub(crate) fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
         }
     };
     let mut fds = Vec::new();
-    let mut valid = received == 1 && byte == *b"F" && msg.msg_flags & libc::MSG_CTRUNC == 0;
+    let mut valid = received == 1 && byte[0] == marker && msg.msg_flags & libc::MSG_CTRUNC == 0;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -156,6 +169,29 @@ mod tests {
     fn rejects_message_without_descriptor() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         sender.write_all(b"F").unwrap();
+        assert_eq!(
+            receive_fd(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn fusermount_marker_is_distinct_from_stoop_marker() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (device, _peer) = UnixDatagram::pair().unwrap();
+        send_fd_with_marker(&sender, device.as_raw_fd(), 0).unwrap();
+        let received = receive_fusermount_fd(&receiver).unwrap();
+        assert_ne!(
+            unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+
+        send_fd_with_marker(&sender, device.as_raw_fd(), b'F').unwrap();
+        assert_eq!(
+            receive_fusermount_fd(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        send_fd_with_marker(&sender, device.as_raw_fd(), 0).unwrap();
         assert_eq!(
             receive_fd(&receiver).unwrap_err().kind(),
             io::ErrorKind::InvalidData
