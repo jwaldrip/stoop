@@ -766,6 +766,16 @@ impl WindowsHost {
         })
     }
 
+    pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
+        self.recorder.set_ignore(ignore);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        self.recorder.prior_bytes_used()
+    }
+
     pub(crate) fn hidden(&self) -> &HashSet<PathBuf> {
         &self.hidden
     }
@@ -1018,26 +1028,30 @@ impl WindowsHost {
         parent: Option<(u64, u64)>,
         created_dir: bool,
     ) -> PendingChange {
-        let current_seen = match file {
-            None => Ok(Seen::Absent),
-            Some(file) => file.metadata().and_then(|meta| {
-                Ok(match metadata_kind(&meta) {
-                    Kind::File => {
-                        Seen::File(identity::file_stat(&meta), identity::ReadHash::NotNeeded)
-                    }
-                    Kind::Dir => Seen::Dir(identity::dir_stat(&meta)),
-                    Kind::Symlink => Seen::Symlink(identity::link_stat(&meta, read_reparse(file)?)),
-                    _ => Seen::Special,
-                })
-            }),
-        };
-        match current_seen {
-            Ok(current) => self.recorder.verify_before_change(&alias.path, &current),
-            Err(_) => self
-                .recorder
-                .veto("overlay cannot verify the prior identity"),
-        }
-        if !self.recorder.was_written(&alias.path) {
+        let capture_prior =
+            !self.recorder.is_ignored(&alias.path) && !self.recorder.was_written(&alias.path);
+        if capture_prior {
+            let current_seen = match file {
+                None => Ok(Seen::Absent),
+                Some(file) => file.metadata().and_then(|meta| {
+                    Ok(match metadata_kind(&meta) {
+                        Kind::File => {
+                            Seen::File(identity::file_stat(&meta), identity::ReadHash::NotNeeded)
+                        }
+                        Kind::Dir => Seen::Dir(identity::dir_stat(&meta)),
+                        Kind::Symlink => {
+                            Seen::Symlink(identity::link_stat(&meta, read_reparse(file)?))
+                        }
+                        _ => Seen::Special,
+                    })
+                }),
+            };
+            match current_seen {
+                Ok(current) => self.recorder.verify_before_change(&alias.path, &current),
+                Err(_) => self
+                    .recorder
+                    .veto("overlay cannot verify the prior identity"),
+            }
             let first = self.first.lock().unwrap();
             if let Some(first) = first.get(&alias.path) {
                 let current = file.and_then(|file| observe_identity(file).ok());
@@ -1049,12 +1063,12 @@ impl WindowsHost {
                 }
             }
         }
-        let prior = if self.recorder.was_written(&alias.path) {
-            None
-        } else {
+        let prior = if capture_prior {
             self.prior(&alias.path, file)
+        } else {
+            None
         };
-        if file.is_some() && prior.is_none() && !self.recorder.was_written(&alias.path) {
+        if capture_prior && file.is_some() && prior.is_none() {
             self.recorder.veto(format!(
                 "overlay cannot capture prior: {}",
                 alias.path.display()

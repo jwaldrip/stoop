@@ -379,3 +379,106 @@ fn external_child_creation_before_directory_setattr_is_a_veto() {
         trace.unsound
     );
 }
+
+#[test]
+fn ignored_writes_and_removals_do_not_capture_priors_or_outputs() {
+    let fixture = Fixture::new();
+    for dir in ["ignored", "launch-only"] {
+        std::fs::create_dir(fixture.0.join(dir)).unwrap();
+        std::fs::write(fixture.0.join(dir).join("report"), b"previous").unwrap();
+    }
+    let ignore = Ignore::from_text(Some("ignored"), &[], &["launch-only".into()]);
+    let host = fixture.host().with_ignore(&ignore);
+    for dir in ["ignored", "launch-only"] {
+        let file = lookup_path(&host, &format!("{dir}/report"));
+        let mut bytes = [0; 8];
+        host.read(file, 0, &mut bytes).unwrap();
+        host.write(file, 0, b"updated").unwrap();
+    }
+    assert_eq!(host.prior_bytes_used(), 0);
+    let dir = lookup_path(&host, "ignored");
+    host.remove(dir, OsStr::new("report"), false).unwrap();
+    let trace = host.finish();
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    for key in ["ignored/report", "launch-only/report"] {
+        let path = fixture.0.join(key);
+        assert!(trace.written.contains(&path));
+        assert!(trace.file_command_writes.contains(&path));
+        assert!(!trace.keys.contains_key(&path));
+        assert!(!trace.priors.contains_key(key));
+        assert!(!trace.bound_priors.contains(key));
+    }
+    let proof = crate::run::assemble(&fixture.0, &fixture.0, &trace, &ignore).unwrap();
+    assert!(!proof
+        .outputs
+        .iter()
+        .any(|output| { output.path == "ignored/report" || output.path == "launch-only/report" }));
+}
+
+#[test]
+fn nonignored_write_captures_prior_and_output() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("report");
+    std::fs::write(&path, b"previous").unwrap();
+    let prior = crate::input::identify(&path, true, false).unwrap();
+    let ignore = Ignore::from_text(Some("other"), &[], &[]);
+    let host = fixture.host().with_ignore(&ignore);
+    let file = lookup_path(&host, "report");
+    let mut bytes = [0; 8];
+    host.read(file, 0, &mut bytes).unwrap();
+    host.write(file, 0, b"updated").unwrap();
+    assert_eq!(host.prior_bytes_used(), 8);
+    let trace = host.finish();
+    assert_eq!(trace.keys.get(&path).map(String::as_str), Some("report"));
+    assert_eq!(trace.priors.get("report"), Some(&prior));
+    assert!(trace.bound_priors.contains("report"));
+    let proof = crate::run::assemble(&fixture.0, &fixture.0, &trace, &ignore).unwrap();
+    assert!(proof.outputs.iter().any(|output| output.path == "report"));
+}
+
+#[test]
+fn ignored_git_attribute_write_remains_in_the_mutation_footprint() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join(".gitattributes");
+    std::fs::write(&path, b"*.txt text\n").unwrap();
+    let ignore = Ignore::from_text(Some(".gitattributes"), &[], &[]);
+    let host = fixture.host().with_ignore(&ignore);
+    let file = lookup_path(&host, ".gitattributes");
+    host.write(file, 0, b"*.txt -text\n").unwrap();
+    assert_eq!(host.prior_bytes_used(), 0);
+    let trace = host.finish();
+    assert!(trace.written.contains(&path));
+    assert!(trace.file_command_writes.contains(&path));
+    assert!(trace.footprint.entries.contains(&path));
+    assert!(!trace.keys.contains_key(&path));
+    assert!(!trace.priors.contains_key(".gitattributes"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_child_change_after_own_entry_change_is_not_distinguishable() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("dir");
+    std::fs::create_dir(&path).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.create(
+        dir,
+        OsStr::new("own"),
+        crate::overlay::NewKind::File { mode: 0o600 },
+        true,
+    )
+    .unwrap();
+    std::fs::write(path.join("outside"), b"outside").unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trace = host.finish();
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}

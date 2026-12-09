@@ -1,5 +1,6 @@
 //! Per-run observations shared by the filesystem frontends.
 
+use crate::ignore::Ignore;
 use crate::trace::identity::{self, ListSeen, Observation, Seen};
 use crate::trace::Trace;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ pub(crate) struct Recorder {
     trace: Mutex<Trace>,
     root: PathBuf,
     path_dirs: Vec<PathBuf>,
+    ignore: Option<Ignore>,
     prior_bytes: Mutex<u64>,
 }
 
@@ -47,8 +49,39 @@ impl Recorder {
             trace: Mutex::new(trace),
             root,
             path_dirs,
+            ignore: None,
             prior_bytes: Mutex::new(0),
         }
+    }
+
+    pub(crate) fn set_ignore(&mut self, ignore: &Ignore) {
+        self.ignore = Some(ignore.clone());
+    }
+
+    pub(crate) fn is_ignored(&self, path: &Path) -> bool {
+        let Some(ignore) = &self.ignore else {
+            return false;
+        };
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        if cfg!(windows) || relative.to_str().is_some() {
+            return ignore.is_ignored(&crate::pathutil::to_key(&self.root, path));
+        }
+        let inside = path.starts_with(&self.root);
+        path.ancestors()
+            .take_while(|ancestor| !inside || ancestor.starts_with(&self.root))
+            .filter(|ancestor| {
+                ancestor
+                    .strip_prefix(&self.root)
+                    .unwrap_or(ancestor)
+                    .to_str()
+                    .is_some()
+            })
+            .any(|ancestor| ignore.is_ignored(&crate::pathutil::to_key(&self.root, ancestor)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        *self.prior_bytes.lock().unwrap()
     }
 
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {

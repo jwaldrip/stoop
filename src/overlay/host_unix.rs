@@ -364,6 +364,16 @@ impl UnixHost {
         })
     }
 
+    pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
+        self.recorder.set_ignore(ignore);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        self.recorder.prior_bytes_used()
+    }
+
     fn is_hidden(&self, path: &Path) -> bool {
         self.hidden.iter().any(|hidden| path.starts_with(hidden))
     }
@@ -525,7 +535,9 @@ impl UnixHost {
         parent: Option<(u64, u64)>,
         created_dir: bool,
     ) -> PendingChange {
-        if !self.recorder.was_written(&alias.path) {
+        let capture_prior =
+            !self.recorder.is_ignored(&alias.path) && !self.recorder.was_written(&alias.path);
+        if capture_prior {
             let current = match stat {
                 Some(stat) => observed(stat, alias),
                 None => Ok(Seen::Absent),
@@ -539,10 +551,10 @@ impl UnixHost {
         }
         PendingChange {
             path: alias.path.clone(),
-            prior: if self.recorder.was_written(&alias.path) {
-                None
-            } else {
+            prior: if capture_prior {
                 self.snapshot(alias, stat)
+            } else {
+                None
             },
             inode: stat.map(|s| (s.st_dev as u64, s.st_ino)),
             parent,
