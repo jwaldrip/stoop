@@ -189,4 +189,19 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(unix)]
+pub(crate) mod host_unix;
+#[cfg(windows)]
+pub(crate) mod host_windows;
+pub(crate) mod launch;
+#[cfg(target_os = "linux")]
+pub(crate) mod launch_linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod launch_unix;
+#[cfg(windows)]
+pub(crate) mod launch_windows;
+pub(crate) mod nfs;
+mod recorder;
 mod smb;
+#[cfg(unix)]
+pub(crate) mod trace_adapter;

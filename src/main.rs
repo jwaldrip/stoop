@@ -29,8 +29,6 @@ mod pathutil;
 #[allow(dead_code)]
 mod plan;
 mod proof;
-#[cfg(unix)]
-mod relay;
 mod run;
 #[allow(dead_code)]
 mod shim;
@@ -98,7 +96,6 @@ USAGE
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
-  stoop relay start|flush|stop                  share passes within this job
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
@@ -124,6 +121,7 @@ OPTIONS
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
   --allow-network   record runs that used the network (see BLIND SPOTS)
+  --observer KIND   select auto, overlay, ptrace, or dtrace
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip
@@ -275,6 +273,25 @@ fn doctor_command(args: &[OsString]) -> i32 {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__overlay_guard")) {
+        std::process::exit(overlay::launch_unix::guard_main(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = overlay::launch_unix::cleanup_stale() {
+        eprintln!("stoop: cannot repair a stale overlay mount: {error}");
+        std::process::exit(1);
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("__overlay_windows_guard"))
+    {
+        std::process::exit(overlay::launch_windows::guard_main(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        ));
+    }
     let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();
@@ -291,6 +308,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         return 0;
     };
     let cmd = match first.to_str() {
+        #[cfg(target_os = "linux")]
+        Some("__sandbox") => return overlay::launch_linux::helper_main(),
         Some("-h") | Some("--help") | Some("help") => {
             print!("{HELP}");
             return 0;
@@ -301,7 +320,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -309,15 +328,6 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         _ => "run".to_string(),
     };
-    if cmd == "relay" {
-        #[cfg(unix)]
-        return relay::command(&args);
-        #[cfg(not(unix))]
-        {
-            eprintln!("stoop: relay is not available on this platform");
-            return 2;
-        }
-    }
     if cmd == "doctor" {
         return doctor_command(&args);
     }
@@ -1223,6 +1233,15 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--no-record" => o.no_record = true,
             "--allow-id-token" => o.allow_id_token = true,
             "--literal" => o.literal = true,
+            "--observer" => {
+                o.observer = match val("--observer")?.as_str() {
+                    "auto" => run::Observer::Auto,
+                    "overlay" => run::Observer::Overlay,
+                    "ptrace" => run::Observer::Ptrace,
+                    "dtrace" => run::Observer::Dtrace,
+                    _ => return Err("--observer must be auto, overlay, ptrace, or dtrace".into()),
+                };
+            }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
             "--no-learn-volatile" => o.no_learn_volatile = true,
