@@ -1,11 +1,13 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
-use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
+use super::{
+    contains_root, listener, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE,
+};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
 use crate::overlay::{Bind, Host, Server};
@@ -119,22 +121,23 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         )
     })?;
-    let address = if build < 26100 {
-        Ipv4Addr::LOCALHOST
+    let address = Ipv4Addr::new(
+        127,
+        random[0].max(1),
+        random[1].max(1),
+        random[2].clamp(1, 254),
+    );
+    let server = if build < 26100 {
+        listener::bind_reuse(SocketAddrV4::new(address, 445))
+            .and_then(|listener| SmbServer::start_with_listener(host, listener))
     } else {
-        Ipv4Addr::new(
-            127,
-            random[0].max(1),
-            random[1].max(1),
-            random[2].clamp(1, 254),
-        )
+        SmbServer::start(host, Bind::Address(SocketAddr::from((address, 0))))
     };
-    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
-    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
+    let mut server = server.map_err(|source| {
         let source = if build < 26100 {
             io::Error::new(
                 source.kind(),
-                format!("cannot bind SMB port 445; stop the Windows Server service and free the port: {source}"),
+                format!("cannot bind SMB port 445 on {address}: {source}"),
             )
         } else {
             source
