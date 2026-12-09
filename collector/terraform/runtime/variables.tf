@@ -81,7 +81,7 @@ variable "passes_provisioned" {
 variable "passes_enabled" {
   description = "Accept authenticated shared pass requests."
   type        = bool
-  default     = true
+  default     = false
 }
 
 # Add a repository here to allow it. Omit quota_bytes for the 1 GiB default,
