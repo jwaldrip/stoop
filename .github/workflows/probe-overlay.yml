@@ -45,3 +45,199 @@ jobs:
           path: ${{ runner.temp }}/overlay-probe-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  reuse-record:
+    name: Record reuse seed (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build stoop
+        run: cargo build --locked --bin stoop
+      - name: Record and check same-runner reuse
+        run: python3 scripts/probe/lifecycle.py seed target/debug/stoop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reuse-seed-${{ matrix.runner }}
+          path: ${{ runner.temp }}/reuse-seed/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 14
+
+  reuse-read:
+    name: Reuse ${{ matrix.scenario }} (${{ matrix.runner }})
+    needs: reuse-record
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        scenario: [fresh, moved, recloned]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - uses: actions/download-artifact@v4
+        with:
+          name: reuse-seed-${{ matrix.runner }}
+          path: ${{ runner.temp }}/reuse-seed
+      - name: Prepare checkout and seed store
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/reuse-seed/stoop"
+          root="$GITHUB_WORKSPACE"
+          case "$SCENARIO" in
+            fresh) ;;
+            moved)
+              root="$RUNNER_TEMP/moved-checkout"
+              mkdir -p "$root"
+              cp -a "$GITHUB_WORKSPACE/." "$root/"
+              ;;
+            recloned)
+              origin="$(git -C "$GITHUB_WORKSPACE" remote get-url origin)"
+              original="$RUNNER_TEMP/original-checkout"
+              mv "$GITHUB_WORKSPACE" "$original"
+              git clone --quiet --no-local "$original" "$GITHUB_WORKSPACE"
+              git -C "$GITHUB_WORKSPACE" remote set-url origin "$origin"
+              git -C "$GITHUB_WORKSPACE" checkout --quiet --detach "$GITHUB_SHA"
+              cd "$GITHUB_WORKSPACE"
+              ;;
+            *) exit 1 ;;
+          esac
+          test ! -e "$root/.stoop"
+          cp -a "$RUNNER_TEMP/reuse-seed/store" "$root/.stoop"
+          echo "PROBE_ROOT=$root" >> "$GITHUB_ENV"
+      - name: Check reused proofs
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: >-
+          python3 "$PROBE_ROOT/scripts/probe/lifecycle.py" reuse
+          "$RUNNER_TEMP/reuse-seed/stoop" "$PROBE_ROOT" "$RUNNER_TEMP/reuse-seed" "$SCENARIO"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reuse-${{ matrix.runner }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/lifecycle-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  stock-nfs:
+    name: Stock NFS (${{ matrix.runner }})
+    needs: reuse-record
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: reuse-seed-${{ matrix.runner }}
+          path: ${{ runner.temp }}/reuse-seed
+      - name: Probe stock NFS without installing nfs-common
+        run: |
+          chmod +x "$RUNNER_TEMP/reuse-seed/stoop"
+          python3 scripts/probe/lifecycle.py stock "$RUNNER_TEMP/reuse-seed/stoop"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-nfs-${{ matrix.runner }}
+          path: ${{ runner.temp }}/lifecycle-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  gaps:
+    name: Planner and file-command gaps (${{ matrix.runner }})
+    needs: reuse-record
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - uses: actions/download-artifact@v4
+        with:
+          name: reuse-seed-${{ matrix.runner }}
+          path: ${{ runner.temp }}/reuse-seed
+      - name: Prepare binary
+        run: chmod +x "$RUNNER_TEMP/reuse-seed/stoop"
+      - name: Record direct output under overlay
+        id: direct_first
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
+          printf 'ran\n' >> "$RUNNER_TEMP/direct-executions"
+      - name: Replay direct output under overlay
+        id: direct_second
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
+          printf 'ran\n' >> "$RUNNER_TEMP/direct-executions"
+      - name: Record dynamic output under overlay
+        id: dynamic_first
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          output_name=GITHUB
+          output_name="${output_name}_OUTPUT"
+          printf 'probe=seen\n' >> "${!output_name}"
+          printf 'ran\n' >> "$RUNNER_TEMP/dynamic-executions"
+      - name: Replay dynamic output under overlay
+        id: dynamic_second
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          output_name=GITHUB
+          output_name="${output_name}_OUTPUT"
+          printf 'probe=seen\n' >> "${!output_name}"
+          printf 'ran\n' >> "$RUNNER_TEMP/dynamic-executions"
+      - name: Record direct output under ptrace
+        id: ptrace_first
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer ptrace --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
+          printf 'ran\n' >> "$RUNNER_TEMP/ptrace-executions"
+      - name: Replay direct output under ptrace
+        id: ptrace_second
+        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer ptrace --store ${{ runner.temp }}/file-command-store {0}
+        run: |
+          printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
+          printf 'ran\n' >> "$RUNNER_TEMP/ptrace-executions"
+      - name: Capture GitHub output results
+        env:
+          DIRECT_FIRST: ${{ steps.direct_first.outputs.probe }}
+          DIRECT_SECOND: ${{ steps.direct_second.outputs.probe }}
+          DYNAMIC_FIRST: ${{ steps.dynamic_first.outputs.probe }}
+          DYNAMIC_SECOND: ${{ steps.dynamic_second.outputs.probe }}
+          PTRACE_FIRST: ${{ steps.ptrace_first.outputs.probe }}
+          PTRACE_SECOND: ${{ steps.ptrace_second.outputs.probe }}
+        run: python3 scripts/probe/lifecycle.py output-summary
+      - name: Compare blob IDs
+        run: python3 scripts/probe/lifecycle.py oid "$RUNNER_TEMP/reuse-seed/stoop"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compare planner decisions against recorded proofs
+        run: |
+          set -euo pipefail
+          python3 scripts/probe/planner_fixture.py
+          cargo test --locked --test probe_planner probe_planner_ptrace_and_overlay -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/lifecycle-evidence/planner.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gaps-${{ matrix.runner }}
+          path: ${{ runner.temp }}/lifecycle-evidence/
+          if-no-files-found: warn
+          retention-days: 14
