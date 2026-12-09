@@ -89,6 +89,36 @@ fn link_pending(opens: &Opens, link: u64) -> bool {
             .any(|open| open.link == link && (open.disposition || open.delete_on_close))
 }
 
+#[cfg(windows)]
+fn platform_name_eq(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            left: *const u16,
+            left_len: i32,
+            right: *const u16,
+            right_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    // CompareStringOrdinal returns CSTR_EQUAL (2) for equal strings.
+    unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == 2 }
+}
+
+#[cfg(not(windows))]
+fn platform_name_eq(left: &str, right: &str) -> bool {
+    left == right
+}
+
 pub(super) struct Locks {
     next: AtomicU64,
     generation: AtomicU64,
@@ -96,6 +126,7 @@ pub(super) struct Locks {
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
     events: Mutex<VecDeque<(u64, u32, String, u32)>>,
+    name_eq: fn(&str, &str) -> bool,
 }
 impl Locks {
     pub(super) fn new() -> Self {
@@ -106,6 +137,7 @@ impl Locks {
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
             events: Mutex::new(VecDeque::new()),
+            name_eq: platform_name_eq,
         }
     }
     pub(super) fn location(&self, link: u64) -> Option<Location> {
@@ -182,7 +214,7 @@ impl Locks {
         let pending = opens.links.iter().any(|(&id, link)| {
             link.node == node
                 && link.location.parent == parent
-                && link.location.name == name
+                && (self.name_eq)(&link.location.name, name)
                 && link.location.export == export
                 && link_pending(&opens, id)
         });
@@ -311,7 +343,7 @@ impl Locks {
         let existing = opens.links.iter().find_map(|(&id, link)| {
             (link.node == node
                 && link.location.parent == location.parent
-                && link.location.name == location.name
+                && (self.name_eq)(&link.location.name, &location.name)
                 && link.location.export == location.export)
                 .then_some(id)
         });
@@ -538,5 +570,44 @@ mod tests {
         locks.apply(Node(0), 0, &[unlock]).unwrap();
         locks.apply(Node(5000), 5000, &[lock]).unwrap();
         assert!(locks.conflicts(Node(5000), 0, 0, 1, true));
+    }
+
+    #[test]
+    fn mixed_case_link_aliases_share_delete_and_rename_state() {
+        let mut locks = Locks::new();
+        locks.name_eq = |left, right| left.eq_ignore_ascii_case(right);
+        let location = |name: &str| Location {
+            parent: Node(1),
+            name: name.to_owned(),
+            path: name.to_owned(),
+            export: 0,
+            directory: false,
+        };
+        let first = locks
+            .reserve(Node(2), 1, 0x10000, 7, location("File.txt"))
+            .unwrap();
+        let second = locks
+            .reserve(Node(2), 2, 0x10000, 7, location("file.TXT"))
+            .unwrap();
+        assert_eq!(first, second);
+        locks.set_disposition(1, true);
+        assert!(matches!(
+            locks.reserve(Node(2), 3, 0, 7, location("FILE.TXT")),
+            Err(0xc0000056)
+        ));
+        assert!(!locks.can_replace(Node(2), Node(1), "FILE.txt", 0));
+        locks.set_location(first, location("renamed.txt"));
+        assert_eq!(locks.location(second).unwrap().name, "renamed.txt");
+        let different = locks
+            .reserve(Node(2), 4, 0, 7, location("other.txt"))
+            .unwrap();
+        assert_ne!(first, different);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_link_names_use_ordinal_case_insensitive_comparison() {
+        assert!(platform_name_eq("MixedÉ.txt", "mixedé.TXT"));
+        assert!(!platform_name_eq("first.txt", "second.txt"));
     }
 }
