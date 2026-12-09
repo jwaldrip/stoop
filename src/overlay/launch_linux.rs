@@ -37,6 +37,7 @@ fn failure(error: impl Into<io::Error>, started: bool, teardown: bool) -> Launch
         source: error.into(),
         child_started: started,
         teardown_failed: teardown,
+        status: None,
     }
 }
 
@@ -127,11 +128,17 @@ impl Launcher for LinuxLauncher {
             c.arg("-n").arg(&exe);
             c
         };
-        let mut helper = command
-            .arg("__sandbox")
-            .arg(dir.0.join("control"))
-            .spawn()
-            .map_err(|e| failure(e, false, false))?;
+        #[cfg(test)]
+        command
+            .args([
+                "--exact",
+                "overlay::launch_linux::tests::helper_entry",
+                "--nocapture",
+            ])
+            .env("STOOP_LINUX_HELPER_PATH", dir.0.join("control"));
+        #[cfg(not(test))]
+        command.arg("__sandbox").arg(dir.0.join("control"));
+        let mut helper = command.spawn().map_err(|e| failure(e, false, false))?;
         let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -165,9 +172,11 @@ impl Launcher for LinuxLauncher {
         let mut clean = false;
         loop {
             let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| failure(e, started, true))?;
+            let n = reader.read_line(&mut line).map_err(|e| {
+                let mut error = failure(e, started, true);
+                error.status = status.map(ExitStatus::from_raw);
+                error
+            })?;
             if n == 0 {
                 break;
             }
@@ -180,20 +189,24 @@ impl Launcher for LinuxLauncher {
                 clean = true;
             } else if let Some(message) = line.strip_prefix("error ") {
                 let _ = helper.wait();
-                return Err(failure(
-                    io::Error::other(message.to_owned()),
-                    started,
-                    started,
-                ));
+                let mut error = failure(io::Error::other(message.to_owned()), started, started);
+                error.status = status.map(ExitStatus::from_raw);
+                return Err(error);
             }
         }
-        let helper_status = helper.wait().map_err(|e| failure(e, started, true))?;
+        let helper_status = helper.wait().map_err(|e| {
+            let mut error = failure(e, started, true);
+            error.status = status.map(ExitStatus::from_raw);
+            error
+        })?;
         if !helper_status.success() || !clean {
-            return Err(failure(
+            let mut error = failure(
                 io::Error::other("NFS helper did not confirm teardown"),
                 started,
                 started,
-            ));
+            );
+            error.status = status.map(ExitStatus::from_raw);
+            return Err(error);
         }
         status.map(ExitStatus::from_raw).ok_or_else(|| {
             failure(
@@ -329,8 +342,8 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             Ok(())
         });
     }
-    let mut child = child.spawn()?;
     writeln!(control, "started")?;
+    let mut child = child.spawn()?;
     let status = child.wait()?;
     writeln!(control, "status {}", status.into_raw())?;
     Ok(())
@@ -418,7 +431,11 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
 }
 
 pub(crate) fn helper_main() -> i32 {
-    let Some(path) = std::env::args_os().nth(2) else {
+    #[cfg(test)]
+    let path = std::env::var_os("STOOP_LINUX_HELPER_PATH");
+    #[cfg(not(test))]
+    let path = std::env::args_os().nth(2);
+    let Some(path) = path else {
         return 1;
     };
     let Ok(mut control) = UnixStream::connect(path) else {
@@ -430,5 +447,65 @@ pub(crate) fn helper_main() -> i32 {
             let _ = writeln!(control, "error {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use crate::overlay::launch::ObservedRoot;
+    use crate::overlay::nfs::NfsServer;
+    use crate::overlay::{Bind, Server};
+    use std::sync::Arc;
+
+    #[test]
+    fn helper_entry() {
+        if std::env::var_os("STOOP_LINUX_HELPER_PATH").is_some() {
+            std::process::exit(helper_main());
+        }
+    }
+
+    #[test]
+    fn linux_launcher_build_records_source() {
+        let root = std::env::temp_dir().join(format!("stoop-linux-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"fixture\"); }\n",
+        )
+        .unwrap();
+        let root = root.canonicalize().unwrap();
+        let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let spec = LaunchSpec {
+            argv: vec!["cargo".into(), "build".into(), "--offline".into()],
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                Some(root.join("target").into_os_string()),
+            )],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root.clone(),
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+        let status = LinuxLauncher.launch(&spec, server.as_mut()).unwrap();
+        assert!(status.success(), "fixture build: {status}");
+        server.shutdown().unwrap();
+        drop(server);
+        let trace = Arc::try_unwrap(host).ok().unwrap().finish();
+        assert!(trace.touched.contains_key(&root.join("Cargo.toml")));
+        assert!(trace.touched.contains_key(&root.join("src/main.rs")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
