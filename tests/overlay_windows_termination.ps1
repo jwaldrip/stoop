@@ -38,6 +38,8 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     $checkout = Join-Path $case 'checkout'
     $store = Join-Path $case 'store'
     $signal = Join-Path $case 'command.pid'
+    $marker = Join-Path $case '.checkout.stoop-overlay-marker'
+    $drivesBefore = @([IO.Directory]::GetLogicalDrives())
     $guardLog = Join-Path $case 'watchdog.log'
     New-Item -ItemType Directory -Path $checkout -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'unchanged')
@@ -51,6 +53,11 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     Wait-Until { (Test-Path -LiteralPath $signal) -or $process.HasExited } 'command startup'
     if ($process.HasExited) { throw "stoop exited before $victim test: $($err.GetAwaiter().GetResult())" }
     $commandPid = [int](Get-Content -LiteralPath $signal -Raw)
+    $markerLines = @(Get-Content -LiteralPath $marker)
+    if ($markerLines.Count -ne 3 -or $markerLines[1] -notmatch '^[A-Z]:$') { throw "Invalid recovery marker: $markerLines" }
+    $mappedDrive = $markerLines[1] + '\'
+    if ($drivesBefore -contains $mappedDrive) { throw "Overlay reused an existing drive: $mappedDrive" }
+    if (@([IO.Directory]::GetLogicalDrives()) -notcontains $mappedDrive) { throw "Overlay drive is absent: $mappedDrive" }
     $children = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $process.Id })
     $guards = @($children | Where-Object { $_.CommandLine -match '__overlay_windows_guard' })
     if ($guards.Count -ne 1) { throw "Expected one watchdog for $victim, found $($guards.Count)" }
@@ -82,8 +89,12 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     Write-Host "${victim}: sweep $sweepOutput $sweepErrors"
     if ($sweepProcess.ExitCode -ne 0 -or $sweepErrors -notmatch 'stoop: recorded') { throw "Sweep failed after $victim" }
     if ([IO.File]::ReadAllText((Join-Path $checkout 'source.txt')) -ne 'unchanged') { throw "Checkout changed after $victim" }
-    if (Test-Path -LiteralPath (Join-Path $case '.checkout.stoop-overlay-marker')) { throw "Marker survived $victim" }
-    $mapping = @(net.exe use | Where-Object { $_ -match '\\\\127\.0\.0\.1\\ovnfs(?:\s|$)' })
+    if (Test-Path -LiteralPath $marker) { throw "Marker survived $victim" }
+    $drivesAfter = @([IO.Directory]::GetLogicalDrives())
+    if ($drivesAfter -contains $mappedDrive) { throw "Drive survived ${victim}: $mappedDrive; drives: $drivesAfter" }
+    $network = @(net.exe use)
+    Write-Host "${victim}: network mappings after sweep: $($network -join ' | ')"
+    $mapping = @($network | Where-Object { $_ -match '\\\\127\.0\.0\.1\\ovnfs(?:\s|$)' })
     if ($mapping.Count) { throw "Mapping survived ${victim}: $mapping" }
     Write-Host "TERMINATION_OK $victim"
 }
