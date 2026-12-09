@@ -1079,12 +1079,18 @@ impl Files {
             _ => return Err(NOT_SUPPORTED),
         };
         let limit = (get32(b, 4).ok_or(INVALID)? as usize).min(65536);
-        if b[2] == 1 && b[3] == 9 {
-            if limit < 8 {
+        let variable = match (b[2], b[3]) {
+            (1, 9) => Some((4, 8)),
+            (2, 1) => Some((18, 24)),
+            (2, 5) => Some((12, 12)),
+            _ => None,
+        };
+        if let Some((prefix, minimum)) = variable {
+            if limit < minimum {
                 return Err(0xc0000004);
             }
             if data.len() > limit {
-                data.truncate(4 + ((limit - 4) & !1));
+                data.truncate(prefix + ((limit - prefix) & !1));
                 return Ok((0x80000005, response(&data)));
             }
         } else if data.len() > limit {

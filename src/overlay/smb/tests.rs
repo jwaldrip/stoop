@@ -2603,3 +2603,39 @@ fn file_all_information_omits_name_per_smb_and_returns_fixed_fields() {
         0xc0000004
     );
 }
+
+#[test]
+fn filesystem_queries_return_variable_data_on_overflow() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let id = security_root(&mut client);
+    let query = |client: &mut Client, class, length| {
+        let mut request = vec![0; 40];
+        p16(&mut request, 0, 41);
+        request[2] = 2;
+        request[3] = class;
+        p32(&mut request, 4, length);
+        p64(&mut request, 24, id);
+        p64(&mut request, 32, id);
+        client.call(16, &request)
+    };
+    let volume = query(&mut client, 1, 24);
+    assert_eq!(u32at(&volume, 8), 0x80000005);
+    assert_eq!(u16::from_le_bytes(volume[66..68].try_into().unwrap()), 72);
+    assert_eq!(u32at(&volume, 68), 24);
+    assert_eq!(u32at(&volume, 72 + 12), 10);
+    assert_eq!(&volume[72 + 18..], &utf16("sto"));
+    assert_eq!(u32at(&query(&mut client, 1, 23), 8), 0xc0000004);
+    let full = query(&mut client, 1, 28);
+    assert_eq!(u32at(&full, 8), 0);
+    assert_eq!(u32at(&full, 68), 28);
+    assert_eq!(&full[72 + 18..], &utf16("stoop"));
+    let attributes = query(&mut client, 5, 16);
+    assert_eq!(u32at(&attributes, 8), 0x80000005);
+    assert_eq!(u32at(&attributes, 68), 16);
+    assert_eq!(u32at(&attributes, 72 + 8), 8);
+    assert_eq!(&attributes[72 + 12..], &utf16("NT"));
+    assert_eq!(u32at(&query(&mut client, 5, 11), 8), 0xc0000004);
+    assert_eq!(u32at(&query(&mut client, 5, 20), 8), 0);
+}
