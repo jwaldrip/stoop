@@ -79,6 +79,14 @@ class GateTests(unittest.TestCase):
         self.assertIn("reuse: not measured", outcome.stdout)
         self.assertEqual(run_gate(results(), "--require-all").returncode, 0)
 
+    def test_missing_workload_is_visible_without_a_speed_gate(self):
+        data = results()
+        data["not_measured_workloads"] = ["walk"]
+        outcome = run_gate(data)
+        self.assertEqual(outcome.returncode, 0)
+        self.assertIn("walk: not measured", outcome.stdout)
+        self.assertEqual(run_gate(data, "--require-all").returncode, 1)
+
     def test_each_correctness_failure_is_gated(self):
         for name in ("reuse", "file_command", "teardown"):
             with self.subTest(name=name):
