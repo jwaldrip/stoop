@@ -1,4 +1,6 @@
 import json
+import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +15,7 @@ import gate
 import report
 import linux
 import selection
+import workload
 
 
 class SelectionTests(unittest.TestCase):
@@ -59,6 +62,16 @@ class WorkflowDependencyTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_nested_overlay_forces_the_inner_observer(self):
+        env = {"MATRIX_BINARY": "/fake/stoop", "MATRIX_INNER_STORE": "/tmp/fake-store"}
+        for outer in ("ptrace", "overlay"):
+            with self.subTest(outer=outer), patch.dict(os.environ, {**env, "MATRIX_OBSERVER": outer}), \
+                 patch.object(sys, "argv", ["workload.py", "nested_overlay"]), \
+                 patch.object(workload, "run") as run:
+                workload.main()
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("--observer") + 1], "overlay")
+
     def test_restored_fixture_matches_then_detects_changed_bytes(self):
         source = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:

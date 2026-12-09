@@ -59,8 +59,8 @@ def main():
         run([str(binary.resolve())])
     elif name == "walk":
         walk()
-    elif name == "nested":
-        observer = os.environ.get("MATRIX_OBSERVER", "auto")
+    elif name in {"nested", "nested_overlay"}:
+        observer = "overlay" if name == "nested_overlay" else os.environ.get("MATRIX_OBSERVER", "auto")
         store = Path(os.environ["MATRIX_INNER_STORE"])
         run([os.environ["MATRIX_BINARY"], "run", "--root", ".", "--store", str(store),
              "--key", "nested", "--observer", observer, "--", sys.executable, "-c",

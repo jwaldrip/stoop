@@ -12,7 +12,7 @@ import sys
 import tarfile
 
 
-WORKLOADS = ("cargo", "npm", "pytest", "make", "walk", "nested")
+WORKLOADS = ("cargo", "npm", "pytest", "make", "walk", "nested", "nested_overlay")
 SEMANTIC_FIXTURES_S1_TO_S7 = ()
 
 
@@ -117,10 +117,11 @@ def prepare(source, seed, workloads=WORKLOADS):
             directory.mkdir(parents=True)
             for j in range(100):
                 (directory / f"f{j:03}").write_bytes(f"{i:03}:{j:03}\n".encode())
-    if "nested" in workloads:
-        nested = seed / "nested"
-        nested.mkdir()
-        (nested / "input.txt").write_text("nested input\n", encoding="utf-8")
+    for name in ("nested", "nested_overlay"):
+        if name in workloads:
+            nested = seed / name
+            nested.mkdir()
+            (nested / "input.txt").write_text("nested input\n", encoding="utf-8")
     for name in workloads:
         shutil.copy2(source / "scripts/matrix/workload.py", seed / name / ".matrix-workload.py")
     fingerprints = {name: digest(seed / name) for name in workloads}

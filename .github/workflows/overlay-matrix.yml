@@ -183,7 +183,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: [cargo, npm, pytest, make, walk, nested]
+        workload: [cargo, npm, pytest, make, walk, nested, nested_overlay]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -461,6 +461,34 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
+      - name: native nested_overlay record
+        id: native_nested_overlay_record
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-nested_overlay
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested_overlay
+      - name: native nested_overlay skip
+        id: native_nested_overlay_skip
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-nested_overlay
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested_overlay
       - name: Clean dtrace cargo
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
@@ -658,6 +686,38 @@ jobs:
           STOOP_FULL: '0'
           STOOP_MACOS_TRACE: dtrace
         run: python .matrix-workload.py nested
+      - name: dtrace nested_overlay record
+        id: dtrace_nested_overlay_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested_overlay
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py nested_overlay
+      - name: dtrace nested_overlay skip
+        id: dtrace_nested_overlay_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested_overlay
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py nested_overlay
       - name: Clean overlay cargo
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
@@ -830,6 +890,34 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
+      - name: overlay nested_overlay record
+        id: overlay_nested_overlay_record
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested_overlay
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested_overlay
+      - name: overlay nested_overlay skip
+        id: overlay_nested_overlay_skip
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested_overlay
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested_overlay
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested_overlay
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested_overlay
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py nested_overlay
       - name: File command first
         id: file_command_first
         continue-on-error: true

@@ -397,6 +397,8 @@ As in §3.
 
 **Corpus** (from the probe): cargo (`cargo clean -p stoop` with warm dependencies), `npm ci --offline` plus Jest, pytest (12 generated modules), make (C program with a header), and a 20,000-file stat/open/read walk. Plus the S1-S7 semantic fixtures, a nested `stoop run` fixture, and on the Linux `fuse-sudo` and `fuse-host` tiers a `docker run -v $PWD:/w` step and a `sudo cat` step, both recorded as observations.
 
+**Nested observer observations:** In [the x86 matrix run](https://github.com/jwaldrip/stoop/actions/runs/48429692332/job/148755239134), outer overlay with inner overlay could not start the inner sudo NFS helper because `no new privileges` was set. The inner command ran without a proof, and the outer run refused to record after reading `.git`. Outer ptrace with inner ptrace also ran the inner command without a proof and refused the outer proof because it traced another process. The logs are in artifact `matrix-linux-ubuntu-24.04`, under `logs/nested-auto-1-record.log` and `logs/nested-ptrace-1-record.log`. The matrix also measures outer ptrace with inner overlay and outer overlay with inner overlay explicitly; the latter is the pair that remains after the flip.
+
 **Numbers per runner, workload and mode,** using release builds (musl or darwin) and N=5 repeats each with a fresh store:
 - Modes: native; ptrace (Linux); DTrace on macOS when `sudo -n dtrace -V` works; overlay per forced tier plus the tier picked automatically.
 - First (record) run and second (skip) run: median and maximum.
