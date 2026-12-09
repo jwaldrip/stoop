@@ -585,4 +585,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn expired_challenge_cannot_authenticate() {
+        let (valid, token) = fixture(&[], &[0; 4], false);
+        assert!(valid.finish(&reply(&token), "correct").is_ok());
+        let (mut expired, token) = fixture(&[], &[0; 4], false);
+        expired.started = expired
+            .started
+            .checked_sub(Duration::from_secs(11))
+            .unwrap();
+        assert!(expired.finish(&reply(&token), "correct").is_err());
+    }
 }

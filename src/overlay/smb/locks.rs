@@ -7,13 +7,35 @@ use std::sync::{
     Mutex,
 };
 
-#[derive(Clone)]
 struct Lock {
     node: Node,
     owner: u64,
     offset: u64,
     length: u64,
     exclusive: bool,
+}
+#[cfg(test)]
+thread_local! {
+    static LOCK_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Clone for Lock {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        LOCK_CLONES.with(|count| count.set(count.get() + 1));
+        Self {
+            node: self.node,
+            owner: self.owner,
+            offset: self.offset,
+            length: self.length,
+            exclusive: self.exclusive,
+        }
+    }
+}
+#[derive(Default)]
+struct Held {
+    by_node: HashMap<Node, Vec<Lock>>,
+    count: usize,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Element {
@@ -35,48 +57,102 @@ struct Open {
     owner: u64,
     access: u32,
     share: u32,
+    link: u64,
+    disposition: bool,
+    delete_on_close: bool,
+}
+struct Link {
+    node: Node,
+    location: Location,
+    committed: bool,
 }
 #[derive(Default)]
 struct Opens {
     entries: Vec<Open>,
-    pending: HashMap<Node, Pending>,
+    links: HashMap<u64, Link>,
 }
 
-/// The name a node has in the shared namespace. Every tree's handles on one node read this, so a
-/// rename through one connection is seen by every other connection's handles.
 #[derive(Clone)]
 pub(super) struct Location {
     pub parent: Node,
     pub name: String,
     pub path: String,
+    pub export: u32,
+    pub directory: bool,
+}
+
+fn link_pending(opens: &Opens, link: u64) -> bool {
+    opens.links.get(&link).is_some_and(|value| value.committed)
+        || opens
+            .entries
+            .iter()
+            .any(|open| open.link == link && (open.disposition || open.delete_on_close))
+}
+
+#[cfg(windows)]
+fn platform_name_eq(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "CompareStringOrdinal"]
+        fn compare_string_ordinal(
+            left: *const u16,
+            left_len: i32,
+            right: *const u16,
+            right_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    // CompareStringOrdinal returns CSTR_EQUAL (2) for equal strings.
+    unsafe { compare_string_ordinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == 2 }
+}
+
+#[cfg(not(windows))]
+fn platform_name_eq(left: &str, right: &str) -> bool {
+    left == right
 }
 
 pub(super) struct Locks {
     next: AtomicU64,
     generation: AtomicU64,
-    held: Mutex<Vec<Lock>>,
+    held: Mutex<Held>,
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
     events: Mutex<VecDeque<(u64, u32, String, u32)>>,
-    locations: Mutex<HashMap<Node, Location>>,
+    name_eq: fn(&str, &str) -> bool,
 }
 impl Locks {
     pub(super) fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
             generation: AtomicU64::new(0),
-            held: Mutex::new(Vec::new()),
+            held: Mutex::new(Held::default()),
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
             events: Mutex::new(VecDeque::new()),
-            locations: Mutex::new(HashMap::new()),
+            name_eq: platform_name_eq,
         }
     }
-    pub(super) fn location(&self, node: Node) -> Option<Location> {
-        self.locations.lock().unwrap().get(&node).cloned()
+    pub(super) fn location(&self, link: u64) -> Option<Location> {
+        self.opens
+            .lock()
+            .unwrap()
+            .links
+            .get(&link)
+            .map(|value| value.location.clone())
     }
-    pub(super) fn set_location(&self, node: Node, location: Location) {
-        self.locations.lock().unwrap().insert(node, location);
+    pub(super) fn set_location(&self, link: u64, location: Location) {
+        if let Some(value) = self.opens.lock().unwrap().links.get_mut(&link) {
+            value.location = location;
+        }
     }
     pub(super) fn allocate(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
@@ -134,53 +210,124 @@ impl Locks {
             .iter()
             .any(|o| o.node == node && o.owner == owner)
     }
-    pub(super) fn can_replace(&self, node: Node) -> bool {
+    pub(super) fn can_replace(&self, node: Node, parent: Node, name: &str, export: u32) -> bool {
         let opens = self.opens.lock().unwrap();
-        !opens.pending.contains_key(&node)
+        let pending = opens.links.iter().any(|(&id, link)| {
+            link.node == node
+                && link.location.parent == parent
+                && (self.name_eq)(&link.location.name, name)
+                && link.location.export == export
+                && link_pending(&opens, id)
+        });
+        !pending
             && !opens
                 .entries
                 .iter()
-                .any(|o| o.node == node && o.share & 4 == 0)
+                .any(|open| open.node == node && open.share & 4 == 0)
     }
     pub(super) fn can_rebind(&self, owner: u64, node: Node) -> bool {
-        !self
-            .opens
-            .lock()
-            .unwrap()
+        let opens = self.opens.lock().unwrap();
+        let Some(link) = opens
             .entries
             .iter()
-            .any(|o| o.node == node && o.owner != owner)
+            .find(|open| open.owner == owner)
+            .map(|open| open.link)
+        else {
+            return false;
+        };
+        !opens
+            .entries
+            .iter()
+            .any(|open| open.node == node && open.owner != owner)
+            && !opens
+                .links
+                .iter()
+                .any(|(&id, value)| value.node == node && id != link && link_pending(&opens, id))
     }
     pub(super) fn rebind(&self, owner: u64, node: Node) {
         let mut opens = self.opens.lock().unwrap();
-        if let Some(open) = opens.entries.iter_mut().find(|o| o.owner == owner) {
-            let old = open.node;
+        let mut old_node = None;
+        if let Some(open) = opens.entries.iter_mut().find(|open| open.owner == owner) {
+            old_node = Some(open.node);
             open.node = node;
-            if let Some(pending) = opens.pending.remove(&old) {
-                opens.pending.insert(node, pending);
+            let link = open.link;
+            if let Some(value) = opens.links.get_mut(&link) {
+                value.node = node;
             }
         }
         drop(opens);
-        for lock in self
-            .held
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .filter(|l| l.owner == owner)
-        {
-            lock.node = node;
+        let Some(old_node) = old_node.filter(|old| *old != node) else {
+            return;
+        };
+        let mut held = self.held.lock().unwrap();
+        let mut remaining = Vec::new();
+        let mut moved = Vec::new();
+        for mut lock in held.by_node.remove(&old_node).unwrap_or_default() {
+            if lock.owner == owner {
+                lock.node = node;
+                moved.push(lock);
+            } else {
+                remaining.push(lock);
+            }
+        }
+        if !remaining.is_empty() {
+            held.by_node.insert(old_node, remaining);
+        }
+        if !moved.is_empty() {
+            held.by_node.entry(node).or_default().extend(moved);
         }
     }
-    pub(super) fn release(&self, owner: u64) -> Option<Pending> {
-        self.held.lock().unwrap().retain(|x| x.owner != owner);
+    pub(super) fn release(&self, owner: u64) -> Vec<Pending> {
         let mut opens = self.opens.lock().unwrap();
-        let index = opens.entries.iter().position(|x| x.owner == owner)?;
-        let node = opens.entries.remove(index).node;
-        if opens.entries.iter().any(|x| x.node == node) {
-            None
-        } else {
-            opens.pending.remove(&node)
+        let Some(index) = opens.entries.iter().position(|open| open.owner == owner) else {
+            return Vec::new();
+        };
+        let open = opens.entries.remove(index);
+        let mut held = self.held.lock().unwrap();
+        if let Some(locks) = held.by_node.get_mut(&open.node) {
+            let before = locks.len();
+            locks.retain(|lock| lock.owner != owner);
+            let removed = before - locks.len();
+            let empty = locks.is_empty();
+            held.count -= removed;
+            if empty {
+                held.by_node.remove(&open.node);
+            }
         }
+        drop(held);
+        if open.disposition || open.delete_on_close {
+            if let Some(link) = opens.links.get_mut(&open.link) {
+                link.committed = true;
+            }
+        }
+        if opens.entries.iter().any(|other| other.node == open.node) {
+            if !opens.entries.iter().any(|other| other.link == open.link)
+                && !link_pending(&opens, open.link)
+            {
+                opens.links.remove(&open.link);
+            }
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        opens.links.retain(|_, link| {
+            if link.node != open.node {
+                return true;
+            }
+            if link.committed {
+                pending.push(Pending {
+                    parent: link.location.parent,
+                    name: link.location.name.clone().into(),
+                    directory: link.location.directory,
+                    export: link.location.export,
+                    path: link.location.path.clone(),
+                });
+            }
+            false
+        });
+        pending
+    }
+    pub(super) fn has_open_capacity(&self) -> bool {
+        self.opens.lock().unwrap().entries.len() < 4096
     }
     pub(super) fn reserve(
         &self,
@@ -188,12 +335,20 @@ impl Locks {
         owner: u64,
         access: u32,
         share: u32,
-    ) -> Result<(), u32> {
+        location: Location,
+    ) -> Result<u64, u32> {
         let mut opens = self.opens.lock().unwrap();
         if opens.entries.len() >= 4096 {
             return Err(0xc000009a);
         }
-        if opens.pending.contains_key(&node) {
+        let existing = opens.links.iter().find_map(|(&id, link)| {
+            (link.node == node
+                && link.location.parent == location.parent
+                && (self.name_eq)(&link.location.name, &location.name)
+                && link.location.export == location.export)
+                .then_some(id)
+        });
+        if existing.is_some_and(|id| link_pending(&opens, id)) {
             return Err(0xc0000056);
         }
         fn mask(access: u32) -> u32 {
@@ -217,24 +372,69 @@ impl Locks {
         {
             return Err(0xc0000043);
         }
+        let link = if let Some(link) = existing {
+            link
+        } else {
+            let id = self.allocate();
+            opens.links.insert(
+                id,
+                Link {
+                    node,
+                    location,
+                    committed: false,
+                },
+            );
+            id
+        };
         opens.entries.push(Open {
             node,
             owner,
             access,
             share,
+            link,
+            disposition: false,
+            delete_on_close: false,
         });
-        Ok(())
+        Ok(link)
     }
-    pub(super) fn pending(&self, node: Node, value: Option<Pending>) {
-        let mut opens = self.opens.lock().unwrap();
-        if let Some(value) = value {
-            opens.pending.insert(node, value);
-        } else {
-            opens.pending.remove(&node);
+    pub(super) fn mark_delete_on_close(&self, owner: u64) {
+        if let Some(open) = self
+            .opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|open| open.owner == owner)
+        {
+            open.delete_on_close = true;
         }
     }
-    pub(super) fn is_pending(&self, node: Node) -> bool {
-        self.opens.lock().unwrap().pending.contains_key(&node)
+    pub(super) fn set_disposition(&self, owner: u64, value: bool) {
+        if let Some(open) = self
+            .opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|open| open.owner == owner)
+        {
+            open.disposition = value;
+        }
+    }
+    pub(super) fn clear_link(&self, link: u64) {
+        let mut opens = self.opens.lock().unwrap();
+        if let Some(value) = opens.links.get_mut(&link) {
+            value.committed = false;
+        }
+        for open in &mut opens.entries {
+            if open.link == link {
+                open.disposition = false;
+                open.delete_on_close = false;
+            }
+        }
+    }
+    pub(super) fn is_pending(&self, link: u64) -> bool {
+        link_pending(&self.opens.lock().unwrap(), link)
     }
     pub(super) fn conflicts(
         &self,
@@ -244,16 +444,23 @@ impl Locks {
         length: u64,
         write: bool,
     ) -> bool {
-        self.held.lock().unwrap().iter().any(|l| {
-            l.node == node
-                && ((l.owner != owner && (write || l.exclusive))
-                    || (l.owner == owner && write && !l.exclusive))
-                && overlap(l.offset, l.length, offset, length)
-        })
+        self.held
+            .lock()
+            .unwrap()
+            .by_node
+            .get(&node)
+            .is_some_and(|locks| {
+                locks.iter().any(|lock| {
+                    ((lock.owner != owner && (write || lock.exclusive))
+                        || (lock.owner == owner && write && !lock.exclusive))
+                        && overlap(lock.offset, lock.length, offset, length)
+                })
+            })
     }
     pub(super) fn apply(&self, node: Node, owner: u64, elements: &[Element]) -> Result<(), u32> {
         let mut held = self.held.lock().unwrap();
-        let mut next = held.clone();
+        let mut next = held.by_node.get(&node).cloned().unwrap_or_default();
+        let others = held.count - next.len();
         for e in elements {
             if e.unlock {
                 let Some(i) = next.iter().position(|l| {
@@ -266,7 +473,7 @@ impl Locks {
                 };
                 next.remove(i);
             } else {
-                if next.len() >= 4096 {
+                if others + next.len() >= 4096 {
                     return Err(0xc000009a);
                 }
                 if next.iter().any(|l| {
@@ -285,7 +492,12 @@ impl Locks {
                 });
             }
         }
-        *held = next;
+        held.count = others + next.len();
+        if next.is_empty() {
+            held.by_node.remove(&node);
+        } else {
+            held.by_node.insert(node, next);
+        }
         Ok(())
     }
 }
@@ -313,5 +525,90 @@ mod tests {
         events.emit(0, "a\\sibling", 1);
         assert!(events.matches(after, 0, "a", 1, false));
         assert!(!events.matches(after, 0, "a\\nested", 1, true));
+    }
+
+    #[test]
+    fn locking_one_node_does_not_copy_other_nodes_locks() {
+        let locks = Locks::new();
+        let element = Element {
+            offset: 0,
+            length: 1,
+            exclusive: true,
+            unlock: false,
+        };
+        for node in 0..256 {
+            locks.apply(Node(node), node, &[element]).unwrap();
+        }
+        LOCK_CLONES.with(|count| count.set(0));
+        locks.apply(Node(1000), 1000, &[element]).unwrap();
+        assert_eq!(LOCK_CLONES.with(|count| count.get()), 0);
+        assert!(locks.conflicts(Node(1000), 2000, 0, 1, true));
+    }
+
+    #[test]
+    fn lock_budget_is_global_and_failed_batches_are_atomic() {
+        let locks = Locks::new();
+        let lock = Element {
+            offset: 0,
+            length: 1,
+            exclusive: true,
+            unlock: false,
+        };
+        for node in 0..4096 {
+            locks.apply(Node(node), node, &[lock]).unwrap();
+        }
+        assert_eq!(locks.apply(Node(5000), 5000, &[lock]), Err(0xc000009a));
+        let unlock = Element {
+            unlock: true,
+            ..lock
+        };
+        let missing = Element {
+            offset: 2,
+            ..unlock
+        };
+        assert_eq!(locks.apply(Node(0), 0, &[unlock, missing]), Err(0xc000007e));
+        assert!(locks.conflicts(Node(0), 5000, 0, 1, true));
+        locks.apply(Node(0), 0, &[unlock]).unwrap();
+        locks.apply(Node(5000), 5000, &[lock]).unwrap();
+        assert!(locks.conflicts(Node(5000), 0, 0, 1, true));
+    }
+
+    #[test]
+    fn mixed_case_link_aliases_share_delete_and_rename_state() {
+        let mut locks = Locks::new();
+        locks.name_eq = |left, right| left.eq_ignore_ascii_case(right);
+        let location = |name: &str| Location {
+            parent: Node(1),
+            name: name.to_owned(),
+            path: name.to_owned(),
+            export: 0,
+            directory: false,
+        };
+        let first = locks
+            .reserve(Node(2), 1, 0x10000, 7, location("File.txt"))
+            .unwrap();
+        let second = locks
+            .reserve(Node(2), 2, 0x10000, 7, location("file.TXT"))
+            .unwrap();
+        assert_eq!(first, second);
+        locks.set_disposition(1, true);
+        assert!(matches!(
+            locks.reserve(Node(2), 3, 0, 7, location("FILE.TXT")),
+            Err(0xc0000056)
+        ));
+        assert!(!locks.can_replace(Node(2), Node(1), "FILE.txt", 0));
+        locks.set_location(first, location("renamed.txt"));
+        assert_eq!(locks.location(second).unwrap().name, "renamed.txt");
+        let different = locks
+            .reserve(Node(2), 4, 0, 7, location("other.txt"))
+            .unwrap();
+        assert_ne!(first, different);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_link_names_use_ordinal_case_insensitive_comparison() {
+        assert!(platform_name_eq("MixedÉ.txt", "mixedé.TXT"));
+        assert!(!platform_name_eq("first.txt", "second.txt"));
     }
 }

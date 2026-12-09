@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_PREAUTH_FRAME: usize = 64 * 1024;
+const MAX_RECEIVE_BYTES: usize = 16 * MAX_FRAME;
 const MAX_CLIENTS: usize = 64;
 const MAX_PREAUTH_CLIENTS: usize = 8;
 const MAX_PENDING_WORKERS: usize = 64;
@@ -37,6 +38,7 @@ struct Shared {
     locks: Arc<super::locks::Locks>,
     pending_workers: Arc<std::sync::atomic::AtomicUsize>,
     preauth: Arc<std::sync::atomic::AtomicUsize>,
+    receive_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 struct SmbRunning {
     endpoint: Endpoint,
@@ -91,6 +93,7 @@ impl SmbServer {
             locks: Arc::new(super::locks::Locks::new()),
             pending_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             preauth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            receive_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let state = Arc::clone(&shared);
         let thread = thread::Builder::new().spawn(move || {
@@ -173,6 +176,18 @@ impl Running for SmbRunning {
         for (_, client) in self.shared.clients.lock().unwrap().drain() {
             let _ = client.shutdown(Shutdown::Both);
         }
+        if let Some(thread) = self.thread.as_ref() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !thread.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "SMB listener did not stop",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
@@ -183,7 +198,9 @@ impl Running for SmbRunning {
 }
 impl Drop for SmbRunning {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if !self.shared.stop.load(Ordering::Acquire) {
+            let _ = self.shutdown();
+        }
     }
 }
 
@@ -228,7 +245,7 @@ fn response_bound(request: &[u8]) -> usize {
     let variable = match command {
         // An NTLM challenge inside SESSION_SETUP is a few hundred bytes.
         1 => return 1024,
-        8 => le32(request, 68).unwrap_or(0).min(65536) as usize,
+        8 => le32(request, 68).unwrap_or(0).min(MAX_FRAME as u32) as usize,
         11 => le32(request, 108).unwrap_or(0).min(65536) as usize,
         14 => le32(request, 92).unwrap_or(0).min(65536) as usize,
         16 => le32(request, 68).unwrap_or(0).min(65536) as usize,
@@ -595,7 +612,7 @@ impl Connection {
                     export: Some(export),
                     files,
                 }) => match files.dispatch(command, raw, *export, shared.host.as_ref()) {
-                    Ok(body) => (0, body),
+                    Ok((status, body)) => (status, body),
                     Err(status) => (status, error_body()),
                 },
                 Some(_) => (NOT_SUPPORTED, error_body()),
@@ -663,6 +680,8 @@ enum WaitKind {
         elements: Vec<super::locks::Element>,
     },
     Notify {
+        node: crate::overlay::Node,
+        owner: u64,
         generation: u64,
         export: u32,
         directory: String,
@@ -670,22 +689,23 @@ enum WaitKind {
         tree: bool,
     },
 }
-struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+struct Slot(Arc<std::sync::atomic::AtomicUsize>, usize);
 
 impl Slot {
     fn acquire(count: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
+        Self::acquire_amount(count, limit, 1)
+    }
+
+    fn acquire_amount(
+        count: &Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+        amount: usize,
+    ) -> Option<Self> {
         let mut current = count.load(Ordering::Acquire);
         loop {
-            if current >= limit {
-                return None;
-            }
-            match count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self(Arc::clone(count))),
+            let next = current.checked_add(amount).filter(|next| *next <= limit)?;
+            match count.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(count), amount)),
                 Err(observed) => current = observed,
             }
         }
@@ -694,7 +714,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
 
@@ -711,11 +731,13 @@ type PendingEntries = Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>;
 struct PendingSet {
     entries: PendingEntries,
     workers: Vec<JoinHandle<()>>,
-    output: Arc<Mutex<TcpStream>>,
+    closed: Arc<AtomicBool>,
+    shutdown_stream: TcpStream,
 }
 impl Drop for PendingSet {
     fn drop(&mut self) {
-        let _ = self.output.lock().unwrap().shutdown(Shutdown::Both);
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_stream.shutdown(Shutdown::Both);
         for (_, value) in self.entries.lock().unwrap().values() {
             value.store(true, Ordering::Release);
         }
@@ -729,7 +751,45 @@ fn mark_async(packet: &mut [u8], async_id: u64, key: &[u8; 16]) {
     put64(packet, 32, async_id);
     sign(packet, key);
 }
-fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+fn write_interruptible(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+) -> io::Result<()> {
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !data.is_empty() {
+        if stop.load(Ordering::Acquire) || closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match stream.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => {
+                data = &data[count..];
+                deadline = std::time::Instant::now() + Duration::from_secs(5);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+fn send_frame(
+    stream: &mut TcpStream,
+    data: &[u8],
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+) -> io::Result<()> {
     let n = data.len();
     if n > 0xffffff {
         return Err(io::Error::new(
@@ -737,24 +797,46 @@ fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
             "SMB response too large",
         ));
     }
-    stream.write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])?;
-    stream.write_all(data)
+    write_interruptible(
+        stream,
+        &[0, (n >> 16) as u8, (n >> 8) as u8, n as u8],
+        stop,
+        closed,
+    )?;
+    write_interruptible(stream, data, stop, closed)
 }
 fn read_deadline(
     stream: &mut TcpStream,
     mut buffer: &mut [u8],
-    deadline: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     while !buffer.is_empty() {
-        let left = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
-        stream.set_read_timeout(Some(left))?;
-        let count = stream.read(buffer)?;
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        buffer = &mut buffer[count..];
+        let interval = Duration::from_millis(100);
+        let timeout = match deadline {
+            Some(deadline) => deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?
+                .min(interval),
+            None => interval,
+        };
+        stream.set_read_timeout(Some(timeout))?;
+        match stream.read(buffer) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => buffer = &mut buffer[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -763,6 +845,7 @@ fn wait_request(
     shared: Arc<Shared>,
     output: Arc<Mutex<TcpStream>>,
     entries: PendingEntries,
+    closed: Arc<AtomicBool>,
 ) {
     let (status, body) = loop {
         if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
@@ -770,16 +853,27 @@ fn wait_request(
         }
         match &wait.kind {
             WaitKind::Notify {
+                node,
+                owner,
                 generation,
                 export,
                 directory,
                 filter,
                 tree,
-            } if shared
-                .locks
-                .matches(*generation, *export, directory, *filter, *tree) =>
-            {
-                break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+            } => {
+                let _guard = shared.locks.namespace.lock().unwrap();
+                if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+                    break (0xc0000120, error_body());
+                }
+                if !shared.locks.owns(*node, *owner) {
+                    break (0x0000010b, error_body());
+                }
+                if shared
+                    .locks
+                    .matches(*generation, *export, directory, *filter, *tree)
+                {
+                    break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+                }
             }
             WaitKind::Lock {
                 node,
@@ -801,14 +895,13 @@ fn wait_request(
                     Err(status) => break (status, error_body()),
                 }
             }
-            _ => {}
         }
         thread::sleep(Duration::from_millis(20));
     };
     let session = le64(&wait.request, 40).unwrap();
     let mut reply = response(&wait.request, status, &body, session, 0, Some(&wait.key), 0);
     mark_async(&mut reply, wait.async_id, &wait.key);
-    let _ = send_frame(&mut output.lock().unwrap(), &reply);
+    let _ = send_frame(&mut output.lock().unwrap(), &reply, &shared.stop, &closed);
     entries.lock().unwrap().remove(&wait.message);
 }
 struct WireTrace {
@@ -966,15 +1059,24 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut preauth = Some(preauth);
     let mut connection = Connection::new(Arc::clone(&shared.locks));
+    let Ok(shutdown_stream) = stream.try_clone() else {
+        return;
+    };
     let Ok(output_stream) = stream.try_clone() else {
         return;
     };
-    let _ = output_stream.set_write_timeout(Some(Duration::from_secs(5)));
+    if output_stream
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .is_err()
+    {
+        return;
+    }
     let output = Arc::new(Mutex::new(output_stream));
     let mut pending = PendingSet {
         entries: Arc::new(Mutex::new(HashMap::new())),
         workers: Vec::new(),
-        output: Arc::clone(&output),
+        closed: Arc::new(AtomicBool::new(false)),
+        shutdown_stream,
     };
     let mut first_packet = true;
     while !shared.stop.load(Ordering::Acquire) {
@@ -993,8 +1095,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         let deadline = if connection.key.is_none() {
             handshake_deadline
         } else {
-            if stream.set_read_timeout(None).is_err() || stream.read_exact(&mut frame[..1]).is_err()
-            {
+            if read_deadline(&mut stream, &mut frame[..1], None, &shared.stop).is_err() {
                 break;
             }
             std::time::Instant::now() + Duration::from_secs(10)
@@ -1004,7 +1105,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         } else {
             &mut frame[1..]
         };
-        if read_deadline(&mut stream, header, deadline).is_err() || frame[0] != 0 {
+        if read_deadline(&mut stream, header, Some(deadline), &shared.stop).is_err()
+            || frame[0] != 0
+        {
             break;
         }
         let len = ((frame[1] as usize) << 16) | ((frame[2] as usize) << 8) | frame[3] as usize;
@@ -1016,8 +1119,17 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         if !(64..=max_frame).contains(&len) {
             break;
         }
-        let mut packet = vec![0; len];
-        if read_deadline(&mut stream, &mut packet, deadline).is_err() {
+        let Some(_receive_slot) =
+            Slot::acquire_amount(&shared.receive_bytes, MAX_RECEIVE_BYTES, len)
+        else {
+            return;
+        };
+        let mut packet = Vec::new();
+        if packet.try_reserve_exact(len).is_err() {
+            return;
+        }
+        packet.resize(len, 0);
+        if read_deadline(&mut stream, &mut packet, Some(deadline), &shared.stop).is_err() {
             break;
         }
         if let Some(trace) = &mut wire_trace {
@@ -1032,7 +1144,14 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 eprintln!("stoop: SMB bootstrap response {:02x?}", reply);
                 trace.frame("sent", &reply);
             }
-            if send_frame(&mut output.lock().unwrap(), &reply).is_err() {
+            if send_frame(
+                &mut output.lock().unwrap(),
+                &reply,
+                &shared.stop,
+                &pending.closed,
+            )
+            .is_err()
+            {
                 return;
             }
             // The wildcard reply consumed message zero and granted one new credit.
@@ -1075,11 +1194,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
             pos = end;
         }
         if spans.len() == 1 && le16(&packet, 12) == Some(12) {
-            if packet.len() != 68
-                || le16(&packet, 64) != Some(4)
-                || le16(&packet, 66) != Some(0)
-                || le32(&packet, 16).unwrap_or(0) & 2 == 0
-            {
+            if packet.len() != 68 || le16(&packet, 64) != Some(4) || le16(&packet, 66) != Some(0) {
                 return;
             }
             let Some(key) = connection.key else {
@@ -1095,7 +1210,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 .unwrap()
                 .get(&le64(&packet, 24).unwrap())
             {
-                if le64(&packet, 32) == Some(*async_id) {
+                if le32(&packet, 16).unwrap_or(0) & 2 == 0 || le64(&packet, 32) == Some(*async_id) {
                     cancel.store(true, Ordering::Release);
                 }
             }
@@ -1240,13 +1355,17 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                             files,
                         }),
                     ) => match files.notify_node(&resolved[64..]) {
-                        Ok((export, directory, filter, tree)) => Some(WaitKind::Notify {
-                            generation,
-                            export,
-                            directory,
-                            filter,
-                            tree,
-                        }),
+                        Ok((node, owner, export, directory, filter, tree)) => {
+                            Some(WaitKind::Notify {
+                                node,
+                                owner,
+                                generation,
+                                export,
+                                directory,
+                                filter,
+                                tree,
+                            })
+                        }
                         Err(error) => {
                             let credits = le16(&reply, 14).unwrap();
                             reply = response(
@@ -1341,7 +1460,14 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         if let Some(trace) = &mut wire_trace {
             trace.frame("sent", &out);
         }
-        if send_frame(&mut output.lock().unwrap(), &out).is_err() {
+        if send_frame(
+            &mut output.lock().unwrap(),
+            &out,
+            &shared.stop,
+            &pending.closed,
+        )
+        .is_err()
+        {
             break;
         }
         if le16(&out, 12) == Some(2) && le32(&out, 8) == Some(0) {
@@ -1351,10 +1477,133 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
             let state = Arc::clone(&shared);
             let writer = Arc::clone(&output);
             let entries = Arc::clone(&pending.entries);
-            match thread::Builder::new().spawn(move || wait_request(wait, state, writer, entries)) {
+            let closed = Arc::clone(&pending.closed);
+            match thread::Builder::new()
+                .spawn(move || wait_request(wait, state, writer, entries, closed))
+            {
                 Ok(worker) => pending.workers.push(worker),
                 Err(_) => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        (stream, peer)
+    }
+
+    #[test]
+    fn read_response_budget_covers_full_supported_read() {
+        let mut request = vec![0; 112];
+        put16(&mut request, 12, 8);
+        put32(&mut request, 68, MAX_FRAME as u32);
+        assert!(response_bound(&request) >= MAX_FRAME + 80);
+    }
+
+    #[test]
+    fn pending_cleanup_interrupts_a_blocked_writer() {
+        let (stream, peer) = socket_pair();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let shutdown_stream = stream.try_clone().unwrap();
+        let output = Arc::new(Mutex::new(stream));
+        let writer_output = Arc::clone(&output);
+        let closed = Arc::new(AtomicBool::new(false));
+        let writer_closed = Arc::clone(&closed);
+        let (started, ready) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let mut stream = writer_output.lock().unwrap();
+            let block = [0; 64 * 1024];
+            started.send(()).unwrap();
+            let stop = AtomicBool::new(false);
+            while write_interruptible(&mut stream, &block, &stop, &writer_closed).is_ok() {}
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(350));
+        assert!(!writer.is_finished());
+
+        let pending = PendingSet {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            workers: vec![writer],
+            closed,
+            shutdown_stream,
+        };
+        let (finished, done) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            drop(pending);
+            let _ = finished.send(());
+        });
+        let result = done.recv_timeout(Duration::from_secs(1));
+        drop(peer);
+        cleanup.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "pending cleanup waited for a blocked writer"
+        );
+    }
+
+    #[test]
+    fn blocked_write_checks_stop_without_socket_shutdown() {
+        let (mut stream, peer) = socket_pair();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (started, ready) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let block = [0; 64 * 1024];
+            let closed = AtomicBool::new(false);
+            started.send(()).unwrap();
+            while write_interruptible(&mut stream, &block, &worker_stop, &closed).is_ok() {}
+            let _ = finished.send(());
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(350));
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        stop.store(true, Ordering::Release);
+        let result = done.recv_timeout(Duration::from_secs(1));
+        drop(peer);
+        worker.join().unwrap();
+        assert!(result.is_ok(), "write ignored the server stop flag");
+    }
+
+    #[test]
+    fn read_checks_stop_without_socket_shutdown() {
+        let (mut stream, peer) = socket_pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (started, ready) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut header = [0; 4];
+            started.send(()).unwrap();
+            if !worker_stop.load(Ordering::Acquire) {
+                let _ = read_deadline(
+                    &mut stream,
+                    &mut header,
+                    Some(std::time::Instant::now() + Duration::from_secs(10)),
+                    &worker_stop,
+                );
+            }
+            let _ = finished.send(());
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        let result = done.recv_timeout(Duration::from_secs(1));
+        drop(peer);
+        worker.join().unwrap();
+        assert!(result.is_ok(), "read ignored the server stop flag");
     }
 }

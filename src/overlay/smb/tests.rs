@@ -16,9 +16,13 @@ struct TempHost {
     root: PathBuf,
     second: PathBuf,
     entries: Mutex<HashMap<Node, PathBuf>>,
+    aliases: Mutex<HashMap<PathBuf, Node>>,
     listed_with_attributes: std::sync::atomic::AtomicBool,
     list_calls: std::sync::atomic::AtomicUsize,
+    root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     read_calls: std::sync::atomic::AtomicUsize,
+    write_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    lookup_probe: Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>>,
 }
 impl TempHost {
     fn new() -> Self {
@@ -34,7 +38,11 @@ impl TempHost {
             second: second.clone(),
             list_calls: std::sync::atomic::AtomicUsize::new(0),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
+            root_block: Mutex::new(None),
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
+            aliases: Mutex::new(HashMap::new()),
+            write_block: Mutex::new(None),
+            lookup_probe: Mutex::new(None),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -100,13 +108,29 @@ impl Host for TempHost {
         }
     }
     fn root(&self, export: u32) -> Node {
+        let block = self.root_block.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         assert!(export < 2);
         Node(u64::from(export) + 1)
     }
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
         let path = self.path(dir)?.join(name);
+        let mut probe = self.lookup_probe.lock().unwrap();
+        if probe
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == path)
+        {
+            if let Some((_, sender)) = probe.take() {
+                let _ = sender.send(());
+            }
+        }
+        drop(probe);
         fs::symlink_metadata(&path)?;
-        let node = self.intern(path);
+        let alias = self.aliases.lock().unwrap().get(&path).copied();
+        let node = alias.unwrap_or_else(|| self.intern(path));
         Ok((node, self.attr(node)?))
     }
     fn getattr(&self, n: Node) -> io::Result<Attr> {
@@ -133,6 +157,11 @@ impl Host for TempHost {
         Ok((count, off + count as u64 >= file.metadata()?.len()))
     }
     fn write(&self, n: Node, off: u64, b: &[u8]) -> io::Result<Attr> {
+        let block = self.write_block.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let mut file = OpenOptions::new().write(true).open(self.path(n)?)?;
         file.seek(SeekFrom::Start(off))?;
         file.write_all(b)?;
@@ -165,15 +194,33 @@ impl Host for TempHost {
     fn remove(&self, dir: Node, name: &OsStr, is_dir: bool) -> io::Result<()> {
         let path = self.path(dir)?.join(name);
         if is_dir {
-            fs::remove_dir(path)
+            fs::remove_dir(&path)?;
         } else {
-            fs::remove_file(path)
+            fs::remove_file(&path)?;
         }
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(node) = aliases.remove(&path) {
+            let replacement = aliases
+                .iter()
+                .find_map(|(alias, id)| (*id == node).then(|| alias.clone()));
+            let mut entries = self.entries.lock().unwrap();
+            if entries.get(&node) == Some(&path) {
+                if let Some(replacement) = replacement {
+                    entries.insert(node, replacement);
+                }
+            }
+        }
+        Ok(())
     }
     fn rename(&self, from: Node, name: &OsStr, to: Node, new_name: &OsStr) -> io::Result<()> {
         let old = self.path(from)?.join(name);
         let new = self.path(to)?.join(new_name);
         fs::rename(&old, &new)?;
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(node) = aliases.remove(&old) {
+            aliases.insert(new.clone(), node);
+        }
+        drop(aliases);
         for path in self.entries.lock().unwrap().values_mut() {
             if let Ok(suffix) = path.strip_prefix(&old) {
                 *path = if suffix.as_os_str().is_empty() {
@@ -446,6 +493,130 @@ fn logoff_retires_authenticated_connection() {
     assert_eq!(u32at(&client.call(2, &[4, 0, 0, 0]), 8), 0);
     let mut byte = [0];
     assert_eq!(client.stream.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn shutdown_and_drop_close_idle_and_partial_connections() {
+    for drop_only in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let endpoint = server.endpoint().clone();
+        let connect = || {
+            let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut client = Client {
+                stream,
+                session: 0,
+                tree: 0,
+                key: None,
+                id: 0,
+            };
+            assert!(client.setup(&endpoint.secret));
+            client
+        };
+        let idle = connect();
+        let mut partial = connect();
+        partial
+            .stream
+            .write_all(&[0, 0, 0, 68, 0xfe, b'S'])
+            .unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            let result = if drop_only {
+                drop(server);
+                Ok(())
+            } else {
+                server.shutdown()
+            };
+            let _ = finished.send(result);
+        });
+        let result = done.recv_timeout(std::time::Duration::from_secs(3));
+        drop(idle);
+        drop(partial);
+        shutdown.join().unwrap();
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "shutdown or drop did not close idle and partial connections: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn shutdown_and_drop_are_bounded_when_host_stalls() {
+    for drop_only in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let endpoint = server.endpoint().clone();
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        };
+        assert!(client.setup(&endpoint.secret));
+        let name = utf16("\\\\localhost\\ovnfs");
+        let mut tree = vec![0; 8];
+        p16(&mut tree, 0, 9);
+        p16(&mut tree, 4, 72);
+        p16(&mut tree, 6, name.len() as u16);
+        tree.extend(name);
+        let response = client.call(3, &tree);
+        assert_eq!(u32at(&response, 8), 0);
+        client.tree = u32at(&response, 36);
+
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *host.root_block.lock().unwrap() = Some((entered, resume));
+        let mut packet = vec![0; 120];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, 5);
+        p16(&mut packet, 14, 4);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, client.id);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        p16(&mut packet, 64, 57);
+        p32(&mut packet, 88, 0x001f01ff);
+        p32(&mut packet, 96, 7);
+        p32(&mut packet, 100, 1);
+        p32(&mut packet, 104, 1);
+        signature(&mut packet, &client.key.unwrap());
+        client.stream.write_all(&[0, 0, 0, 120]).unwrap();
+        client.stream.write_all(&packet).unwrap();
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            let result = if drop_only {
+                drop(server);
+                Ok(())
+            } else {
+                server.shutdown()
+            };
+            let _ = finished.send(result.map_err(|e| e.kind()));
+        });
+        let result = done.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = release.send(());
+        drop(client);
+        shutdown.join().unwrap();
+        assert!(
+            if drop_only {
+                matches!(result, Ok(Ok(())))
+            } else {
+                matches!(result, Ok(Err(io::ErrorKind::TimedOut)))
+            },
+            "shutdown or drop did not respect its deadline: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -1639,4 +1810,796 @@ fn smb_serves_selective_wildcard_beyond_scan_window() {
     let root = security_root(&mut client);
     let reply = security_query_pattern(&mut client, root, "*.txt", 0, 65536);
     assert_eq!(security_entry_count(&reply), 1);
+}
+
+#[test]
+fn query_info_requires_read_attributes_for_metadata_classes() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("metadata.txt"), b"data").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let open = |client: &mut Client, access| {
+        let name = utf16("metadata.txt");
+        let mut body = vec![0; 56];
+        p16(&mut body, 0, 57);
+        p32(&mut body, 24, access);
+        p32(&mut body, 32, 7);
+        p32(&mut body, 36, 1);
+        p32(&mut body, 40, 0x40);
+        p16(&mut body, 44, 120);
+        p16(&mut body, 46, name.len() as u16);
+        body.extend(name);
+        let reply = client.call(5, &body);
+        assert_eq!(u32at(&reply, 8), 0);
+        u64at(&reply, 128)
+    };
+    let denied = open(&mut client, 1);
+    let allowed = open(&mut client, 0x80);
+    for class in [4, 18, 34, 35] {
+        let mut query = vec![0; 40];
+        p16(&mut query, 0, 41);
+        query[2] = 1;
+        query[3] = class;
+        p32(&mut query, 4, 1024);
+        p64(&mut query, 24, denied);
+        p64(&mut query, 32, denied);
+        assert_eq!(
+            u32at(&client.call(16, &query), 8),
+            0xc0000022,
+            "class {class} without FILE_READ_ATTRIBUTES"
+        );
+        p64(&mut query, 24, allowed);
+        p64(&mut query, 32, allowed);
+        assert_eq!(u32at(&client.call(16, &query), 8), 0, "class {class}");
+    }
+}
+
+#[test]
+fn aggregate_receive_budget_rejects_excess_and_releases_on_disconnect() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let mut clients: Vec<_> = (0..17).map(|_| security_client(&endpoint)).collect();
+    for client in clients.iter_mut().take(16) {
+        client.stream.write_all(&[0, 0x10, 0, 0, 0xfe]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let rejected = &mut clients[16];
+    rejected.stream.write_all(&[0, 0x10, 0, 0, 0xfe]).unwrap();
+    let mut byte = [0];
+    let result = rejected.stream.read(&mut byte);
+    assert!(
+        matches!(result, Ok(0))
+            || matches!(&result, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
+        "frame over the aggregate receive budget was accepted: {result:?}"
+    );
+    drop(clients.remove(0));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let mut resumed = security_client(&endpoint);
+    assert_eq!(u32at(&resumed.call(13, &[4, 0, 0, 0]), 8), 0);
+}
+
+#[test]
+fn notify_completes_when_its_handle_or_tree_closes() {
+    for disconnect_tree in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let mut client = security_client(server.endpoint());
+        let handle = security_root(&mut client);
+        let mut notify = vec![0; 32];
+        p16(&mut notify, 0, 32);
+        p32(&mut notify, 4, 1024);
+        p64(&mut notify, 8, handle);
+        p64(&mut notify, 16, handle);
+        p32(&mut notify, 24, 1);
+        assert_eq!(u32at(&client.call(15, &notify), 8), 0x103);
+
+        let command = if disconnect_tree { 4 } else { 6 };
+        let mut body = if disconnect_tree {
+            vec![4, 0, 0, 0]
+        } else {
+            let mut close = vec![0; 24];
+            p16(&mut close, 0, 24);
+            p64(&mut close, 8, handle);
+            p64(&mut close, 16, handle);
+            close
+        };
+        let mut packet = vec![0; 64];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, command);
+        p16(&mut packet, 14, 4);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, client.id);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        packet.append(&mut body);
+        signature(&mut packet, &client.key.unwrap());
+        let n = packet.len();
+        client
+            .stream
+            .write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+            .unwrap();
+        client.stream.write_all(&packet).unwrap();
+        let mut statuses = HashMap::new();
+        for _ in 0..2 {
+            let reply = read_frame(&mut client);
+            let command = u16::from_le_bytes(reply[12..14].try_into().unwrap());
+            statuses.insert(command, u32at(&reply, 8));
+        }
+        assert_eq!(statuses.get(&command), Some(&0));
+        assert_eq!(statuses.get(&15), Some(&0x10b));
+    }
+}
+
+#[test]
+fn per_tree_open_limit_rejects_before_creation_and_releases_on_close() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let handles: Vec<_> = (0..1024).map(|_| security_root(&mut client)).collect();
+    let name = utf16("after-limit.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    assert_eq!(u32at(&client.call(5, &create), 8), 0xc000009a);
+    assert!(!host.root.join("after-limit.txt").exists());
+    assert_eq!(close_named(&mut client, handles[0]), 0);
+    assert_eq!(u32at(&client.call(5, &create), 8), 0);
+    assert!(host.root.join("after-limit.txt").exists());
+}
+
+fn hard_link_host() -> Arc<TempHost> {
+    let host = Arc::new(TempHost::new());
+    let first = host.root.join("first.txt");
+    let second = host.root.join("second.txt");
+    fs::write(&first, b"shared").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let node = host.intern(first.clone());
+    host.aliases
+        .lock()
+        .unwrap()
+        .extend([(first, node), (second, node)]);
+    host
+}
+
+#[test]
+fn pending_delete_and_rename_follow_the_selected_hard_link() {
+    let host = hard_link_host();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "first.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0);
+    assert_eq!(delete_on_close_named(&mut first, first_id), 0);
+    let (status, extra_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0, "another hard link must remain openable");
+    assert_eq!(rename_named(&mut second, second_id, "renamed.txt"), 0);
+    assert_eq!(close_named(&mut first, first_id), 0);
+    assert_eq!(close_named(&mut second, second_id), 0);
+    assert_eq!(close_named(&mut second, extra_id), 0);
+    assert!(!host.root.join("first.txt").exists());
+    assert_eq!(fs::read(host.root.join("renamed.txt")).unwrap(), b"shared");
+}
+
+#[test]
+fn independent_hard_link_delete_intents_are_preserved() {
+    let host = hard_link_host();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "first.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0);
+    assert_eq!(delete_on_close_named(&mut first, first_id), 0);
+    assert_eq!(delete_on_close_named(&mut second, second_id), 0);
+    assert_eq!(close_named(&mut first, first_id), 0);
+    assert_eq!(close_named(&mut second, second_id), 0);
+    assert!(!host.root.join("first.txt").exists());
+    assert!(!host.root.join("second.txt").exists());
+}
+
+#[test]
+fn clearing_one_disposition_preserves_other_open_delete_intents() {
+    for use_delete_on_close in [false, true] {
+        let host = Arc::new(TempHost::new());
+        fs::write(host.root.join("shared.txt"), b"data").unwrap();
+        let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let mut first = security_client(server.endpoint());
+        let mut second = security_client(server.endpoint());
+        let (status, first_id) = open_named(&mut first, "shared.txt", 1);
+        assert_eq!(status, 0);
+        let second_id = if use_delete_on_close {
+            let name = utf16("shared.txt");
+            let mut create = vec![0; 56];
+            p16(&mut create, 0, 57);
+            p32(&mut create, 24, 0x001f01ff);
+            p32(&mut create, 32, 7);
+            p32(&mut create, 36, 1);
+            p32(&mut create, 40, 0x1040);
+            p16(&mut create, 44, 120);
+            p16(&mut create, 46, name.len() as u16);
+            create.extend(name);
+            let reply = second.call(5, &create);
+            assert_eq!(u32at(&reply, 8), 0);
+            u64at(&reply, 128)
+        } else {
+            let (status, id) = open_named(&mut second, "shared.txt", 1);
+            assert_eq!(status, 0);
+            assert_eq!(delete_on_close_named(&mut second, id), 0);
+            id
+        };
+        let mut clear = vec![0; 32];
+        p16(&mut clear, 0, 33);
+        clear[2] = 1;
+        clear[3] = 13;
+        p32(&mut clear, 4, 1);
+        p16(&mut clear, 8, 96);
+        p64(&mut clear, 16, first_id);
+        p64(&mut clear, 24, first_id);
+        clear.push(0);
+        assert_eq!(u32at(&first.call(17, &clear), 8), 0);
+        assert_eq!(close_named(&mut second, second_id), 0);
+        assert_eq!(close_named(&mut first, first_id), 0);
+        assert!(!host.root.join("shared.txt").exists());
+    }
+}
+
+#[test]
+fn mixed_file_id_halves_cannot_close_an_open_handle() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("id.txt"), b"data").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, handle) = open_named(&mut client, "id.txt", 1);
+    assert_eq!(status, 0);
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, handle);
+    p64(&mut close, 16, handle ^ 1);
+    assert_eq!(u32at(&client.call(6, &close), 8), 0xc0000008);
+    assert_eq!(close_named(&mut client, handle), 0);
+}
+
+#[test]
+fn owner_cannot_write_through_its_own_shared_range_lock() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("locked.txt"), b"old").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, handle) = open_named(&mut client, "locked.txt", 1);
+    assert_eq!(status, 0);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, handle);
+    p64(&mut lock, 16, handle);
+    p64(&mut lock, 32, 1);
+    p32(&mut lock, 40, 0x11);
+    assert_eq!(u32at(&client.call(10, &lock), 8), 0);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, handle);
+    p64(&mut write, 24, handle);
+    write.push(b'X');
+    assert_eq!(u32at(&client.call(9, &write), 8), 0xc0000054);
+    assert_eq!(fs::read(host.root.join("locked.txt")).unwrap(), b"old");
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&client.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&client.call(9, &write), 8), 0);
+}
+
+#[test]
+fn rename_replacement_respects_destination_deny_delete() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("source.txt"), b"source").unwrap();
+    fs::write(host.root.join("destination.txt"), b"destination").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut source = security_client(server.endpoint());
+    let mut protected = security_client(server.endpoint());
+    let name = utf16("destination.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 1);
+    p32(&mut create, 32, 3);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend_from_slice(&name);
+    let reply = protected.call(5, &create);
+    assert_eq!(u32at(&reply, 8), 0);
+    let destination_id = u64at(&reply, 128);
+    let (status, source_id) = open_named(&mut source, "source.txt", 1);
+    assert_eq!(status, 0);
+    let mut set = vec![0; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 10;
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, source_id);
+    p64(&mut set, 24, source_id);
+    let mut body = vec![0; 20];
+    body[0] = 1;
+    p32(&mut body, 16, name.len() as u32);
+    body.extend(name);
+    p32(&mut set, 4, body.len() as u32);
+    set.extend(body);
+    assert_eq!(u32at(&source.call(17, &set), 8), 0xc0000043);
+    assert_eq!(
+        fs::read(host.root.join("destination.txt")).unwrap(),
+        b"destination"
+    );
+    assert_eq!(close_named(&mut protected, destination_id), 0);
+    assert_eq!(u32at(&source.call(17, &set), 8), 0);
+    assert_eq!(
+        fs::read(host.root.join("destination.txt")).unwrap(),
+        b"source"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn absolute_symlink_cannot_switch_exports() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.second.join("outside.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(host.second.join("outside.txt"), host.root.join("cross")).unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, _) = open_named(&mut client, "cross", 1);
+    assert_eq!(status, 0xc000003a);
+    assert_eq!(
+        fs::read(host.second.join("outside.txt")).unwrap(),
+        b"outside"
+    );
+}
+
+#[test]
+fn directory_query_honors_exact_output_buffer_length() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("x"), b"").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let root = security_root(&mut client);
+    let exact = security_query(&mut client, root, 0, 14);
+    assert_eq!(u32at(&exact, 8), 0);
+    assert_eq!(u32at(&exact, 68), 14);
+    assert_eq!(exact.len(), 72 + 14);
+    let small = security_query(&mut client, root, 1, 13);
+    assert_eq!(u32at(&small, 8), 0xc0000023);
+}
+
+#[test]
+fn global_open_limit_rejects_before_creating_file() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut clients: Vec<_> = (0..5).map(|_| security_client(server.endpoint())).collect();
+    for client in clients.iter_mut().take(4) {
+        for _ in 0..1024 {
+            security_root(client);
+        }
+    }
+    let name = utf16("must-not-exist");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    assert_eq!(u32at(&clients[4].call(5, &create), 8), 0xc000009a);
+    assert!(!host.root.join("must-not-exist").exists());
+}
+
+#[test]
+fn rename_waits_for_namespace_before_using_open_location() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "before.txt", 3);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "before.txt", 1);
+    assert_eq!(status, 0);
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.root_block.lock().unwrap() = Some((entered, resume));
+    let (first_done, first_result) = std::sync::mpsc::channel();
+    let first_worker = std::thread::spawn(move || {
+        let _ = first_done.send(rename_named(&mut first, first_id, "middle.txt"));
+    });
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let (second_done, second_result) = std::sync::mpsc::channel();
+    let second_worker = std::thread::spawn(move || {
+        let _ = second_done.send(rename_named(&mut second, second_id, "after.txt"));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release.send(()).unwrap();
+    assert_eq!(
+        first_result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        second_result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        0
+    );
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    assert!(host.root.join("after.txt").exists());
+    assert!(!host.root.join("middle.txt").exists());
+}
+
+#[test]
+fn conflicting_lock_waits_for_inflight_write() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("concurrent.txt"), b"old").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut writer = security_client(server.endpoint());
+    let mut locker = security_client(server.endpoint());
+    let (status, writer_id) = open_named(&mut writer, "concurrent.txt", 1);
+    assert_eq!(status, 0);
+    let (status, locker_id) = open_named(&mut locker, "concurrent.txt", 1);
+    assert_eq!(status, 0);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, writer_id);
+    p64(&mut write, 24, writer_id);
+    write.push(b'X');
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.write_block.lock().unwrap() = Some((entered, resume));
+    let writer_thread = std::thread::spawn(move || u32at(&writer.call(9, &write), 8));
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, locker_id);
+    p64(&mut lock, 16, locker_id);
+    p64(&mut lock, 32, 1);
+    p32(&mut lock, 40, 0x12);
+    let (finished, done) = std::sync::mpsc::channel();
+    let lock_thread = std::thread::spawn(move || {
+        let _ = finished.send(u32at(&locker.call(10, &lock), 8));
+    });
+    let early = done.recv_timeout(std::time::Duration::from_millis(250));
+    release.send(()).unwrap();
+    assert_eq!(writer_thread.join().unwrap(), 0);
+    let result = if early.is_err() {
+        done.recv_timeout(std::time::Duration::from_secs(2))
+    } else {
+        early
+    };
+    lock_thread.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(early.is_err(), "lock was granted while write was in flight");
+}
+
+#[test]
+fn concurrent_appenders_do_not_overwrite_successful_writes() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("append.txt"), b"base").unwrap();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "append.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "append.txt", 1);
+    assert_eq!(status, 0);
+    let write_body = |handle, byte| {
+        let mut body = vec![0; 48];
+        p16(&mut body, 0, 49);
+        p16(&mut body, 2, 112);
+        p32(&mut body, 4, 1);
+        p64(&mut body, 8, u64::MAX);
+        p64(&mut body, 16, handle);
+        p64(&mut body, 24, handle);
+        body.push(byte);
+        body
+    };
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *host.write_block.lock().unwrap() = Some((entered, resume));
+    let first_thread =
+        std::thread::spawn(move || u32at(&first.call(9, &write_body(first_id, b'A')), 8));
+    blocked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let (sent, done) = std::sync::mpsc::channel();
+    let second_thread = std::thread::spawn(move || {
+        let _ = sent.send(u32at(&second.call(9, &write_body(second_id, b'B')), 8));
+    });
+    let early = done.recv_timeout(std::time::Duration::from_millis(250));
+    release.send(()).unwrap();
+    assert_eq!(first_thread.join().unwrap(), 0);
+    let second_result = early.or_else(|_| done.recv_timeout(std::time::Duration::from_secs(2)));
+    second_thread.join().unwrap();
+    assert_eq!(second_result.unwrap(), 0);
+    let contents = fs::read(host.root.join("append.txt")).unwrap();
+    assert!(
+        contents == b"baseAB" || contents == b"baseBA",
+        "{contents:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reparse_open_refuses_read_write_and_truncate() {
+    let host = Arc::new(TempHost::new());
+    let target = host.second.join("target.txt");
+    fs::write(&target, b"outside").unwrap();
+    std::os::unix::fs::symlink(&target, host.root.join("reparse")).unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let name = utf16("reparse");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 0x00200040);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let reply = client.call(5, &create);
+    assert_eq!(u32at(&reply, 8), 0);
+    let id = u64at(&reply, 128);
+    let mut read = vec![0; 48];
+    p16(&mut read, 0, 49);
+    p32(&mut read, 4, 1);
+    p64(&mut read, 16, id);
+    p64(&mut read, 24, id);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, id);
+    p64(&mut write, 24, id);
+    write.push(b'X');
+    let mut truncate = vec![0; 32];
+    p16(&mut truncate, 0, 33);
+    truncate[2] = 1;
+    truncate[3] = 20;
+    p32(&mut truncate, 4, 8);
+    p16(&mut truncate, 8, 96);
+    p64(&mut truncate, 16, id);
+    p64(&mut truncate, 24, id);
+    truncate.extend_from_slice(&0u64.to_le_bytes());
+    let statuses = [
+        u32at(&client.call(8, &read), 8),
+        u32at(&client.call(9, &write), 8),
+        u32at(&client.call(17, &truncate), 8),
+    ];
+    assert_eq!(statuses, [0xc0000010; 3]);
+    assert_eq!(fs::read(target).unwrap(), b"outside");
+}
+
+#[test]
+fn disconnect_and_shutdown_preserve_replaced_delete_target() {
+    for disconnect in [true, false] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let mut client = security_client(server.endpoint());
+        let (status, handle) = open_named(&mut client, "stale.txt", 3);
+        assert_eq!(status, 0);
+        assert_eq!(delete_on_close_named(&mut client, handle), 0);
+        let old_path = host.root.join("stale.txt");
+        let moved_path = host.root.join("original.txt");
+        let node = host
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(node, path)| (*path == old_path).then_some(*node))
+            .unwrap();
+        fs::rename(&old_path, &moved_path).unwrap();
+        *host.entries.lock().unwrap().get_mut(&node).unwrap() = moved_path;
+        fs::write(&old_path, b"replacement").unwrap();
+        if disconnect {
+            let (seen, observed) = std::sync::mpsc::channel();
+            *host.lookup_probe.lock().unwrap() = Some((old_path.clone(), seen));
+            drop(client);
+            observed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            server.shutdown().unwrap();
+        } else {
+            server.shutdown().unwrap();
+            drop(client);
+        }
+        assert_eq!(fs::read(old_path).unwrap(), b"replacement");
+    }
+}
+
+#[test]
+fn synchronous_cancel_only_cancels_matching_message() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let root = security_root(&mut client);
+    let mut notify = vec![0; 32];
+    p16(&mut notify, 0, 32);
+    p32(&mut notify, 4, 1024);
+    p64(&mut notify, 8, root);
+    p64(&mut notify, 16, root);
+    p32(&mut notify, 24, 1);
+    assert_eq!(u32at(&client.call(15, &notify), 8), 0x103);
+    let first_message = client.id - 1;
+    let second = client.call(15, &notify);
+    assert_eq!(u32at(&second, 8), 0x103);
+    let second_message = client.id - 1;
+    let send_sync = |client: &mut Client, message| {
+        let mut packet = vec![0; 68];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, 12);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, message);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        p16(&mut packet, 64, 4);
+        signature(&mut packet, &client.key.unwrap());
+        client.stream.write_all(&[0, 0, 0, 68]).unwrap();
+        client.stream.write_all(&packet).unwrap();
+    };
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+    send_sync(&mut client, second_message + 100);
+    let mut byte = [0];
+    assert!(matches!(
+        client.stream.read(&mut byte),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    ));
+    send_sync(&mut client, first_message);
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let canceled = receive_async(&mut client);
+    assert_eq!(u64at(&canceled, 24), first_message);
+    assert_eq!(u32at(&canceled, 8), 0xc0000120);
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+    assert!(matches!(
+        client.stream.read(&mut byte),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    ));
+    client
+        .stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    cancel(&mut client, second_message, u64at(&second, 32));
+    let canceled = receive_async(&mut client);
+    assert_eq!(u64at(&canceled, 24), second_message);
+    assert_eq!(u32at(&canceled, 8), 0xc0000120);
+    assert_eq!(u32at(&client.call(13, &[4, 0, 0, 0]), 8), 0);
+}
+
+fn query_file_info(client: &mut Client, id: u64, class: u8, length: u32) -> Vec<u8> {
+    let mut query = vec![0; 40];
+    p16(&mut query, 0, 41);
+    query[2] = 1;
+    query[3] = class;
+    p32(&mut query, 4, length);
+    p64(&mut query, 24, id);
+    p64(&mut query, 32, id);
+    client.call(16, &query)
+}
+
+#[test]
+fn fixed_file_info_classes_enforce_their_exact_buffer_size() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("info.txt"), b"hello").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(&mut client, "info.txt", 1);
+    assert_eq!(status, 0);
+    for (class, size) in [
+        (4, 40),
+        (5, 24),
+        (6, 8),
+        (7, 4),
+        (8, 4),
+        (14, 8),
+        (16, 4),
+        (17, 4),
+        (22, 38),
+        (34, 56),
+        (35, 8),
+    ] {
+        let reply = query_file_info(&mut client, id, class, size);
+        assert_eq!(u32at(&reply, 8), 0, "class {class}, size {size}");
+        assert_eq!(u16::from_le_bytes(reply[64..66].try_into().unwrap()), 9);
+        assert_eq!(u16::from_le_bytes(reply[66..68].try_into().unwrap()), 72);
+        assert_eq!(u32at(&reply, 68), size);
+        assert_eq!(reply.len(), 72 + size as usize);
+        let short = query_file_info(&mut client, id, class, size - 1);
+        assert_eq!(u32at(&short, 8), 0xc0000004, "short class {class}");
+    }
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 59, 24), 8),
+        0xc00000bb
+    );
+}
+
+#[test]
+fn file_name_overflow_returns_truncated_utf16_and_full_name_length() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("long-name.txt"), b"").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(&mut client, "long-name.txt", 1);
+    assert_eq!(status, 0);
+    let name = utf16("\\long-name.txt");
+    let overflow = query_file_info(&mut client, id, 9, 9);
+    assert_eq!(u32at(&overflow, 8), 0x80000005);
+    assert_eq!(u16::from_le_bytes(overflow[64..66].try_into().unwrap()), 9);
+    assert_eq!(u16::from_le_bytes(overflow[66..68].try_into().unwrap()), 72);
+    assert_eq!(u32at(&overflow, 68), 8);
+    assert_eq!(u32at(&overflow, 72), name.len() as u32);
+    assert_eq!(&overflow[76..], &name[..4]);
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 9, 7), 8),
+        0xc0000004
+    );
+    let full = query_file_info(&mut client, id, 9, 4 + name.len() as u32);
+    assert_eq!(u32at(&full, 8), 0);
+    assert_eq!(u32at(&full, 68), 4 + name.len() as u32);
+    assert_eq!(&full[76..], name);
+}
+
+#[test]
+fn file_all_information_omits_name_per_smb_and_returns_fixed_fields() {
+    let host = Arc::new(TempHost::new());
+    fs::write(
+        host.root
+            .join("a-long-name-that-exceeds-the-metadata-buffer.txt"),
+        b"hello",
+    )
+    .unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(
+        &mut client,
+        "a-long-name-that-exceeds-the-metadata-buffer.txt",
+        1,
+    );
+    assert_eq!(status, 0);
+    let reply = query_file_info(&mut client, id, 18, 104);
+    assert_eq!(u32at(&reply, 8), 0);
+    assert_eq!(u16::from_le_bytes(reply[66..68].try_into().unwrap()), 72);
+    assert_eq!(u32at(&reply, 68), 100);
+    assert_eq!(reply.len(), 172);
+    assert_eq!(u64at(&reply, 72 + 48), 5);
+    assert_eq!(u32at(&reply, 72 + 96), 0);
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 18, 99), 8),
+        0xc0000004
+    );
 }
