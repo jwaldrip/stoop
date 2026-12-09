@@ -105,6 +105,16 @@ impl Provenance {
             contract: Some(2),
         }
     }
+    #[cfg(target_os = "macos")]
+    pub fn dtrace() -> Self {
+        Self {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            tracer: macos::tracer_name(),
+            version: macos::TRACER_VERSION,
+            contract: None,
+        }
+    }
 
     pub fn is_current(&self) -> bool {
         let (tracer, version) = current_tracer();

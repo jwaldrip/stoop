@@ -521,6 +521,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
         && a.env_learned == b.env_learned
         && a.ignore == b.ignore
         && a.allow_network == b.allow_network
+        && a.view == b.view
         && a.priors == b.priors
         && a.unplannable == b.unplannable
         && a.restore == b.restore

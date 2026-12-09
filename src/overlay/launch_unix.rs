@@ -239,11 +239,18 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         }
     }
     let mut control = unsafe { UnixStream::from_raw_fd(fd) };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
     control.set_nonblocking(true)?;
     let mut mounted = Vec::new();
     let mut command_status = None;
     let mut failure = None;
+    let debug = std::env::var_os("STOOP_DEBUG").is_some();
     for (export, root) in &roots {
+        if debug {
+            eprintln!("stoop: overlay mounting {}", root.display());
+        }
         let source = format!("<{}>:{}{}{}", socket.display(), secret, "/", export);
         let options = format!("vers=3,port={},mountport={},locallocks,nobrowse,nordirplus,intr,rwsize=1048576,noatime", socket.display(), socket.display());
         let mut child = match Command::new("/sbin/mount_nfs")
@@ -260,6 +267,9 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             }
         };
         let result = wait_child(&mut child, &control, Duration::from_secs(15), false);
+        if debug {
+            eprintln!("stoop: overlay mount helper returned");
+        }
         // A mount may have succeeded even when the helper died before reporting it.
         mounted.push(root.clone());
         match result {
@@ -315,11 +325,20 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             }
         }
     }
+    if debug {
+        eprintln!("stoop: overlay unmounting");
+    }
     let mut teardown_failed = false;
     for root in mounted.iter().rev() {
         if let Err(e) = unmount(root, &socket) {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
+        }
+    }
+    if !owner_alive(&control).unwrap_or(false) {
+        let _ = std::fs::remove_file(&socket);
+        if let Some(directory) = socket.parent() {
+            let _ = std::fs::remove_dir(directory);
         }
     }
     if !teardown_failed {
@@ -386,7 +405,6 @@ fn wait_child(
                 }
             }
             let _ = child.kill();
-            let _ = child.wait();
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(25));

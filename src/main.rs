@@ -121,6 +121,7 @@ OPTIONS
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
   --allow-network   record runs that used the network (see BLIND SPOTS)
+  --observer KIND   select auto, overlay, ptrace, or dtrace
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip
@@ -1217,6 +1218,15 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--no-record" => o.no_record = true,
             "--allow-id-token" => o.allow_id_token = true,
             "--literal" => o.literal = true,
+            "--observer" => {
+                o.observer = match val("--observer")?.as_str() {
+                    "auto" => run::Observer::Auto,
+                    "overlay" => run::Observer::Overlay,
+                    "ptrace" => run::Observer::Ptrace,
+                    "dtrace" => run::Observer::Dtrace,
+                    _ => return Err("--observer must be auto, overlay, ptrace, or dtrace".into()),
+                };
+            }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
             "--no-learn-volatile" => o.no_learn_volatile = true,
