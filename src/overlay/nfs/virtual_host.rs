@@ -1,0 +1,409 @@
+//! Private AppleDouble files used by the macOS NFS client.
+
+use crate::overlay::{Attr, DirEntry, Host, Kind, Listing, NewKind, Node, SetAttr, Statfs};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+#[derive(Clone)]
+enum Object {
+    Host(Node),
+    Sidecar { attr: Attr, bytes: Arc<Vec<u8>> },
+}
+
+#[derive(Default)]
+struct Table {
+    next: u64,
+    host_to_view: HashMap<(u32, Node), Node>,
+    exports: HashMap<Node, u32>,
+    objects: HashMap<Node, Object>,
+    names: HashMap<(Node, OsString), Node>,
+    parents: HashMap<Node, Node>,
+}
+
+impl Table {
+    fn fresh(&mut self, export: u32) -> Node {
+        self.next = self.next.checked_add(1).expect("NFS node ids exhausted");
+        let node = Node(self.next);
+        self.exports.insert(node, export);
+        node
+    }
+    fn export(&self, node: Node) -> io::Result<u32> {
+        self.exports
+            .get(&node)
+            .copied()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
+    }
+    fn host(&mut self, export: u32, real: Node) -> Node {
+        if let Some(id) = self.host_to_view.get(&(export, real)) {
+            return *id;
+        }
+        let id = self.fresh(export);
+        self.host_to_view.insert((export, real), id);
+        self.objects.insert(id, Object::Host(real));
+        id
+    }
+    fn object(&self, n: Node) -> io::Result<Object> {
+        self.objects
+            .get(&n)
+            .cloned()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
+    }
+    fn lookup_virtual(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        let id = *self
+            .names
+            .get(&(dir, name.to_os_string()))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        match self.object(id)? {
+            Object::Sidecar { attr, .. } => Ok((id, attr)),
+            Object::Host(_) => Err(io::Error::from_raw_os_error(libc::EIO)),
+        }
+    }
+}
+
+pub(super) struct VirtualHost {
+    inner: Arc<dyn Host>,
+    table: Mutex<Table>,
+}
+
+impl VirtualHost {
+    pub(super) fn new(inner: Arc<dyn Host>) -> Self {
+        Self {
+            inner,
+            table: Mutex::new(Table::default()),
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(super) fn export(&self, node: Node) -> io::Result<u32> {
+        self.lock().export(node)
+    }
+    fn object(&self, node: Node) -> io::Result<Object> {
+        self.lock().object(node)
+    }
+    fn host_node(&self, node: Node) -> io::Result<Node> {
+        match self.object(node)? {
+            Object::Host(real) => Ok(real),
+            Object::Sidecar { .. } => Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+        }
+    }
+    fn is_sidecar(name: &OsStr) -> bool {
+        name.as_bytes().starts_with(b"._")
+    }
+    fn is_virtual(name: &OsStr) -> bool {
+        Self::is_sidecar(name) || name.as_bytes() == b".metadata_never_index"
+    }
+    fn attributes(id: Node) -> Attr {
+        let now = SystemTime::now();
+        Attr {
+            kind: Kind::File,
+            mode: 0o600,
+            nlink: 1,
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            size: 0,
+            used: 0,
+            rdev: (0, 0),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            birthtime: Some(now),
+            fileid: id.0,
+        }
+    }
+}
+
+impl Host for VirtualHost {
+    fn export_count(&self) -> u32 {
+        self.inner.export_count()
+    }
+    fn root(&self, export: u32) -> Node {
+        let root = self.inner.root(export);
+        let mut table = self.lock();
+        let id = table.host(export, root);
+        table.parents.entry(id).or_insert(id);
+        id
+    }
+    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        if name.as_bytes() == b"." || name.as_bytes() == b".." {
+            let parent = if name.as_bytes() == b"." {
+                dir
+            } else {
+                *self
+                    .lock()
+                    .parents
+                    .get(&dir)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?
+            };
+            return self.getattr(parent).map(|attr| (parent, attr));
+        }
+        if Self::is_sidecar(name) {
+            return self.lock().lookup_virtual(dir, name);
+        }
+        if name.as_bytes() == b".metadata_never_index" {
+            let mut table = self.lock();
+            if let Ok(existing) = table.lookup_virtual(dir, name) {
+                return Ok(existing);
+            }
+            let export = table.export(dir)?;
+            let id = table.fresh(export);
+            let mut a = Self::attributes(id);
+            a.mode = 0o444;
+            table.objects.insert(
+                id,
+                Object::Sidecar {
+                    attr: a.clone(),
+                    bytes: Arc::new(Vec::new()),
+                },
+            );
+            table.names.insert((dir, name.to_os_string()), id);
+            return Ok((id, a));
+        }
+        let real = self.host_node(dir)?;
+        let (child, a) = self.inner.lookup(real, name)?;
+        let mut table = self.lock();
+        let export = table.export(dir)?;
+        let id = table.host(export, child);
+        if a.kind == Kind::Dir {
+            table.parents.insert(id, dir);
+        }
+        Ok((id, a))
+    }
+    fn getattr(&self, n: Node) -> io::Result<Attr> {
+        match self.object(n)? {
+            Object::Host(real) => self.inner.getattr(real),
+            Object::Sidecar { attr, .. } => Ok(attr),
+        }
+    }
+    fn setattr(&self, n: Node, set: &SetAttr) -> io::Result<Attr> {
+        if let Object::Host(real) = self.object(n)? {
+            return self.inner.setattr(real, set);
+        }
+        let mut table = self.lock();
+        match table.objects.get_mut(&n) {
+            Some(Object::Sidecar { attr, bytes }) => {
+                let bytes = Arc::make_mut(bytes);
+                if let Some(size) = set.size {
+                    let size = usize::try_from(size)
+                        .map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+                    bytes
+                        .try_reserve(size.saturating_sub(bytes.len()))
+                        .map_err(|_| io::Error::from_raw_os_error(libc::ENOSPC))?;
+                    bytes.resize(size, 0);
+                    attr.size = size as u64;
+                    attr.used = size as u64;
+                }
+                if let Some(mode) = set.mode {
+                    attr.mode = mode;
+                }
+                if let Some(uid) = set.uid {
+                    attr.uid = uid;
+                }
+                if let Some(gid) = set.gid {
+                    attr.gid = gid;
+                }
+                if let Some(atime) = set.atime {
+                    attr.atime = atime;
+                }
+                if let Some(mtime) = set.mtime {
+                    attr.mtime = mtime;
+                }
+                attr.ctime = SystemTime::now();
+                Ok(attr.clone())
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+        }
+    }
+    fn readlink(&self, n: Node) -> io::Result<OsString> {
+        match self.object(n)? {
+            Object::Host(real) => self.inner.readlink(real),
+            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+    fn read(&self, n: Node, off: u64, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+        match self.object(n)? {
+            Object::Host(real) => self.inner.read(real, off, buf),
+            Object::Sidecar { bytes, .. } => {
+                let start = usize::try_from(off).unwrap_or(usize::MAX).min(bytes.len());
+                let count = buf.len().min(bytes.len() - start);
+                buf[..count].copy_from_slice(&bytes[start..start + count]);
+                Ok((count, start + count == bytes.len()))
+            }
+        }
+    }
+    fn write(&self, n: Node, off: u64, data: &[u8]) -> io::Result<Attr> {
+        if let Object::Host(real) = self.object(n)? {
+            return self.inner.write(real, off, data);
+        }
+        let offset = usize::try_from(off).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let mut table = self.lock();
+        match table.objects.get_mut(&n) {
+            Some(Object::Sidecar { attr, bytes }) => {
+                let bytes = Arc::make_mut(bytes);
+                bytes
+                    .try_reserve(end.saturating_sub(bytes.len()))
+                    .map_err(|_| io::Error::from_raw_os_error(libc::ENOSPC))?;
+                if end > bytes.len() {
+                    bytes.resize(end, 0);
+                }
+                bytes[offset..end].copy_from_slice(data);
+                attr.size = bytes.len() as u64;
+                attr.used = attr.size;
+                attr.mtime = SystemTime::now();
+                attr.ctime = attr.mtime;
+                Ok(attr.clone())
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+        }
+    }
+    fn create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+    ) -> io::Result<(Node, Attr)> {
+        if !Self::is_virtual(name) {
+            let real = self.host_node(dir)?;
+            let (node, a) = self.inner.create(real, name, kind, exclusive)?;
+            let mut table = self.lock();
+            let export = table.export(dir)?;
+            let node = table.host(export, node);
+            if a.kind == Kind::Dir {
+                table.parents.insert(node, dir);
+            }
+            return Ok((node, a));
+        }
+        if !matches!(kind, NewKind::File { .. }) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.host_node(dir)?;
+        let mut table = self.lock();
+        if let Ok(existing) = table.lookup_virtual(dir, name) {
+            return if exclusive {
+                Err(io::Error::from_raw_os_error(libc::EEXIST))
+            } else {
+                Ok(existing)
+            };
+        }
+        let export = table.export(dir)?;
+        let id = table.fresh(export);
+        let mut attr = Self::attributes(id);
+        if let NewKind::File { mode } = kind {
+            attr.mode = mode;
+        }
+        table.objects.insert(
+            id,
+            Object::Sidecar {
+                attr: attr.clone(),
+                bytes: Arc::new(Vec::new()),
+            },
+        );
+        table.names.insert((dir, name.to_os_string()), id);
+        Ok((id, attr))
+    }
+    fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
+        if !Self::is_virtual(name) {
+            return self.inner.remove(self.host_node(dir)?, name, rmdir);
+        }
+        if rmdir {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        self.lock()
+            .names
+            .remove(&(dir, name.to_os_string()))
+            .map(|_| ())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+    }
+    fn rename(&self, fd: Node, from: &OsStr, td: Node, to: &OsStr) -> io::Result<()> {
+        let export = self.export(fd)?;
+        if export != self.export(td)? {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        match (Self::is_virtual(from), Self::is_virtual(to)) {
+            (false, false) => {
+                let source = self.host_node(fd)?;
+                let destination = self.host_node(td)?;
+                let moved = self.inner.lookup(source, from).ok();
+                self.inner.rename(source, from, destination, to)?;
+                if let Some((real, attr)) = moved {
+                    if attr.kind == Kind::Dir {
+                        let mut table = self.lock();
+                        let node = table.host(export, real);
+                        table.parents.insert(node, td);
+                    }
+                }
+                Ok(())
+            }
+            (true, true) => {
+                self.host_node(td)?;
+                let mut t = self.lock();
+                let node = t
+                    .names
+                    .remove(&(fd, from.to_os_string()))
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+                t.names.insert((td, to.to_os_string()), node);
+                Ok(())
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::EXDEV)),
+        }
+    }
+    fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        if self.export(n)? != self.export(dir)? {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        match self.object(n)? {
+            Object::Host(real) if !Self::is_virtual(name) => {
+                self.inner.link(real, self.host_node(dir)?, name)
+            }
+            Object::Sidecar { mut attr, .. } if Self::is_virtual(name) => {
+                self.host_node(dir)?;
+                let mut t = self.lock();
+                let key = (dir, name.to_os_string());
+                if t.names.contains_key(&key) {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                t.names.insert(key, n);
+                attr.nlink += 1;
+                if let Some(Object::Sidecar { attr: existing, .. }) = t.objects.get_mut(&n) {
+                    *existing = attr.clone();
+                }
+                Ok(attr)
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::EXDEV)),
+        }
+    }
+    fn list(&self, dir: Node, attrs: bool) -> io::Result<Arc<Listing>> {
+        let list = self.inner.list(self.host_node(dir)?, attrs)?;
+        let mut table = self.lock();
+        let export = table.export(dir)?;
+        let entries = list
+            .entries
+            .iter()
+            .filter(|e| !Self::is_virtual(&e.name))
+            .map(|e| {
+                let node = table.host(export, e.node);
+                if e.kind == Kind::Dir {
+                    table.parents.insert(node, dir);
+                }
+                DirEntry {
+                    name: e.name.clone(),
+                    node,
+                    kind: e.kind,
+                    attr: e.attr.clone(),
+                }
+            })
+            .collect();
+        Ok(Arc::new(Listing { entries }))
+    }
+    fn statfs(&self) -> io::Result<Statfs> {
+        self.inner.statfs()
+    }
+}
