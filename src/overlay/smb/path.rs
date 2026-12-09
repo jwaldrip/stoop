@@ -154,3 +154,22 @@ pub(super) fn resolve(
         followed,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_target_requires_exact_root_components() {
+        let root = std::path::Path::new("base").join("straße");
+        assert_eq!(
+            in_export(&root.join("file"), &root),
+            Some(vec!["file".to_owned()])
+        );
+        assert!(in_export(
+            &std::path::Path::new("base").join("STRASSE").join("file"),
+            &root
+        )
+        .is_none());
+    }
+}

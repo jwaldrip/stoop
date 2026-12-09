@@ -65,3 +65,43 @@ variable "auth_routes_accepted" {
   nullable    = false
   default     = false
 }
+
+variable "project_number" {
+  description = "Project number used to form the canonical passes service origin."
+  type        = string
+  default     = ""
+}
+
+variable "passes_provisioned" {
+  description = "The owner has provisioned and verified the passes bucket and runtime identity."
+  type        = bool
+  default     = false
+}
+
+variable "passes_enabled" {
+  description = "Accept authenticated shared pass requests."
+  type        = bool
+  default     = true
+}
+
+# Add a repository here to allow it. Omit quota_bytes for the 1 GiB default,
+# or set a positive byte limit for that repository.
+variable "passes_repositories" {
+  type = map(object({
+    quota_bytes = optional(number)
+  }))
+  default = {
+    "1278135054" = {} # phoneware/monorepo
+    "1461965814" = {} # jwaldrip/stoop
+  }
+  validation {
+    condition = length(var.passes_repositories) > 0 && alltrue([
+      for id, repo in var.passes_repositories :
+      can(regex("^[1-9][0-9]{0,19}$", id)) && (repo.quota_bytes == null ? true : (
+        repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
+        floor(repo.quota_bytes) == repo.quota_bytes
+      ))
+    ])
+    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas."
+  }
+}

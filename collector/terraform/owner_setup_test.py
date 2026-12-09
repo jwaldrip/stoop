@@ -189,10 +189,12 @@ elif args[:2] == ["projects", "get-ancestors-iam-policy"]:
     emit(data["ancestors"])
 elif args[:2] == ["org-policies", "describe"]:
     emit(data["key_creation_policy"] if args[2].endswith("KeyCreation") else data["key_upload_policy"])
+elif args[:3] == ["storage", "buckets", "list"]:
+    emit([data["bucket_metadata"], data["passes_bucket_metadata"]] if "passes_bucket_metadata" in data else [data["bucket_metadata"]])
 elif args[:3] == ["storage", "buckets", "describe"]:
-    emit(data["bucket_metadata"])
+    emit(data["passes_bucket_metadata"] if args[3] == "gs://" + data["project"] + "-passes" else data["bucket_metadata"])
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
-    emit(data["bucket_policy"])
+    emit(data["passes_bucket_policy"] if args[3] == "gs://" + data["project"] + "-passes" else data["bucket_policy"])
 elif args[:3] == ["iam", "service-accounts", "list"]:
     emit([] if os.environ.get("FAKE_EMPTY") == "1" else data["accounts"])
 elif args[:3] == ["iam", "service-accounts", "get-iam-policy"]:
@@ -682,6 +684,66 @@ class OwnerSetupTest(unittest.TestCase):
         self.assertIn("serviceAccount:keyholder@example.invalid", owner.stdout)
         self.assertIn('principal: "serviceAccount:keyholder@example.invalid"', owner.stderr)
         self.assert_no_owner_disclosure(owner)
+
+
+class PassesOwnerSetupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.rail = FakeRail(self.tmp.name)
+        data = fixtures.PassesTrustTest().configured()
+        project, number = data["project"], data["number"]
+        data["environment"], data["branches"] = fixtures.environment()
+        data["passes_bucket_metadata"] = {
+            "kind": "storage#bucket", "name": project + "-passes", "projectNumber": number,
+            "location": "US-CENTRAL1", "storageClass": "STANDARD",
+            "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}, "publicAccessPrevention": "enforced"},
+            "softDeletePolicy": {"retentionDurationSeconds": "0"},
+            "lifecycle": {"rule": [
+                {"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["staging/"]}},
+                {"action": {"type": "Delete"}, "condition": {"daysSinceCustomTime": 8, "matchesPrefix": ["verified/"]}},
+            ]},
+        }
+        data["passes_bucket_policy"] = fixtures.policy({
+            ("roles/storage.objectUser", f"serviceAccount:{fixtures.trust.account(project, 'passes-run')}", None),
+        })
+        self.rail.data = data
+        self.rail.save()
+        self.rail.variables([
+            {"name": "METRICS_GCP_PROJECT", "value": project},
+            {"name": "METRICS_GCP_PROJECT_NUMBER", "value": number},
+            {"name": "METRICS_WIF_PROVIDER", "value": fixtures.trust.provider_name(number)},
+            {"name": "METRICS_TF_STATE_BUCKET", "value": data["bucket"]},
+            {"name": "STOOP_PASSES_PROVISIONED", "value": "true"},
+        ])
+
+    def test_print_has_all_writes_and_never_runs_them(self):
+        result = self.rail.run("passes-print")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rail.calls(), [])
+        for value in ("stoop-metrics-passes-run", "--lifecycle-file=", "roles/storage.objectUser",
+                      "roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser",
+                      "STOOP_PASSES_PROVISIONED"):
+            self.assertIn(value, result.stdout)
+        self.assertNotIn("gh secret", result.stdout)
+
+    def test_verify_and_idempotent_apply(self):
+        result = self.rail.run("passes-verify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.rail.run("passes-apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.rail.calls()
+        self.assertFalse(any(c[:3] == ["gh", "secret", "set"] for c in calls))
+        grants = [c for c in calls if "add-iam-policy-binding" in c]
+        self.assertTrue(any("--role=roles/iam.serviceAccountTokenCreator" in c and
+                            c[4] == fixtures.trust.account(self.rail.data["project"], "passes-run") for c in grants))
+
+    def test_verify_rejects_unexpected_bucket_grant(self):
+        self.rail.data["passes_bucket_policy"]["bindings"].append(
+            {"role": "roles/storage.objectViewer", "members": ["allUsers"]})
+        self.rail.save()
+        result = self.rail.run("passes-verify")
+        self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

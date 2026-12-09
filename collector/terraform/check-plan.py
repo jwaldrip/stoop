@@ -197,6 +197,76 @@ def check_run(after, change, project, switches):
             "PKEY_SECRET must use collector secret version 1")
 
 
+def check_pass_run(after, change, project, plan):
+    for key in ("project", "name", "location", "ingress", "invoker_iam_disabled", "default_uri_disabled",
+                "deletion_protection", "labels"):
+        known(change, key)
+    number = variable(plan, "project_number")
+    enabled = variable(plan, "passes_enabled")
+    require(isinstance(number, str) and re.fullmatch(r"[0-9]+", number),
+            "passes project number must be known")
+    require(type(enabled) is bool and variable(plan, "passes_provisioned") is True,
+            "passes service requires provisioned owner resources")
+    repositories = variable(plan, "passes_repositories")
+    require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
+    quotas = {}
+    for repo_id, config in repositories.items():
+        require(isinstance(repo_id, str) and re.fullmatch(r"[1-9][0-9]{0,19}", repo_id),
+                "passes repository ID is invalid")
+        require(isinstance(config, dict) and set(config) == {"quota_bytes"},
+                "passes repository settings differ")
+        quota = config["quota_bytes"]
+        require(quota is None or (type(quota) is int and 0 < quota <= 9223372036854775807),
+                "passes repository quota is invalid")
+        quotas[repo_id] = quota
+    require(after.get("project") == project and after.get("name") == "stoop-passes"
+            and after.get("location") == "us-central1", "unexpected passes service")
+    require(after.get("ingress") == "INGRESS_TRAFFIC_ALL" and after.get("invoker_iam_disabled") is True
+            and after.get("default_uri_disabled") is False and after.get("deletion_protection") is False,
+            "incorrect passes ingress, URL or deletion protection")
+    require(after.get("labels", {}).get("stoop-commit") == variable(plan, "commit_sha"),
+            "passes revision must carry the tested commit")
+    if "create" in change.get("actions", []):
+        require(not enabled, "passes must be off when its service is created")
+    template = one(after.get("template"), "passes template")
+    known(change, "template", 0, "service_account")
+    require(template.get("service_account") == f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
+            "incorrect passes runtime identity")
+    require(empty(template.get("volumes")), "passes volumes are not allowed")
+    scaling = one(template.get("scaling"), "passes scaling")
+    known(change, "template", 0, "scaling", 0, "max_instance_count")
+    require(scaling.get("max_instance_count") == 1 and scaling.get("min_instance_count") in (0, None),
+            "passes must have at most one instance for cost control")
+    require(template.get("max_instance_request_concurrency") == 10 and template.get("timeout") == "60s",
+            "incorrect passes concurrency or timeout")
+    container = one(template.get("containers"), "passes container")
+    for key in ("image", "env", "command", "volume_mounts"):
+        known(change, "template", 0, "containers", 0, key)
+    image = container.get("image")
+    pattern = rf"us-central1-docker\.pkg\.dev/{re.escape(project)}/collector/stoop-metrics@sha256:[0-9a-f]{{64}}"
+    require(isinstance(image, str) and re.fullmatch(pattern, image) and image == variable(plan, "image"),
+            "passes image must equal the tested digest")
+    require(container.get("command") == ["/stoop-passes"] and empty(container.get("volume_mounts")),
+            "unexpected passes command or mount")
+    env = container.get("env")
+    require(isinstance(env, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in env),
+            "invalid passes environment")
+    expected = {
+        "GOOGLE_CLOUD_PROJECT": project,
+        "FIRESTORE_DATABASE": "(default)",
+        "PASSES_BUCKET": f"{project}-passes",
+        "PASSES_ORIGIN": f"https://stoop-passes-{number}.us-central1.run.app",
+        "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
+        "PASSES_REPOSITORIES": json.dumps(quotas, sort_keys=True, separators=(",", ":")),
+        "PASSES_ENABLED": str(enabled).lower(),
+    }
+    by_name = {e["name"]: e for e in env}
+    require(len(env) == len(by_name) and set(by_name) == set(expected), "passes environment differs")
+    for name, value in expected.items():
+        require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
+                f"incorrect passes environment value: {name}")
+
+
 def check_scheduler(after, change, project):
     for key in ("project", "name", "region", "schedule", "time_zone", "attempt_deadline"):
         known(change, key)
@@ -269,10 +339,13 @@ def check_registry(after, change, project):
             "registry may delete only untagged versions older than seven days")
 
 
-def check_after(kind, after, change, project, switches):
+def check_after(kind, after, change, project, switches, plan):
     require(isinstance(after, dict), "managed resource is missing planned values")
     if kind == "google_cloud_run_v2_service":
-        check_run(after, change, project, switches)
+        if after.get("name") == "stoop-passes":
+            check_pass_run(after, change, project, plan)
+        else:
+            check_run(after, change, project, switches)
     elif kind == "google_cloud_scheduler_job":
         check_scheduler(after, change, project)
     elif kind == "google_firebase_hosting_version":
@@ -295,7 +368,7 @@ def check_after(kind, after, change, project, switches):
         for key in ("project", "database", "collection", "field", "index_config"):
             known(change, key)
         require(after.get("project") == project and after.get("database") == "(default)"
-                and after.get("collection") in {"jobs", "projects"} and after.get("field") == "expire_at",
+                and after.get("collection") in {"jobs", "projects", "passes", "pathsets", "reservations"} and after.get("field") == "expire_at",
                 "incorrect TTL field")
         # The provider computes TTL state and offset, but the block itself must be present.
         mask = change.get("after_unknown") or {}
@@ -382,8 +455,9 @@ def check_plan(root, plan):
         require(kind in ALLOWED[root], "resource type is not allowed")
         require(isinstance(actions, list), "invalid resource action")
         if kind not in {"google_firestore_field", "google_firestore_index"}:
-            require(kind not in singletons, "duplicate singleton resource type is not allowed")
-            singletons.add(kind)
+            singleton = (kind, (change.get("after") or {}).get("name")) if kind == "google_cloud_run_v2_service" else kind
+            require(singleton not in singletons, "duplicate singleton resource type is not allowed")
+            singletons.add(singleton)
         if kind in {"google_firebaserules_ruleset", "google_firebaserules_release"}:
             rules[kind] = change
         count += 1
@@ -397,13 +471,19 @@ def check_plan(root, plan):
             require(kind in DELETABLE, "deletion of this resource type is not allowed")
         else:
             raise ValueError("unknown resource action")
-        if kind == "google_cloud_run_v2_service" and "create" in actions:
+        if (kind == "google_cloud_run_v2_service" and "create" in actions
+                and (change.get("after") or {}).get("name") != "stoop-passes"):
             require(not switches["reports_accepted"] and not switches["reads_accepted"],
                     "Cloud Run creation and replacement require reports and totals off")
         if actions != ["delete"]:
-            check_after(kind, change.get("after"), change, project, switches)
+            check_after(kind, change.get("after"), change, project, switches, plan)
+    if root == "runtime" and "passes_provisioned" in plan.get("variables", {}):
+        provisioned = variable(plan, "passes_provisioned")
+        require(type(provisioned) is bool, "passes provisioning must be a known boolean")
+        require((("google_cloud_run_v2_service", "stoop-passes") in singletons) == provisioned,
+                "passes service presence must match owner provisioning")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
-        require("google_cloud_run_v2_service" in singletons,
+        require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")
     if root == "bootstrap":
         require(set(rules) == {"google_firebaserules_ruleset", "google_firebaserules_release"},

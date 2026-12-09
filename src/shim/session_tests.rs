@@ -114,7 +114,7 @@ fn planned_hooks_match_injected_hooks_without_requiring_events() {
 
     let launch = session.launch().unwrap().unwrap();
     let mut trace = crate::trace::Trace::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         trace.shim_activity = Some(Default::default());
     }
@@ -659,18 +659,17 @@ fn pinned_reader_refuses_empty_and_accepts_synchronous_stream_without_bye() {
     assert!(result.problems.is_empty(), "{:?}", result.problems);
     assert_eq!(result.evidence.hellos["fake"], 1);
     let mut trace = crate::trace::Trace::default();
+    let mut activity = crate::trace::ShimActivity::default();
+    let identities = activity.event_writes.entry(name.into()).or_default();
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        let mut activity = crate::trace::ShimActivity::default();
         let metadata = fs::metadata(launch.events().join(name)).unwrap();
-        activity
-            .event_writes
-            .entry(name.into())
-            .or_default()
-            .insert((metadata.dev(), metadata.ino()));
-        trace.shim_activity = Some(activity);
+        identities.insert((metadata.dev(), metadata.ino()));
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = identities;
+    trace.shim_activity = Some(activity);
     trace.file_command_writes.insert(launch.events().join(name));
     launch.collect(
         &mut trace,
@@ -773,7 +772,13 @@ fn collected_event_stream_requires_a_matching_traced_identity() {
 #[test]
 fn destructive_and_unreconciled_shim_activity_refuses_recording() {
     use std::os::unix::fs::MetadataExt;
-    for case in ["path", "inode", "write-identity", "uncertain"] {
+    // Identities are kept on Linux only, so the identity cases are Linux cases.
+    let cases: &[&str] = if cfg!(target_os = "linux") {
+        &["path", "inode", "write-identity", "uncertain"]
+    } else {
+        &["path", "uncertain"]
+    };
+    for &case in cases {
         let fixture = Fixture::new();
         let fake = super::super::runtimes::by_id("fake").unwrap();
         let mut session = Session::new_at(fixture.0.join("home"), vec![fake]).unwrap();
@@ -814,6 +819,10 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             ..Default::default()
         };
         trace.file_command_writes.insert(stream);
+        // The tracer already holds a path reason. The hook's finding still leads.
+        trace
+            .unsound
+            .push("a path changed while the command ran".into());
         launch.collect(
             &mut trace,
             &Ignore::new(&[], None, &[]),
@@ -831,6 +840,13 @@ fn destructive_and_unreconciled_shim_activity_refuses_recording() {
             "{case}: {:?}",
             trace.unsound
         );
+        if matches!(case, "path" | "inode") {
+            assert!(
+                trace.unsound[0].contains(expected),
+                "{case}: {:?}",
+                trace.unsound
+            );
+        }
         assert!(trace.shim_verified_root.is_none(), "{case}");
     }
 }

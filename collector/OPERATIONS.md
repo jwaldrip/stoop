@@ -2,6 +2,28 @@
 
 The main-branch deployment rail is enabled for an all-off first deployment. Owner setup alone does not deploy it.
 
+## Shared passes setup
+
+The passes runtime starts only after the owner provisions its private bucket and identity. Run these from the repository root in the authenticated owner session:
+
+```bash
+collector/terraform/owner-setup.sh passes-print stoop-metrics 423865385875 stoop-metrics-tfstate
+collector/terraform/owner-setup.sh passes-apply stoop-metrics 423865385875 stoop-metrics-tfstate
+collector/terraform/owner-setup.sh passes-verify stoop-metrics 423865385875 stoop-metrics-tfstate
+```
+
+`passes-print` is read-only. `passes-apply` creates the `stoop-metrics-passes-run` service account and `stoop-metrics-passes` bucket only when absent. The bucket uses Standard storage in `us-central1`, uniform access, public-access prevention, disabled soft delete, a one-day staging lifecycle, and an eight-day verified-object custom-time lifecycle. It grants that account `roles/storage.objectUser` on the bucket and database-scoped `roles/datastore.user`. It grants `roles/iam.serviceAccountUser` to `stoop-metrics-deploy-apply` on the passes account and `roles/iam.serviceAccountTokenCreator` to the passes account on itself. It verifies these boundaries before setting the `STOOP_PASSES_PROVISIONED` repository variable. `passes-verify` checks them again. It does not read or replace the collector owner secret.
+
+CI adds Firestore TTL policies independently of owner setup. After setup, rerun the main-branch collector deployment to create the `stoop-passes` Cloud Run service with sharing off, then verify its revision and health before enabling sharing. When enabled, unauthenticated pass routes return 401. Provisioning alone does not enable sharing.
+
+The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries are the verified GitHub repository claim, cross-repository isolation, the phoneware/monorepo and jwaldrip/stoop allowlist, size and rate limits, create-only object URLs, BLAKE3 verification before promotion, and expiry. A repository's own jobs can publish or contest its passes.
+
+Each object is capped at 64 MiB. Add repositories and optional per-repository `quota_bytes` overrides together in `passes_repositories` in `collector/terraform/runtime/variables.tf`; an omitted override defaults to 1 GiB. The allowance covers the current and preceding nine UTC calendar dates, with a 64 KiB minimum charge per attempt. Each attempt uses a unique create-only staging key and remains charged for the whole window. Staging objects have a one-day lifecycle; verified objects have an eight-day custom-time lifecycle. Finalization may occur up to one day after reservation, so verified data can outlast the shortest effective window. If both lifecycle rules run exactly one day late, up to three times a repository's allowance can coexist as object data. GCS does not bound deletion delay, so stored bytes can exceed that figure by objects whose lifecycle deletion is later.
+
+For the first deployment, a reused blob remains eligible for lifecycle deletion eight days after its original promotion; a newer pass does not extend its lifetime. If it expires first, a missing path-list blob makes shared lookup for the key fail wide, so the command runs instead of skipping. The next successful publication using that path list uploads it again when the service reports it missing, subject to rate and quota limits. A different path list does not repair the missing one.
+
+An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The fake GCS emulator does not validate signed URL signatures or XML precondition headers. The tests adapt the header to an emulator precondition; production GCS and IAM enforcement remain unproven until owner setup, `passes-verify`, and a live probe.
+
 ## Trust and approval
 
 The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:

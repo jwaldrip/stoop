@@ -6949,9 +6949,7 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => {
-            cfg!(any(target_os = "macos", target_os = "linux", windows)) || trace::supported()
-        }
+        Observer::Auto => trace::supported(),
         Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {
@@ -7339,7 +7337,17 @@ pub(crate) fn launch_traced(
         let legacy = || {
             #[cfg(target_os = "macos")]
             if cx.o.observer == Observer::Dtrace && !trace::macos::requested() {
-                return trace::macos::record(argv, cx.cwd, allow_network, trace_scope.as_ref());
+                return if let Some(shims) = &launch {
+                    trace::macos::record_with_shim(
+                        argv,
+                        cx.cwd,
+                        allow_network,
+                        trace_scope.as_ref(),
+                        shims.events(),
+                    )
+                } else {
+                    trace::macos::record(argv, cx.cwd, allow_network, trace_scope.as_ref())
+                };
             }
             if let Some(shims) = &launch {
                 trace::run_with_shim(

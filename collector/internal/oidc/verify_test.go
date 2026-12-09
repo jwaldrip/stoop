@@ -55,14 +55,15 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 	header := func() map[string]any { return map[string]any{"alg": "RS256", "kid": "good"} }
 	good := sign(t, key, header(), base())
 	subject, err := v.Verify(t.Context(), good)
-	if err != nil || subject != (Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push"}) {
+	if err != nil || subject != (Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push", ExpiresAt: now.Unix() + 600}) {
 		t.Fatalf("subject=%+v err=%v", subject, err)
 	}
 	direct := base()
 	delete(direct, "job_workflow_ref")
 	direct["workflow_ref"] = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
+	direct["run_id"], direct["run_attempt"], direct["workflow_sha"], direct["sha"], direct["actor"] = "1234", "2", "workflowsha", "commitsha", "runner"
 	directSubject, err := v.Verify(t.Context(), sign(t, key, header(), direct))
-	if err != nil || directSubject.WorkflowRef != direct["workflow_ref"] || directSubject.JobWorkflowRef != "" || directSubject.Ref != "refs/heads/main" || directSubject.EventName != "push" {
+	if err != nil || directSubject.WorkflowRef != direct["workflow_ref"] || directSubject.JobWorkflowRef != "" || directSubject.Ref != "refs/heads/main" || directSubject.EventName != "push" || directSubject.RunID != "1234" || directSubject.RunAttempt != "2" || directSubject.WorkflowSHA != "workflowsha" || directSubject.SHA != "commitsha" || directSubject.Actor != "runner" {
 		t.Fatalf("direct workflow claims=%+v err=%v", directSubject, err)
 	}
 	cases := []struct {
