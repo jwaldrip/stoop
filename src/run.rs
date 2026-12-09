@@ -7063,6 +7063,10 @@ impl OverlayLaunchEvidence {
     fn capture(real_root: &Path) -> Self {
         #[cfg(target_os = "linux")]
         let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
+        #[cfg(target_os = "linux")]
+        if oid_epoch.is_none() && std::env::var_os("STOOP_DEBUG").is_some() {
+            crate::oid_attrs::debug_snapshot(real_root);
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = real_root;
         Self {
