@@ -1,0 +1,454 @@
+use super::auth::{self, Exchange};
+use crate::overlay::{Bind, Endpoint, Host, Running, Server};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const INVALID: u32 = 0xc000000d;
+const LOGON_FAILURE: u32 = 0xc000006d;
+const MORE: u32 = 0xc0000016;
+const NOT_SUPPORTED: u32 = 0xc00000bb;
+const SESSION_DELETED: u32 = 0xc0000203;
+
+pub struct SmbServer;
+struct Shared {
+    stop: AtomicBool,
+    host: Arc<dyn Host>,
+    secret: String,
+    clients: Mutex<Vec<TcpStream>>,
+}
+struct SmbRunning {
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Server for SmbServer {
+    fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
+        let port = match bind {
+            Bind::Loopback { port } => port.unwrap_or(0),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SMB requires TCP loopback",
+                ))
+            }
+        };
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let mut random = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("random generator failed"))?;
+        let secret: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            host,
+            secret: secret.clone(),
+            clients: Mutex::new(Vec::new()),
+        });
+        let state = Arc::clone(&shared);
+        let thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !state.stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Ok(handle) = stream.try_clone() else {
+                            continue;
+                        };
+                        state.clients.lock().unwrap().push(handle);
+                        let shared = Arc::clone(&state);
+                        workers.push(thread::spawn(move || serve(stream, shared)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Ok(Box::new(SmbRunning {
+            endpoint: Endpoint {
+                bind: Bind::Loopback { port: Some(port) },
+                port: Some(port),
+                secret,
+            },
+            shared,
+            thread: Some(thread),
+        }))
+    }
+}
+impl Running for SmbRunning {
+    fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+    fn shutdown(&mut self) -> io::Result<()> {
+        self.shared.stop.store(true, Ordering::Release);
+        for client in self.shared.clients.lock().unwrap().drain(..) {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| io::Error::other("SMB listener panicked"))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for SmbRunning {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn le16(p: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(p.get(at..at + 2)?.try_into().ok()?))
+}
+fn le32(p: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(p.get(at..at + 4)?.try_into().ok()?))
+}
+fn le64(p: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(p.get(at..at + 8)?.try_into().ok()?))
+}
+fn put16(p: &mut [u8], at: usize, n: u16) {
+    p[at..at + 2].copy_from_slice(&n.to_le_bytes());
+}
+fn put32(p: &mut [u8], at: usize, n: u32) {
+    p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+fn put64(p: &mut [u8], at: usize, n: u64) {
+    p[at..at + 8].copy_from_slice(&n.to_le_bytes());
+}
+fn error_body() -> Vec<u8> {
+    vec![9, 0, 0, 0, 0, 0, 0, 0]
+}
+fn sign(packet: &mut [u8], key: &[u8]) {
+    packet[48..64].fill(0);
+    let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), packet);
+    packet[48..64].copy_from_slice(&digest.as_ref()[..16]);
+}
+fn signed(packet: &[u8], key: &[u8]) -> bool {
+    if packet.len() < 64 || le32(packet, 16).unwrap_or(0) & 8 == 0 {
+        return false;
+    }
+    let mut copy = packet.to_vec();
+    sign(&mut copy, key);
+    #[allow(deprecated)]
+    ring::constant_time::verify_slices_are_equal(&copy[48..64], &packet[48..64]).is_ok()
+}
+struct Connection {
+    negotiated: bool,
+    pending: Option<Exchange>,
+    session: u64,
+    key: Option<[u8; 16]>,
+    tree: bool,
+    files: super::files::Files,
+}
+impl Connection {
+    fn new() -> Self {
+        Self {
+            negotiated: false,
+            pending: None,
+            session: 0,
+            key: None,
+            tree: false,
+            files: super::files::Files::new(),
+        }
+    }
+    fn request(&mut self, raw: &[u8], shared: &Shared) -> io::Result<Vec<u8>> {
+        if raw.len() < 64 || &raw[..4] != b"\xfeSMB" || le16(raw, 4) != Some(64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid SMB header",
+            ));
+        }
+        let command = le16(raw, 12).unwrap();
+        let flags = le32(raw, 16).unwrap();
+        if flags & 1 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected SMB response",
+            ));
+        }
+        let session = le64(raw, 40).unwrap();
+        if command != 0 && command != 1 {
+            let Some(key) = self.key else {
+                return Ok(response(
+                    raw,
+                    SESSION_DELETED,
+                    &error_body(),
+                    session,
+                    le32(raw, 36).unwrap(),
+                    None,
+                ));
+            };
+            if session != self.session || !signed(raw, &key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid SMB signature",
+                ));
+            }
+        }
+        let body = &raw[64..];
+        let mut out_session = session;
+        let mut out_tree = le32(raw, 36).unwrap();
+        let (status, data) = match command {
+            0 => {
+                if self.negotiated || body.len() < 36 || le16(body, 0) != Some(36) {
+                    (INVALID, error_body())
+                } else {
+                    let count = le16(body, 2).unwrap() as usize;
+                    if count == 0
+                        || 36 + 2 * count > body.len()
+                        || !(0..count).any(|i| le16(body, 36 + 2 * i) == Some(0x0210))
+                    {
+                        (NOT_SUPPORTED, error_body())
+                    } else {
+                        self.negotiated = true;
+                        let hint = auth::hint();
+                        let mut b = vec![0u8; 64];
+                        put16(&mut b, 0, 65);
+                        put16(&mut b, 2, 3);
+                        put16(&mut b, 4, 0x0210);
+                        let _ = SystemRandom::new().fill(&mut b[8..24]);
+                        put32(&mut b, 28, 1024 * 1024);
+                        put32(&mut b, 32, 1024 * 1024);
+                        put32(&mut b, 36, 1024 * 1024);
+                        put16(&mut b, 56, 128);
+                        put16(&mut b, 58, hint.len() as u16);
+                        b.extend(hint);
+                        (0, b)
+                    }
+                }
+            }
+            1 => {
+                if !self.negotiated || body.len() < 24 || le16(body, 0) != Some(25) || body[2] != 0
+                {
+                    (INVALID, error_body())
+                } else {
+                    let off = le16(body, 12).unwrap() as usize;
+                    let n = le16(body, 14).unwrap() as usize;
+                    if off < 88 || off.checked_add(n).is_none_or(|end| end > raw.len()) {
+                        (INVALID, error_body())
+                    } else if session == 0 && self.pending.is_none() && self.key.is_none() {
+                        match Exchange::start(&raw[off..off + n]) {
+                            Ok((exchange, token)) => {
+                                let mut bytes = [0u8; 8];
+                                SystemRandom::new()
+                                    .fill(&mut bytes)
+                                    .map_err(|_| io::Error::other("random generator failed"))?;
+                                self.session = u64::from_le_bytes(bytes).max(1);
+                                out_session = self.session;
+                                self.pending = Some(exchange);
+                                (MORE, session_reply(&token))
+                            }
+                            Err(_) => (LOGON_FAILURE, error_body()),
+                        }
+                    } else if session == self.session
+                        && self.pending.is_some()
+                        && self.key.is_none()
+                    {
+                        match self
+                            .pending
+                            .take()
+                            .unwrap()
+                            .finish(&raw[off..off + n], &shared.secret)
+                        {
+                            Ok((key, token)) => {
+                                self.key = Some(key);
+                                (0, session_reply(&token))
+                            }
+                            Err(_) => (LOGON_FAILURE, error_body()),
+                        }
+                    } else {
+                        (LOGON_FAILURE, error_body())
+                    }
+                }
+            }
+            3 => {
+                if body.len() < 8 || le16(body, 0) != Some(9) {
+                    (INVALID, error_body())
+                } else {
+                    let off = le16(body, 4).unwrap() as usize;
+                    let n = le16(body, 6).unwrap() as usize;
+                    if off < 72
+                        || off.checked_add(n).is_none_or(|end| end > raw.len())
+                        || n % 2 != 0
+                    {
+                        (INVALID, error_body())
+                    } else {
+                        let words: Vec<u16> = raw[off..off + n]
+                            .chunks_exact(2)
+                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                            .collect();
+                        let path = String::from_utf16_lossy(&words);
+                        let share = path.rsplit('\\').next().unwrap_or("");
+                        if !path.starts_with("\\\\")
+                            || !(share.eq_ignore_ascii_case("ovnfs")
+                                || share.eq_ignore_ascii_case("IPC$"))
+                        {
+                            (0xc00000cc, error_body())
+                        } else {
+                            self.tree = true;
+                            out_tree = if share.eq_ignore_ascii_case("IPC$") {
+                                2
+                            } else {
+                                1
+                            };
+                            let mut b = vec![0; 16];
+                            put16(&mut b, 0, 16);
+                            b[2] = if out_tree == 2 { 2 } else { 1 };
+                            put32(&mut b, 12, 0x001f01ff);
+                            (0, b)
+                        }
+                    }
+                }
+            }
+            5..=9 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
+                match self.files.dispatch(command, raw, shared.host.as_ref()) {
+                    Ok(body) => (0, body),
+                    Err(status) => (status, error_body()),
+                }
+            }
+            13 if self.tree => (0, vec![4, 0, 0, 0]),
+            15 if self.tree => (NOT_SUPPORTED, error_body()),
+            _ => (NOT_SUPPORTED, error_body()),
+        };
+        Ok(response(
+            raw,
+            status,
+            &data,
+            out_session,
+            out_tree,
+            if status == 0 {
+                self.key.as_ref()
+            } else if command != 1 {
+                self.key.as_ref()
+            } else {
+                None
+            },
+        ))
+    }
+}
+fn session_reply(token: &[u8]) -> Vec<u8> {
+    let mut b = vec![0; 8];
+    put16(&mut b, 0, 9);
+    if !token.is_empty() {
+        put16(&mut b, 4, 72);
+        put16(&mut b, 6, token.len() as u16);
+        b.extend_from_slice(token);
+    }
+    b
+}
+fn response(
+    request: &[u8],
+    status: u32,
+    data: &[u8],
+    session: u64,
+    tree: u32,
+    key: Option<&[u8; 16]>,
+) -> Vec<u8> {
+    let mut out = vec![0u8; 64];
+    out[..4].copy_from_slice(b"\xfeSMB");
+    put16(&mut out, 4, 64);
+    put16(&mut out, 6, le16(request, 6).unwrap_or(1));
+    put32(&mut out, 8, status);
+    put16(&mut out, 12, le16(request, 12).unwrap());
+    put16(&mut out, 14, le16(request, 14).unwrap_or(1).clamp(1, 128));
+    put32(&mut out, 16, 1 | if key.is_some() { 8 } else { 0 });
+    put64(&mut out, 24, le64(request, 24).unwrap());
+    put32(&mut out, 36, tree);
+    put64(&mut out, 40, session);
+    out.extend_from_slice(data);
+    if let Some(k) = key {
+        sign(&mut out, k);
+    }
+    out
+}
+fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
+    let mut connection = Connection::new();
+    while !shared.stop.load(Ordering::Acquire) {
+        let mut frame = [0u8; 4];
+        if stream.read_exact(&mut frame).is_err() {
+            break;
+        }
+        if frame[0] != 0 {
+            break;
+        }
+        let len = ((frame[1] as usize) << 16) | ((frame[2] as usize) << 8) | frame[3] as usize;
+        if !(64..=MAX_FRAME).contains(&len) {
+            break;
+        }
+        let mut packet = vec![0; len];
+        if stream.read_exact(&mut packet).is_err() {
+            break;
+        }
+        let mut responses = Vec::<Vec<u8>>::new();
+        let mut pos = 0usize;
+        loop {
+            let Some(next) = le32(&packet[pos..], 20) else {
+                return;
+            };
+            let next = next as usize;
+            let end = if next == 0 {
+                len
+            } else if next >= 64 && next % 8 == 0 && pos + next <= len {
+                pos + next
+            } else {
+                return;
+            };
+            let Ok(reply) = connection.request(&packet[pos..end], &shared) else {
+                return;
+            };
+            responses.push(reply);
+            if next == 0 {
+                break;
+            }
+            pos = end;
+        }
+        let mut out = Vec::new();
+        for i in 0..responses.len() {
+            let mut r = std::mem::take(&mut responses[i]);
+            if i + 1 < responses.len() {
+                let padded = (r.len() + 7) & !7;
+                r.resize(padded, 0);
+                put32(&mut r, 20, padded as u32);
+                if let Some(key) = connection.key {
+                    if le32(&r, 16).unwrap() & 8 != 0 {
+                        sign(&mut r, &key);
+                    }
+                }
+            }
+            out.extend(r);
+        }
+        if out.len() > 0xffffff {
+            break;
+        }
+        let hdr = [
+            0,
+            (out.len() >> 16) as u8,
+            (out.len() >> 8) as u8,
+            out.len() as u8,
+        ];
+        if stream
+            .write_all(&hdr)
+            .and_then(|_| stream.write_all(&out))
+            .is_err()
+        {
+            break;
+        }
+    }
+}
