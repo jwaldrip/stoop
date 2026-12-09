@@ -173,6 +173,7 @@ pub trait Server {
 
 #[cfg(unix)]
 mod host_unix;
+mod nfs;
 mod recorder;
 #[cfg(unix)]
 mod trace_adapter;
