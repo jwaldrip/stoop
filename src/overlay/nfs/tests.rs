@@ -10,6 +10,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
+fn explicit_address_binds_exact_interface() {
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
+    let root = PathBuf::from("/tmp").join(format!("stoop-nfs-address-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let mut server = NfsServer::start(
+        Arc::new(TestHost::new(root.clone())),
+        Bind::Address(address),
+    )
+    .unwrap();
+    let port = server.endpoint().port.unwrap();
+    assert_ne!(port, 0);
+    let stream = TcpStream::connect(SocketAddr::new(address.ip(), port)).unwrap();
+    assert_eq!(
+        stream.peer_addr().unwrap(),
+        SocketAddr::new(address.ip(), port)
+    );
+    server.shutdown().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn appledouble_is_private_and_not_listed() {
     use crate::overlay::{Host, NewKind};
     use std::ffi::OsStr;
@@ -126,15 +148,17 @@ fn rpc_export_secret_readdirplus_and_shutdown() {
         assert!(decoded.boolean().unwrap());
         assert_eq!(decoded.opaque(100).unwrap(), expected);
     }
-    let mut args = Encoder::default();
-    args.opaque(format!("{}/2", server.endpoint().secret).as_bytes())
-        .unwrap();
-    assert_eq!(
-        Decoder::new(&call(&mut socket, 100005, 1, &args.data))
-            .u32()
-            .unwrap(),
-        2
-    );
+    for invalid in ["2", "", "+1", "-1", "1x", "4294967296", "0/1"] {
+        let mut args = Encoder::default();
+        args.opaque(format!("{}/{}", server.endpoint().secret, invalid).as_bytes())
+            .unwrap();
+        assert_eq!(
+            Decoder::new(&call(&mut socket, 100005, 1, &args.data))
+                .u32()
+                .unwrap(),
+            2
+        );
+    }
     for bad_export in [0u32, 2] {
         let mut forged = second_handle.clone();
         forged[60..].copy_from_slice(&bad_export.to_be_bytes());
