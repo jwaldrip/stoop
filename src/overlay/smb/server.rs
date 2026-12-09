@@ -1126,7 +1126,14 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 eprintln!("stoop: SMB bootstrap response {:02x?}", reply);
                 trace.frame("sent", &reply);
             }
-            if send_frame(&mut output.lock().unwrap(), &reply).is_err() {
+            if send_frame(
+                &mut output.lock().unwrap(),
+                &reply,
+                &shared.stop,
+                &pending.closed,
+            )
+            .is_err()
+            {
                 return;
             }
             // The wildcard reply consumed message zero and granted one new credit.
