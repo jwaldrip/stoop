@@ -169,4 +169,6 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(unix)]
+mod host_unix;
 mod recorder;
