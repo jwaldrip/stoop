@@ -290,3 +290,92 @@ fn host_uses_captured_path_for_environment_detection() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[test]
+fn own_child_creation_before_directory_setattr_is_not_a_veto() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("dir")).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.create(
+        dir,
+        OsStr::new("child"),
+        crate::overlay::NewKind::File { mode: 0o600 },
+        true,
+    )
+    .unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(host.finish().unsound.is_empty());
+}
+
+#[test]
+fn own_child_removal_before_directory_removal_is_not_a_veto() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("dir")).unwrap();
+    std::fs::write(fixture.0.join("dir/child"), b"child").unwrap();
+    let host = fixture.host();
+    let root = host.root(0);
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.remove(dir, OsStr::new("child"), false).unwrap();
+    host.remove(root, OsStr::new("dir"), true).unwrap();
+    assert!(host.finish().unsound.is_empty());
+}
+
+#[test]
+fn external_file_change_before_host_write_is_a_veto() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("file");
+    std::fs::write(&path, b"original").unwrap();
+    let host = fixture.host();
+    let file = lookup_path(&host, "file");
+    let mut bytes = [0; 16];
+    host.read(file, 0, &mut bytes).unwrap();
+    std::fs::write(&path, b"outside change").unwrap();
+    host.write(file, 0, b"inside").unwrap();
+    let trace = host.finish();
+    assert!(
+        trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with("overlay input changed before write:")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[test]
+fn external_child_creation_before_directory_setattr_is_a_veto() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("dir");
+    std::fs::create_dir(&path).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    std::fs::write(path.join("outside"), b"outside").unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trace = host.finish();
+    assert!(
+        trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with("overlay input changed before write:")),
+        "{:?}",
+        trace.unsound
+    );
+}
