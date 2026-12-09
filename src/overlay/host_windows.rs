@@ -480,7 +480,26 @@ fn named_info(file: &File, dir: &File, name: &OsStr, class: i32, flags: u32) -> 
     for (index, ch) in name.iter().enumerate() {
         data[20 + index * 2..22 + index * 2].copy_from_slice(&ch.to_le_bytes());
     }
-    set_info(file, class, data)
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let result = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            data.as_ptr().cast(),
+            (20 + len) as u32,
+            class,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn native_link(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
@@ -1329,9 +1348,9 @@ impl Host for WindowsHost {
         let source_change = self.before_change(&source, Some(&file), Some(source_parent), false);
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
-        if let Err(error) = named_info(&file, &target.parent, &target.name, 22, 3) {
-            if matches!(error.raw_os_error(), Some(50 | 87)) {
-                named_info(&file, &target.parent, &target.name, 3, 1)?;
+        if let Err(error) = named_info(&file, &target.parent, &target.name, 65, 3) {
+            if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+                named_info(&file, &target.parent, &target.name, 10, 1)?;
             } else {
                 return Err(error);
             }
