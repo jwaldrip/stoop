@@ -178,11 +178,11 @@ pub trait Server {
 }
 
 #[cfg(unix)]
-mod host_unix;
+pub(crate) mod host_unix;
 #[cfg(target_os = "linux")]
 pub(crate) mod launch_linux;
 pub(crate) mod launch;
 pub(crate) mod nfs;
 mod recorder;
 #[cfg(unix)]
-mod trace_adapter;
+pub(crate) mod trace_adapter;
