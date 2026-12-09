@@ -1,0 +1,108 @@
+name: Overlay Windows
+
+on:
+  push:
+    branches: [feat/overlay-s9-windows]
+    paths:
+      - 'src/**'
+      - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/overlay_windows_termination.ps1'
+      - 'tests/overlay_windows_cargo.ps1'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/overlay-windows.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/overlay/**'
+      - 'src/main.rs'
+      - 'src/run.rs'
+      - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/overlay_windows_termination.ps1'
+      - 'tests/overlay_windows_cargo.ps1'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/overlay-windows.yml'
+
+jobs:
+  windows-overlay:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Report Windows build
+        run: '[System.Environment]::OSVersion.Version | Format-List'
+      - name: Build launcher
+        # stoop: unwrapped, this builds and exercises the observer itself.
+        run: cargo build --locked --bin stoop
+      - name: Validate root selection
+        # stoop: unwrapped, observer self-tests must not be nested in another observer.
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'
+      - name: Validate Windows host write tracking
+        # stoop: unwrapped, these tests exercise the embedded observer.
+        run: |
+          cargo test --locked --bin stoop overlay::host_windows::tests::own_namespace_changes_do_not_veto_a_recorded_directory -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --bin stoop overlay::host_windows::tests::external_input_change_still_vetoes_after_own_directory_change -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate SMB bootstrap
+        # stoop: unwrapped, these tests exercise the embedded SMB observer.
+        run: 'cargo test --locked --bin stoop overlay::smb::server::smb1_bootstrap_tests -- --nocapture'
+      - name: Probe Windows SMB loopback
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
+        env:
+          STOOP_SMB_TRACE: '1'
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
+      - name: Verify unsupported Windows build
+        if: matrix.runner == 'windows-2022'
+        shell: pwsh
+        run: ./tests/overlay_windows_unsupported.ps1
+      - name: Exercise Windows launcher
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this exercises stoop as the observer.
+        shell: pwsh
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: ./tests/overlay_windows_acceptance.ps1
+      - name: Build Cargo fixture through overlay
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, the fixture exercises the observer.
+        shell: pwsh
+        run: ./tests/overlay_windows_cargo.ps1
+      - name: Exercise termination and recovery
+        if: always() && matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this terminates the observer under test.
+        shell: pwsh
+        run: ./tests/overlay_windows_termination.ps1
+      - name: Report Windows SMB client diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($name in @(
+              'Microsoft-Windows-SMBClient/Connectivity',
+              'Microsoft-Windows-SMBClient/Operational',
+              'Microsoft-Windows-SMBClient/Security')) {
+            Write-Host "SMB event log: $name"
+            try {
+              Get-WinEvent -LogName $name -MaxEvents 50 -ErrorAction Stop |
+                Format-List TimeCreated,Id,LevelDisplayName,Message | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot read ${name}: $_"
+            }
+          }
+          foreach ($command in @('Get-SmbConnection', 'Get-SmbClientConfiguration', 'Get-SmbClientNetworkInterface')) {
+            Write-Host "SMB client: $command"
+            try {
+              & $command -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot run ${command}: $_"
+            }
+          }

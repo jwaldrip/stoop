@@ -904,7 +904,140 @@ fn wait_request(
     let _ = send_frame(&mut output.lock().unwrap(), &reply, &shared.stop, &closed);
     entries.lock().unwrap().remove(&wait.message);
 }
+struct WireTrace {
+    peer: Option<SocketAddr>,
+    direction: &'static str,
+    last_header: Vec<u8>,
+    last_len: usize,
+    negotiate_logged: bool,
+}
+
+impl WireTrace {
+    fn new(stream: &TcpStream) -> Option<Self> {
+        std::env::var_os("STOOP_SMB_TRACE")?;
+        let peer = stream.peer_addr().ok();
+        eprintln!("stoop: SMB {peer:?} connected");
+        Some(Self {
+            peer,
+            direction: "none",
+            last_header: Vec::new(),
+            last_len: 0,
+            negotiate_logged: false,
+        })
+    }
+
+    fn frame(&mut self, direction: &'static str, frame: &[u8]) {
+        self.direction = direction;
+        self.last_header.clear();
+        self.last_header
+            .extend_from_slice(&frame[..frame.len().min(64)]);
+        self.last_len = frame.len();
+    }
+
+    fn exchange(&mut self, request: &[u8], reply: &[u8]) {
+        let command = le16(request, 12);
+        eprintln!(
+            "stoop: SMB {:?} command={command:?} message={:?} status={:?} request_body={} response_body={}",
+            self.peer,
+            le64(request, 24),
+            le32(reply, 8),
+            request.len().saturating_sub(64),
+            reply.len().saturating_sub(64),
+        );
+        if command == Some(0) && !self.negotiate_logged {
+            self.negotiate_logged = true;
+            eprintln!("stoop: SMB negotiate request {:02x?}", request);
+            eprintln!("stoop: SMB negotiate response {:02x?}", reply);
+        }
+    }
+}
+
+impl Drop for WireTrace {
+    fn drop(&mut self) {
+        eprintln!(
+            "stoop: SMB {:?} closed, last {} frame {} bytes, header {:02x?}; body redacted",
+            self.peer, self.direction, self.last_len, self.last_header
+        );
+    }
+}
+
+/// Answer only the SMB1 multiprotocol bootstrap, never an SMB1 session.
+fn smb1_bootstrap(packet: &[u8], guid: &[u8; 16]) -> Option<Vec<u8>> {
+    if packet.len() < 35 || &packet[..5] != b"\xffSMBr" || packet[32] != 0 {
+        return None;
+    }
+    let end = 35usize.checked_add(le16(packet, 33)? as usize)?;
+    let mut dialects = packet.get(35..end)?;
+    let mut offered = false;
+    while !dialects.is_empty() {
+        if dialects[0] != 2 {
+            return None;
+        }
+        let length = dialects[1..].iter().position(|byte| *byte == 0)?;
+        let dialect = &dialects[1..1 + length];
+        offered |= dialect == b"SMB 2.002" || dialect == b"SMB 2.???";
+        dialects = &dialects[length + 2..];
+    }
+    if !offered {
+        return None;
+    }
+    let hint = auth::hint();
+    let mut body = vec![0u8; 64];
+    put16(&mut body, 0, 65);
+    put16(&mut body, 2, 3);
+    put16(&mut body, 4, 0x02ff);
+    body[8..24].copy_from_slice(guid);
+    put32(&mut body, 28, 65536);
+    put32(&mut body, 32, 65536);
+    put32(&mut body, 36, 65536);
+    put16(&mut body, 56, 128);
+    put16(&mut body, 58, hint.len() as u16);
+    body.extend(hint);
+    let mut request = [0u8; 64];
+    put16(&mut request, 6, 1);
+    Some(response(&request, 0, &body, 0, 0, None, 1))
+}
+
+#[cfg(test)]
+mod smb1_bootstrap_tests {
+    use super::smb1_bootstrap;
+
+    fn captured_request() -> Vec<u8> {
+        let mut packet = vec![
+            0xff, 0x53, 0x4d, 0x42, 0x72, 0, 0, 0, 0, 0x18, 0x53, 0xc8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 0, 0, 0x22, 0,
+        ];
+        packet.extend_from_slice(b"\x02NT LM 0.12\0\x02SMB 2.002\0\x02SMB 2.???\0");
+        packet
+    }
+
+    #[test]
+    fn windows_negotiate_gets_smb2_wildcard() {
+        let packet = captured_request();
+        assert_eq!(packet.len(), 69);
+        let reply = smb1_bootstrap(&packet, &[7; 16]).unwrap();
+        assert_eq!(&reply[..4], b"\xfeSMB");
+        assert_eq!(u16::from_le_bytes([reply[68], reply[69]]), 0x02ff);
+    }
+
+    #[test]
+    fn smb1_session_setup_is_refused() {
+        let mut packet = captured_request();
+        packet[4] = 0x73;
+        assert!(smb1_bootstrap(&packet, &[0; 16]).is_none());
+    }
+
+    #[test]
+    fn smb1_only_dialects_are_refused() {
+        let mut packet = captured_request();
+        packet.truncate(47);
+        packet[33..35].copy_from_slice(&12u16.to_le_bytes());
+        assert!(smb1_bootstrap(&packet, &[0; 16]).is_none());
+    }
+}
+
 fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
+    let mut wire_trace = WireTrace::new(&stream);
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut preauth = Some(preauth);
     let mut connection = Connection::new(Arc::clone(&shared.locks));
@@ -927,6 +1060,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         closed: Arc::new(AtomicBool::new(false)),
         shutdown_stream,
     };
+    let mut first_packet = true;
     while !shared.stop.load(Ordering::Acquire) {
         if connection.key.is_some() {
             drop(preauth.take());
@@ -980,6 +1114,28 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
         if read_deadline(&mut stream, &mut packet, Some(deadline), &shared.stop).is_err() {
             break;
         }
+        if let Some(trace) = &mut wire_trace {
+            trace.frame("received", &packet);
+        }
+        if first_packet && packet.starts_with(b"\xffSMB") {
+            let Some(reply) = smb1_bootstrap(&packet, &shared.guid) else {
+                return;
+            };
+            if let Some(trace) = &mut wire_trace {
+                eprintln!("stoop: SMB bootstrap request {:02x?}", packet);
+                eprintln!("stoop: SMB bootstrap response {:02x?}", reply);
+                trace.frame("sent", &reply);
+            }
+            if send_frame(&mut output.lock().unwrap(), &reply).is_err() {
+                return;
+            }
+            // The wildcard reply consumed message zero and granted one new credit.
+            connection.credit_start = 1;
+            connection.credit_end = 2;
+            first_packet = false;
+            continue;
+        }
+        first_packet = false;
         let mut spans = Vec::new();
         let mut pos = 0usize;
         loop {
@@ -1245,6 +1401,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                     }
                 }
             }
+            if let Some(trace) = &mut wire_trace {
+                trace.exchange(&resolved, &reply);
+            }
             chain_session = le64(&reply, 40).unwrap();
             chain_tree = le32(&reply, 36).unwrap();
             let status = le32(&reply, 8).unwrap();
@@ -1272,6 +1431,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                 return;
             }
             out.extend(reply);
+        }
+        if let Some(trace) = &mut wire_trace {
+            trace.frame("sent", &out);
         }
         if send_frame(
             &mut output.lock().unwrap(),

@@ -1,0 +1,643 @@
+//! Linux NFS launcher. The privileged helper owns a private mount and PID namespace.
+
+use std::ffi::{CString, OsString};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::Running;
+
+pub struct LinuxLauncher;
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    argv: Vec<Vec<u8>>,
+    env: Vec<(Vec<u8>, Vec<u8>)>,
+    cwd: Vec<u8>,
+    roots: Vec<(Vec<u8>, u32)>,
+    port: u16,
+    secret: String,
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+    stdin_null: bool,
+    stdout_null: bool,
+    stderr_null: bool,
+}
+
+fn failure(error: impl Into<io::Error>, started: bool, teardown: bool) -> LaunchError {
+    LaunchError {
+        source: error.into(),
+        child_started: started,
+        teardown_failed: teardown,
+        status: None,
+    }
+}
+
+fn request(spec: &LaunchSpec, server: &dyn Running) -> io::Result<Request> {
+    let endpoint = server.endpoint();
+    let port = endpoint
+        .port
+        .ok_or_else(|| io::Error::other("NFS server has no TCP port"))?;
+    if spec.argv.is_empty() || spec.roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "command and observed roots are required",
+        ));
+    }
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut groups = vec![0; count as usize];
+    if count > 0 && unsafe { libc::getgroups(count, groups.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (key, value) in &spec.env {
+        if let Some(value) = value {
+            env.insert(key.clone(), value.clone());
+        } else {
+            env.remove(key);
+        }
+    }
+    Ok(Request {
+        argv: spec.argv.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        env: env
+            .into_iter()
+            .map(|(k, v)| (k.into_vec(), v.into_vec()))
+            .collect(),
+        cwd: spec.cwd.as_os_str().as_bytes().to_vec(),
+        roots: spec
+            .roots
+            .iter()
+            .map(|r| (r.path.as_os_str().as_bytes().to_vec(), r.export))
+            .collect(),
+        port,
+        secret: endpoint.secret.clone(),
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        groups,
+        stdin_null: matches!(spec.stdin, StdioMode::Null),
+        stdout_null: matches!(spec.stdout, StdioMode::Null),
+        stderr_null: matches!(spec.stderr, StdioMode::Null),
+    })
+}
+
+struct SocketDirectory(PathBuf);
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("control"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+impl Launcher for LinuxLauncher {
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+        server: &mut dyn Running,
+    ) -> Result<ExitStatus, LaunchError> {
+        let req = request(spec, server).map_err(|e| failure(e, false, false))?;
+        let mut random = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+            .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
+        let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = SocketDirectory(std::env::temp_dir().join(format!("stoop-linux-{name}")));
+        std::fs::create_dir(&dir.0).map_err(|e| failure(e, false, false))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| failure(e, false, false))?;
+        let listener =
+            UnixListener::bind(dir.0.join("control")).map_err(|e| failure(e, false, false))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| failure(e, false, false))?;
+        let exe = std::env::current_exe().map_err(|e| failure(e, false, false))?;
+        let mut command = if unsafe { libc::geteuid() } == 0 {
+            Command::new(&exe)
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(&exe);
+            c
+        };
+        #[cfg(test)]
+        command
+            .args([
+                "--exact",
+                "overlay::launch_linux::tests::helper_entry",
+                "--nocapture",
+            ])
+            .env("STOOP_LINUX_HELPER_PATH", dir.0.join("control"));
+        #[cfg(not(test))]
+        command.arg("__sandbox").arg(dir.0.join("control"));
+        let mut helper = command.spawn().map_err(|e| failure(e, false, false))?;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(status) = helper.try_wait().map_err(|e| failure(e, false, false))? {
+                        return Err(failure(
+                            io::Error::other(format!("NFS helper exited before setup: {status}")),
+                            false,
+                            false,
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                    return Err(failure(e, false, false));
+                }
+            }
+        };
+        let mut stream = stream;
+        let bytes =
+            serde_json::to_vec(&req).map_err(|e| failure(io::Error::other(e), false, false))?;
+        stream
+            .write_all(&(bytes.len() as u64).to_be_bytes())
+            .and_then(|()| stream.write_all(&bytes))
+            .map_err(|e| failure(e, false, false))?;
+        let mut reader = BufReader::new(stream);
+        let mut started = false;
+        let mut status = None;
+        let mut clean = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                let mut error = failure(e, started, true);
+                error.status = status.map(ExitStatus::from_raw);
+                error
+            })?;
+            if n == 0 {
+                break;
+            }
+            let line = line.trim_end();
+            if line == "started" {
+                started = true;
+            } else if let Some(raw) = line.strip_prefix("status ") {
+                status = raw.parse::<i32>().ok();
+            } else if line == "clean" {
+                clean = true;
+            } else if let Some(message) = line.strip_prefix("error ") {
+                let _ = helper.wait();
+                let mut error = failure(io::Error::other(message.to_owned()), started, started);
+                error.status = status.map(ExitStatus::from_raw);
+                return Err(error);
+            }
+        }
+        let helper_status = helper.wait().map_err(|e| {
+            let mut error = failure(e, started, true);
+            error.status = status.map(ExitStatus::from_raw);
+            error
+        })?;
+        if !helper_status.success() || !clean {
+            let mut error = failure(
+                io::Error::other("NFS helper did not confirm teardown"),
+                started,
+                started,
+            );
+            error.status = status.map(ExitStatus::from_raw);
+            return Err(error);
+        }
+        status.map(ExitStatus::from_raw).ok_or_else(|| {
+            failure(
+                io::Error::other("NFS helper did not report command status"),
+                started,
+                started,
+            )
+        })
+    }
+}
+
+fn cstring(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+}
+
+fn mount_fs(
+    source: &str,
+    target: &[u8],
+    kind: &str,
+    flags: libc::c_ulong,
+    options: &str,
+) -> io::Result<()> {
+    let source = cstring(source.as_bytes())?;
+    let target = cstring(target)?;
+    let kind = cstring(kind.as_bytes())?;
+    let options = cstring(options.as_bytes())?;
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            options.as_ptr().cast(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn setup(req: &Request) -> io::Result<()> {
+    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
+    for (root, export) in &req.roots {
+        let source = format!("127.0.0.1:{}/{export}", req.secret);
+        let options = format!("vers=3,proto=tcp,port={0},mountport={0},mountproto=tcp,addr=127.0.0.1,nolock,nordirplus,soft,timeo=600,retrans=2", req.port);
+        if mount_fs(
+            &source,
+            root,
+            "nfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            &options,
+        )
+        .is_err()
+        {
+            let status = Command::new("mount")
+                .args([
+                    "-t",
+                    "nfs",
+                    "-o",
+                    &format!("{options},nosuid,nodev"),
+                    &source,
+                ])
+                .arg(OsString::from_vec(root.clone()))
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("NFS mount failed: {status}")));
+            }
+            eprintln!("stoop: mounted NFS with mount helper");
+        } else {
+            eprintln!("stoop: mounted NFS with mount(2)");
+        }
+    }
+    Ok(())
+}
+
+fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    parent_life.set_nonblocking(true)?;
+    let mut byte = [0u8; 1];
+    match (&parent_life).read(&mut byte) {
+        Ok(0) => return Err(io::Error::other("helper died before init was armed")),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::Error::other("unexpected helper lifetime data")),
+    }
+    drop(parent_life);
+    mount_fs(
+        "proc",
+        b"/proc",
+        "proc",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "",
+    )?;
+    let mut child = Command::new(OsString::from_vec(req.argv[0].clone()));
+    child.args(req.argv[1..].iter().cloned().map(OsString::from_vec));
+    child.env_clear();
+    for (key, value) in &req.env {
+        child.env(
+            OsString::from_vec(key.clone()),
+            OsString::from_vec(value.clone()),
+        );
+    }
+    child.current_dir(OsString::from_vec(req.cwd.clone()));
+    if req.stdin_null {
+        child.stdin(Stdio::null());
+    }
+    if req.stdout_null {
+        child.stdout(Stdio::null());
+    }
+    if req.stderr_null {
+        child.stderr(Stdio::null());
+    }
+    let uid = req.uid;
+    let gid = req.gid;
+    let groups = req.groups.clone();
+    unsafe {
+        child.pre_exec(move || {
+            if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    writeln!(control, "started")?;
+    let mut child = child.spawn()?;
+    let status = child.wait()?;
+    writeln!(control, "status {}", status.into_raw())?;
+    Ok(())
+}
+
+fn helper(control: &mut UnixStream) -> io::Result<()> {
+    let mut length = [0u8; 8];
+    control.read_exact(&mut length)?;
+    let size = u64::from_be_bytes(length);
+    if size > 16 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launcher request too large",
+        ));
+    }
+    let mut bytes = vec![0; size as usize];
+    control.read_exact(&mut bytes)?;
+    let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    setup(&req)?;
+    let (parent_life, child_life) = UnixStream::pair()?;
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        drop(parent_life);
+        let result = init(&req, control, child_life);
+        if let Err(e) = &result {
+            let _ = writeln!(control, "error {e}");
+        }
+        unsafe { libc::_exit(if result.is_ok() { 0 } else { 1 }) }
+    }
+    drop(child_life);
+    let _parent_life = parent_life;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(control);
+    let mut status = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            break;
+        }
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 100) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
+            || (poll.revents & libc::POLLIN != 0 && {
+                let mut byte = [0];
+                unsafe {
+                    libc::recv(
+                        fd,
+                        byte.as_mut_ptr().cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    ) == 0
+                }
+            })
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+            break;
+        }
+    }
+    let mut failed = false;
+    for (root, _) in req.roots.iter().rev() {
+        let path = cstring(root)?;
+        if unsafe { libc::umount2(path.as_ptr(), libc::MNT_FORCE) } != 0 {
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(io::Error::other("NFS teardown failed"));
+    }
+    writeln!(control, "clean")?;
+    Ok(())
+}
+
+pub(crate) fn helper_main() -> i32 {
+    #[cfg(test)]
+    let path = std::env::var_os("STOOP_LINUX_HELPER_PATH");
+    #[cfg(not(test))]
+    let path = std::env::args_os().nth(2);
+    let Some(path) = path else {
+        return 1;
+    };
+    let Ok(mut control) = UnixStream::connect(path) else {
+        return 1;
+    };
+    match helper(&mut control) {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(control, "error {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use crate::overlay::launch::ObservedRoot;
+    use crate::overlay::nfs::NfsServer;
+    use crate::overlay::{Bind, Server};
+    use std::sync::Arc;
+
+    #[test]
+    fn helper_entry() {
+        if std::env::var_os("STOOP_LINUX_HELPER_PATH").is_some() {
+            std::process::exit(helper_main());
+        }
+    }
+
+    #[test]
+    fn linux_launcher_build_records_source() {
+        let root = std::env::temp_dir().join(format!("stoop-linux-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"fixture\"); }\n",
+        )
+        .unwrap();
+        let root = root.canonicalize().unwrap();
+        let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let spec = LaunchSpec {
+            argv: vec!["cargo".into(), "build".into(), "--offline".into()],
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                Some(root.join("target").into_os_string()),
+            )],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root.clone(),
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+        let status = LinuxLauncher.launch(&spec, server.as_mut()).unwrap();
+        assert!(status.success(), "fixture build: {status}");
+        server.shutdown().unwrap();
+        drop(server);
+        let trace = Arc::try_unwrap(host).ok().unwrap().finish();
+        assert!(trace.touched.contains_key(&root.join("Cargo.toml")));
+        assert!(trace.touched.contains_key(&root.join("src/main.rs")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kill_worker() {
+        let Some(root) = std::env::var_os("STOOP_KILL_FIXTURE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut server = NfsServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let spec = LaunchSpec {
+            argv: vec!["cargo".into(), "build".into(), "--offline".into()],
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                Some(root.join("target").into_os_string()),
+            )],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root,
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+        let _ = LinuxLauncher.launch(&spec, server.as_mut());
+    }
+
+    fn children(pid: u32) -> Vec<u32> {
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+        tasks
+            .filter_map(Result::ok)
+            .flat_map(|task| {
+                let data =
+                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                data.split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn tagged_processes(tag: &str) -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_string_lossy().parse().ok()?;
+                let args = std::fs::read(entry.path().join("cmdline")).ok()?;
+                if args.split(|b| *b == 0).any(|arg| arg == tag.as_bytes()) {
+                    Some(pid)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linux_launcher_kill_cleanup() {
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("stoop-linux-kill-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"kill-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("build.rs"), r#"
+fn main() {
+    let tag = std::env::var("STOOP_KILL_TAG").unwrap();
+    std::process::Command::new("setsid").args(["bash", "-c", "exec -a \"$1\" sleep 600", "_", &tag]).spawn().unwrap();
+    std::fs::write(std::env::var("STOOP_KILL_READY").unwrap(), "ready").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(600));
+}
+"#).unwrap();
+        let root = root.canonicalize().unwrap();
+        let ready = std::env::temp_dir().join(format!("stoop-linux-ready-{}", std::process::id()));
+        for target in ["stoop", "helper", "init"] {
+            let tag = format!("stoop-kill-{}-{target}", std::process::id());
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::launch_linux::tests::kill_worker",
+                    "--nocapture",
+                ])
+                .env("STOOP_KILL_FIXTURE", &root)
+                .env("STOOP_KILL_TAG", &tag)
+                .env("STOOP_KILL_READY", &ready)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !ready.exists() || tagged_processes(&tag).is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "fixture did not reach build script for {target}"
+                );
+                assert!(
+                    worker.try_wait().unwrap().is_none(),
+                    "fixture worker exited early for {target}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let helper = children(worker.id())[0];
+            let init = children(helper)[0];
+            let victim = match target {
+                "stoop" => worker.id(),
+                "helper" => helper,
+                _ => init,
+            };
+            assert_eq!(unsafe { libc::kill(victim as i32, libc::SIGKILL) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !tagged_processes(&tag).is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "surviving detached process after killing {target}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = worker.wait();
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(!mountinfo
+                .lines()
+                .any(|line| line.contains(" - nfs ") && line.contains("127.0.0.1:")));
+            assert!(root.join("Cargo.toml").exists());
+            assert!(root.join("src/main.rs").exists());
+            std::fs::remove_file(&ready).unwrap();
+            let _ = std::fs::remove_dir_all(root.join("target"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
