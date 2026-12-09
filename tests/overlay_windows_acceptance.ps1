@@ -38,8 +38,8 @@ $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalPropertie
     Where-Object { $_.Address.ToString() -eq $address })
 if ($listeners.Count -ne 1) { throw "Expected one listener on $address, got $($listeners.Count)" }
 if ($env:STOOP_ACCEPTANCE_LEGACY -eq '1') {
-    if ($address -eq '127.0.0.1' -or $listeners[0].Port -ne 445) { throw "Wrong legacy SMB endpoint: $($listeners[0])" }
-} elseif ($address -eq '127.0.0.1' -or $listeners[0].Port -eq 445) {
+    if ($address -ne '127.0.0.1' -or $listeners[0].Port -ne 445) { throw "Wrong legacy SMB endpoint: $($listeners[0])" }
+} elseif ($address -ne '127.0.0.1' -or $listeners[0].Port -eq 445) {
     throw "Wrong per-run SMB endpoint: $($listeners[0])"
 }
 Write-Output "Observed SMB endpoint $($listeners[0])"

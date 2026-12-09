@@ -1,17 +1,14 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
-use super::{
-    contains_root, listener, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE,
-};
+use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
 use crate::overlay::{Bind, Host, Server};
-use ring::rand::{SecureRandom, SystemRandom};
 
 #[repr(C)]
 struct Version {
@@ -112,28 +109,9 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         ));
     }
     let build = build_number().map_err(|e| error(e, false, false, None))?;
-    let mut random = [0u8; 3];
-    SystemRandom::new().fill(&mut random).map_err(|_| {
-        error(
-            io::Error::other("could not generate SMB address"),
-            false,
-            false,
-            None,
-        )
-    })?;
-    let address = Ipv4Addr::new(
-        127,
-        random[0].max(1),
-        random[1].max(1),
-        random[2].clamp(1, 254),
-    );
-    let server = if build < 26100 {
-        listener::bind_reuse(SocketAddrV4::new(address, 445))
-            .and_then(|listener| SmbServer::start_with_listener(host, listener))
-    } else {
-        SmbServer::start(host, Bind::Address(SocketAddr::from((address, 0))))
-    };
-    let mut server = server.map_err(|source| {
+    let address = Ipv4Addr::LOCALHOST;
+    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
+    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
         let source = if build < 26100 {
             io::Error::new(
                 source.kind(),

@@ -191,7 +191,7 @@ pub trait Host: Send + Sync {
 - **The command tree:** kill-on-job-close kills it when stoop dies.
 - **The watchdog:** it runs outside the command's job, waits on stoop's process handle, then cancels the drive mappings. If an enclosing job kills both stoop and the watchdog, the next start repairs the mappings.
 - **Next start:** each start repairs anything left over.
-- **Stale mappings:** a random 127.x.y.z address per run avoids error 1219 when a stale mapping survives [INFERENCE].
+- **Stale mappings:** each mapping is recorded before it is created so the watchdog or next start can remove it.
 
 ## 8. Slices
 "Depends on" lists what must land first. S2 and S7 only need S1's signatures, so they start in parallel with S1.
