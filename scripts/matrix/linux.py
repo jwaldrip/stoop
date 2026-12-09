@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Record the Linux corpus, observer comparison and network observation."""
+
+import argparse
+import functools
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+import dominance
+import fixtures
+
+
+TIERS = {"fuse-userns": "overlay-fuse", "fuse-sudo": "overlay-fuse",
+         "fuse-host": "overlay-fuse", "nfs-sudo": "overlay-nfs"}
+
+
+def roots_for(root, env):
+    home = Path(env["HOME"])
+    candidates = [home / ".cargo", home / ".npm", home / ".rustup"]
+    if env.get("RUNNER_TOOL_CACHE"):
+        candidates.append(Path(env["RUNNER_TOOL_CACHE"]))
+    path_dirs = [Path(path) for path in env["PATH"].split(os.pathsep) if path]
+    roots = [root.resolve()]
+    for candidate in candidates:
+        selected = any(path == candidate or candidate in path.parents for path in path_dirs)
+        if candidate.name == ".rustup":
+            selected |= any(".cargo" in path.parts for path in path_dirs)
+        if not selected or not candidate.exists():
+            continue
+        candidate = candidate.resolve()
+        if not any(candidate == prior or candidate in prior.parents or prior in candidate.parents for prior in roots):
+            roots.append(candidate)
+    return [roots[0], *sorted(roots[1:])]
+
+
+def environment(binary):
+    env = {name: value for name, value in os.environ.items() if not name.startswith("STOOP_")}
+    home = Path(env["HOME"])
+    env["PATH"] = f"{home}/.cargo/bin:{home}/.npm/bin:" + env["PATH"]
+    env["STOOP_SHIMS"] = "off"
+    env["STOOP_REPORT"] = "off"
+    env["CARGO_NET_OFFLINE"] = "true"
+    env["CARGO_TERM_COLOR"] = "never"
+    env["CARGO_TARGET_DIR"] = str(Path(env["RUNNER_TEMP"]) / "matrix-cargo-target")
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["MATRIX_BINARY"] = str(binary)
+    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_PLUGINS", None)
+    return env
+
+
+def execute(argv, root, env, log, timeout=5400):
+    started = time.perf_counter()
+    try:
+        process = subprocess.run(argv, cwd=root, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+        status, output = process.returncode, process.stdout
+    except subprocess.TimeoutExpired as error:
+        status = -1
+        text = error.stdout or ""
+        output = text.decode(errors="replace") if isinstance(text, bytes) else text
+        output += "\nPROCESS TIMED OUT\n"
+    seconds = time.perf_counter() - started
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("COMMAND " + repr(argv) + "\nCWD " + str(root) + "\n" + output, encoding="utf-8")
+    print(f"{log.name}: exit={status} seconds={seconds:.6f}", flush=True)
+    return status, output, seconds
+
+
+def proof_at(store, key):
+    path = store / "proofs" / f"{key}.json"
+    if not path.is_file():
+        return None, None
+    return dominance.read_proof(path), path
+
+
+def root_count(proof, root, roots):
+    count = 0
+    for entry in proof["inputs"]:
+        path = Path(entry["path"])
+        if not path.is_absolute():
+            path = root / path
+        path = Path(os.path.normpath(path))
+        if any(path == item or item in path.parents for item in roots):
+            if not any(path == Path(item) or Path(item) in path.parents for item in ("/proc", "/sys", "/dev")):
+                count += 1
+    return count
+
+
+def summary(samples):
+    return {"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples} if samples else None
+
+
+def selected_tier(mode, proof):
+    if mode != "auto":
+        return mode
+    tracer = (proof.get("provenance") or {}).get("tracer")
+    if tracer == "overlay-nfs":
+        return "nfs"
+    # FUSE provenance does not name which FUSE tier won; do not invent one.
+    return None
+
+
+def observed(binary, label, argv, root, env, store, log, mode, tier=None):
+    key = "matrix"
+    run_env = env.copy()
+    run_env["MATRIX_OBSERVER"] = mode
+    run_env["MATRIX_INNER_STORE"] = str(store.parent / (store.name + "-inner"))
+    if mode == "overlay" and tier != "auto":
+        run_env["STOOP_OVERLAY_TIERS"] = tier
+    else:
+        run_env.pop("STOOP_OVERLAY_TIERS", None)
+    command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
+               "--observer", mode, "--", *argv]
+    first = execute(command, root, run_env, log.with_name(log.name + "-record.log"))
+    proof, path = proof_at(store, key)
+    second = execute(command, root, run_env, log.with_name(log.name + "-skip.log"))
+    reason = [line for line in first[1].splitlines() if "not traced" in line or "not recorded" in line]
+    result = {"label": label, "record_exit": first[0], "skip_exit": second[0],
+              "started": proof is not None, "reason": reason,
+              "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
+              "skipped": "stoop: skip " in second[1],
+              "record_seconds": first[2], "skip_seconds": second[2]}
+    return result, proof, path
+
+
+def _failed(results, message):
+    print("FINDING " + message, flush=True)
+    results["failures"].append(message)
+
+
+def run_corpus(binary, seed, evidence, results, env, repeats, tiers):
+    work = evidence.parent / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    modes = [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]
+    for workload in fixtures.WORKLOADS:
+        results["measurements"][workload] = {}
+        for repeat in range(1, repeats + 1):
+            trace_proof = None
+            pending = []
+            for observer, tier in modes:
+                label = observer if observer != "overlay" else tier
+                mode_data = results["measurements"][workload].setdefault(label, {
+                    "requested_observer": observer, "requested_tier": tier,
+                    "records": [], "record_samples": [], "skip_samples": [], "runs": [],
+                })
+                root = work / workload
+                try:
+                    fingerprint = fixtures.restore(seed, root, workload)
+                    if workload == "cargo":
+                        execute(["cargo", "clean", "--release", "-p", "stoop"], root, env,
+                                evidence / "logs" / f"{workload}-{label}-{repeat}-clean.log")
+                    argv = [sys.executable, ".matrix-workload.py", workload]
+                    run_env = env.copy()
+                    run_env["MATRIX_OBSERVER"] = observer if observer != "native" else "auto"
+                    run_env["MATRIX_INNER_STORE"] = str(evidence / "inner" / f"{workload}-{label}-{repeat}")
+                    log = evidence / "logs" / f"{workload}-{label}-{repeat}"
+                    if observer == "native":
+                        first = execute(argv, root, run_env, log.with_name(log.name + "-record.log"))
+                        second = execute(argv, root, run_env, log.with_name(log.name + "-skip.log"))
+                        run = {"record_exit": first[0], "skip_exit": second[0],
+                               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
+                               "record_seconds": first[2], "skip_seconds": second[2]}
+                        proof = path = None
+                    else:
+                        store = evidence / "stores" / f"{workload}-{label}-{repeat}"
+                        run, proof, path = observed(binary, label, argv, root, run_env, store, log, observer, tier)
+                    run["fixture_sha256"] = fingerprint
+                    mode_data["runs"].append(run)
+                    mode_data["record_samples"].append(run["record_seconds"])
+                    mode_data["skip_samples"].append(run["skip_seconds"])
+                    if run["record_exit"] != 0 or not run["command_ran"]:
+                        _failed(results, f"{workload} {label} repeat {repeat}: record failed; see {log.name}-record.log")
+                    if run["skip_exit"] != 0:
+                        _failed(results, f"{workload} {label} repeat {repeat}: second run failed; see {log.name}-skip.log")
+                    if observer != "native":
+                        if proof is None:
+                            _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
+                            continue
+                        provenance = proof.get("provenance") or {}
+                        tracer = provenance.get("tracer")
+                        expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
+                        if (observer == "ptrace" and tracer != expected) or (
+                            observer == "overlay" and (not str(tracer).startswith("overlay-") or (expected and tracer != expected))
+                        ):
+                            _failed(results, f"{workload} {label} repeat {repeat}: unexpected tracer {tracer!r}, expected {expected or 'overlay-*'}")
+                        actual_tier = selected_tier(tier, proof) if observer == "overlay" else None
+                        roots = roots_for(root, run_env)
+                        record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
+                                  "input_count": root_count(proof, root, roots),
+                                  "proof": str(path.relative_to(evidence)), "duration_ms": proof.get("duration_ms")}
+                        mode_data["records"].append(record)
+                        if not run["skipped"]:
+                            _failed(results, f"{workload} {label} repeat {repeat}: second run did not skip; see {log.name}-skip.log")
+                        if observer == "ptrace":
+                            trace_proof = (proof, path, roots)
+                        else:
+                            pending.append((label, proof, path, roots))
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    _failed(results, f"{workload} {label} repeat {repeat}: {error}")
+            for label, proof, path, roots in pending:
+                if trace_proof is None:
+                    _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
+                    continue
+                original, original_path, _ = trace_proof
+                try:
+                    violations = dominance.compare(original, proof, roots, root)
+                    results["checks"]["dominance"].append({
+                        "name": f"{workload} / {label} / {repeat}", "violations": violations,
+                        "trace_proof": str(original_path.relative_to(evidence)),
+                        "overlay_proof": str(path.relative_to(evidence)),
+                    })
+                except (TypeError, ValueError) as error:
+                    _failed(results, f"{workload} {label} repeat {repeat}: cannot compare: {error}")
+        for data in results["measurements"][workload].values():
+            data["record"] = summary(data.pop("record_samples"))
+            data["skip"] = summary(data.pop("skip_samples"))
+
+
+def startup(binary, evidence, results, env, tiers):
+    root = evidence.parent / "startup-root"
+    root.mkdir(parents=True, exist_ok=True)
+    for observer, tier in [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]:
+        label = observer if observer != "overlay" else tier
+        samples = []
+        for repeat in range(1, 21):
+            log = evidence / "logs" / f"startup-{label}-{repeat}"
+            if observer == "native":
+                status, _, seconds = execute(["/usr/bin/true"], root, env, log)
+                proof = None
+            else:
+                store = evidence / "startup-stores" / f"{label}-{repeat}"
+                run, proof, _ = observed(binary, label, ["/usr/bin/true"], root, env, store, log, observer, tier)
+                status, seconds = run["record_exit"], run["record_seconds"]
+                tracer = ((proof or {}).get("provenance") or {}).get("tracer")
+                expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
+                if proof is None or (expected and tracer != expected) or (observer == "overlay" and not str(tracer).startswith("overlay-")):
+                    _failed(results, f"startup {label} sample {repeat}: missing or wrong proof; tracer {tracer!r}")
+                    break
+            if status != 0:
+                _failed(results, f"startup {label} sample {repeat}: exit {status}")
+                break
+            samples.append(seconds)
+        if len(samples) == 20:
+            ordered = sorted(samples)
+            results["startup"][label] = {"p50_s": statistics.median(samples),
+                                          "p95_s": ordered[math.ceil(0.95 * len(samples)) - 1],
+                                          "samples_s": samples}
+
+
+def network_observation(binary, evidence, results, env):
+    root = evidence.parent / "network-root"
+    source = evidence.parent / "network-source"
+    root.mkdir(parents=True, exist_ok=True)
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "payload.txt").write_text("loopback payload\n", encoding="utf-8")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(source))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    observations = []
+    try:
+        for observer, allowed in (("ptrace", False), ("ptrace", True), ("overlay", False), ("overlay", True)):
+            name = observer + ("-allow-network" if allowed else "-default")
+            output = root / "received.txt"
+            output.unlink(missing_ok=True)
+            store = evidence / "network-stores" / name
+            run_env = env.copy()
+            argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "network",
+                    "--observer", observer]
+            if allowed:
+                argv.append("--allow-network")
+            argv += ["--", "curl", "--fail", "--silent", "--show-error",
+                     f"http://127.0.0.1:{server.server_port}/payload.txt", "-o", "received.txt"]
+            first = execute(argv, root, run_env, evidence / "logs" / f"network-{name}-record.log")
+            proof, _ = proof_at(store, "network")
+            second = execute(argv, root, run_env, evidence / "logs" / f"network-{name}-skip.log")
+            observations.append({"mode": name, "recorded": proof is not None,
+                                 "second_skipped": "stoop: skip " in second[1],
+                                 "record_exit": first[0], "second_exit": second[0],
+                                 "record_messages": [line for line in first[1].splitlines() if line.startswith("stoop:")],
+                                 "second_messages": [line for line in second[1].splitlines() if line.startswith("stoop:")]})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    results["observations"]["net-loopback"] = observations
+
+
+def fallback_control(binary, evidence, results, env, tiers):
+    root = evidence.parent / "exit-root"
+    root.mkdir(parents=True, exist_ok=True)
+    for observer, tier in [("ptrace", None)] + [("overlay", tier) for tier in tiers]:
+        label = observer if observer == "ptrace" else tier
+        run_env = env.copy()
+        if observer == "overlay" and tier != "auto":
+            run_env["STOOP_OVERLAY_TIERS"] = tier
+        store = evidence / "exit-stores" / label
+        argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "exit-seven",
+                "--observer", observer, "--", "sh", "-c", "exit 7"]
+        code, text, _ = execute(argv, root, run_env, evidence / "logs" / f"exit-seven-{label}.log")
+        results["observations"].setdefault("exit-seven", []).append({
+            "mode": label, "exit": code, "reason": [line for line in text.splitlines() if "not traced" in line]})
+        if code != 7:
+            _failed(results, f"exit-seven {label}: expected command exit 7, got {code}")
+
+
+def file_command(binary, evidence, results, env, tiers):
+    root = evidence.parent / "file-command-root"
+    root.mkdir(parents=True, exist_ok=True)
+    for tier in tiers:
+        output = evidence / f"gha-output-{tier}"
+        output.write_bytes(b"")
+        store = evidence / "file-command-stores" / tier
+        run_env = env.copy()
+        run_env["GITHUB_OUTPUT"] = str(output)
+        if tier != "auto":
+            run_env["STOOP_OVERLAY_TIERS"] = tier
+        command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "gha",
+                   "--observer", "overlay", "--", sys.executable, "-c",
+                   "import os; open(os.environ['GITHUB'+'_OUTPUT'],'a').write('matrix=seen\\n'); print('FILE_COMMAND_EXECUTED')"]
+        first = execute(command, root, run_env, evidence / "logs" / f"file-command-{tier}-first.log")
+        second = execute(command, root, run_env, evidence / "logs" / f"file-command-{tier}-second.log")
+        proof, _ = proof_at(store, "gha")
+        passed = (first[0] == second[0] == 0 and "FILE_COMMAND_EXECUTED" in first[1]
+                  and "FILE_COMMAND_EXECUTED" in second[1] and proof is None
+                  and output.read_text(encoding="utf-8") == "matrix=seen\nmatrix=seen\n")
+        results["checks"]["file_command"].append({"name": tier, "passed": passed,
+                                                   "detail": f"proof={proof is not None}; see logs/file-command-{tier}-*.log"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--repeats", type=int, required=True)
+    parser.add_argument("--tiers", default="auto")
+    parser.add_argument("--runner", required=True)
+    args = parser.parse_args()
+    tiers = [tier.strip() for tier in args.tiers.split(",") if tier.strip()]
+    if args.repeats < 1 or not tiers or any(tier not in {*TIERS, "auto"} for tier in tiers) or len(set(tiers)) != len(tiers):
+        raise SystemExit("repeats must be positive and tiers must be distinct known tiers")
+    binary = args.binary.resolve()
+    evidence = Path(os.environ["RUNNER_TEMP"]) / "matrix-evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    results = {"runner": args.runner, "sha": os.environ.get("GITHUB_SHA"), "measurements": {},
+               "startup": {}, "checks": {name: [] for name in ("dominance", "reuse", "file_command", "teardown")},
+               "failures": [], "observations": {}}
+    env = environment(binary)
+    failed_setup = False
+    try:
+        seed = evidence.parent / "matrix-seed"
+        fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed)
+        run_corpus(binary, seed, evidence, results, env, args.repeats, tiers)
+        startup(binary, evidence, results, env, tiers)
+        network_observation(binary, evidence, results, env)
+        fallback_control(binary, evidence, results, env, tiers)
+        file_command(binary, evidence, results, env, tiers)
+        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+        remaining = [line for line in mounts.splitlines() if str(evidence.parent / "work") in line]
+        results["checks"]["teardown"].append({"name": "normal exit mount cleanup", "passed": not remaining,
+                                               "detail": "\n".join(remaining)})
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        results["infrastructure_error"] = str(error)
+        _failed(results, f"matrix driver could not complete: {error}")
+        failed_setup = True
+    finally:
+        (evidence / "results.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return int(failed_setup)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
