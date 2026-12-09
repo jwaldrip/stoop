@@ -1129,6 +1129,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
             if send_frame(&mut output.lock().unwrap(), &reply).is_err() {
                 return;
             }
+            // The wildcard reply consumed message zero and granted one new credit.
+            connection.credit_start = 1;
+            connection.credit_end = 2;
             first_packet = false;
             continue;
         }
