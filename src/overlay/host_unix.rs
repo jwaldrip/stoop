@@ -1,0 +1,1626 @@
+//! Unix host operations rooted at descriptors opened before the observed mount.
+
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::sync::Arc;
+
+fn component(name: &OsStr) -> io::Result<CString> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn open_at(parent: &File, name: &CStr, flags: i32, mode: libc::mode_t) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn stat_at(parent: &File, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn read_link_at(parent: &File, name: &CStr) -> io::Result<OsString> {
+    let mut size = 256;
+    loop {
+        let mut bytes = vec![0u8; size];
+        let n = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (n as usize) < bytes.len() {
+            bytes.truncate(n as usize);
+            return Ok(OsString::from_vec(bytes));
+        }
+        size = size
+            .checked_mul(2)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENAMETOOLONG))?;
+        if size > 1024 * 1024 {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+    }
+}
+
+/// The host serializes directory reads, so a dup can safely share and rewind its offset.
+fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
+    let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let stream = Stream(stream);
+    unsafe {
+        libc::rewinddir(stream.0);
+    }
+    let mut names = Vec::new();
+    loop {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                return Err(error);
+            }
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsString::from_vec(name.to_vec()));
+        }
+    }
+    Ok(names)
+}
+
+type Directory = Arc<File>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn descriptor_operations_do_not_follow_a_final_symlink() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-host-primitives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::fs::write(root.join("file"), b"content").unwrap();
+        symlink("file", root.join("link")).unwrap();
+        let dir = File::open(&root).unwrap();
+        let link = component(OsStr::new("link")).unwrap();
+        assert!(open_at(&dir, &link, libc::O_RDONLY, 0).is_err());
+        assert_eq!(read_link_at(&dir, &link).unwrap(), OsStr::new("file"));
+        assert_eq!(
+            stat_at(&dir, &link).unwrap().st_mode & libc::S_IFMT,
+            libc::S_IFLNK
+        );
+        assert_eq!(directory_names(&dir).unwrap().len(), 2);
+        assert_eq!(directory_names(&dir).unwrap().len(), 2);
+    }
+}
+
+use super::recorder::Recorder;
+use super::{Attr, DirEntry, Host, Kind, Listing, NewKind, Node, SetAttr, Statfs};
+use crate::trace::identity::{self, DirSeen, FileStat, LinkSeen, ReadHash, Seen};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+struct Alias {
+    parent: Directory,
+    name: CString,
+    path: PathBuf,
+}
+
+struct Entry {
+    aliases: Vec<Alias>,
+    handle: Option<Directory>,
+    identity: (u64, u64),
+    export: u32,
+    kind: Kind,
+}
+
+struct PendingChange {
+    path: PathBuf,
+    prior: Option<String>,
+    inode: Option<(u64, u64)>,
+    parent: Option<(u64, u64)>,
+    created_dir: bool,
+}
+
+#[derive(Default)]
+struct Table {
+    next: u64,
+    roots: Vec<Node>,
+    by_inode: HashMap<(u32, u64, u64), Node>,
+    entries: HashMap<Node, Entry>,
+}
+
+/// A host and its recorder live for one command. Roots are opened before any mount.
+pub(crate) struct UnixHost {
+    table: Mutex<Table>,
+    recorder: Recorder,
+    hidden: HashSet<PathBuf>,
+}
+
+fn errno(code: i32) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+fn stat_fd(fd: &File) -> io::Result<libc::stat> {
+    let mut result = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstat(fd.as_raw_fd(), result.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { result.assume_init() })
+}
+
+fn kind(stat: &libc::stat) -> io::Result<Kind> {
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFREG => Ok(Kind::File),
+        libc::S_IFDIR => Ok(Kind::Dir),
+        libc::S_IFLNK => Ok(Kind::Symlink),
+        libc::S_IFIFO => Ok(Kind::Fifo),
+        libc::S_IFSOCK => Ok(Kind::Socket),
+        libc::S_IFCHR => Ok(Kind::CharDev),
+        libc::S_IFBLK => Ok(Kind::BlockDev),
+        _ => Err(errno(libc::EINVAL)),
+    }
+}
+
+fn wall_time(seconds: i64, nanos: i64) -> SystemTime {
+    let ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+    let duration = Duration::new(
+        (ns.unsigned_abs() / 1_000_000_000) as u64,
+        (ns.unsigned_abs() % 1_000_000_000) as u32,
+    );
+    if ns < 0 {
+        UNIX_EPOCH - duration
+    } else {
+        UNIX_EPOCH + duration
+    }
+}
+
+// libc's stat field widths differ between Darwin and Linux.
+#[allow(clippy::unnecessary_cast)]
+fn attrs(stat: &libc::stat) -> io::Result<Attr> {
+    Ok(Attr {
+        kind: kind(stat)?,
+        mode: (stat.st_mode as u32) & 0o7777,
+        nlink: stat.st_nlink as u32,
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        size: stat.st_size.max(0) as u64,
+        used: (stat.st_blocks.max(0) as u64).saturating_mul(512),
+        rdev: (
+            libc::major(stat.st_rdev) as u32,
+            libc::minor(stat.st_rdev) as u32,
+        ),
+        atime: wall_time(stat.st_atime, stat.st_atime_nsec),
+        mtime: wall_time(stat.st_mtime, stat.st_mtime_nsec),
+        ctime: wall_time(stat.st_ctime, stat.st_ctime_nsec),
+        #[cfg(target_os = "macos")]
+        birthtime: Some(wall_time(stat.st_birthtime, stat.st_birthtime_nsec)),
+        #[cfg(not(target_os = "macos"))]
+        birthtime: None,
+        fileid: stat.st_ino,
+    })
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn observed(stat: &libc::stat, alias: &Alias) -> io::Result<Seen> {
+    let dev = stat.st_dev as u64;
+    let ino = stat.st_ino;
+    let mtime_ns = i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec);
+    let ctime_ns = i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec);
+    Ok(match kind(stat)? {
+        Kind::File => Seen::File(
+            FileStat {
+                dev,
+                ino,
+                size: stat.st_size.max(0) as u64,
+                mtime_ns,
+                ctime_ns,
+                mode: stat.st_mode as u32,
+            },
+            ReadHash::NotNeeded,
+        ),
+        Kind::Dir => Seen::Dir(DirSeen {
+            dev,
+            ino,
+            mtime_ns,
+            ctime_ns,
+        }),
+        Kind::Symlink => Seen::Symlink(LinkSeen {
+            dev,
+            ino,
+            ctime_ns,
+            target: read_link_at(&alias.parent, &alias.name)?,
+        }),
+        _ => Seen::Special,
+    })
+}
+
+impl UnixHost {
+    pub(crate) fn new(
+        roots: &[PathBuf],
+        hidden: impl IntoIterator<Item = PathBuf>,
+    ) -> io::Result<Self> {
+        if roots.is_empty() || roots.len() > u32::MAX as usize {
+            return Err(errno(libc::EINVAL));
+        }
+        let roots: Vec<PathBuf> = roots
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<io::Result<_>>()?;
+        let root = roots[0].clone();
+        let mut hidden_paths = HashSet::new();
+        for path in hidden {
+            let paths: Vec<_> = if path.is_absolute() {
+                vec![path]
+            } else {
+                roots.iter().map(|root| root.join(&path)).collect()
+            };
+            for path in paths {
+                let mut normalized = PathBuf::new();
+                for part in path.components() {
+                    match part {
+                        std::path::Component::ParentDir => {
+                            normalized.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => normalized.push(other.as_os_str()),
+                    }
+                }
+                if let Ok(physical) = std::fs::canonicalize(&normalized) {
+                    hidden_paths.insert(physical);
+                }
+                hidden_paths.insert(normalized);
+            }
+        }
+        let hidden = hidden_paths;
+        let mut table = Table::default();
+        for (export, path) in roots.into_iter().enumerate() {
+            let handle = Arc::new(File::open(&path)?);
+            let stat = stat_fd(&handle)?;
+            if kind(&stat)? != Kind::Dir {
+                return Err(errno(libc::ENOTDIR));
+            }
+            let alias = Alias {
+                parent: Arc::clone(&handle),
+                name: CString::new(".").unwrap(),
+                path,
+            };
+            let node = table.intern(alias, stat, Some(handle), export as u32)?;
+            table.roots.push(node);
+        }
+        Ok(Self {
+            table: Mutex::new(table),
+            recorder: Recorder::new(root),
+            hidden,
+        })
+    }
+
+    fn is_hidden(&self, path: &Path) -> bool {
+        self.hidden.iter().any(|hidden| path.starts_with(hidden))
+    }
+
+    /// S4 must use the same filter when validating overlay listings with identity::matches.
+    pub(crate) fn hidden(&self) -> &HashSet<PathBuf> {
+        &self.hidden
+    }
+
+    pub(crate) fn finish(self) -> crate::trace::Trace {
+        self.recorder.finish()
+    }
+}
+
+impl Table {
+    fn get(&self, node: Node) -> io::Result<&Entry> {
+        self.entries.get(&node).ok_or_else(|| errno(libc::ESTALE))
+    }
+
+    fn directory(&self, node: Node) -> io::Result<(Directory, PathBuf)> {
+        let entry = self.get(node)?;
+        if entry.kind != Kind::Dir {
+            return Err(errno(libc::ENOTDIR));
+        }
+        let handle = entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?;
+        let path = &entry
+            .aliases
+            .first()
+            .ok_or_else(|| errno(libc::ESTALE))?
+            .path;
+        Ok((Arc::clone(handle), path.clone()))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn intern(
+        &mut self,
+        alias: Alias,
+        stat: libc::stat,
+        handle: Option<Directory>,
+        export: u32,
+    ) -> io::Result<Node> {
+        let identity = (stat.st_dev as u64, stat.st_ino);
+        let scoped_identity = (export, identity.0, identity.1);
+        if let Some(node) = self.by_inode.get(&scoped_identity).copied() {
+            let entry = self.entries.get_mut(&node).unwrap();
+            if !entry.aliases.iter().any(|a| a.path == alias.path) {
+                entry.aliases.push(alias);
+            }
+            return Ok(node);
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| errno(libc::EOVERFLOW))?;
+        let node = Node(self.next);
+        self.by_inode.insert(scoped_identity, node);
+        self.entries.insert(
+            node,
+            Entry {
+                aliases: vec![alias],
+                handle,
+                identity,
+                kind: kind(&stat)?,
+                export,
+            },
+        );
+        Ok(node)
+    }
+}
+
+impl UnixHost {
+    fn record(&self, entry: &Entry, stat: &libc::stat, content: bool) {
+        for alias in &entry.aliases {
+            match observed(stat, alias) {
+                Ok(seen) => self.recorder.touch(&alias.path, seen, content),
+                Err(err) => self.recorder.veto(format!(
+                    "overlay cannot observe {}: {err}",
+                    alias.path.display()
+                )),
+            }
+        }
+    }
+
+    fn snapshot(&self, alias: &Alias, stat: Option<&libc::stat>) -> Option<String> {
+        let Some(stat) = stat else {
+            return Some("a".into());
+        };
+        match kind(stat).ok()? {
+            Kind::File => {
+                let mut file = match open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0) {
+                    Ok(file) => file,
+                    Err(_) => {
+                        self.recorder.unplannable(format!(
+                            "could not read the prior for {}",
+                            alias.path.display()
+                        ));
+                        return None;
+                    }
+                };
+                let before = stat_fd(&file).ok()?;
+                if (before.st_dev, before.st_ino) != (stat.st_dev, stat.st_ino) {
+                    self.recorder
+                        .veto("overlay prior target changed during capture");
+                    return None;
+                }
+                let size = before.st_size.max(0) as u64;
+                if !self.recorder.reserve_prior(size) {
+                    return None;
+                }
+                let mut hasher = blake3::Hasher::new();
+                use std::io::Read;
+                let limit = size.saturating_add(1);
+                let mut reader = (&mut file).take(limit);
+                let read_ok = hasher.update_reader(&mut reader).is_ok();
+                if !read_ok || limit - reader.limit() != size {
+                    self.recorder
+                        .veto("overlay could not capture a stable file prior");
+                    return None;
+                }
+                let after = stat_fd(&file).ok()?;
+                if observed(&before, alias).ok()? != observed(&after, alias).ok()? {
+                    self.recorder.veto("overlay prior changed during capture");
+                    return None;
+                }
+                Some(crate::input::file_id(
+                    stat.st_mode & 0o111 != 0,
+                    hasher.finalize().to_hex().as_ref(),
+                ))
+            }
+            Kind::Dir => Some("d".into()),
+            Kind::Symlink => match read_link_at(&alias.parent, &alias.name) {
+                Ok(target) => match target.into_string() {
+                    Ok(target) => Some(format!("l:{target}")),
+                    Err(_) => {
+                        self.recorder
+                            .veto("overlay symlink target is not valid UTF-8");
+                        None
+                    }
+                },
+                Err(_) => {
+                    self.recorder
+                        .veto("overlay could not capture a symlink prior");
+                    None
+                }
+            },
+            _ => {
+                self.recorder
+                    .unplannable(format!("{} is a special file", alias.path.display()));
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn before_change(
+        &self,
+        alias: &Alias,
+        stat: Option<&libc::stat>,
+        parent: Option<(u64, u64)>,
+        created_dir: bool,
+    ) -> PendingChange {
+        if !self.recorder.was_written(&alias.path) {
+            let current = match stat {
+                Some(stat) => observed(stat, alias),
+                None => Ok(Seen::Absent),
+            };
+            match current {
+                Ok(current) => self.recorder.verify_before_change(&alias.path, &current),
+                Err(_) => self
+                    .recorder
+                    .veto("overlay could not verify an input before changing it"),
+            }
+        }
+        PendingChange {
+            path: alias.path.clone(),
+            prior: if self.recorder.was_written(&alias.path) {
+                None
+            } else {
+                self.snapshot(alias, stat)
+            },
+            inode: stat.map(|s| (s.st_dev as u64, s.st_ino)),
+            parent,
+            created_dir,
+        }
+    }
+
+    fn commit_changes(&self, changes: Vec<PendingChange>) {
+        for change in changes {
+            self.recorder.change(
+                &change.path,
+                change.prior,
+                change.inode,
+                change.parent,
+                change.created_dir,
+            );
+        }
+    }
+
+    fn commit_once(&self, changes: &mut Option<Vec<PendingChange>>) {
+        if let Some(changes) = changes.take() {
+            self.commit_changes(changes);
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn current(&self, entry: &Entry) -> io::Result<(libc::stat, Alias)> {
+        if let Some(alias) = entry
+            .aliases
+            .iter()
+            .find(|alias| alias.name.as_bytes() == b".")
+        {
+            return Ok((stat_fd(&alias.parent)?, alias.clone()));
+        }
+        for alias in &entry.aliases {
+            if let Ok(stat) = stat_at(&alias.parent, &alias.name) {
+                if (stat.st_dev as u64, stat.st_ino) == entry.identity {
+                    return Ok((stat, alias.clone()));
+                }
+            }
+        }
+        Err(errno(libc::ESTALE))
+    }
+
+    fn alias(parent: Directory, path: PathBuf, name: &OsStr) -> io::Result<Alias> {
+        Ok(Alias {
+            parent,
+            name: component(name)?,
+            path: path.join(name),
+        })
+    }
+}
+
+fn socket_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
+    let mut pipe = [0; 2];
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    if child == 0 {
+        unsafe {
+            libc::close(pipe[0]);
+            libc::umask((!mode & 0o777) as libc::mode_t);
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            let mut error = 0i32;
+            if fd < 0 || libc::fchdir(parent.as_raw_fd()) != 0 {
+                error = *errno_pointer();
+            } else {
+                let mut addr: libc::sockaddr_un = std::mem::zeroed();
+                addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                #[cfg(target_os = "macos")]
+                {
+                    addr.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+                }
+                let bytes = name.to_bytes_with_nul();
+                if bytes.len() > addr.sun_path.len() {
+                    error = libc::ENAMETOOLONG;
+                } else {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().cast(),
+                        addr.sun_path.as_mut_ptr(),
+                        bytes.len(),
+                    );
+                    if libc::bind(
+                        fd,
+                        (&addr as *const libc::sockaddr_un).cast(),
+                        std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        error = *errno_pointer();
+                    }
+                }
+            }
+            let _ = libc::write(
+                pipe[1],
+                (&error as *const i32).cast(),
+                std::mem::size_of::<i32>(),
+            );
+            libc::_exit(0);
+        }
+    }
+    unsafe {
+        libc::close(pipe[1]);
+    }
+    let mut code = 0i32;
+    let count = unsafe {
+        libc::read(
+            pipe[0],
+            (&mut code as *mut i32).cast(),
+            std::mem::size_of::<i32>(),
+        )
+    };
+    unsafe {
+        libc::close(pipe[0]);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+    }
+    if count != std::mem::size_of::<i32>() as isize {
+        return Err(errno(libc::EIO));
+    }
+    if code != 0 {
+        return Err(errno(code));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_pointer() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn errno_pointer() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+impl Host for UnixHost {
+    fn export_count(&self) -> u32 {
+        self.table.lock().unwrap().roots.len() as u32
+    }
+
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        let table = self.table.lock().unwrap();
+        let node = *table.roots.get(export as usize)?;
+        table
+            .entries
+            .get(&node)?
+            .aliases
+            .first()
+            .map(|alias| alias.path.clone())
+    }
+
+    fn root(&self, export: u32) -> Node {
+        self.table
+            .lock()
+            .unwrap()
+            .roots
+            .get(export as usize)
+            .copied()
+            .unwrap_or(Node(0))
+    }
+
+    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        self.lookup_entry(dir, name, true)
+    }
+
+    fn getattr(&self, node: Node) -> io::Result<Attr> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(node)?;
+        let stat = match self.current(entry) {
+            Ok((stat, _)) => stat,
+            Err(_) => stat_fd(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?)?,
+        };
+        self.record(entry, &stat, false);
+        attrs(&stat)
+    }
+
+    fn readlink(&self, node: Node) -> io::Result<OsString> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(node)?;
+        if entry.kind != Kind::Symlink {
+            return Err(errno(libc::EINVAL));
+        }
+        let (stat, alias) = self.current(entry)?;
+        self.record(entry, &stat, false);
+        read_link_at(&alias.parent, &alias.name)
+    }
+
+    fn read(&self, node: Node, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(node)?;
+        if entry.kind != Kind::File {
+            return Err(errno(libc::EINVAL));
+        }
+        let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
+        let stat = stat_fd(fd)?;
+        self.record(entry, &stat, true);
+        let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
+        let count = unsafe {
+            libc::pread(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                offset,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            count as usize,
+            offset as u64 + count as u64 >= stat.st_size.max(0) as u64,
+        ))
+    }
+
+    fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(node)?;
+        if entry.kind != Kind::File {
+            return Err(errno(libc::EINVAL));
+        }
+        let current = self.current(entry);
+        let stat = match &current {
+            Ok((stat, _)) => *stat,
+            Err(_) if entry.aliases.is_empty() => {
+                stat_fd(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?)?
+            }
+            Err(_) => return Err(errno(libc::ESTALE)),
+        };
+        let mut changes = Some(
+            entry
+                .aliases
+                .iter()
+                .map(|item| self.before_change(item, Some(&stat), None, false))
+                .collect(),
+        );
+        let file = match current {
+            Ok((_, alias)) => Arc::new(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?),
+            Err(_) => Arc::clone(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?),
+        };
+        let actual = stat_fd(&file)?;
+        if (actual.st_dev, actual.st_ino) != (stat.st_dev, stat.st_ino) {
+            self.recorder
+                .veto("overlay write target changed during open");
+            return Err(errno(libc::ESTALE));
+        }
+        let mut pos = 0usize;
+        let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
+        while pos < data.len() {
+            let off = offset
+                .checked_add(pos as libc::off_t)
+                .ok_or_else(|| errno(libc::EOVERFLOW))?;
+            let n = unsafe {
+                libc::pwrite(
+                    file.as_raw_fd(),
+                    data[pos..].as_ptr().cast(),
+                    data.len() - pos,
+                    off,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if n == 0 {
+                return Err(errno(libc::EIO));
+            }
+            self.commit_once(&mut changes);
+            pos += n as usize;
+        }
+        file.sync_all()?;
+        attrs(&stat_fd(&file)?)
+    }
+
+    fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(dir)?;
+        let (directory, path) = table.directory(dir)?;
+        let stat = stat_fd(&directory)?;
+        self.record(entry, &stat, false);
+        let mut entries = Vec::new();
+        let mut names = identity::Names::new();
+        for name in directory_names(&directory)? {
+            let alias = Self::alias(Arc::clone(&directory), path.clone(), &name)?;
+            if self.is_hidden(&alias.path) {
+                continue;
+            }
+            let child = match stat_at(&alias.parent, &alias.name) {
+                Ok(stat) => stat,
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(err) => return Err(err),
+            };
+            names.insert(name.as_bytes().into());
+            // Protocol entries need stable handles, assigned by lookup below outside this lock.
+            entries.push((name, child));
+        }
+        let seen = match observed(&stat, &entry.aliases[0])? {
+            Seen::Dir(seen) => seen,
+            _ => return Err(errno(libc::ENOTDIR)),
+        };
+        self.recorder.listing(&path, seen, names);
+        drop(table);
+        let mut result = Vec::with_capacity(entries.len());
+        for (name, _) in entries {
+            match self.lookup_entry(dir, &name, with_attrs) {
+                Ok((node, attr)) => result.push(DirEntry {
+                    name,
+                    node,
+                    kind: attr.kind,
+                    attr: with_attrs.then_some(attr),
+                }),
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                    self.recorder
+                        .veto("overlay directory changed while building a listing");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Arc::new(Listing { entries: result }))
+    }
+
+    fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr> {
+        let table = self.table.lock().unwrap();
+        let entry = table.get(node)?;
+        let (stat, alias) = self.current(entry)?;
+        let mut changes = Some(
+            entry
+                .aliases
+                .iter()
+                .map(|item| self.before_change(item, Some(&stat), None, false))
+                .collect(),
+        );
+        if let Some(mode) = set.mode {
+            if entry.kind == Kind::Symlink {
+                return Err(errno(libc::EOPNOTSUPP));
+            }
+            let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
+            if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.commit_once(&mut changes);
+        }
+        if (set.uid.is_some() || set.gid.is_some())
+            && unsafe {
+                libc::fchownat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    set.uid.unwrap_or(u32::MAX),
+                    set.gid.unwrap_or(u32::MAX),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if set.uid.is_some() || set.gid.is_some() {
+            self.commit_once(&mut changes);
+        }
+        if let Some(size) = set.size {
+            let file = open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?;
+            let size = libc::off_t::try_from(size).map_err(|_| errno(libc::EOVERFLOW))?;
+            if unsafe { libc::ftruncate(file.as_raw_fd(), size) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.commit_once(&mut changes);
+        }
+        if set.atime.is_some() || set.mtime.is_some() {
+            let times = [to_timespec(set.atime), to_timespec(set.mtime)];
+            if unsafe {
+                libc::utimensat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.commit_once(&mut changes);
+        }
+        attrs(&stat_at(&alias.parent, &alias.name)?)
+    }
+
+    fn create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+    ) -> io::Result<(Node, Attr)> {
+        let table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) {
+            return Err(errno(libc::EACCES));
+        }
+        let old = match stat_at(&alias.parent, &alias.name) {
+            Ok(stat) => Some(stat),
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(err) => return Err(err),
+        };
+        let parent_id = table.get(dir)?.identity;
+        let change = self.before_change(
+            &alias,
+            old.as_ref(),
+            Some(parent_id),
+            old.is_none() && matches!(kind, NewKind::Dir { .. }),
+        );
+        let mut created = old.is_none();
+        let result = match &kind {
+            NewKind::File { mode } => {
+                let flags = libc::O_CREAT
+                    | libc::O_WRONLY
+                    | if exclusive || old.is_none() {
+                        libc::O_EXCL
+                    } else {
+                        0
+                    };
+                match open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t) {
+                    Ok(file) => {
+                        if let Some(old) = &old {
+                            let current = stat_fd(&file)?;
+                            if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino) {
+                                self.recorder
+                                    .veto("overlay create target changed during open");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(err)
+                        if !exclusive
+                            && old.is_none()
+                            && err.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        self.recorder
+                            .veto("overlay create raced with another writer");
+                        created = false;
+                        open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0).map(drop)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            NewKind::Dir { mode } => syscall_result(unsafe {
+                libc::mkdirat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    *mode as libc::mode_t,
+                )
+            }),
+            NewKind::Fifo { mode } => syscall_result(unsafe {
+                libc::mkfifoat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    *mode as libc::mode_t,
+                )
+            }),
+            NewKind::Symlink { target } => {
+                let target = CString::new(target.as_bytes()).map_err(|_| errno(libc::EINVAL))?;
+                syscall_result(unsafe {
+                    libc::symlinkat(
+                        target.as_ptr(),
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                    )
+                })
+            }
+            NewKind::Socket { mode } => socket_at(&alias.parent, &alias.name, *mode),
+        };
+        result?;
+        if created {
+            self.commit_changes(vec![change]);
+        }
+        drop(table);
+        self.lookup(dir, name)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) {
+            return Err(errno(libc::EACCES));
+        }
+        let stat = stat_at(&alias.parent, &alias.name)?;
+        let change = self.before_change(&alias, Some(&stat), Some(table.get(dir)?.identity), false);
+        syscall_result(unsafe {
+            libc::unlinkat(
+                alias.parent.as_raw_fd(),
+                alias.name.as_ptr(),
+                if rmdir { libc::AT_REMOVEDIR } else { 0 },
+            )
+        })?;
+        self.commit_changes(vec![change]);
+        let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
+        if let Some(node) = table.by_inode.get(&identity).copied() {
+            let entry = table.entries.get_mut(&node).unwrap();
+            entry.aliases.retain(|item| item.path != alias.path);
+            if stat.st_nlink <= 1 || rmdir {
+                table.by_inode.remove(&identity);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            return Err(errno(libc::EXDEV));
+        }
+        let (source, source_path) = table.directory(from_dir)?;
+        let (target, target_path) = table.directory(to_dir)?;
+        let source = Self::alias(source, source_path, from)?;
+        let target = Self::alias(target, target_path, to)?;
+        if self.is_hidden(&source.path) || self.is_hidden(&target.path) {
+            return Err(errno(libc::EACCES));
+        }
+        let source_stat = stat_at(&source.parent, &source.name)?;
+        let target_stat = match stat_at(&target.parent, &target.name) {
+            Ok(stat) => Some(stat),
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(err) => return Err(err),
+        };
+        let source_change = self.before_change(
+            &source,
+            Some(&source_stat),
+            Some(table.get(from_dir)?.identity),
+            false,
+        );
+        let target_change = self.before_change(
+            &target,
+            target_stat.as_ref(),
+            Some(table.get(to_dir)?.identity),
+            false,
+        );
+        syscall_result(unsafe {
+            libc::renameat(
+                source.parent.as_raw_fd(),
+                source.name.as_ptr(),
+                target.parent.as_raw_fd(),
+                target.name.as_ptr(),
+            )
+        })?;
+        if target_stat.as_ref().is_some_and(|target| {
+            (target.st_dev, target.st_ino) == (source_stat.st_dev, source_stat.st_ino)
+        }) {
+            return Ok(());
+        }
+        self.commit_changes(vec![source_change, target_change]);
+        if let Some(replaced) = target_stat {
+            let identity = (
+                table.get(to_dir)?.export,
+                replaced.st_dev as u64,
+                replaced.st_ino,
+            );
+            if let Some(node) = table.by_inode.get(&identity).copied() {
+                table
+                    .entries
+                    .get_mut(&node)
+                    .unwrap()
+                    .aliases
+                    .retain(|a| a.path != target.path);
+                if replaced.st_nlink <= 1 {
+                    table.by_inode.remove(&identity);
+                }
+            }
+        }
+        let export = table.get(from_dir)?.export;
+        for entry in table.entries.values_mut() {
+            if entry.export != export {
+                continue;
+            }
+            for alias in &mut entry.aliases {
+                if alias.path == source.path {
+                    *alias = target.clone();
+                } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
+                    alias.path = target.path.join(suffix);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        let mut table = self.table.lock().unwrap();
+        if table.get(node)?.export != table.get(dir)?.export {
+            return Err(errno(libc::EXDEV));
+        }
+        let entry = table.get(node)?;
+        let (stat, source) = self.current(entry)?;
+        let (parent, path) = table.directory(dir)?;
+        let target = Self::alias(parent, path, name)?;
+        if self.is_hidden(&target.path) {
+            return Err(errno(libc::EACCES));
+        }
+        let mut changes: Vec<_> = entry
+            .aliases
+            .iter()
+            .map(|alias| self.before_change(alias, Some(&stat), None, false))
+            .collect();
+        changes.push(self.before_change(&target, None, Some(table.get(dir)?.identity), false));
+        syscall_result(unsafe {
+            libc::linkat(
+                source.parent.as_raw_fd(),
+                source.name.as_ptr(),
+                target.parent.as_raw_fd(),
+                target.name.as_ptr(),
+                0,
+            )
+        })?;
+        self.commit_changes(changes);
+        let updated = stat_at(&target.parent, &target.name)?;
+        table.entries.get_mut(&node).unwrap().aliases.push(target);
+        attrs(&updated)
+    }
+
+    #[allow(clippy::useless_conversion)]
+    fn statfs(&self) -> io::Result<Statfs> {
+        let table = self.table.lock().unwrap();
+        let root = *table.roots.first().ok_or_else(|| errno(libc::EINVAL))?;
+        let (dir, _) = table.directory(root)?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stat = unsafe { stat.assume_init() };
+        Ok(Statfs {
+            total_bytes: u64::from(stat.f_blocks).saturating_mul(stat.f_frsize),
+            free_bytes: u64::from(stat.f_bfree).saturating_mul(stat.f_frsize),
+            avail_bytes: u64::from(stat.f_bavail).saturating_mul(stat.f_frsize),
+            total_files: u64::from(stat.f_files),
+            free_files: u64::from(stat.f_ffree),
+        })
+    }
+}
+
+fn syscall_result(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn to_timespec(time: Option<SystemTime>) -> libc::timespec {
+    let Some(time) = time else {
+        return libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        };
+    };
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => libc::timespec {
+            tv_sec: d.as_secs() as libc::time_t,
+            tv_nsec: d.subsec_nanos() as _,
+        },
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                libc::timespec {
+                    tv_sec: -(d.as_secs() as libc::time_t),
+                    tv_nsec: 0,
+                }
+            } else {
+                libc::timespec {
+                    tv_sec: -(d.as_secs() as libc::time_t) - 1,
+                    tv_nsec: (1_000_000_000 - d.subsec_nanos()) as _,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use crate::ignore::Ignore;
+    use crate::pathutil::Physical;
+    use crate::run::build_inputs;
+    use std::collections::BTreeSet;
+    use std::fs::hard_link;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-overlay-host-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+        fn host(&self) -> UnixHost {
+            UnixHost::new(std::slice::from_ref(&self.0), []).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn observed_inputs_match_identify_for_files_links_and_directories() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("data"), b"the data").unwrap();
+        hard_link(f.0.join("data"), f.0.join("hard")).unwrap();
+        symlink("data", f.0.join("link")).unwrap();
+        std::fs::create_dir(f.0.join("folder")).unwrap();
+        std::fs::write(f.0.join("folder/inside"), b"child").unwrap();
+        let fifo = CString::new(f.0.join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let host = f.host();
+        let root = host.root(0);
+        for name in ["data", "hard", "link", "folder", "pipe"] {
+            host.lookup(root, OsStr::new(name)).unwrap();
+        }
+        assert!(host.lookup(root, OsStr::new("missing")).is_err());
+        let (folder, _) = host.lookup(root, OsStr::new("folder")).unwrap();
+        drop(host.list(folder, false).unwrap());
+        host.lookup(folder, OsStr::new("inside")).unwrap();
+        let trace = host.finish();
+        let mut physical = Physical::new(&f.0, &f.0);
+        let (inputs, _) = build_inputs(
+            &f.0,
+            &mut physical,
+            &trace,
+            &Ignore::new(&[], None, &[]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let actual: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.path.clone(), input.id.clone()))
+            .collect();
+        let expected: Vec<_> = ["data", "folder", "folder/inside", "hard", "link", "missing"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    crate::input::identify(&f.0.join(name), true, name == "folder").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(trace.touched.contains_key(&f.0.join("pipe")));
+        assert_eq!(
+            trace.listings[&f.0.join("folder")]
+                .names
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn writes_save_only_the_first_prior() {
+        let f = Fixture::new();
+        let path = f.0.join("data");
+        std::fs::write(&path, b"initial").unwrap();
+        let expected = crate::input::identify(&path, true, false).unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("data")).unwrap();
+        host.write(node, 0, b"first").unwrap();
+        host.write(node, 0, b"again").unwrap();
+        let trace = host.finish();
+        assert_eq!(trace.priors["data"], expected);
+        assert_eq!(std::fs::read(path).unwrap(), b"againal");
+    }
+
+    #[test]
+    fn outside_mutation_refuses_recording() {
+        let f = Fixture::new();
+        let path = f.0.join("data");
+        std::fs::write(&path, b"initial").unwrap();
+        let host = f.host();
+        host.lookup(host.root(0), OsStr::new("data")).unwrap();
+        std::fs::write(&path, b"outside change").unwrap();
+        let trace = host.finish();
+        let mut physical = Physical::new(&f.0, &f.0);
+        assert!(build_inputs(
+            &f.0,
+            &mut physical,
+            &trace,
+            &Ignore::new(&[], None, &[]),
+            &BTreeSet::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn outside_mutation_before_own_write_still_vetoes() {
+        let f = Fixture::new();
+        let path = f.0.join("data");
+        std::fs::write(&path, b"initial").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("data")).unwrap();
+        std::fs::write(&path, b"outside change").unwrap();
+        host.write(node, 0, b"own write").unwrap();
+        let trace = host.finish();
+        assert!(trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("changed before write")));
+    }
+
+    #[test]
+    fn listing_records_snapshot_even_if_client_never_reads_it() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/a"), b"").unwrap();
+        std::fs::write(f.0.join("dir/b"), b"").unwrap();
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        drop(host.list(dir, true).unwrap());
+        let trace = host.finish();
+        let names = trace.listings[&f.0.join("dir")].names.as_ref().unwrap();
+        assert!(names.contains(b"a".as_slice()) && names.contains(b"b".as_slice()));
+        assert!(trace.touched[&f.0.join("dir/a")].read);
+        assert!(trace.touched[&f.0.join("dir/b")].read);
+    }
+
+    #[test]
+    fn names_only_listing_does_not_claim_entry_attributes_were_read() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/a"), b"").unwrap();
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        drop(host.list(dir, false).unwrap());
+        let trace = host.finish();
+        assert!(trace.listings[&f.0.join("dir")]
+            .names
+            .as_ref()
+            .unwrap()
+            .contains(b"a".as_slice()));
+        assert!(!trace.touched.contains_key(&f.0.join("dir/a")));
+    }
+
+    #[test]
+    fn hidden_entry_causes_current_input_validator_to_veto() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/visible"), b"").unwrap();
+        std::fs::write(f.0.join("dir/hidden"), b"").unwrap();
+        let hidden = f.0.join("dir/hidden");
+        let host =
+            UnixHost::new(std::slice::from_ref(&f.0), [PathBuf::from("dir/hidden")]).unwrap();
+        assert!(host.hidden().contains(&hidden));
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        let listing = host.list(dir, false).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "visible");
+        let trace = host.finish();
+        let mut physical = Physical::new(&f.0, &f.0);
+        assert!(build_inputs(
+            &f.0,
+            &mut physical,
+            &trace,
+            &Ignore::new(&[], None, &[]),
+            &BTreeSet::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn failed_create_does_not_classify_an_input_as_output() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("data"), b"input").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        host.lookup(root, OsStr::new("data")).unwrap();
+        assert!(host
+            .create(
+                root,
+                OsStr::new("data"),
+                NewKind::File { mode: 0o600 },
+                true
+            )
+            .is_err());
+        let trace = host.finish();
+        assert!(!trace.written.contains(&f.0.join("data")));
+        let mut physical = Physical::new(&f.0, &f.0);
+        let (inputs, _) = build_inputs(
+            &f.0,
+            &mut physical,
+            &trace,
+            &Ignore::new(&[], None, &[]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(inputs.iter().any(|input| input.path == "data"));
+    }
+
+    #[test]
+    fn open_file_remains_readable_and_writable_after_unlink() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("data"), b"input").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("data")).unwrap();
+        host.remove(root, OsStr::new("data"), false).unwrap();
+        host.write(node, 0, b"other").unwrap();
+        let mut buffer = [0u8; 5];
+        assert_eq!(host.read(node, 0, &mut buffer).unwrap().0, 5);
+        assert_eq!(&buffer, b"other");
+    }
+
+    #[test]
+    fn namespace_and_attribute_operations_write_through() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host
+            .create(root, OsStr::new("dir"), NewKind::Dir { mode: 0o700 }, true)
+            .unwrap();
+        let (file, _) = host
+            .create(dir, OsStr::new("file"), NewKind::File { mode: 0o600 }, true)
+            .unwrap();
+        host.write(file, 0, b"hello").unwrap();
+        host.setattr(
+            file,
+            &SetAttr {
+                mode: Some(0o640),
+                size: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        host.link(file, dir, OsStr::new("hard")).unwrap();
+        let (hard, _) = host.lookup(dir, OsStr::new("hard")).unwrap();
+        assert_eq!(file, hard);
+        host.rename(dir, OsStr::new("file"), root, OsStr::new("moved"))
+            .unwrap();
+        host.create(
+            root,
+            OsStr::new("sym"),
+            NewKind::Symlink {
+                target: OsString::from("moved"),
+            },
+            true,
+        )
+        .unwrap();
+        host.create(
+            root,
+            OsStr::new("fifo"),
+            NewKind::Fifo { mode: 0o600 },
+            true,
+        )
+        .unwrap();
+        host.create(
+            root,
+            OsStr::new("sock"),
+            NewKind::Socket { mode: 0o600 },
+            true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(f.0.join("moved")).unwrap(), b"hel");
+        assert_eq!(
+            std::fs::read_link(f.0.join("sym")).unwrap(),
+            Path::new("moved")
+        );
+        assert_eq!(host.getattr(file).unwrap().mode, 0o640);
+        host.remove(root, OsStr::new("sock"), false).unwrap();
+        host.remove(root, OsStr::new("fifo"), false).unwrap();
+    }
+
+    #[test]
+    fn exports_have_distinct_nodes_canonical_paths_and_boundaries() {
+        let f = Fixture::new();
+        let checkout = f.0.join("checkout");
+        let tools = f.0.join("tools");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(checkout.join("file"), b"shared").unwrap();
+        hard_link(checkout.join("file"), tools.join("file")).unwrap();
+        std::fs::write(checkout.join("state"), b"hidden").unwrap();
+        std::fs::write(tools.join("state"), b"hidden").unwrap();
+        symlink("tools", f.0.join("tool-alias")).unwrap();
+        let host = UnixHost::new(
+            &[checkout.clone(), f.0.join("tool-alias"), checkout.clone()],
+            [PathBuf::from("state")],
+        )
+        .unwrap();
+        assert_eq!(host.export_count(), 3);
+        assert_eq!(host.export_path(0), Some(checkout.clone()));
+        assert_eq!(host.export_path(1), Some(tools.clone()));
+        assert_eq!(host.export_path(2), Some(checkout.clone()));
+        assert_eq!(host.export_path(3), None);
+        assert_ne!(host.root(0), host.root(1));
+        assert_ne!(host.root(0), host.root(2));
+        let (first, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        let (second, _) = host.lookup(host.root(1), OsStr::new("file")).unwrap();
+        let (third, _) = host.lookup(host.root(2), OsStr::new("file")).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(
+            host.rename(
+                host.root(0),
+                OsStr::new("file"),
+                host.root(1),
+                OsStr::new("moved")
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert_eq!(
+            host.link(first, host.root(1), OsStr::new("linked"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert!(host.lookup(host.root(0), OsStr::new("state")).is_err());
+        assert!(host.lookup(host.root(1), OsStr::new("state")).is_err());
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&checkout.join("file")));
+        assert!(trace.touched.contains_key(&tools.join("file")));
+        assert!(!trace.touched.contains_key(&f.0.join("tool-alias/file")));
+        assert!(!trace.touched.contains_key(&checkout.join("state")));
+        assert!(!trace.touched.contains_key(&tools.join("state")));
+    }
+}
+
+impl UnixHost {
+    fn lookup_entry(&self, dir: Node, name: &OsStr, record: bool) -> io::Result<(Node, Attr)> {
+        let mut table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) {
+            return Err(errno(libc::ENOENT));
+        }
+        let stat = match stat_at(&alias.parent, &alias.name) {
+            Ok(stat) => stat,
+            Err(err) => {
+                if record && matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
+                {
+                    self.recorder.touch(&alias.path, Seen::Absent, false);
+                }
+                return Err(err);
+            }
+        };
+        let handle = match kind(&stat)? {
+            Kind::Dir => Some(Arc::new(open_at(
+                &alias.parent,
+                &alias.name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )?)),
+            Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
+                .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
+                .ok()
+                .map(Arc::new),
+            _ => None,
+        };
+        if let Some(fd) = &handle {
+            let opened = stat_fd(fd)?;
+            if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+                self.recorder.veto("overlay entry changed during lookup");
+                return Err(errno(libc::ESTALE));
+            }
+        }
+        let export = table.get(dir)?.export;
+        let node = table.intern(alias, stat, handle, export)?;
+        if record {
+            self.record(table.get(node)?, &stat, false);
+        }
+        Ok((node, attrs(&stat)?))
+    }
+}
