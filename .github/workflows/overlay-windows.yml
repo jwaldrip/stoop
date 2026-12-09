@@ -34,4 +34,4 @@ jobs:
         run: cargo build --locked --bin stoop
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
-        run: cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'

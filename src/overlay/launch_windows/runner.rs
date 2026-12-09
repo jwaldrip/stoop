@@ -1,5 +1,5 @@
 use std::ffi::{c_void, OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -32,6 +32,9 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLogicalDrives() -> u32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 fn build_number() -> io::Result<u32> {
@@ -173,14 +176,31 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         Command::new(std::env::current_exe().map_err(|e| error(e, false, false, None))?);
     guard_command
         .arg("__overlay_windows_guard")
+        .arg(std::process::id().to_string())
         .args(&roots)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(0x0100_0000);
     let mut guard = guard_command
         .spawn()
         .map_err(|e| error(e, false, false, None))?;
+    let mut ready = [0u8; 1];
+    let armed = guard
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing watchdog readiness pipe"))
+        .and_then(|mut output| output.read_exact(&mut ready));
+    if armed.is_err() || ready != [b'R'] {
+        let _ = guard.kill();
+        let _ = guard.wait();
+        return Err(error(
+            io::Error::other("overlay watchdog did not arm"),
+            false,
+            false,
+            None,
+        ));
+    }
     let setup = (|| -> io::Result<()> {
         for (index, root) in roots.iter().enumerate() {
             if guard.try_wait()?.is_some() {
@@ -250,13 +270,49 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     result.map_err(|e| error(e, child_started, false, None))
 }
 
-/// Watch the inherited pipe. EOF means the parent exited or completed its command.
+/// Wait on the parent's process handle or control-pipe EOF, then restore all roots.
 pub(crate) fn guard_main(args: &[OsString]) -> i32 {
-    let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
+    let Some(pid) = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.parse::<u32>().ok())
+    else {
+        return 1;
+    };
+    let roots: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+    let parent = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+    if parent.is_null() {
+        return if roots
+            .iter()
+            .rev()
+            .all(|root| recovery::restore(root, true).is_ok())
+        {
+            0
+        } else {
+            1
+        };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let parent_handle = parent as usize;
+    let process_tx = tx.clone();
+    std::thread::spawn(move || {
+        let handle = parent_handle as *mut c_void;
+        let result = unsafe { WaitForSingleObject(handle, u32::MAX) } == 0;
+        unsafe { CloseHandle(handle) };
+        let _ = process_tx.send(result);
+    });
+    std::thread::spawn(move || {
+        let mut input = Vec::new();
+        let _ = tx.send(io::stdin().read_to_end(&mut input).is_ok());
+    });
+    if io::stdout()
+        .write_all(b"R")
+        .and_then(|()| io::stdout().flush())
+        .is_err()
+        || rx.recv() != Ok(true)
+    {
         return 1;
     }
-    let roots: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     for root in roots.iter().rev() {
         if recovery::restore(root, true).is_err() {
             return 1;
