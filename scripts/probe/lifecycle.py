@@ -17,7 +17,7 @@ TRACERS = {'ptrace': 'ptrace-seccomp', 'overlay': 'overlay-nfs'}
 
 def environment(home=None):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('STOOP_', 'GIT_'))}
+           if not k.startswith(('STOOP_', 'GIT_', 'CARGO_', 'RUSTUP_'))}
     if home is not None:
         env['HOME'] = str(home)
         env['XDG_CONFIG_HOME'] = str(home / 'xdg')
@@ -169,7 +169,7 @@ def oid(binary):
         result['observers'][mode] = {'provenance': p['provenance'], 'input': item,
                                      'inputs': len(p['inputs']),
                                      'inputs_with_oid': sum(bool(i.get('oid')) for i in p['inputs'])}
-        if mode == 'ptrace' and item.get('oid') != expected:
+        if mode == 'ptrace' and item.get('oid') != f'sha1:{expected}':
             raise RuntimeError(f'ptrace positive control did not record the expected OID: {item}')
         shutil.copytree(store, RESULTS / ('oid-store-' + mode))
     (RESULTS / 'oid.json').write_text(json.dumps(result, indent=2) + '\n')
@@ -189,17 +189,21 @@ def stock(binary):
         raise RuntimeError('stock runner command did not execute')
     proof_path = store / 'proofs' / 'stock.json'
     tracer = proof(store, 'stock', 'overlay-nfs')['provenance']['tracer'] if proof_path.exists() else None
-    library = TEMP / 'trace-mount.so'
-    execute(['cc', '-shared', '-fPIC', '-O2', '-o', str(library),
-             str(WORKSPACE / 'scripts/probe/trace_mount.c'), '-ldl'], cwd=WORKSPACE,
-            env=env, log=RESULTS / 'stock-trace-build.log')
-    traced = ['sudo', '-n', 'env', f'LD_PRELOAD={library}', f'HOME={env["HOME"]}',
-              f'PATH={env["PATH"]}', str(binary), 'run', '--no-record', '--root', str(WORKSPACE),
-              '--store', str(TEMP / 'stock-trace-store'), '--observer', 'overlay', '--', '/usr/bin/true']
-    _, diagnostic = execute(traced, cwd=WORKSPACE, env=env, log=RESULTS / 'stock-raw-mount.log')
-    raw = [line for line in diagnostic.splitlines() if line.startswith('RAW_NFS_MOUNT ')]
-    if not raw:
-        raise RuntimeError('raw mount diagnostic did not intercept an NFS mount')
+    raw = [line for line in output.splitlines() if 'mounted NFS with mount(2)' in line]
+    diagnostic = ''
+    if not raw or tracer != 'overlay-nfs':
+        library = TEMP / 'trace-mount.so'
+        execute(['cc', '-shared', '-fPIC', '-O2', '-o', str(library),
+                 str(WORKSPACE / 'scripts/probe/trace_mount.c'), '-ldl'], cwd=WORKSPACE,
+                env=env, log=RESULTS / 'stock-trace-build.log')
+        traced = ['sudo', '-n', 'env', f'LD_PRELOAD={library}', f'HOME={env["HOME"]}',
+                  f'PATH={env["PATH"]}', str(binary), 'run', '--root', str(WORKSPACE),
+                  '--store', str(TEMP / 'stock-trace-store'), '--key', 'stock-diagnostic',
+                  '--observer', 'overlay', '--', '/usr/bin/true']
+        _, diagnostic = execute(traced, cwd=WORKSPACE, env=env, log=RESULTS / 'stock-raw-mount.log')
+        raw = [line for line in diagnostic.splitlines() if line.startswith('RAW_NFS_MOUNT ')]
+        if not raw:
+            raise RuntimeError('raw mount diagnostic did not intercept an NFS mount')
     result = {'nfs_common_query_exit': query.returncode, 'nfs_common_status': package,
               'mount_nfs': shutil.which('mount.nfs', path=env['PATH']),
               'normal_tracer': tracer, 'normal_output': output, 'raw_mount_calls': raw,
