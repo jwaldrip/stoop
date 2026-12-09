@@ -13,6 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{marker, read_message, write_message, Finished, Report, Request, CONTROL_TIMEOUT};
@@ -20,6 +21,34 @@ use super::{marker, read_message, write_message, Finished, Report, Request, CONT
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_MS: i32 = 50;
+
+static GUARD_SIGNALS: AtomicU32 = AtomicU32::new(0);
+static GUARD_FIRST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn remember_signal(signal: i32) {
+    let _ = GUARD_FIRST_SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+    GUARD_SIGNALS.fetch_or(super::signal_bit(signal), Ordering::SeqCst);
+}
+
+fn install_signals() -> io::Result<()> {
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigemptyset(&mut mask) };
+    for signal in super::FORWARDED_SIGNALS {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = remember_signal as *const () as usize;
+        unsafe {
+            libc::sigfillset(&mut action.sa_mask);
+            libc::sigaddset(&mut mask, signal);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    if unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 struct MountInfo {
@@ -185,6 +214,12 @@ fn root_locks(roots: &[PathBuf]) -> io::Result<Vec<File>> {
 }
 
 fn owner_state(control: &UnixStream, cancel: bool) -> io::Result<()> {
+    if cancel && GUARD_SIGNALS.load(Ordering::SeqCst) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "FUSE setup interrupted by signal",
+        ));
+    }
     let mut byte = 0u8;
     let result = unsafe {
         libc::recv(
@@ -580,10 +615,8 @@ fn mount_one(
     let before: HashSet<_> = mountinfo()?.into_iter().map(|entry| entry.id).collect();
     let (mut helper, comm) = spawn_mount(binary, root)?;
     let received = receive_mount_fd(control, &mut helper, &comm);
-    if received.is_err() {
-        if stop_helper(&mut helper).is_err() {
-            *uncertain = true;
-        }
+    if received.is_err() && stop_helper(&mut helper).is_err() {
+        *uncertain = true;
     }
     let candidate = match mountinfo().and_then(|entries| new_mount(&entries, &before, root, uid)) {
         Ok(candidate) => candidate,
@@ -698,10 +731,7 @@ fn processes() -> io::Result<HashMap<i32, Process>> {
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(error) => return Err(error),
         }
     }
@@ -895,12 +925,35 @@ fn run_command(
     }
     let read_end = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
     let write_end = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+    if owner_state(control, false).is_err() {
+        return (None, None, true);
+    }
+    let signal = GUARD_FIRST_SIGNAL.load(Ordering::SeqCst);
+    if signal != 0 {
+        return (Some(signal), None, false);
+    }
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return (None, Some(io::Error::last_os_error().to_string()), false);
     }
     if pid == 0 {
         drop(read_end);
+        for signal in super::FORWARDED_SIGNALS {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = libc::SIG_DFL;
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                    let errno = *libc::__errno_location();
+                    libc::write(
+                        write_end.as_raw_fd(),
+                        (&errno as *const i32).cast(),
+                        std::mem::size_of::<i32>(),
+                    );
+                    libc::_exit(127);
+                }
+            }
+        }
         if unsafe { libc::setpgid(0, 0) } != 0 {
             let errno = unsafe { *libc::__errno_location() };
             unsafe {
@@ -942,6 +995,19 @@ fn run_command(
         if owner_state(control, false).is_err() {
             abandoned = true;
             break;
+            if unsafe { libc::getpgid(pid) } == pid {
+                let pending = GUARD_SIGNALS.swap(0, Ordering::SeqCst);
+                for signal in super::FORWARDED_SIGNALS {
+                    if pending & super::signal_bit(signal) != 0
+                        && unsafe { libc::kill(-pid, signal) } != 0
+                    {
+                        let failure = io::Error::last_os_error();
+                        if failure.raw_os_error() != Some(libc::ESRCH) {
+                            error = Some(failure.to_string());
+                        }
+                    }
+                }
+            }
         }
         let mut raw = 0;
         let rc = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
@@ -1001,12 +1067,14 @@ fn guard(mut control: UnixStream) -> i32 {
     let mut locks = Vec::new();
     let mut binary = None;
     let result: io::Result<()> = (|| {
+        install_signals()?;
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
         control.set_read_timeout(Some(CONTROL_TIMEOUT))?;
         control.set_write_timeout(Some(CONTROL_TIMEOUT))?;
         let req: Request = read_message(&mut control)?;
+        owner_state(&control, true)?;
         let _ = command(&req)?;
         let roots: Vec<_> = req
             .roots
@@ -1014,6 +1082,7 @@ fn guard(mut control: UnixStream) -> i32 {
             .map(|root| PathBuf::from(OsString::from_vec(root.clone())))
             .collect();
         locks = root_locks(&roots)?;
+        owner_state(&control, true)?;
         binary = Some(open_fusermount()?);
         let helper = binary.as_ref().unwrap();
         for root in &roots {
@@ -1043,6 +1112,12 @@ fn guard(mut control: UnixStream) -> i32 {
         owner_ack(&mut control, b'D')?;
         Ok(())
     })();
+    if !started && status.is_none() {
+        let signal = GUARD_FIRST_SIGNAL.load(Ordering::SeqCst);
+        if signal != 0 {
+            status = Some(signal);
+        }
+    }
     let cleanup = match binary.as_ref() {
         Some(helper) => teardown(helper, &mut mounts, uid),
         None => Ok(()),

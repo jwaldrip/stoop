@@ -2,12 +2,13 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,141 @@ mod guard;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+const FORWARDED_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
+static SIGNAL_PIDFD: AtomicI32 = AtomicI32::new(-1);
+static FIRST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+fn signal_bit(signal: i32) -> u32 {
+    match signal {
+        libc::SIGINT => 1,
+        libc::SIGTERM => 2,
+        libc::SIGHUP => 4,
+        _ => 0,
+    }
+}
+
+fn deliver_pending(fd: i32) {
+    let pending = PENDING_SIGNALS.swap(0, Ordering::SeqCst);
+    for signal in FORWARDED_SIGNALS {
+        if pending & signal_bit(signal) != 0 {
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+        }
+    }
+}
+
+extern "C" fn forward_to_guard(signal: i32) {
+    ACTIVE_HANDLERS.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let errno = *libc::__errno_location();
+        let _ = FIRST_SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        PENDING_SIGNALS.fetch_or(signal_bit(signal), Ordering::SeqCst);
+        let fd = SIGNAL_PIDFD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            deliver_pending(fd);
+        }
+        *libc::__errno_location() = errno;
+    }
+    ACTIVE_HANDLERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+struct SignalGuard {
+    _lock: MutexGuard<'static, ()>,
+    previous: Vec<(i32, libc::sigaction)>,
+    pidfd: Option<OwnedFd>,
+    restored: bool,
+}
+
+impl SignalGuard {
+    fn install() -> io::Result<Self> {
+        let lock = SIGNAL_LOCK.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another FUSE launch owns signal forwarding",
+            )
+        })?;
+        FIRST_SIGNAL.store(0, Ordering::SeqCst);
+        PENDING_SIGNALS.store(0, Ordering::SeqCst);
+        SIGNAL_PIDFD.store(-1, Ordering::SeqCst);
+        let mut signals = Self {
+            _lock: lock,
+            previous: Vec::new(),
+            pidfd: None,
+            restored: false,
+        };
+        for signal in FORWARDED_SIGNALS {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = forward_to_guard as *const () as usize;
+            unsafe { libc::sigfillset(&mut action.sa_mask) };
+            let mut old = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            signals.previous.push((signal, old));
+        }
+        Ok(signals)
+    }
+
+    fn attach(&mut self, child: &Child) -> io::Result<()> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.pidfd = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        SIGNAL_PIDFD.store(fd, Ordering::SeqCst);
+        deliver_pending(fd);
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        SIGNAL_PIDFD.store(-1, Ordering::SeqCst);
+        for (signal, action) in &self.previous {
+            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
+        }
+        while ACTIVE_HANDLERS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        self.pidfd.take();
+        self.restored = true;
+    }
+
+    fn finish(
+        mut self,
+        mut result: Result<ExitStatus, LaunchError>,
+    ) -> Result<ExitStatus, LaunchError> {
+        self.restore();
+        let signal = FIRST_SIGNAL.swap(0, Ordering::SeqCst);
+        if let Err(error) = &mut result {
+            if signal != 0 && !error.child_started {
+                error.child_started = true;
+                if error.status.is_none() {
+                    error.status = Some(ExitStatus::from_raw(signal));
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
 
 // Each M is followed by a single SCM_RIGHTS message with fdpass's F marker. G
 // finishes setup. R authorizes the command, X cancels setup, T carries its raw
@@ -192,6 +328,30 @@ fn cancel_setup(mut stream: UnixStream, child: &mut Child, error: io::Error) -> 
 }
 
 pub(crate) fn launch(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
+    let mut signals = match SignalGuard::install() {
+        Ok(signals) => signals,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(failure(error, false, false, None));
+        }
+        Err(error) => {
+            let signal = FIRST_SIGNAL.swap(0, Ordering::SeqCst);
+            return Err(failure(
+                error,
+                signal != 0,
+                false,
+                (signal != 0).then_some(signal),
+            ));
+        }
+    };
+    let result = launch_with_signals(spec, host, &mut signals);
+    signals.finish(result)
+}
+
+fn launch_with_signals(
+    spec: &LaunchSpec,
+    host: Arc<dyn Host>,
+    signals: &mut SignalGuard,
+) -> Result<ExitStatus, LaunchError> {
     let req = request(spec).map_err(|e| failure(e, false, false, None))?;
     if req.roots.len() != host.export_count() as usize {
         return Err(failure(
@@ -216,8 +376,18 @@ pub(crate) fn launch(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatu
     let executable = std::env::current_exe().map_err(|e| failure(e, false, false, None))?;
     let mut command = Command::new(executable);
     command.arg("__fuse_guard").arg(guard_fd.to_string());
+    let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut blocked);
+        for signal in FORWARDED_SIGNALS {
+            libc::sigaddset(&mut blocked, signal);
+        }
+    }
     unsafe {
         command.pre_exec(move || {
+            if libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -232,6 +402,11 @@ pub(crate) fn launch(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatu
         .spawn()
         .map_err(|e| failure(e, false, false, None))?;
     drop(guard_stream);
+    if let Err(error) = signals.attach(&child) {
+        drop(stream);
+        let confirmed = wait_guard(&mut child).is_ok();
+        return Err(failure(error, false, !confirmed, None));
+    }
     if let Err(error) = write_message(&mut stream, &req) {
         return Err(cancel_setup(stream, &mut child, error));
     }
