@@ -81,8 +81,8 @@ def prepare(source, seed, workloads=WORKLOADS):
         npm_command = shutil.which("npm")
         if not npm_command:
             raise RuntimeError("npm is unavailable")
-        run([npm_command, "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
-        run([npm_command, "ci", "--no-audit", "--no-fund"], npm)
+        run([npm_command, "--logs-max=0", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
+        run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], npm)
         shutil.rmtree(npm / "node_modules")
     if "pytest" in workloads:
         trial_file = source / ".github/pytest-trial/driver.py"

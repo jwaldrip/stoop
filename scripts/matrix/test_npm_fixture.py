@@ -34,8 +34,15 @@ class NpmFixtureTests(unittest.TestCase):
             check = subprocess.run(control, cwd=project, env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
             self.assertEqual(check.returncode, 0, check.stdout)
+            self.assertGreater(len(list(logs.iterdir())), 1, "npm's normal logging should change the directory")
+            warm = [shutil.which("npm"), "--logs-max=0", "ci", "--offline", "--no-audit", "--no-fund"]
+            if os.name == "nt":
+                warm = [env.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline(warm)]
+            prepared = subprocess.run(warm, cwd=project, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(prepared.returncode, 0, prepared.stdout)
             before = sorted(path.name for path in logs.iterdir())
-            self.assertGreater(len(before), 1, "npm's normal logging should change the directory")
+            self.assertEqual(before, ["existing.log"])
             process = subprocess.run([sys.executable, str(script), "npm"], cwd=project, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             self.assertEqual(process.returncode, 0, process.stdout)
