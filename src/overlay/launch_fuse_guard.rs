@@ -235,9 +235,16 @@ fn poll_fd(fd: RawFd, timeout: i32) -> io::Result<i16> {
     }
 }
 
-fn wait_child(child: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+fn wait_child(
+    child: &mut Child,
+    timeout: Duration,
+    control: Option<&UnixStream>,
+) -> io::Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
+        if let Some(control) = control {
+            owner_state(control, true)?;
+        }
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
@@ -259,25 +266,63 @@ fn stop_helper(child: &mut Child) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    wait_child(child, CLEANUP_TIMEOUT).map(|_| ())
+    wait_child(child, CLEANUP_TIMEOUT, None).map(|_| ())
 }
 
-fn unmount(id: u64, root: &Path, uid: u32) -> io::Result<()> {
+// Resolve and open the helper before covering any PATH entry with FUSE.
+fn open_fusermount() -> io::Result<File> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join("fusermount3");
+        let Ok(name) = CString::new(candidate.as_os_str().as_bytes()) else {
+            continue;
+        };
+        if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+            continue;
+        }
+        if let Ok(file) = File::open(&candidate) {
+            if file.metadata()?.is_file() {
+                return Ok(file);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "fusermount3 not found",
+    ))
+}
+
+fn helper_command(binary: &File) -> Command {
+    Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
+}
+
+fn unmount(
+    binary: &File,
+    id: u64,
+    root: &Path,
+    uid: u32,
+    control: Option<&UnixStream>,
+) -> io::Result<()> {
     let entries = mountinfo()?;
     if !topmost(&entries, id, root, uid) {
         return Err(io::Error::other("FUSE mount changed or is covered"));
     }
-    let mut child = Command::new("fusermount3")
+    let mut child = helper_command(binary)
         .args(["-u", "-z", "--"])
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let status = match wait_child(&mut child, CLEANUP_TIMEOUT) {
+    let status = match wait_child(&mut child, CLEANUP_TIMEOUT, control) {
         Ok(status) => status,
         Err(error) => {
-            let _ = stop_helper(&mut child);
+            if stop_helper(&mut child).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "FUSE unmount helper could not be reaped",
+                ));
+            }
             return Err(error);
         }
     };
@@ -290,8 +335,42 @@ fn unmount(id: u64, root: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn stop_probe(pid: i32) -> io::Result<()> {
+    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+    if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "FUSE stat probe could not be killed",
+        ));
+    }
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Ok(());
+        }
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("FUSE stat probe could not be reaped: {error}"),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FUSE stat probe could not be reaped",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
+    }
+}
+
 // Probe in a child so an unresponsive live FUSE connection cannot hang startup.
-fn stat_errno(root: &Path) -> io::Result<Option<i32>> {
+fn stat_errno(root: &Path, control: Option<&UnixStream>) -> io::Result<Option<i32>> {
     let path = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in FUSE root"))?;
     let pid = unsafe { libc::fork() };
@@ -309,6 +388,12 @@ fn stat_errno(root: &Path) -> io::Result<Option<i32>> {
     }
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     loop {
+        if let Some(control) = control {
+            if let Err(error) = owner_state(control, true) {
+                stop_probe(pid)?;
+                return Err(error);
+            }
+        }
         let mut status = 0;
         let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if rc == pid {
@@ -319,12 +404,17 @@ fn stat_errno(root: &Path) -> io::Result<Option<i32>> {
             return Ok(if code == 0 { None } else { Some(code) });
         }
         if rc < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("FUSE stat probe state is unknown: {error}"),
+            ));
         }
         if Instant::now() >= deadline {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
+            stop_probe(pid)?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "FUSE stat probe did not exit",
@@ -334,7 +424,7 @@ fn stat_errno(root: &Path) -> io::Result<Option<i32>> {
     }
 }
 
-fn stale_at(root: &Path, uid: u32) -> io::Result<()> {
+fn stale_at(binary: &File, root: &Path, uid: u32, control: &UnixStream) -> io::Result<()> {
     let entries = mountinfo()?;
     let candidates: Vec<_> = entries
         .iter()
@@ -348,13 +438,13 @@ fn stale_at(root: &Path, uid: u32) -> io::Result<()> {
             "existing FUSE mount is covered or ambiguous",
         ));
     }
-    if stat_errno(root)? != Some(libc::ENOTCONN) {
+    if stat_errno(root, Some(control))? != Some(libc::ENOTCONN) {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "existing FUSE mount is connected",
         ));
     }
-    unmount(candidates[0].id, root, uid)
+    unmount(binary, candidates[0].id, root, uid, Some(control))
 }
 
 pub(super) fn cleanup_stale() -> io::Result<()> {
@@ -382,8 +472,8 @@ pub(super) fn cleanup_stale() -> io::Result<()> {
         if candidates.len() != 1 || !topmost(&current, candidates[0].id, &root, uid) {
             continue;
         }
-        if stat_errno(&root)? == Some(libc::ENOTCONN) {
-            unmount(candidates[0].id, &root, uid)?;
+        if stat_errno(&root, None)? == Some(libc::ENOTCONN) {
+            unmount(&open_fusermount()?, candidates[0].id, &root, uid, None)?;
         }
     }
     Ok(())
@@ -415,10 +505,10 @@ fn new_mount(
     }
 }
 
-fn spawn_mount(root: &Path) -> io::Result<(Child, UnixStream)> {
+fn spawn_mount(binary: &File, root: &Path) -> io::Result<(Child, UnixStream)> {
     let (comm, child_comm) = UnixStream::pair()?;
     let fd = child_comm.as_raw_fd();
-    let mut command = Command::new("fusermount3");
+    let mut command = helper_command(binary);
     command
         .args([
             "-o",
@@ -472,15 +562,21 @@ fn receive_mount_fd(
 
 fn mount_one(
     control: &mut UnixStream,
+    binary: &File,
     root: &Path,
     mounts: &mut Vec<Mounted>,
     uid: u32,
     uncertain: &mut bool,
 ) -> io::Result<()> {
     owner_state(control, true)?;
-    stale_at(root, uid)?;
+    if let Err(error) = stale_at(binary, root, uid, control) {
+        if error.kind() == io::ErrorKind::TimedOut {
+            *uncertain = true;
+        }
+        return Err(error);
+    }
     let before: HashSet<_> = mountinfo()?.into_iter().map(|entry| entry.id).collect();
-    let (mut helper, comm) = spawn_mount(root)?;
+    let (mut helper, comm) = spawn_mount(binary, root)?;
     let received = receive_mount_fd(control, &mut helper, &comm);
     if received.is_err() {
         if stop_helper(&mut helper).is_err() {
@@ -523,10 +619,10 @@ fn mount_one(
     Ok(())
 }
 
-fn teardown(mounts: &mut Vec<Mounted>, uid: u32) -> io::Result<()> {
+fn teardown(binary: &File, mounts: &mut Vec<Mounted>, uid: u32) -> io::Result<()> {
     let mut error = None;
     while let Some(mut mount) = mounts.pop() {
-        let result = unmount(mount.id, &mount.root, uid);
+        let result = unmount(binary, mount.id, &mount.root, uid, None);
         if let Err(e) = result {
             error.get_or_insert(e);
         }
@@ -679,7 +775,11 @@ fn kill_process(p: Process) -> io::Result<()> {
     Ok(())
 }
 
-fn kill_descendants(helpers: &HashSet<(i32, u64)>) -> io::Result<()> {
+fn kill_descendants(
+    helpers: &HashSet<(i32, u64)>,
+    primary: i32,
+    primary_status: &mut Option<i32>,
+) -> io::Result<()> {
     let guard = std::process::id() as i32;
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     loop {
@@ -693,8 +793,11 @@ fn kill_descendants(helpers: &HashSet<(i32, u64)>) -> io::Result<()> {
                 kill_process(child)?;
             }
             if child.parent == guard {
-                let mut status = 0;
-                let _ = unsafe { libc::waitpid(child.pid, &mut status, libc::WNOHANG) };
+                let mut raw = 0;
+                let result = unsafe { libc::waitpid(child.pid, &mut raw, libc::WNOANG) };
+                if result == primary {
+                    *primary_status = Some(raw);
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -872,7 +975,7 @@ fn run_command(
     #[cfg(not(feature = "fault-injection"))]
     let skip_orphan_kill = false;
     if !skip_orphan_kill {
-        if let Err(e) = kill_descendants(&helpers) {
+        if let Err(e) = kill_descendants(&helpers, pid, &mut status) {
             error = Some(e.to_string());
         }
         if status.is_none() {
@@ -894,6 +997,7 @@ fn guard(mut control: UnixStream) -> i32 {
     let mut owner_gone = false;
     let uid = unsafe { libc::getuid() };
     let mut locks = Vec::new();
+    let mut binary = None;
     let result: io::Result<()> = (|| {
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
             return Err(io::Error::last_os_error());
@@ -908,8 +1012,10 @@ fn guard(mut control: UnixStream) -> i32 {
             .map(|root| PathBuf::from(OsString::from_vec(root.clone())))
             .collect();
         locks = root_locks(&roots)?;
+        binary = Some(open_fusermount()?);
+        let helper = binary.as_ref().unwrap();
         for root in &roots {
-            mount_one(&mut control, root, &mut mounts, uid, &mut uncertain)?;
+            mount_one(&mut control, helper, root, &mut mounts, uid, &mut uncertain)?;
         }
         control.write_all(b"G")?;
         owner_ack(&mut control, b'R')?;
@@ -935,7 +1041,10 @@ fn guard(mut control: UnixStream) -> i32 {
         owner_ack(&mut control, b'D')?;
         Ok(())
     })();
-    let cleanup = teardown(&mut mounts, uid);
+    let cleanup = match binary.as_ref() {
+        Some(helper) => teardown(helper, &mut mounts, uid),
+        None => Ok(()),
+    };
     drop(locks);
     let teardown_failed = uncertain || cleanup.is_err();
     match (result, cleanup) {
