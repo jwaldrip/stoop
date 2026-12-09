@@ -64,6 +64,18 @@ fn debug(message: std::fmt::Arguments<'_>) {
     }
 }
 
+pub(super) fn guard_debug(message: std::fmt::Arguments<'_>) {
+    if let Some(path) = std::env::var_os("STOOP_GUARD_DEBUG_FILE") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{message}");
+        }
+    }
+}
+
 fn error(
     source: io::Error,
     child_started: bool,
@@ -301,6 +313,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
         "watchdog {} opening parent {pid}",
         std::process::id()
     ));
+    guard_debug(format_args!("opening parent {pid}"));
     let parent = unsafe { OpenProcess(0x0010_0000, 0, pid) };
     if parent.is_null() {
         return if roots
@@ -313,6 +326,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
             1
         };
     }
+    guard_debug(format_args!("opened parent handle"));
     debug(format_args!("watchdog opened parent handle"));
     let (tx, rx) = std::sync::mpsc::channel();
     let parent_handle = parent as usize;
@@ -321,6 +335,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
         let handle = parent_handle as *mut c_void;
         let wait = unsafe { WaitForSingleObject(handle, u32::MAX) };
         debug(format_args!("watchdog parent wait returned {wait}"));
+        guard_debug(format_args!("parent wait returned {wait}"));
         let result = wait == 0;
         unsafe { CloseHandle(handle) };
         let _ = process_tx.send(result);
@@ -329,6 +344,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
         let mut input = Vec::new();
         let result = io::stdin().read_to_end(&mut input);
         debug(format_args!("watchdog control pipe closed: {result:?}"));
+        guard_debug(format_args!("control pipe closed: {result:?}"));
         let _ = tx.send(result.is_ok());
     });
     if io::stdout()
@@ -339,6 +355,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
     {
         return 1;
     }
+    guard_debug(format_args!("restoring roots"));
     debug(format_args!("watchdog restoring {} roots", roots.len()));
     for root in roots.iter().rev() {
         if let Err(error) = recovery::restore(root, true) {
@@ -349,6 +366,7 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
             return 1;
         }
     }
+    guard_debug(format_args!("restore complete"));
     debug(format_args!("watchdog restore complete"));
     0
 }

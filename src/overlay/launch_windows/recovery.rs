@@ -92,6 +92,8 @@ pub(super) fn restore(root: &Path, owner_is_dead: bool) -> io::Result<()> {
             "observed root is in use by another launcher",
         ));
     }
+    super::runner::guard_debug(format_args!("disconnecting {drive} from {remote}"));
     mapping::disconnect(OsStr::new(drive), OsStr::new(remote))?;
+    super::runner::guard_debug(format_args!("disconnected {drive}"));
     fs::remove_file(marker)
 }

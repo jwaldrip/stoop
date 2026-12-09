@@ -38,11 +38,13 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     $checkout = Join-Path $case 'checkout'
     $store = Join-Path $case 'store'
     $signal = Join-Path $case 'command.pid'
+    $guardLog = Join-Path $case 'watchdog.log'
     New-Item -ItemType Directory -Path $checkout -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'unchanged')
     $command = '[IO.File]::ReadAllText("source.txt") | Out-Null; [IO.File]::WriteAllText($env:STOOP_TEST_SIGNAL, $PID); Start-Sleep -Seconds 300'
     $start = New-Start $checkout $store "kill-$victim" $command
     $start.Environment['STOOP_TEST_SIGNAL'] = $signal
+    $start.Environment['STOOP_GUARD_DEBUG_FILE'] = $guardLog
     $process = [Diagnostics.Process]::Start($start)
     $out = $process.StandardOutput.ReadToEndAsync()
     $err = $process.StandardError.ReadToEndAsync()
@@ -62,9 +64,11 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
         Wait-Until { -not (Get-Process -Id $guardPid -ErrorAction SilentlyContinue) } 'watchdog process exit'
     } catch {
         Write-Host "Watchdog $guardPid remains: $(Get-CimInstance Win32_Process -Filter "ProcessId = $guardPid" | Format-List * | Out-String)"
+        if (Test-Path -LiteralPath $guardLog) { Write-Host "Watchdog trace: $(Get-Content -LiteralPath $guardLog -Raw)" }
         if ($err.IsCompleted) { Write-Host "Watchdog diagnostics: $($err.GetAwaiter().GetResult())" }
         throw
     }
+    if (Test-Path -LiteralPath $guardLog) { Write-Host "Watchdog trace: $(Get-Content -LiteralPath $guardLog -Raw)" }
     Write-Host "${victim}: stoop stdout $($out.GetAwaiter().GetResult())"
     Write-Host "${victim}: stoop stderr $($err.GetAwaiter().GetResult())"
 
