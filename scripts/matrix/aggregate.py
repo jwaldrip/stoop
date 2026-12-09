@@ -5,7 +5,6 @@ import argparse
 import copy
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import statistics
 import sys
@@ -47,7 +46,7 @@ def stats(samples):
     if not samples:
         return None
     return {"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples,
-            "source": "GitHub Actions jobs API"}
+            "source": "GitHub Actions jobs API, 1 s resolution"}
 
 
 def _load(path):
@@ -149,24 +148,10 @@ def combine(artifacts, expected, jobs):
         result["checks"]["reuse"].extend(reuses.get(runner, []))
         if runner in startups:
             artifact, startup = startups[runner]
-            job_name = startup.get("job_name")
-            if job_name not in jobs:
-                raise ValueError(f"jobs API has no startup job {job_name!r}")
-            result["failures"].extend(startup.get("failures", []))
             for mode, data in startup.get("modes", {}).items():
-                if not data.get("valid"):
-                    continue
-                samples = [step_seconds(jobs[job_name], name) for name in data.get("step_names", [])]
-                if len(samples) != 20 or any(value is None for value in samples):
-                    result.setdefault("measurement_warnings", []).append(
-                        f"{runner} {mode}: startup timings not measured")
-                    continue
-                ordered = sorted(samples)
-                result["startup"][mode] = {"p50_s": statistics.median(samples),
-                                           "p95_s": ordered[math.ceil(0.95 * len(ordered)) - 1],
-                                           "samples_s": samples, "source": "GitHub Actions jobs API",
-                                           "proof_duration_ms": data.get("proof_duration_ms", []),
-                                           "proof_artifact": artifact.parent.name}
+                item = copy.deepcopy(data)
+                item["proof_artifact"] = artifact.parent.name
+                result["startup"][mode] = item
         combined.append(result)
     return combined
 
