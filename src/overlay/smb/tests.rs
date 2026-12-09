@@ -2145,3 +2145,18 @@ fn absolute_symlink_cannot_switch_exports() {
         b"outside"
     );
 }
+
+#[test]
+fn directory_query_honors_exact_output_buffer_length() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("x"), b"").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let root = security_root(&mut client);
+    let exact = security_query(&mut client, root, 0, 14);
+    assert_eq!(u32at(&exact, 8), 0);
+    assert_eq!(u32at(&exact, 68), 14);
+    assert_eq!(exact.len(), 72 + 14);
+    let small = security_query(&mut client, root, 1, 13);
+    assert_eq!(u32at(&small, 8), 0xc0000023);
+}

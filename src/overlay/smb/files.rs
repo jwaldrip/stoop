@@ -893,14 +893,18 @@ impl Files {
                 }
             }
             item.extend(name);
-            let padded = (item.len() + 7) & !7;
-            item.resize(padded, 0);
-            if data.len() + item.len() > limit {
+            let padded_data = if data.is_empty() {
+                0
+            } else {
+                (data.len() + 7) & !7
+            };
+            if padded_data + item.len() > limit {
                 if data.is_empty() {
                     return Err(0xc0000023);
                 }
                 break;
             }
+            data.resize(padded_data, 0);
             if let Some(p) = prev {
                 let delta = (data.len() - p) as u32;
                 p32(&mut data, p, delta);
