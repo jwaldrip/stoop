@@ -260,6 +260,17 @@ impl Connection {
         } else {
             0
         };
+        if length > 65536 {
+            return Ok(response(
+                raw,
+                INVALID,
+                &error_body(),
+                session,
+                le32(raw, 36).unwrap(),
+                self.key.as_ref(),
+                0,
+            ));
+        }
         if charge > self.credits || length > charge.saturating_mul(65536) {
             return Ok(response(
                 raw,
@@ -304,9 +315,9 @@ impl Connection {
                         put16(&mut b, 2, 3);
                         put16(&mut b, 4, 0x0210);
                         b[8..24].copy_from_slice(&shared.guid);
-                        put32(&mut b, 28, 1024 * 1024);
-                        put32(&mut b, 32, 1024 * 1024);
-                        put32(&mut b, 36, 1024 * 1024);
+                        put32(&mut b, 28, 65536);
+                        put32(&mut b, 32, 65536);
+                        put32(&mut b, 36, 65536);
                         put16(&mut b, 56, 128);
                         put16(&mut b, 58, hint.len() as u16);
                         b.extend(hint);
@@ -633,6 +644,9 @@ fn wait_request(
                 elements,
             } => {
                 let _guard = shared.locks.namespace.lock().unwrap();
+                if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+                    break (0xc0000120, error_body());
+                }
                 if !shared.locks.owns(*node, *owner) {
                     break (0xc0000128, error_body());
                 }
@@ -729,6 +743,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             if le64(&packet, 40) != Some(connection.session) || !signed(&packet, &key) {
                 return;
             }
+            let _guard = shared.locks.namespace.lock().unwrap();
             if let Some(cancel) = pending
                 .entries
                 .lock()
