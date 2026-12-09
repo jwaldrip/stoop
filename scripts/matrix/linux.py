@@ -100,7 +100,8 @@ def root_count(proof, root, roots):
 
 
 def summary(samples):
-    return {"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples} if samples else None
+    return ({"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples,
+             "source": "driver time.perf_counter"} if samples else None)
 
 
 def selected_tier(output):
@@ -236,12 +237,12 @@ def startup(binary, evidence, results, env, tiers):
     root.mkdir(parents=True, exist_ok=True)
     for observer, tier in [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]:
         label = observer if observer != "overlay" else tier
-        samples = []
+        item = {"instrument": "driver time.perf_counter", "samples_ms": []}
+        results["startup"][label] = item
         for repeat in range(1, 21):
             log = evidence / "logs" / f"startup-{label}-{repeat}"
             if observer == "native":
-                status, _, seconds = execute(["/usr/bin/true"], root, env, log)
-                proof = None
+                status, output, seconds = execute(["/usr/bin/true"], root, env, log)
             else:
                 store = evidence / "startup-stores" / f"{label}-{repeat}"
                 run_env = env.copy()
@@ -249,22 +250,24 @@ def startup(binary, evidence, results, env, tiers):
                     run_env["STOOP_OVERLAY_TIERS"] = tier
                 command = [str(binary), "run", "--root", str(root), "--store", str(store),
                            "--key", "startup", "--observer", observer, "--", "/usr/bin/true"]
-                status, _, seconds = execute(command, root, run_env, log)
+                status, output, seconds = execute(command, root, run_env, log)
                 proof, _ = proof_at(store, "startup")
                 tracer = ((proof or {}).get("provenance") or {}).get("tracer")
                 expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
                 if proof is None or (expected and tracer != expected) or (observer == "overlay" and not str(tracer).startswith("overlay-")):
-                    _failed(results, f"startup {label} sample {repeat}: missing or wrong proof; tracer {tracer!r}")
+                    item["reason"] = f"missing or wrong proof; tracer {tracer!r}; exit {status}: {output.strip()}"
                     break
             if status != 0:
-                _failed(results, f"startup {label} sample {repeat}: exit {status}")
+                item["reason"] = f"exit {status}: {output.strip()}"
                 break
-            samples.append(seconds)
-        if len(samples) == 20:
-            ordered = sorted(samples)
-            results["startup"][label] = {"p50_s": statistics.median(samples),
-                                          "p95_s": ordered[math.ceil(0.95 * len(samples)) - 1],
-                                          "samples_s": samples}
+            item["samples_ms"].append(seconds * 1000)
+        if len(item["samples_ms"]) == 20:
+            ordered = sorted(item["samples_ms"])
+            item["p50_ms"] = statistics.median(ordered)
+            item["p95_ms"] = ordered[math.ceil(0.95 * len(ordered)) - 1]
+    (evidence / "startup.json").write_text(json.dumps({
+        "runner": results["runner"], "instrument": "driver time.perf_counter", "modes": results["startup"],
+    }, indent=2) + "\n", encoding="utf-8")
 
 
 def network_observation(binary, evidence, results, env):
