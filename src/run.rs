@@ -6934,9 +6934,6 @@ fn set_launch_kind(kind: Launch) {
 
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
-        || (options.observer == Observer::Auto
-            && cfg!(any(target_os = "macos", target_os = "linux", windows))
-            && units::engine::switch() != Some(true))
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -7355,15 +7352,7 @@ pub(crate) fn launch_traced(
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) && matches!(kind, Launch::Whole) {
-                match launch_overlay(cx, argv, real_root) {
-                    Err(error) if cx.o.observer == Observer::Auto => {
-                        if !cx.o.quiet {
-                            eprintln!("stoop: overlay unavailable ({error}); falling back to the system tracer");
-                        }
-                        legacy()
-                    }
-                    result => result,
-                }
+                launch_overlay(cx, argv, real_root)
             } else {
                 legacy()
             }

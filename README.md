@@ -43,7 +43,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 
 ## How it works
 
-1. Watch: The command runs through an overlay filesystem on Linux or macOS, or under a system-call tracer when selected or when automatic overlay startup fails. The overlay records reads through its observed roots.
+1. Watch: The command runs under the system-call tracer (ptrace on Linux, DTrace on macOS) by default. With `--observer overlay` it runs through an overlay filesystem on Linux or macOS instead, and that overlay records reads through its observed roots.
    The observed view includes the checkout and selected tool-cache roots; reads outside those roots, network traffic, time, and randomness are not tracked. Unit-mode proofs are disabled for overlay runs.
    Overlapping roots are dropped in selection order, with the checkout kept first. Any portion of a dropped ancestor outside the checkout remains untracked. Set `STOOP_DEBUG=1` to see dropped roots.
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
@@ -139,7 +139,7 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-On Linux and macOS, `--observer auto` attempts the overlay first and falls back to the existing tracer if the overlay cannot start. `--observer overlay` selects the overlay, `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Linux overlay mounting needs a working passwordless sudo helper. DTrace needs passwordless sudo and a system where DTrace may trace the command. If the selected observer is unavailable, the command runs without recording a proof. Windows currently runs untraced. Build the Windows binary with `cargo build --release`; `stoop sh` needs Git for Windows' `bash` on `PATH`.
+On Linux and macOS, `--observer auto` (the default) uses the existing tracer: ptrace on Linux, DTrace only when selected on macOS. `--observer overlay` selects the overlay filesystem; the overlay is never chosen automatically. `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Linux overlay mounting needs a working passwordless sudo helper. DTrace needs passwordless sudo and a system where DTrace may trace the command. If the selected observer is unavailable, the command runs without recording a proof. Windows currently runs untraced. Build the Windows binary with `cargo build --release`; `stoop sh` needs Git for Windows' `bash` on `PATH`.
 
 ### Wrapper status protocol
 
