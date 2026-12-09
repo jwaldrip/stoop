@@ -74,15 +74,9 @@ fn read_link_at(parent: &File, name: &CStr) -> io::Result<OsString> {
     }
 }
 
-/// Independent directory streams must have independent offsets: `dup` shares the offset.
+/// The host serializes directory reads, so a dup can safely share and rewind its offset.
 fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
+    let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -102,6 +96,9 @@ fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
         }
     }
     let stream = Stream(stream);
+    unsafe {
+        libc::rewinddir(stream.0);
+    }
     let mut names = Vec::new();
     loop {
         #[cfg(target_os = "macos")]
@@ -573,6 +570,13 @@ impl UnixHost {
 
     #[allow(clippy::unnecessary_cast)]
     fn current(&self, entry: &Entry) -> io::Result<(libc::stat, Alias)> {
+        if let Some(alias) = entry
+            .aliases
+            .iter()
+            .find(|alias| alias.name.as_bytes() == b".")
+        {
+            return Ok((stat_fd(&alias.parent)?, alias.clone()));
+        }
         for alias in &entry.aliases {
             if let Ok(stat) = stat_at(&alias.parent, &alias.name) {
                 if (stat.st_dev as u64, stat.st_ino) == entry.identity {
@@ -683,6 +687,17 @@ unsafe fn errno_pointer() -> *mut libc::c_int {
 impl Host for UnixHost {
     fn export_count(&self) -> u32 {
         self.table.lock().unwrap().roots.len() as u32
+    }
+
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        let table = self.table.lock().unwrap();
+        let node = *table.roots.get(export as usize)?;
+        table
+            .entries
+            .get(&node)?
+            .aliases
+            .first()
+            .map(|alias| alias.path.clone())
     }
 
     fn root(&self, export: u32) -> Node {
@@ -1524,6 +1539,10 @@ mod host_tests {
         )
         .unwrap();
         assert_eq!(host.export_count(), 3);
+        assert_eq!(host.export_path(0), Some(checkout.clone()));
+        assert_eq!(host.export_path(1), Some(tools.clone()));
+        assert_eq!(host.export_path(2), Some(checkout.clone()));
+        assert_eq!(host.export_path(3), None);
         assert_ne!(host.root(0), host.root(1));
         assert_ne!(host.root(0), host.root(2));
         let (first, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
