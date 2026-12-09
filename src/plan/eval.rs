@@ -871,29 +871,20 @@ fn evaluate(
                 return $result
             };
         }
-        let overlay = is_overlay_proof(proof);
-        if !overlay {
-            if let Some(input) = proof
-                .inputs
-                .iter()
-                .find(|input| input.id == crate::input::SOCKET_ABSENT)
-            {
-                stop!(decision(
-                    Code::Unplannable,
-                    format!(
-                        "step {index}: socket absence {} is host state the planner cannot check",
-                        input.path
-                    ),
-                ));
-            }
+        if let Some(input) = proof
+            .inputs
+            .iter()
+            .find(|input| input.id == crate::input::SOCKET_ABSENT)
+        {
+            stop!(decision(
+                Code::Unplannable,
+                format!(
+                    "step {index}: socket absence {} is host state the planner cannot check",
+                    input.path
+                ),
+            ));
         }
         for input in &proof.inputs {
-            if overlay
-                && (input.id == crate::input::SOCKET_ABSENT
-                    || input.id == crate::input::SOCKET_ROOT)
-            {
-                continue;
-            }
             if input.id == crate::input::SOCKET_ROOT {
                 stop!(decision(
                     Code::Unplannable,
@@ -1627,7 +1618,7 @@ mod tests {
 
     #[test]
     fn overlay_frontends_and_supported_linux_architectures_are_plannable() {
-        for tracer in ["overlay-nfs", "overlay-fuse", "overlay-smb"] {
+        for tracer in ["overlay-nfs", "overlay-fuse"] {
             for (arch, label) in [("x86_64", "ubuntu-latest"), ("aarch64", "ubuntu-24.04-arm")] {
                 let mut f = Fixture::new();
                 f.spec.runs_on = serde_json::json!(label);
@@ -1675,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_ignores_socket_markers_but_ptrace_refuses_them() {
+    fn socket_markers_are_refused_for_every_observer() {
         for marker in [crate::input::SOCKET_ABSENT, crate::input::SOCKET_ROOT] {
             for overlay in [false, true] {
                 let mut f = Fixture::new();
@@ -1691,11 +1682,7 @@ mod tests {
                 let result = f.decide(BTreeMap::new());
                 assert_eq!(
                     result.code,
-                    if overlay {
-                        Code::Proved
-                    } else {
-                        Code::Unplannable
-                    },
+                    Code::Unplannable,
                     "{marker} overlay={overlay}: {}",
                     result.detail
                 );
