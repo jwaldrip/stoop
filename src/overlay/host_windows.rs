@@ -739,6 +739,19 @@ impl WindowsHost {
         &self.hidden
     }
 
+    /// Returns the full volume and file identity captured when each export was opened.
+    pub(crate) fn root_identities(&self) -> Vec<(u64, [u8; 16])> {
+        let table = self.table.lock().unwrap();
+        table
+            .roots
+            .iter()
+            .map(|node| {
+                let id = table.entries[node].id;
+                (id.volume_serial_number, id.file_id)
+            })
+            .collect()
+    }
+
     fn is_hidden(&self, path: &Path) -> bool {
         self.hidden.iter().any(|hidden| path.starts_with(hidden))
     }

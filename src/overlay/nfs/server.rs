@@ -133,6 +133,11 @@ impl Server for NfsServer {
                 let port = listener.local_addr()?.port();
                 (Listener::Tcp(listener), Some(port), None)
             }
+            Bind::Address(address) => {
+                let listener = TcpListener::bind(address)?;
+                let port = listener.local_addr()?.port();
+                (Listener::Tcp(listener), Some(port), None)
+            }
             Bind::UnixSocket(path) => {
                 let listener = UnixListener::bind(path)?;
                 let meta = std::fs::symlink_metadata(path)?;

@@ -279,6 +279,11 @@ fn main() {
             &std::env::args_os().skip(2).collect::<Vec<_>>(),
         ));
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = overlay::launch_unix::cleanup_stale() {
+        eprintln!("stoop: cannot repair a stale overlay mount: {error}");
+        std::process::exit(1);
+    }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("__overlay_windows_guard"))
@@ -303,6 +308,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         return 0;
     };
     let cmd = match first.to_str() {
+        #[cfg(target_os = "linux")]
+        Some("__sandbox") => return overlay::launch_linux::helper_main(),
         Some("-h") | Some("--help") | Some("help") => {
             print!("{HELP}");
             return 0;

@@ -3710,6 +3710,18 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     };
     units::profile::record("run.prepare", profile_started);
     let split = units::engine::switch() == Some(true);
+    if split && overlay_requested(&o) {
+        if !o.quiet {
+            eprintln!("stoop: unit mode is unavailable with the overlay; running without a proof");
+        }
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
+    }
     let started = units::profile::start();
     let lookup_started = Instant::now();
     let lookup_seconds = lookup_seconds();
@@ -6922,7 +6934,8 @@ fn set_launch_kind(kind: Launch) {
 
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
-        || (options.observer == Observer::Auto && cfg!(target_os = "macos"))
+        || (options.observer == Observer::Auto
+            && cfg!(any(target_os = "macos", target_os = "linux", windows)))
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -6938,8 +6951,10 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => cfg!(target_os = "macos") || trace::supported(),
-        Observer::Overlay => cfg!(target_os = "macos"),
+        Observer::Auto => {
+            cfg!(any(target_os = "macos", target_os = "linux", windows)) || trace::supported()
+        }
+        Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {
             #[cfg(target_os = "macos")]
@@ -6955,21 +6970,15 @@ fn observer_available(options: &Opts) -> bool {
 }
 
 fn observer_matches(cx: &RunCx<'_>, proof: &Proof) -> bool {
-    if cx.o.observer == Observer::Auto
-        && proof.view.is_none()
-        && proof.provenance.as_ref().is_some_and(|p| p.is_current())
-    {
-        return true;
-    }
     if overlay_requested(cx.o) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             return proof.provenance.as_ref() == Some(&trace::Provenance::overlay())
                 && overlay_view(cx.root, cx.store.path())
                     .ok()
                     .is_some_and(|view| proof.view.as_deref() == Some(view.hash.as_str()));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             return false;
         }
@@ -6990,16 +6999,37 @@ fn observer_matches(cx: &RunCx<'_>, proof: &Proof) -> bool {
     proof.provenance.as_ref().is_some_and(|p| p.is_current()) && observer_available(cx.o)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct OverlayView {
     roots: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
     hash: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
+    if roots
+        .iter()
+        .any(|root| candidate.starts_with(root) || root.starts_with(&candidate))
+    {
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: overlay dropped overlapping root {}",
+                candidate.display()
+            );
+        }
+        return false;
+    }
+    roots.push(candidate);
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])?;
     let root = std::fs::canonicalize(root)?;
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -7025,13 +7055,31 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         let Ok(candidate) = std::fs::canonicalize(candidate) else {
             continue;
         };
-        if roots
-            .iter()
-            .any(|other| candidate.starts_with(other) || other.starts_with(&candidate))
-        {
-            continue;
+        add_observed_root(&mut roots, candidate);
+    }
+    let shim_selection = std::env::var_os("STOOP_SHIMS");
+    let shims_enabled = crate::shim::runtimes::select(shim_selection.as_deref(), false)
+        .is_ok_and(|runtimes| !runtimes.is_empty());
+    let shim_root = shims_enabled
+        .then(crate::shim::session::home_path)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    if let Some(shim_root) = shim_root.filter(|path| path.is_dir()) {
+        let shim_root = std::fs::canonicalize(shim_root)?;
+        let hidden_store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
+        if shim_root.starts_with(&hidden_store) {
+            return Err(std::io::Error::other(
+                "runtime hook home is inside the hidden proof store",
+            ));
         }
-        roots.push(candidate);
+        if !roots.iter().any(|root| shim_root.starts_with(root)) {
+            if roots.iter().any(|root| root.starts_with(&shim_root)) {
+                return Err(std::io::Error::other(
+                    "runtime hook home overlaps an observed root",
+                ));
+            }
+            add_observed_root(&mut roots, shim_root);
+        }
     }
     roots[1..].sort();
     let hidden = vec![store.to_path_buf()];
@@ -7041,8 +7089,22 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         let metadata = std::fs::metadata(path)?;
         hash.update(&(path.as_os_str().as_encoded_bytes().len() as u64).to_le_bytes());
         hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&metadata.dev().to_le_bytes());
-        hash.update(&metadata.ino().to_le_bytes());
+        #[cfg(unix)]
+        {
+            hash.update(&metadata.dev().to_le_bytes());
+            hash.update(&metadata.ino().to_le_bytes());
+        }
+        #[cfg(windows)]
+        let _ = metadata;
+    }
+    #[cfg(windows)]
+    {
+        crate::overlay::launch_windows::sweep(&roots)?;
+        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone())?;
+        for (volume, id) in host.root_identities() {
+            hash.update(&volume.to_le_bytes());
+            hash.update(&id);
+        }
     }
     for path in &hidden {
         hash.update(&(path.as_os_str().as_encoded_bytes().len() as u64).to_le_bytes());
@@ -7055,7 +7117,26 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn overlay_result(
+    result: Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
+    shutdown: std::io::Result<()>,
+) -> std::io::Result<(Option<std::process::ExitStatus>, Option<String>)> {
+    match result {
+        Ok(status) => Ok((Some(status), shutdown.err().map(|error| error.to_string()))),
+        Err(error)
+            if !error.child_started
+                && !error.teardown_failed
+                && error.status.is_none()
+                && shutdown.is_ok() =>
+        {
+            Err(error.source)
+        }
+        Err(error) => Ok((error.status, Some(error.source.to_string()))),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
     use crate::overlay::launch::{LaunchSpec, Launcher, ObservedRoot, StdioMode};
     use crate::overlay::{Bind, Host, Server};
@@ -7087,8 +7168,14 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         hidden,
     )?);
     let host_for_server: Arc<dyn Host> = host.clone();
-    let mut server =
-        crate::overlay::nfs::NfsServer::start(host_for_server, Bind::UnixSocket(socket))?;
+    #[cfg(target_os = "macos")]
+    let bind = Bind::UnixSocket(socket);
+    #[cfg(target_os = "linux")]
+    let bind = {
+        let _ = socket;
+        Bind::Loopback { port: None }
+    };
+    let mut server = crate::overlay::nfs::NfsServer::start(host_for_server, bind)?;
     let spec = LaunchSpec {
         argv: argv.to_vec(),
         env: vec![],
@@ -7107,17 +7194,14 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         stdout: StdioMode::Inherit,
         stderr: StdioMode::Inherit,
     };
+    #[cfg(target_os = "macos")]
     let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+    #[cfg(target_os = "linux")]
+    let result = crate::overlay::launch_linux::LinuxLauncher.launch(&spec, server.as_mut());
     let shutdown = server.shutdown();
     drop(server);
     let hidden = host.hidden().clone();
-    let (status, mut refusal) = match result {
-        Ok(status) => (Some(status), shutdown.err().map(|e| e.to_string())),
-        Err(error) if !error.child_started && !error.teardown_failed && shutdown.is_ok() => {
-            return Err(error.source);
-        }
-        Err(error) => (error.status, Some(error.source.to_string())),
-    };
+    let (status, mut refusal) = overlay_result(result, shutdown)?;
     let (code, kind) = match status {
         Some(status) if status.code().is_some() => {
             (status.code().unwrap_or(1), trace::ExitKind::Exited)
@@ -7140,6 +7224,66 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         }
     };
     trace.overlay_hidden = hidden;
+    trace.overlay_roots = view.roots;
+    trace.overlay_view = Some(view.hash);
+    if let Some(reason) = refusal {
+        trace
+            .unsound
+            .push(format!("overlay teardown or observation failed: {reason}"));
+    }
+    Ok(trace)
+}
+
+#[cfg(windows)]
+fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
+    use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
+    use crate::overlay::Host;
+
+    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])?;
+    let view = overlay_view(real_root, cx.store.path())?;
+    crate::overlay::launch_windows::sweep(&view.roots)?;
+    let host = Arc::new(crate::overlay::host_windows::WindowsHost::new(
+        &view.roots,
+        view.hidden.clone(),
+    )?);
+    let server_host: Arc<dyn Host> = host.clone();
+    let spec = LaunchSpec {
+        argv: argv.to_vec(),
+        env: vec![],
+        cwd: cx.cwd.to_path_buf(),
+        roots: view
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(i, path)| ObservedRoot {
+                path: path.clone(),
+                export: i as u32,
+            })
+            .collect(),
+        hidden_paths: view.hidden,
+        stdin: StdioMode::Inherit,
+        stdout: StdioMode::Inherit,
+        stderr: StdioMode::Inherit,
+    };
+    let result = crate::overlay::launch_windows::launch(spec, server_host);
+    let hidden = host.hidden().clone();
+    let (status, mut refusal) = overlay_result(result, Ok(()))?;
+    let code = status.and_then(|status| status.code()).unwrap_or(1);
+    let mut trace = match Arc::try_unwrap(host) {
+        Ok(host) => host.finish(),
+        Err(_) => {
+            refusal = Some("overlay host remained in use after shutdown".into());
+            Trace::default()
+        }
+    };
+    trace.status = code;
+    trace.exit_kind = if status.is_some() {
+        trace::ExitKind::Exited
+    } else {
+        trace::ExitKind::Unknown
+    };
+    trace.overlay_hidden = hidden;
+    trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
         trace
@@ -7207,18 +7351,23 @@ pub(crate) fn launch_traced(
                 )
             }
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) && matches!(kind, Launch::Whole) {
                 match launch_overlay(cx, argv, real_root) {
-                    Err(_) if cx.o.observer == Observer::Auto => legacy(),
+                    Err(error) if cx.o.observer == Observer::Auto => {
+                        if !cx.o.quiet {
+                            eprintln!("stoop: overlay unavailable ({error}); falling back to the system tracer");
+                        }
+                        legacy()
+                    }
                     result => result,
                 }
             } else {
                 legacy()
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             legacy()
         }
@@ -7993,6 +8142,62 @@ fn build_inputs_with(
 
 #[cfg(test)]
 mod flag_tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn observed_roots_keep_checkout_and_drop_overlaps() {
+        use std::path::PathBuf;
+        let mut roots = vec![PathBuf::from("/work/checkout")];
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work/checkout")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work/checkout/nested")
+        ));
+        assert!(super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/cache")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/cache/tools")
+        ));
+        assert_eq!(
+            roots,
+            vec![PathBuf::from("/work/checkout"), PathBuf::from("/cache")]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn overlay_error_never_retries_a_started_command() {
+        use std::os::unix::process::ExitStatusExt;
+        let failure =
+            |child_started, teardown_failed, status| crate::overlay::launch::LaunchError {
+                source: std::io::Error::other("launcher failed"),
+                child_started,
+                teardown_failed,
+                status,
+            };
+        let status = std::process::ExitStatus::from_raw(7 << 8);
+        let (result, veto) =
+            super::overlay_result(Err(failure(true, true, Some(status))), Ok(())).unwrap();
+        assert_eq!(result.unwrap().code(), Some(7));
+        assert!(veto.is_some());
+        assert!(
+            super::overlay_result(Err(failure(true, true, None)), Ok(()))
+                .unwrap()
+                .1
+                .is_some()
+        );
+        assert!(super::overlay_result(Err(failure(false, false, None)), Ok(())).is_err());
+    }
+
     #[test]
     fn whole_launch_scope_has_no_unit_floor() {
         let root = std::path::Path::new("/");

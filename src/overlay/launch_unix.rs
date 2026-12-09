@@ -12,7 +12,57 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+static COMMAND_GROUP: AtomicI32 = AtomicI32::new(0);
+static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal(signal: i32) {
+    PENDING_SIGNAL.store(signal, Ordering::Relaxed);
+    let group = COMMAND_GROUP.load(Ordering::Relaxed);
+    if group > 0 {
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+
+struct SignalGuard {
+    previous: [(i32, libc::sigaction); 3],
+}
+
+impl SignalGuard {
+    fn install() -> io::Result<Self> {
+        let mut previous = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = forward_signal as *const () as usize;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            let mut old = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
+                for (number, saved) in previous {
+                    unsafe { libc::sigaction(number, &saved, std::ptr::null_mut()) };
+                }
+                return Err(io::Error::last_os_error());
+            }
+            previous.push((signal, old));
+        }
+        Ok(Self {
+            previous: previous
+                .try_into()
+                .map_err(|_| io::Error::other("signal setup failed"))?,
+        })
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        COMMAND_GROUP.store(0, Ordering::Relaxed);
+        PENDING_SIGNAL.store(0, Ordering::Relaxed);
+        for (signal, old) in &self.previous {
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
+    }
+}
 
 use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
 use super::{Bind, Running};
@@ -60,6 +110,7 @@ impl Launcher for MacLauncher {
                 None,
             ));
         }
+        let _signals = SignalGuard::install().map_err(|e| fail(e, false, false, None))?;
         let (control, child_control) =
             UnixStream::pair().map_err(|e| fail(e, false, false, None))?;
         let fd = child_control.as_raw_fd();
@@ -130,6 +181,16 @@ impl Launcher for MacLauncher {
             }
             if line == "started\n" {
                 started = true;
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix("pid ") {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    COMMAND_GROUP.store(pid, Ordering::Relaxed);
+                    let signal = PENDING_SIGNAL.swap(0, Ordering::Relaxed);
+                    if signal != 0 {
+                        unsafe { libc::kill(-pid, signal) };
+                    }
+                }
                 continue;
             }
             if line == "not_started\n" {
@@ -310,14 +371,17 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]).current_dir(cwd).process_group(0);
             match command.spawn() {
-                Ok(mut child) => match wait_child(&mut child, &control, Duration::MAX, true) {
-                    Ok(Some(status)) => {
-                        command_status = Some(status);
-                        let _ = writeln!(control, "status {}", status.into_raw());
+                Ok(mut child) => {
+                    let _ = writeln!(control, "pid {}", child.id());
+                    match wait_child(&mut child, &control, Duration::MAX, true) {
+                        Ok(Some(status)) => {
+                            command_status = Some(status);
+                            let _ = writeln!(control, "status {}", status.into_raw());
+                        }
+                        Ok(None) => failure = Some("owner exited during command".into()),
+                        Err(e) => failure = Some(e.to_string()),
                     }
-                    Ok(None) => failure = Some("owner exited during command".into()),
-                    Err(e) => failure = Some(e.to_string()),
-                },
+                }
                 Err(e) => {
                     let _ = control.write_all(b"not_started\n");
                     failure = Some(e.to_string());
@@ -429,24 +493,36 @@ fn unmount(root: &Path, socket: &Path) -> io::Result<()> {
     }
 }
 
-fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
+fn mount_table() -> io::Result<Vec<libc::statfs>> {
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut entries = Vec::<libc::statfs>::with_capacity(count as usize + 16);
-    let capacity = entries.capacity();
-    let size = capacity
-        .checked_mul(std::mem::size_of::<libc::statfs>())
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| io::Error::other("mount table too large"))?;
-    let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-    if got < 0 {
-        return Err(io::Error::last_os_error());
+    let mut wanted = count as usize + 16;
+    loop {
+        let mut entries = Vec::<libc::statfs>::with_capacity(wanted);
+        let capacity = entries.capacity();
+        let size = capacity
+            .checked_mul(std::mem::size_of::<libc::statfs>())
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| io::Error::other("mount table too large"))?;
+        let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if got as usize >= capacity {
+            wanted = capacity
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::other("mount table too large"))?;
+            continue;
+        }
+        unsafe { entries.set_len(got as usize) };
+        return Ok(entries);
     }
-    unsafe {
-        entries.set_len((got as usize).min(capacity));
-    }
+}
+
+fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
+    let entries = mount_table()?;
     use std::os::unix::ffi::OsStrExt;
     Ok(entries.iter().any(|entry| {
         let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
@@ -456,4 +532,57 @@ fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
                 .windows(socket.as_os_str().as_bytes().len())
                 .any(|window| window == socket.as_os_str().as_bytes())
     }))
+}
+
+/// Repair dead stoop mounts without opening anything below a mounted root.
+pub(crate) fn cleanup_stale() -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let temp = std::env::temp_dir();
+    for entry in mount_table()? {
+        if entry.f_owner != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
+        let Some(end) = from.windows(2).position(|pair| pair == b">:") else {
+            continue;
+        };
+        let Some(socket) = from.get(1..end).filter(|_| from.first() == Some(&b'<')) else {
+            continue;
+        };
+        let socket = PathBuf::from(OsStr::from_bytes(socket));
+        let Some(dir) = socket.parent() else { continue };
+        let Some(name) = dir.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if dir.parent() != Some(temp.as_path())
+            || socket.file_name() != Some(OsStr::new("nfs"))
+            || !name
+                .strip_prefix("stoop-")
+                .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        match UnixStream::connect(&socket) {
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
+        let root = Path::new(OsStr::from_bytes(target));
+        unmount(root, &socket)?;
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
 }
