@@ -7082,6 +7082,25 @@ impl OverlayLaunchEvidence {
                     trace.written.iter().chain(&trace.created_dirs),
                 );
             }
+            if std::env::var_os("STOOP_DEBUG").is_some() {
+                let (total, eligible) = self.oid_epoch.as_ref().map_or((0, 0), |epoch| {
+                    (
+                        epoch.basis.len(),
+                        epoch
+                            .basis
+                            .values()
+                            .filter(|basis| basis.allows_oid())
+                            .count(),
+                    )
+                });
+                eprintln!(
+                    "stoop: overlay OID evidence: captured={} changed={} basis={total} eligible={eligible} writes={} dirs={}",
+                    self.oid_epoch.is_some(),
+                    trace.oid_attrs_changed,
+                    trace.written.len(),
+                    trace.created_dirs.len(),
+                );
+            }
             trace.oid_epoch = self.oid_epoch;
         }
         #[cfg(test)]
