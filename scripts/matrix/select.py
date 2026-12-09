@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Resolve the dispatch inputs and fixed runner matrix."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+
+TIERS = {"auto", "fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host"}
+
+
+def selection(event, repeats, tiers, extra_a, extra_b):
+    if event == "pull_request":
+        repeats, tiers, extra_a, extra_b = "1", "auto", "", ""
+    count = int(repeats or "5")
+    values = [value.strip() for value in (tiers or "auto").split(",") if value.strip()]
+    if count < 1 or not values or len(values) != len(set(values)) or any(value not in TIERS for value in values):
+        raise ValueError("repeats must be positive and tiers must be distinct known tiers")
+    linux = [
+        {"runner": "ubuntu-24.04", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
+        {"runner": "ubuntu-24.04-arm", "artifact": "matrix-bin-linux-arm64", "binary": "stoop"},
+        {"runner": "ubuntu-slim", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
+    ]
+    for label in (extra_a.strip(), extra_b.strip()):
+        if label:
+            linux.append({"runner": label, "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"})
+    portable = [
+        {"runner": "macos-latest", "artifact": "matrix-bin-macos-arm64", "binary": "stoop"},
+        {"runner": "macos-15-intel", "artifact": "matrix-bin-macos-x86_64", "binary": "stoop"},
+        {"runner": "windows-2025", "artifact": "matrix-bin-windows-x86_64", "binary": "stoop.exe"},
+        {"runner": "windows-2022", "artifact": "matrix-bin-windows-x86_64", "binary": "stoop.exe"},
+    ]
+    names = [item["runner"] for item in linux + portable]
+    if len(names) != len(set(names)):
+        raise ValueError("runner labels must be distinct")
+    reuse = []
+    for item in linux + [portable[0], portable[2]]:
+        scenarios = ("fresh", "moved", "recloned") if item in linux else ("fresh",)
+        for scenario in scenarios:
+            reuse.append({**item, "scenario": scenario,
+                          "modes": "ptrace,overlay" if item in linux else "overlay"})
+    return {"linux": linux, "portable": portable, "expected": names, "repeats": list(range(1, count + 1)),
+            "tiers": ",".join(values), "reuse": reuse}
+
+
+def main():
+    try:
+        data = selection(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("MATRIX_REPEATS", "5"),
+                         os.environ.get("MATRIX_TIERS", "auto"), os.environ.get("MATRIX_EXTRA_A", ""),
+                         os.environ.get("MATRIX_EXTRA_B", ""))
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            for key, value in data.items():
+                encoded = value if key == "tiers" else json.dumps(value, separators=(",", ":"))
+                output.write(f"{key}={encoded}\n")
+    except (KeyError, OSError, ValueError) as error:
+        print(f"matrix selection: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
