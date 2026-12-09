@@ -612,7 +612,7 @@ impl Connection {
                     export: Some(export),
                     files,
                 }) => match files.dispatch(command, raw, *export, shared.host.as_ref()) {
-                    Ok(body) => (0, body),
+                    Ok((status, body)) => (status, body),
                     Err(status) => (status, error_body()),
                 },
                 Some(_) => (NOT_SUPPORTED, error_body()),

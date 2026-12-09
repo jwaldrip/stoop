@@ -247,7 +247,7 @@ impl Files {
         raw: &[u8],
         export: u32,
         host: &dyn Host,
-    ) -> Result<Vec<u8>, u32> {
+    ) -> Result<(u32, Vec<u8>), u32> {
         let b = &raw[64..];
         let handle_offset = match command {
             6 | 7 | 10 | 11 | 14 => Some(8),
@@ -267,6 +267,9 @@ impl Files {
                     o.path = location.path;
                 }
             }
+        }
+        if command == 16 {
+            return self.query(raw, host);
         }
         match command {
             5 => self.create(raw, host, export),
@@ -404,10 +407,10 @@ impl Files {
             }
             11 => self.ioctl(raw, host),
             14 => self.directory(raw, host),
-            16 => self.query(raw, host),
             17 => self.set(raw, host),
             _ => Err(NOT_SUPPORTED),
         }
+        .map(|body| (0, body))
     }
     pub(super) fn lock_plan(&self, b: &[u8]) -> Result<(Node, u64, Vec<Element>, bool), u32> {
         if b.len() < 48 || get16(b, 0) != Some(48) {
@@ -930,7 +933,7 @@ impl Files {
         }
         Ok(response(&data))
     }
-    fn query(&self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
+    fn query(&self, raw: &[u8], host: &dyn Host) -> Result<(u32, Vec<u8>), u32> {
         let b = &raw[64..];
         if b.len() < 40 || get16(b, 0) != Some(41) {
             return Err(INVALID);
@@ -969,8 +972,8 @@ impl Files {
             (1, 14) => vec![0; 8],
             (1, 15) => return Err(0xc0000052),
             (1, 16) => vec![0; 4],
-            (1, 9 | 48) => {
-                let n = names(&format!("{}{}", if b[3] == 9 { "\\" } else { "" }, o.path));
+            (1, 9) => {
+                let n = names(&format!("\\{}", o.path));
                 let mut x = vec![0; 4];
                 p32(&mut x, 0, n.len() as u32);
                 x.extend(n);
@@ -989,9 +992,6 @@ impl Files {
                 x[61] = u8::from(o.dir);
                 p64(&mut x, 64, o.node.0);
                 p32(&mut x, 76, o.access);
-                let n = names(&format!("\\{}", o.path));
-                p32(&mut x, 96, n.len() as u32);
-                x.extend(n);
                 x
             }
             (1, 22) => {
@@ -1079,11 +1079,18 @@ impl Files {
             _ => return Err(NOT_SUPPORTED),
         };
         let limit = (get32(b, 4).ok_or(INVALID)? as usize).min(65536);
-        if data.len() > limit {
-            data.truncate(limit);
-            return Err(0x80000005);
+        if b[2] == 1 && b[3] == 9 {
+            if limit < 8 {
+                return Err(0xc0000004);
+            }
+            if data.len() > limit {
+                data.truncate(4 + ((limit - 4) & !1));
+                return Ok((0x80000005, response(&data)));
+            }
+        } else if data.len() > limit {
+            return Err(0xc0000004);
         }
-        Ok(response(&data))
+        Ok((0, response(&data)))
     }
     fn set(&mut self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];

@@ -2500,3 +2500,106 @@ fn synchronous_cancel_only_cancels_matching_message() {
     assert_eq!(u32at(&canceled, 8), 0xc0000120);
     assert_eq!(u32at(&client.call(13, &[4, 0, 0, 0]), 8), 0);
 }
+
+fn query_file_info(client: &mut Client, id: u64, class: u8, length: u32) -> Vec<u8> {
+    let mut query = vec![0; 40];
+    p16(&mut query, 0, 41);
+    query[2] = 1;
+    query[3] = class;
+    p32(&mut query, 4, length);
+    p64(&mut query, 24, id);
+    p64(&mut query, 32, id);
+    client.call(16, &query)
+}
+
+#[test]
+fn fixed_file_info_classes_enforce_their_exact_buffer_size() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("info.txt"), b"hello").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(&mut client, "info.txt", 1);
+    assert_eq!(status, 0);
+    for (class, size) in [
+        (4, 40),
+        (5, 24),
+        (6, 8),
+        (7, 4),
+        (8, 4),
+        (14, 8),
+        (16, 4),
+        (17, 4),
+        (22, 38),
+        (34, 56),
+        (35, 8),
+    ] {
+        let reply = query_file_info(&mut client, id, class, size);
+        assert_eq!(u32at(&reply, 8), 0, "class {class}, size {size}");
+        assert_eq!(u16::from_le_bytes(reply[64..66].try_into().unwrap()), 9);
+        assert_eq!(u16::from_le_bytes(reply[66..68].try_into().unwrap()), 72);
+        assert_eq!(u32at(&reply, 68), size);
+        assert_eq!(reply.len(), 72 + size as usize);
+        let short = query_file_info(&mut client, id, class, size - 1);
+        assert_eq!(u32at(&short, 8), 0xc0000004, "short class {class}");
+    }
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 59, 24), 8),
+        0xc00000bb
+    );
+}
+
+#[test]
+fn file_name_overflow_returns_truncated_utf16_and_full_name_length() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("long-name.txt"), b"").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(&mut client, "long-name.txt", 1);
+    assert_eq!(status, 0);
+    let name = utf16("\\long-name.txt");
+    let overflow = query_file_info(&mut client, id, 9, 9);
+    assert_eq!(u32at(&overflow, 8), 0x80000005);
+    assert_eq!(u16::from_le_bytes(overflow[64..66].try_into().unwrap()), 9);
+    assert_eq!(u16::from_le_bytes(overflow[66..68].try_into().unwrap()), 72);
+    assert_eq!(u32at(&overflow, 68), 8);
+    assert_eq!(u32at(&overflow, 72), name.len() as u32);
+    assert_eq!(&overflow[76..], &name[..4]);
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 9, 7), 8),
+        0xc0000004
+    );
+    let full = query_file_info(&mut client, id, 9, 4 + name.len() as u32);
+    assert_eq!(u32at(&full, 8), 0);
+    assert_eq!(u32at(&full, 68), 4 + name.len() as u32);
+    assert_eq!(&full[76..], name);
+}
+
+#[test]
+fn file_all_information_omits_name_per_smb_and_returns_fixed_fields() {
+    let host = Arc::new(TempHost::new());
+    fs::write(
+        host.root
+            .join("a-long-name-that-exceeds-the-metadata-buffer.txt"),
+        b"hello",
+    )
+    .unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let (status, id) = open_named(
+        &mut client,
+        "a-long-name-that-exceeds-the-metadata-buffer.txt",
+        1,
+    );
+    assert_eq!(status, 0);
+    let reply = query_file_info(&mut client, id, 18, 104);
+    assert_eq!(u32at(&reply, 8), 0);
+    assert_eq!(u16::from_le_bytes(reply[66..68].try_into().unwrap()), 72);
+    assert_eq!(u32at(&reply, 68), 100);
+    assert_eq!(reply.len(), 172);
+    assert_eq!(u64at(&reply, 72 + 48), 5);
+    assert_eq!(u32at(&reply, 72 + 96), 0);
+    assert_eq!(
+        u32at(&query_file_info(&mut client, id, 18, 99), 8),
+        0xc0000004
+    );
+}
