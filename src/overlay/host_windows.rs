@@ -1374,8 +1374,20 @@ impl Host for WindowsHost {
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
         if let Err(error) = named_info(&file, &target.parent, &target.name, 65, 3) {
+            if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+                eprintln!(
+                    "stoop: Windows Host rename class=65 {} -> {} failed: {error}",
+                    source.path.display(),
+                    target.path.display()
+                );
+            }
             if matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
-                named_info(&file, &target.parent, &target.name, 10, 1)?;
+                named_info(&file, &target.parent, &target.name, 10, 1).map_err(|fallback| {
+                    if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+                        eprintln!("stoop: Windows Host rename class=10 failed: {fallback}");
+                    }
+                    fallback
+                })?;
             } else {
                 return Err(error);
             }
