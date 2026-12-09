@@ -944,6 +944,26 @@ impl WireTrace {
             request.len().saturating_sub(64),
             reply.len().saturating_sub(64),
         );
+        if command == Some(5) && request.len() >= 120 {
+            let name = le16(request, 108)
+                .zip(le16(request, 110))
+                .and_then(|(offset, length)| {
+                    request.get(offset as usize..offset as usize + length as usize)
+                })
+                .map(|bytes| {
+                    String::from_utf16_lossy(
+                        &bytes
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            eprintln!(
+                "stoop: SMB create name={name:?} desired={:?} attributes={:?} share={:?} disposition={:?} options={:?} status={:?} action={:?}",
+                le32(request, 88), le32(request, 92), le32(request, 96),
+                le32(request, 100), le32(request, 104), le32(reply, 8), le32(reply, 68)
+            );
+        }
         if command == Some(16) && request.len() >= 72 {
             eprintln!(
                 "stoop: SMB query info type={} class={} output_length={:?} status={:?} response_body={}",
