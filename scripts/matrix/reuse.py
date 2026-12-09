@@ -96,6 +96,7 @@ def replay(binary, archive_path, folder, scenario, modes):
         original = folder / "original"
         root.rename(original)
         subprocess.run(["git", "clone", "--quiet", "--no-local", str(original), str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "remote", "remove", "origin"], check=True)
         shutil.copytree(original / ".stoop", root / ".stoop")
     elif scenario != "fresh":
         raise ValueError(f"unknown reuse scenario: {scenario}")
