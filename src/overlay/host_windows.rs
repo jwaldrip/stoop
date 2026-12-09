@@ -154,3 +154,37 @@ fn file_id(file: &File) -> io::Result<FileIdInfo> {
         Ok(info)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn relative_open_retains_file_identity_after_rename() {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-win-host-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), b"content").unwrap();
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(&root)
+            .unwrap();
+        let opened = open_relative(&directory, OsStr::new("a"), 0x0010_0080, 1, 0).unwrap();
+        let before = file_id(&opened).unwrap();
+        fs::rename(root.join("a"), root.join("b")).unwrap();
+        assert_eq!(file_id(&opened).unwrap(), before);
+        assert!(open_relative(&directory, OsStr::new("../b"), 0x0010_0080, 1, 0).is_err());
+        drop(opened);
+        drop(directory);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
