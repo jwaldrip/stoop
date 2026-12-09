@@ -636,7 +636,15 @@ fn main() {
                 "helper" => helper,
                 _ => init,
             };
-            assert_eq!(unsafe { libc::kill(victim as i32, libc::SIGKILL) }, 0);
+            if unsafe { libc::kill(victim as i32, libc::SIGKILL) } != 0 {
+                // The helper and the namespace init run as root under sudo, which this process cannot signal.
+                let status = std::process::Command::new("sudo")
+                    .args(["-n", "kill", "-KILL"])
+                    .arg(victim.to_string())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "cannot kill {target} process {victim}");
+            }
             let deadline = Instant::now() + Duration::from_secs(30);
             while !tagged_processes(&tag).is_empty() {
                 assert!(
