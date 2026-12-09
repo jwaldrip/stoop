@@ -13,11 +13,13 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type Firestore struct{ Client *firestore.Client }
-type storedPathset struct {
-	Pathset  Pathset   `firestore:"pathset"`
-	ExpireAt time.Time `firestore:"expire_at"`
-}
+type (
+	Firestore     struct{ Client *firestore.Client }
+	storedPathset struct {
+		Pathset  Pathset   `firestore:"pathset"`
+		ExpireAt time.Time `firestore:"expire_at"`
+	}
+)
 type storedPass struct {
 	Pass       Pass      `firestore:"pass"`
 	Pathset    string    `firestore:"pathset"`
@@ -32,6 +34,7 @@ type quota struct {
 func (s *Firestore) repo(repo string) *firestore.DocumentRef {
 	return s.Client.Collection("repos").Doc(repo)
 }
+
 func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 	return s.repo(repo).Collection("keys").Doc(key)
 }
@@ -76,6 +79,7 @@ func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool
 	})
 	return allowed, err
 }
+
 func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now time.Time) (PathsetPage, error) {
 	query := s.key(repo, key).Collection("pathsets").OrderBy(firestore.DocumentID, firestore.Asc).Limit(17)
 	if cursor != "" {
@@ -205,13 +209,18 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 }
 
 // requireStoredFields refuses a pass row whose expiry or contest field is absent. DataTo leaves an absent field at its Go zero value, so
-// a veto missing expire_at would read as expired and drop out, and a row missing contested_by would read as explicitly uncontested. Publish
-// always writes both (contested_by as null), so an absent one means the row was damaged or written by something else.
+// a veto missing expire_at would read as expired and drop out, and a row missing pass.contested_by would read as explicitly uncontested.
+// Publish always writes both (contested_by as null, inside the pass map), so an absent one means the row was damaged or written by
+// something else.
 func requireStoredFields(data map[string]interface{}) error {
 	if expires, ok := data["expire_at"].(time.Time); !ok || expires.IsZero() {
 		return ErrInvalid
 	}
-	if _, ok := data["contested_by"]; !ok {
+	pass, ok := data["pass"].(map[string]interface{})
+	if !ok {
+		return ErrInvalid
+	}
+	if _, ok := pass["contested_by"]; !ok {
 		return ErrInvalid
 	}
 	return nil
@@ -261,6 +270,7 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention)})
 	})
 }
+
 func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string, origin Origin, now time.Time) error {
 	ref := s.key(repo, key).Collection("passes").Doc(signature)
 	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
@@ -284,12 +294,14 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 		return tx.Update(ref, []firestore.Update{{Path: "pass.contested_by", Value: origin}})
 	})
 }
+
 func reservationCharge(size int64) int64 {
 	if size < 64<<10 {
 		return 64 << 10
 	}
 	return size
 }
+
 func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, now time.Time) (UploadReservation, error) {
 	if size < 0 || size > MaxBlobSize {
 		return UploadReservation{}, ErrInvalid
@@ -298,8 +310,10 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 	if _, err := rand.Read(random[:]); err != nil {
 		return UploadReservation{}, err
 	}
-	created := UploadReservation{Size: size, UploadID: hex.EncodeToString(random[:]),
-		SignedUntil: now.Add(5 * time.Minute), ExpireAt: now.Add(24 * time.Hour)}
+	created := UploadReservation{
+		Size: size, UploadID: hex.EncodeToString(random[:]),
+		SignedUntil: now.Add(5 * time.Minute), ExpireAt: now.Add(24 * time.Hour),
+	}
 	var result UploadReservation
 	base := s.repo(repo)
 	quotaRef := base.Collection("quota").Doc("uploads")
@@ -361,6 +375,7 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 	})
 	return result, err
 }
+
 func (s *Firestore) Reservation(ctx context.Context, repo, hash string, now time.Time) (UploadReservation, error) {
 	doc, err := s.repo(repo).Collection("reservations").Doc(hash).Get(ctx)
 	if notFound(err) {
