@@ -2160,3 +2160,27 @@ fn directory_query_honors_exact_output_buffer_length() {
     let small = security_query(&mut client, root, 1, 13);
     assert_eq!(u32at(&small, 8), 0xc0000023);
 }
+
+#[test]
+fn global_open_limit_rejects_before_creating_file() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut clients: Vec<_> = (0..5).map(|_| security_client(server.endpoint())).collect();
+    for client in clients.iter_mut().take(4) {
+        for _ in 0..1024 {
+            security_root(client);
+        }
+    }
+    let name = utf16("must-not-exist");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    assert_eq!(u32at(&clients[4].call(5, &create), 8), 0xc000009a);
+    assert!(!host.root.join("must-not-exist").exists());
+}

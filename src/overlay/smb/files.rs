@@ -495,6 +495,9 @@ impl Files {
         };
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
+        if !manager.has_open_capacity() {
+            return Err(0xc000009a);
+        }
         let options = get32(b, 40).ok_or(INVALID)?;
         if options & 0x41 == 0x41 {
             return Err(INVALID);

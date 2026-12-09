@@ -293,6 +293,9 @@ impl Locks {
         });
         pending
     }
+    pub(super) fn has_open_capacity(&self) -> bool {
+        self.opens.lock().unwrap().entries.len() < 4096
+    }
     pub(super) fn reserve(
         &self,
         node: Node,
