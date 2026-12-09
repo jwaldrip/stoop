@@ -38,6 +38,18 @@ struct FileIdInfo {
     file_id: [u8; 16],
 }
 
+impl FileIdInfo {
+    /// Fold the 128-bit identifier only for interfaces that cannot carry the full value.
+    fn footprint(self) -> (u64, u64) {
+        let low = u64::from_le_bytes(self.file_id[..8].try_into().unwrap());
+        let high = u64::from_le_bytes(self.file_id[8..].try_into().unwrap());
+        (
+            self.volume_serial_number,
+            low ^ high.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        )
+    }
+}
+
 #[repr(C)]
 struct FileBasicInfo {
     creation_time: i64,
@@ -230,7 +242,13 @@ mod tests {
         assert_eq!(observe_identity(&opened).unwrap(), first);
         fs::rename(root.join("a"), root.join("b")).unwrap();
         assert_eq!(file_id(&opened).unwrap(), before);
+        fs::write(root.join("a"), b"content").unwrap();
+        let replacement = open_relative(&directory, OsStr::new("a"), 0x0010_0080, 1, 0).unwrap();
+        let after = observe_identity(&replacement).unwrap();
+        assert_ne!(first.id, after.id);
+        assert_ne!(first.id.footprint(), after.id.footprint());
         assert!(open_relative(&directory, OsStr::new("../b"), 0x0010_0080, 1, 0).is_err());
+        drop(replacement);
         drop(opened);
         drop(directory);
         fs::remove_dir_all(root).unwrap();
