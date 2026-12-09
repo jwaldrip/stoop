@@ -161,7 +161,10 @@ def inspect(result):
                 if not isinstance(violations, list):
                     messages = [f"{label}: invalid violations list"]
                 else:
-                    messages = [f"{label}: violation {violation}" for violation in violations]
+                    evidence = (f" artifact={item.get('proof_artifact', 'unknown')}"
+                                f" trace={item.get('trace_proof', 'unknown')}"
+                                f" overlay={item.get('overlay_proof', 'unknown')}")
+                    messages = [f"{label}: violation {violation}{evidence}" for violation in violations]
             elif item.get("passed") is True:
                 messages = []
             elif item.get("passed") is False:
