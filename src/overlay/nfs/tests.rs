@@ -2,7 +2,9 @@ use super::{server::NfsServer, test_host::TestHost};
 use crate::overlay::{Bind, Running, Server};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
