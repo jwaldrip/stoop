@@ -181,6 +181,7 @@ struct Entry {
     identity: (u64, u64),
     export: u32,
     kind: Kind,
+    content_read: bool,
 }
 
 struct PendingChange {
@@ -428,6 +429,7 @@ impl Table {
                 identity,
                 kind: kind(&stat)?,
                 export,
+                content_read: false,
             },
         );
         Ok(node)
@@ -438,7 +440,9 @@ impl UnixHost {
     fn record(&self, entry: &Entry, stat: &libc::stat, content: bool) {
         for alias in &entry.aliases {
             match observed(stat, alias) {
-                Ok(seen) => self.recorder.touch(&alias.path, seen, content),
+                Ok(seen) => self
+                    .recorder
+                    .touch(&alias.path, seen, content || entry.content_read),
                 Err(err) => self.recorder.veto(format!(
                     "overlay cannot observe {}: {err}",
                     alias.path.display()
@@ -737,13 +741,17 @@ impl Host for UnixHost {
     }
 
     fn read(&self, node: Node, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
-        let table = self.table.lock().unwrap();
-        let entry = table.get(node)?;
+        let mut table = self.table.lock().unwrap();
+        let entry = table
+            .entries
+            .get_mut(&node)
+            .ok_or_else(|| errno(libc::ESTALE))?;
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
         let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
         let stat = stat_fd(fd)?;
+        entry.content_read = true;
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
         let count = unsafe {
@@ -819,6 +827,32 @@ impl Host for UnixHost {
         }
         // Completed pwrite calls are visible to host reads; crash durability is not required.
         attrs(&stat_fd(&file)?)
+    }
+
+    fn fsync(&self, node: Node, data_only: bool) -> io::Result<()> {
+        let file = {
+            let table = self.table.lock().unwrap();
+            let entry = table.get(node)?;
+            if let Some(file) = &entry.handle {
+                Arc::clone(file)
+            } else {
+                let (expected, alias) = self.current(entry)?;
+                let file = open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0)
+                    .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?;
+                let actual = stat_fd(&file)?;
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
+                    self.recorder
+                        .veto("overlay fsync target changed during open");
+                    return Err(errno(libc::ESTALE));
+                }
+                Arc::new(file)
+            }
+        };
+        if data_only {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
     }
 
     fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
@@ -1387,6 +1421,23 @@ mod host_tests {
         let trace = host.finish();
         assert_eq!(trace.priors["data"], expected);
         assert_eq!(std::fs::read(path).unwrap(), b"againal");
+    }
+
+    #[test]
+    fn later_hard_link_alias_inherits_prior_content_read() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("a"), b"shared").unwrap();
+        hard_link(f.0.join("a"), f.0.join("b")).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let a = host.lookup(root, OsStr::new("a")).unwrap().0;
+        let mut bytes = [0u8; 6];
+        assert_eq!(host.read(a, 0, &mut bytes).unwrap().0, 6);
+        assert_eq!(&bytes, b"shared");
+        assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
+        let trace = host.finish();
+        assert!(trace.touched[&f.0.join("a")].content);
+        assert!(trace.touched[&f.0.join("b")].content);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

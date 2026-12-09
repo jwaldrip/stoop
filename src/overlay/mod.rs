@@ -138,6 +138,11 @@ pub trait Host: Send + Sync {
     /// returns. It is not fsynced; the view lives for one stoop command, so crash durability is
     /// not a goal and protocol servers may reply with the strongest stability class.
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr>;
+    /// Flush completed writes to stable storage, without recording a new access.
+    /// Directory nodes flush their entries; `data_only` permits omitting unrelated metadata.
+    fn fsync(&self, _node: Node, _data_only: bool) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
     fn create(
         &self,
         dir: Node,

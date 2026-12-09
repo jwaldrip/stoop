@@ -97,7 +97,8 @@ impl State {
     pub fn open_directory(&self, id: u64) -> io::Result<u64> {
         let node = self.node(id)?;
         let parent = self.parent(id)?;
-        let listing = self.host.list(node, false)?;
+        // READDIR exposes each child's kind, so record the attributes it reveals.
+        let listing = self.host.list(node, true)?;
         let mut next = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
         *next = next
             .checked_add(1)

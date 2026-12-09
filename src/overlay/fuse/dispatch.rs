@@ -431,10 +431,23 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             out.resize(80, 0);
             Ok(out)
         }
-        18 | 20 | 25 | 30 => {
+        18 => {
             state.node(req.nodeid)?;
             Ok(Vec::new())
         }
+        20 | 30 => {
+            get_u64(req.body, 0)?;
+            let data_only = get_u32(req.body, 8)? & 1 != 0;
+            let node = state.node(req.nodeid)?;
+            match state.host.fsync(node, data_only) {
+                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => Err(errno(libc::EIO)),
+                result => {
+                    result?;
+                    Ok(Vec::new())
+                }
+            }
+        }
+        25 => Err(errno(libc::ENOSYS)),
         27 => {
             get_u32(req.body, 0)?;
             Ok(opened(state.open_directory(req.nodeid)?))

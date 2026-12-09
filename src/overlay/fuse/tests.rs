@@ -163,6 +163,14 @@ fn protocol_round_trip_uses_host_and_stable_directory_snapshots() {
     let written = kernel.call(16, source, &write_body(fh, 2, b"XY"));
     assert_eq!(wire::get_u32(&written, 0).unwrap(), 2);
     assert_eq!(fs::read(fixture.0.join("source")).unwrap(), b"abXYef");
+    let mut sync = words64(&[fh]);
+    wire::put_u32(&mut sync, 1);
+    wire::put_u32(&mut sync, 0);
+    kernel.call(20, source, &sync);
+    sync[8..12].copy_from_slice(&0u32.to_ne_bytes());
+    kernel.call(20, source, &sync);
+    let flush = kernel.send(25, source, &words64(&[fh, 0, 0]));
+    assert_eq!(kernel.recv(flush).0, -libc::ENOSYS);
 
     let dh = wire::get_u64(&kernel.call(27, 1, &open_body()), 0).unwrap();
     let first = dir_names(&kernel.call(28, 1, &read_body(dh, 0, 32)));
@@ -438,6 +446,8 @@ fn kernel_reads_and_partial_directory_pages_reach_the_recorder() {
     let trace = host.finish();
     let touched = &trace.touched[&fixture.0.join("data")];
     assert!(touched.read && touched.content);
+    let listed = &trace.touched[&fixture.0.join("second")];
+    assert!(listed.read && !listed.content);
     assert!(trace.touched.contains_key(&fixture.0.join("absent")));
     let names = trace.listings[&fixture.0].names.as_ref().unwrap();
     assert!(names.contains(b"data".as_slice()));
