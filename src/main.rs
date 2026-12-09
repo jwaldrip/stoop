@@ -279,6 +279,11 @@ fn main() {
             &std::env::args_os().skip(2).collect::<Vec<_>>(),
         ));
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = overlay::launch_unix::cleanup_stale() {
+        eprintln!("stoop: cannot repair a stale overlay mount: {error}");
+        std::process::exit(1);
+    }
     let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();
