@@ -3710,6 +3710,18 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     };
     units::profile::record("run.prepare", profile_started);
     let split = units::engine::switch() == Some(true);
+    if split && overlay_requested(&o) {
+        if !o.quiet {
+            eprintln!("stoop: unit mode is unavailable with the overlay; running without a proof");
+        }
+        return Outcome {
+            status: if explain { 1 } else { plain(&o.argv, &[]) },
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
+    }
     let started = units::profile::start();
     let lookup_started = Instant::now();
     let lookup_seconds = lookup_seconds();
@@ -6993,6 +7005,24 @@ struct OverlayView {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
+    if roots
+        .iter()
+        .any(|root| candidate.starts_with(root) || root.starts_with(&candidate))
+    {
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: overlay dropped overlapping root {}",
+                candidate.display()
+            );
+        }
+        return false;
+    }
+    roots.push(candidate);
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     use std::os::unix::fs::MetadataExt;
     let root = std::fs::canonicalize(root)?;
@@ -7020,13 +7050,7 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         let Ok(candidate) = std::fs::canonicalize(candidate) else {
             continue;
         };
-        if roots
-            .iter()
-            .any(|other| candidate.starts_with(other) || other.starts_with(&candidate))
-        {
-            continue;
-        }
-        roots.push(candidate);
+        add_observed_root(&mut roots, candidate);
     }
     let shim_selection = std::env::var_os("STOOP_SHIMS");
     let shims_enabled = crate::shim::runtimes::select(shim_selection.as_deref(), false)
@@ -7049,7 +7073,7 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
                     "runtime hook home overlaps an observed root",
                 ));
             }
-            roots.push(shim_root);
+            add_observed_root(&mut roots, shim_root);
         }
     }
     roots[1..].sort();
@@ -7181,6 +7205,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         }
     };
     trace.overlay_hidden = hidden;
+    trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
         trace
@@ -8039,6 +8064,37 @@ fn build_inputs_with(
 
 #[cfg(test)]
 mod flag_tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn observed_roots_keep_checkout_and_drop_overlaps() {
+        use std::path::PathBuf;
+        let mut roots = vec![PathBuf::from("/work/checkout")];
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work/checkout")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/work/checkout/nested")
+        ));
+        assert!(super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/cache")
+        ));
+        assert!(!super::add_observed_root(
+            &mut roots,
+            PathBuf::from("/cache/tools")
+        ));
+        assert_eq!(
+            roots,
+            vec![PathBuf::from("/work/checkout"), PathBuf::from("/cache")]
+        );
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn overlay_error_never_retries_a_started_command() {

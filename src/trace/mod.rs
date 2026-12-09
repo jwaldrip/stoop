@@ -249,6 +249,8 @@ pub struct Trace {
     pub(crate) overlay_hidden: HashSet<PathBuf>,
     /// Hash of the active overlay view, absent for syscall observers.
     pub(crate) overlay_view: Option<String>,
+    /// Canonical export roots used to scope runtime-hook evidence.
+    pub(crate) overlay_roots: Vec<PathBuf>,
     /// Paths and inodes that the run may have modified.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub footprint: identity::Footprint,
