@@ -7052,6 +7052,46 @@ mod overlay_view_tests {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+struct OverlayLaunchEvidence {
+    file_commands: crate::gha::file_commands::Snapshot,
+    #[cfg(target_os = "linux")]
+    oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl OverlayLaunchEvidence {
+    fn capture(real_root: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
+        #[cfg(not(target_os = "linux"))]
+        let _ = real_root;
+        Self {
+            file_commands: crate::gha::file_commands::Snapshot::capture(),
+            #[cfg(target_os = "linux")]
+            oid_epoch,
+        }
+    }
+
+    fn finish(self, trace: &mut Trace) {
+        trace.unsound.extend(self.file_commands.changed());
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(epoch) = self.oid_epoch.as_deref() {
+                trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
+                    epoch,
+                    trace.written.iter().chain(&trace.created_dirs),
+                );
+            }
+            trace.oid_epoch = self.oid_epoch;
+        }
+        #[cfg(test)]
+        {
+            trace.oid_epoch_captured = true;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn overlay_result(
     result: Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
     shutdown: std::io::Result<()>,
@@ -7083,6 +7123,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             let _ = std::fs::remove_dir(&self.0);
         }
     }
+    let evidence = OverlayLaunchEvidence::capture(real_root);
     let view = overlay_view(real_root, cx.store.path())?;
     let mut random = [0u8; 12];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
@@ -7165,6 +7206,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             .unsound
             .push(format!("overlay teardown or observation failed: {reason}"));
     }
+    evidence.finish(&mut trace);
     Ok(trace)
 }
 
@@ -7175,6 +7217,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
 
     crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch root sweep: {e}")))?;
+    let evidence = OverlayLaunchEvidence::capture(real_root);
     let view = overlay_view(real_root, cx.store.path())?;
     crate::overlay::launch_windows::sweep(&view.roots)
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch roots sweep: {e}")))?;
@@ -7230,6 +7273,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             .unsound
             .push(format!("overlay teardown or observation failed: {reason}"));
     }
+    evidence.finish(&mut trace);
     Ok(trace)
 }
 
