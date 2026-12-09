@@ -126,15 +126,17 @@ fn rpc_export_secret_readdirplus_and_shutdown() {
         assert!(decoded.boolean().unwrap());
         assert_eq!(decoded.opaque(100).unwrap(), expected);
     }
-    let mut args = Encoder::default();
-    args.opaque(format!("{}/2", server.endpoint().secret).as_bytes())
-        .unwrap();
-    assert_eq!(
-        Decoder::new(&call(&mut socket, 100005, 1, &args.data))
-            .u32()
-            .unwrap(),
-        2
-    );
+    for invalid in ["2", "", "+1", "-1", "1x", "4294967296", "0/1"] {
+        let mut args = Encoder::default();
+        args.opaque(format!("{}/{}", server.endpoint().secret, invalid).as_bytes())
+            .unwrap();
+        assert_eq!(
+            Decoder::new(&call(&mut socket, 100005, 1, &args.data))
+                .u32()
+                .unwrap(),
+            2
+        );
+    }
     for bad_export in [0u32, 2] {
         let mut forged = second_handle.clone();
         forged[60..].copy_from_slice(&bad_export.to_be_bytes());
