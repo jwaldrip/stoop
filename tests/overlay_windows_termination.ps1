@@ -17,6 +17,7 @@ function New-Start([string] $checkout, [string] $store, [string] $key, [string] 
         $start.ArgumentList.Add($arg)
     }
     $start.Environment['STOOP_SHIMS'] = 'off'
+    $start.Environment['STOOP_DEBUG'] = '1'
     $start.Environment['STOOP_REPORT'] = 'off'
     $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
     $start.Environment.Remove('RUNNER_TOOL_CACHE') | Out-Null
@@ -57,7 +58,13 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     if ($LASTEXITCODE -ne 0) { throw "taskkill failed for $victim" }
     if (-not $process.WaitForExit(30000)) { $process.Kill(); throw "stoop did not exit after killing $victim" }
     Wait-Until { -not (Get-Process -Id $commandPid -ErrorAction SilentlyContinue) } 'command process exit'
-    Wait-Until { -not (Get-Process -Id $guardPid -ErrorAction SilentlyContinue) } 'watchdog process exit'
+    try {
+        Wait-Until { -not (Get-Process -Id $guardPid -ErrorAction SilentlyContinue) } 'watchdog process exit'
+    } catch {
+        Write-Host "Watchdog $guardPid remains: $(Get-CimInstance Win32_Process -Filter "ProcessId = $guardPid" | Format-List * | Out-String)"
+        if ($err.IsCompleted) { Write-Host "Watchdog diagnostics: $($err.GetAwaiter().GetResult())" }
+        throw
+    }
     Write-Host "${victim}: stoop stdout $($out.GetAwaiter().GetResult())"
     Write-Host "${victim}: stoop stderr $($err.GetAwaiter().GetResult())"
 

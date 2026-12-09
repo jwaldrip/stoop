@@ -180,7 +180,11 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         .args(&roots)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if std::env::var_os("STOOP_DEBUG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
     let mut guard = guard_command.spawn().map_err(|source| {
         error(
             io::Error::new(
@@ -293,6 +297,10 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
         return 1;
     };
     let roots: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+    debug(format_args!(
+        "watchdog {} opening parent {pid}",
+        std::process::id()
+    ));
     let parent = unsafe { OpenProcess(0x0010_0000, 0, pid) };
     if parent.is_null() {
         return if roots
@@ -305,18 +313,23 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
             1
         };
     }
+    debug(format_args!("watchdog opened parent handle"));
     let (tx, rx) = std::sync::mpsc::channel();
     let parent_handle = parent as usize;
     let process_tx = tx.clone();
     std::thread::spawn(move || {
         let handle = parent_handle as *mut c_void;
-        let result = unsafe { WaitForSingleObject(handle, u32::MAX) } == 0;
+        let wait = unsafe { WaitForSingleObject(handle, u32::MAX) };
+        debug(format_args!("watchdog parent wait returned {wait}"));
+        let result = wait == 0;
         unsafe { CloseHandle(handle) };
         let _ = process_tx.send(result);
     });
     std::thread::spawn(move || {
         let mut input = Vec::new();
-        let _ = tx.send(io::stdin().read_to_end(&mut input).is_ok());
+        let result = io::stdin().read_to_end(&mut input);
+        debug(format_args!("watchdog control pipe closed: {result:?}"));
+        let _ = tx.send(result.is_ok());
     });
     if io::stdout()
         .write_all(b"R")
@@ -326,10 +339,16 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
     {
         return 1;
     }
+    debug(format_args!("watchdog restoring {} roots", roots.len()));
     for root in roots.iter().rev() {
-        if recovery::restore(root, true).is_err() {
+        if let Err(error) = recovery::restore(root, true) {
+            debug(format_args!(
+                "watchdog restore {} failed: {error}",
+                root.display()
+            ));
             return 1;
         }
     }
+    debug(format_args!("watchdog restore complete"));
     0
 }
