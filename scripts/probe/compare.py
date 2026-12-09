@@ -20,6 +20,7 @@ WORK = ROOT / '.probe-overlay-fixtures'
 STOOP = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 ENV = {k: v for k, v in os.environ.items() if not k.startswith('STOOP_')}
 ENV['CARGO_NET_OFFLINE'] = 'true'
+ENV['CARGO_TERM_COLOR'] = 'never'
 ENV['CARGO_TARGET_DIR'] = str(ROOT / 'target')
 ENV['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
 ENV['PYTHONDONTWRITEBYTECODE'] = '1'
