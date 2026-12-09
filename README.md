@@ -48,7 +48,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
    Overlapping roots are dropped in selection order, with the checkout kept first. Any portion of a dropped ancestor outside the checkout remains untracked. Set `STOOP_DEBUG=1` to see dropped roots.
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
-4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, or a read of `.git` makes the command run without recording a proof. The syscall tracer also refuses to record network use unless it is allowed; the overlay does not track network use.
+4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network makes the command run without recording a proof under the syscall tracer. The overlay does not track network use.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -234,7 +234,7 @@ The script can change after the post-admission witness and before Bash opens it,
 
 stoop sees files. It can't see:
 
-- The network: Overlay observations do not track network activity. The syscall tracers refuse networked runs unless covered by `--probe` or `--allow-network`.
+- The network: Overlay observations do not track network activity. A syscall-traced run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
 - The clock and randomness: Proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything. Run that nightly.
 - Services outside the process tree, and output written outside the repository.
 
