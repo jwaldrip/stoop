@@ -7099,6 +7099,7 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     }
     #[cfg(windows)]
     {
+        hash.update(crate::overlay::launch_windows::PATH_MODE.policy_text());
         crate::overlay::launch_windows::sweep(&roots)?;
         let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone())?;
         for (volume, id) in host.root_identities() {
@@ -7265,7 +7266,10 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         stdout: StdioMode::Inherit,
         stderr: StdioMode::Inherit,
     };
-    let result = crate::overlay::launch_windows::launch(spec, server_host);
+    let result = crate::overlay::launch_windows::launch(spec, server_host).map(|outcome| {
+        assert_eq!(outcome.mode, crate::overlay::launch_windows::PATH_MODE);
+        outcome.status
+    });
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, Ok(()))?;
     let code = status.and_then(|status| status.code()).unwrap_or(1);
