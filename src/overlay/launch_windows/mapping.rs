@@ -46,6 +46,28 @@ extern "system" {
     fn WNetGetConnectionW(local: *const u16, remote: *mut u16, length: *mut u32) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+    fn GetLogicalDrives() -> u32;
+}
+
+fn debug_mapping(drive: &OsStr, name: &[u16], operation: &str, status: u32) {
+    if std::env::var_os("STOOP_DEBUG").is_none() {
+        return;
+    }
+    let mut target = vec![0u16; 1024];
+    let length =
+        unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    let end = target.iter().position(|&ch| ch == 0).unwrap_or(0);
+    eprintln!(
+        "stoop: windows overlay: {operation} {} status={status} logical={:#x} dos_length={length} dos_target={:?}",
+        drive.to_string_lossy(),
+        unsafe { GetLogicalDrives() },
+        std::ffi::OsString::from_wide(&target[..end])
+    );
+}
+
 #[link(name = "secur32")]
 extern "system" {
     fn SspiEncodeStringsAsAuthIdentity(
@@ -149,6 +171,7 @@ pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<(
         remote.resize(size as usize, 0);
         status = unsafe { WNetGetConnectionW(name.as_ptr(), remote.as_mut_ptr(), &mut size) };
     }
+    debug_mapping(drive, &name, "WNetGetConnection", status);
     if status == 2250 || status == 1201 {
         return Ok(());
     }
@@ -167,5 +190,7 @@ pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<(
             "drive belongs to another mapping",
         ));
     }
-    result(unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 1) })
+    let status = unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 1) };
+    debug_mapping(drive, &name, "WNetCancelConnection", status);
+    result(status)
 }
