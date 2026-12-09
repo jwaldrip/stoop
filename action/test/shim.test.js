@@ -50,7 +50,7 @@ for (const [name, execute] of shims) {
 
   test(`${name}: all value options and unknown double-dash options are skipped`, () => {
     const names = ['--key', '--root', '--store', '--restore', '--outputs-store', '--grace', '--env',
-      '--ignore', '--ignore-env', '--max-age', '--probe', '--sync', '--status-fd'];
+      '--ignore', '--ignore-env', '--max-age', '--observer', '--probe', '--sync', '--status-fd'];
     const options = names.flatMap((option) => [option, 'ignored value']);
     const result = run(execute, ['run', ...options, '--allow-network', '--future-option', '--',
       process.execPath, probe, 'reached']);

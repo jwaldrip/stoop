@@ -5,7 +5,7 @@ import {spawnSync as spawnBatchSync} from 'cross-spawn';
 import {safe} from './log.js';
 
 const values = new Set(['--key', '--root', '--store', '--restore', '--outputs-store', '--grace', '--env',
-  '--ignore', '--ignore-env', '--max-age', '--probe', '--sync', '--status-fd']);
+  '--ignore', '--ignore-env', '--max-age', '--observer', '--probe', '--sync', '--status-fd']);
 const noRun = new Set(['summary', 'prune', 'pull', 'push', 'forget', 'status', 'ls', 'plan',
   'mcp', 'report', 'help', 'version', '-h', '--help', '-V', '--version']);
 

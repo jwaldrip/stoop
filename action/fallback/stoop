@@ -85,7 +85,7 @@ while [ "$#" -gt 0 ]; do
       shift
       break
       ;;
-    --key | --root | --store | --restore | --outputs-store | --grace | --env | --ignore | --ignore-env | --max-age | --probe | --sync | --status-fd)
+    --key | --root | --store | --restore | --outputs-store | --grace | --env | --ignore | --ignore-env | --max-age | --observer | --probe | --sync | --status-fd)
       shift
       [ "$#" -gt 0 ] && shift
       ;;
