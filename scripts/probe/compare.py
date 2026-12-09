@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Measure real commands and retain the proofs and logs used for comparison."""
-import importlib.util
+import ast
 import json
 import math
 import os
@@ -152,12 +152,16 @@ def prepare():
     shutil.rmtree(npm / 'node_modules')
 
     # Use the exact project generator and pinned pytest from the repository's trial.
-    spec = importlib.util.spec_from_file_location('pytest_trial', ROOT / '.github/pytest-trial/driver.py')
-    trial = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(trial)
-    trial.WORK = WORK
-    trial.TESTS = 12
-    pytest_root, _ = trial.project('pytest', unit_env=False, units_enabled=False)
+    trial_path = ROOT / '.github/pytest-trial/driver.py'
+    trial_ast = ast.parse(trial_path.read_text(), filename=str(trial_path))
+    names = {'save', 'unit_path', 'project'}
+    definitions = [node for node in trial_ast.body
+                   if isinstance(node, ast.FunctionDef) and node.name in names]
+    if {node.name for node in definitions} != names:
+        raise RuntimeError('pytest trial generator definitions changed')
+    trial = {'WORK': WORK, 'TESTS': 12, 'json': json}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(trial_path), 'exec'), trial)
+    pytest_root, _ = trial['project']('pytest', unit_env=False, units_enabled=False)
 
     make = WORK / 'make'
     (make / 'include').mkdir(parents=True)
