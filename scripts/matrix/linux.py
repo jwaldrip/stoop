@@ -7,6 +7,7 @@ import http.server
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import statistics
@@ -48,6 +49,7 @@ def environment(binary):
     env["PATH"] = f"{home}/.cargo/bin:{home}/.npm/bin:" + env["PATH"]
     env["STOOP_SHIMS"] = "off"
     env["STOOP_REPORT"] = "off"
+    env["STOOP_DEBUG"] = "1"
     env["CARGO_NET_OFFLINE"] = "true"
     env["CARGO_TERM_COLOR"] = "never"
     env["CARGO_TARGET_DIR"] = str(Path(env["RUNNER_TEMP"]) / "matrix-cargo-target")
@@ -101,13 +103,12 @@ def summary(samples):
     return {"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples} if samples else None
 
 
-def selected_tier(mode, proof):
-    if mode != "auto":
-        return mode
-    tracer = (proof.get("provenance") or {}).get("tracer")
-    if tracer == "overlay-nfs":
-        return "nfs"
-    # FUSE provenance does not name which FUSE tier won; do not invent one.
+def selected_tier(output):
+    match = re.search(r"stoop: overlay frontend=\S+ tier=([a-z0-9-]+)", output)
+    if match:
+        return match.group(1)
+    if "stoop: mounted NFS with mount" in output:
+        return "nfs-sudo"
     return None
 
 
@@ -126,8 +127,11 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None):
     proof, path = proof_at(store, key)
     second = execute(command, root, run_env, log.with_name(log.name + "-skip.log"))
     reason = [line for line in first[1].splitlines() if "not traced" in line or "not recorded" in line]
+    actual_tier = selected_tier(first[1]) if mode == "overlay" else None
+    started = (actual_tier is not None and not any("not traced" in line for line in reason)
+               if mode == "overlay" else proof is not None)
     result = {"label": label, "record_exit": first[0], "skip_exit": second[0],
-              "started": proof is not None, "reason": reason,
+              "started": started, "proof_recorded": proof is not None, "reason": reason, "tier": actual_tier,
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in second[1],
               "record_seconds": first[2], "skip_seconds": second[2]}
@@ -194,7 +198,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                             observer == "overlay" and (not str(tracer).startswith("overlay-") or (expected and tracer != expected))
                         ):
                             _failed(results, f"{workload} {label} repeat {repeat}: unexpected tracer {tracer!r}, expected {expected or 'overlay-*'}")
-                        actual_tier = selected_tier(tier, proof) if observer == "overlay" else None
+                        actual_tier = run["tier"] if observer == "overlay" else None
                         roots = roots_for(root, run_env)
                         record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
                                   "input_count": root_count(proof, root, roots),

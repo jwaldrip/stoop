@@ -92,9 +92,11 @@ def _tracer_findings(result):
                     expected = TIER_TRACERS.get(selected)
                     mode_tracer = mode if mode in {"overlay-fuse", "overlay-nfs", "overlay-smb"} else None
                     actual = record.get("tracer")
-                    if expected is None:
+                    if actual_tier is None:
+                        message = f"{prefix}: selected overlay tier was not reported"
+                    elif expected is None:
                         message = f"{prefix}: unknown requested overlay tier {selected!r}"
-                    elif actual_tier is not None and tier != "auto" and actual_tier != tier:
+                    elif tier != "auto" and actual_tier != tier:
                         message = f"{prefix}: requested tier {tier}, recorded tier {actual_tier}"
                     elif mode_tracer is not None and expected != mode_tracer:
                         message = f"{prefix}: tier {selected} does not match mode {mode}"
