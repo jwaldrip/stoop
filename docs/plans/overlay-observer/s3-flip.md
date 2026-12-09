@@ -406,7 +406,9 @@ As in §3.
 - Reuse results: Linux fresh, moved and re-cloned; macos-latest and windows-2025 fresh.
 - File-command and teardown results.
 
-**Timing sources.** Linux uses the driver's own wall clock. macOS and Windows use step durations from the jobs API for both modes, plus the proof's `duration_ms`.
+**Timing sources.**
+- Startup is timed by the driver's own clock on every OS: `time.perf_counter()` around each launch, with the driver's working directory outside the fixture root and the child's inside it. The native baseline is the same loop without stoop. Step timestamps from the jobs API have one-second resolution and include the runner's per-step overhead, and a proof's `duration_ms` is the command's time, so neither measures startup. Where a driver-launched overlay run cannot work on an OS, startup is reported as not measured there, with the reason.
+- Whole-workload timings: Linux uses the driver's own wall clock. macOS and Windows may use step durations from the jobs API, and the report labels those numbers with the instrument and its one-second resolution.
 
 **Gate.** `gate.py` passes only if every correctness check passes: zero dominance violations, the reuse results, the file-command results, the teardown results, and every record's tracer matching the mode that was asked for. No timing and no count is a threshold (Q1). `report.py` renders the numbers and slice X publishes them.
 
