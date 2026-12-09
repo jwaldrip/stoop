@@ -560,6 +560,7 @@ fn socket_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
     if child == 0 {
         unsafe {
             libc::close(pipe[0]);
+            libc::umask((!mode & 0o777) as libc::mode_t);
             let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
             let mut error = 0i32;
             if fd < 0 || libc::fchdir(parent.as_raw_fd()) != 0 {
@@ -585,8 +586,6 @@ fn socket_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
                         (&addr as *const libc::sockaddr_un).cast(),
                         std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
                     ) != 0
-                        || libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), mode as libc::mode_t, 0)
-                            != 0
                     {
                         error = *errno_pointer();
                     }
@@ -890,11 +889,39 @@ impl Host for UnixHost {
             Some(parent_id),
             old.is_none() && matches!(kind, NewKind::Dir { .. }),
         );
+        let mut created = old.is_none();
         let result = match &kind {
             NewKind::File { mode } => {
-                let flags =
-                    libc::O_CREAT | libc::O_WRONLY | if exclusive { libc::O_EXCL } else { 0 };
-                open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t).map(drop)
+                let flags = libc::O_CREAT
+                    | libc::O_WRONLY
+                    | if exclusive || old.is_none() {
+                        libc::O_EXCL
+                    } else {
+                        0
+                    };
+                match open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t) {
+                    Ok(file) => {
+                        if let Some(old) = &old {
+                            let current = stat_fd(&file)?;
+                            if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino) {
+                                self.recorder
+                                    .veto("overlay create target changed during open");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(err)
+                        if !exclusive
+                            && old.is_none()
+                            && err.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        self.recorder
+                            .veto("overlay create raced with another writer");
+                        created = false;
+                        open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0).map(drop)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             NewKind::Dir { mode } => syscall_result(unsafe {
                 libc::mkdirat(
@@ -923,7 +950,7 @@ impl Host for UnixHost {
             NewKind::Socket { mode } => socket_at(&alias.parent, &alias.name, *mode),
         };
         result?;
-        if old.is_none() {
+        if created {
             self.commit_changes(vec![change]);
         }
         drop(table);
@@ -1263,6 +1290,23 @@ mod host_tests {
         assert!(names.contains(b"a".as_slice()) && names.contains(b"b".as_slice()));
         assert!(trace.touched[&f.0.join("dir/a")].read);
         assert!(trace.touched[&f.0.join("dir/b")].read);
+    }
+
+    #[test]
+    fn names_only_listing_does_not_claim_entry_attributes_were_read() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/a"), b"").unwrap();
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        drop(host.list(dir, false).unwrap());
+        let trace = host.finish();
+        assert!(trace.listings[&f.0.join("dir")]
+            .names
+            .as_ref()
+            .unwrap()
+            .contains(b"a".as_slice()));
+        assert!(!trace.touched.contains_key(&f.0.join("dir/a")));
     }
 
     #[test]
