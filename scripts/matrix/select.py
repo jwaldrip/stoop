@@ -20,10 +20,12 @@ def selection(event, repeats, tiers, extra_a, extra_b):
     linux = [
         {"runner": "ubuntu-24.04", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
         {"runner": "ubuntu-24.04-arm", "artifact": "matrix-bin-linux-arm64", "binary": "stoop"},
-        {"runner": "ubuntu-slim", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
     ]
+    slim = {"runner": "ubuntu-slim", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"}
     for label in (extra_a.strip(), extra_b.strip()):
         if label:
+            if any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in label):
+                raise ValueError("extra runner labels may contain only letters, numbers, dot, underscore and hyphen")
             linux.append({"runner": label, "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"})
     portable = [
         {"runner": "macos-latest", "artifact": "matrix-bin-macos-arm64", "binary": "stoop"},
@@ -31,11 +33,12 @@ def selection(event, repeats, tiers, extra_a, extra_b):
         {"runner": "windows-2025", "artifact": "matrix-bin-windows-x86_64", "binary": "stoop.exe"},
         {"runner": "windows-2022", "artifact": "matrix-bin-windows-x86_64", "binary": "stoop.exe"},
     ]
-    names = [item["runner"] for item in linux + portable]
+    names = [item["runner"] for item in linux + [slim] + portable]
     if len(names) != len(set(names)):
         raise ValueError("runner labels must be distinct")
-    seed = [{**item, "modes": "ptrace,overlay" if item in linux else "overlay"}
-            for item in linux + [portable[0], portable[2]]]
+    linux_reuse = linux + [slim]
+    seed = [{**item, "modes": "ptrace,overlay" if item in linux_reuse else "overlay"}
+            for item in linux_reuse + [portable[0], portable[2]]]
     reuse = []
     for item in seed:
         scenarios = ("fresh", "moved", "recloned") if item["modes"] == "ptrace,overlay" else ("fresh",)
