@@ -1,5 +1,6 @@
 //! Windows SMB launcher support.
 
+mod listener;
 mod mapping;
 mod process;
 mod recovery;
@@ -103,5 +104,59 @@ mod tests {
         assert!(validate_roots(&[root.clone(), root.clone()]).is_err());
         assert!(validate_roots(&[root.clone(), child.clone()]).is_err());
         assert!(validate_roots(&[child, root]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the Windows SMB redirector"]
+    fn compares_loopback_smb_mappings() {
+        use crate::overlay::smb::server::SmbServer;
+        use crate::overlay::{Bind, Host, Server};
+        use std::ffi::OsStr;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("stoop-smb-address-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("source.txt"), b"source").unwrap();
+        let host: Arc<dyn Host> = Arc::new(
+            crate::overlay::host_windows::WindowsHost::new(std::slice::from_ref(&root), [])
+                .unwrap(),
+        );
+        let mut results = Vec::new();
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 31, 41, 53)] {
+            let mut server = SmbServer::start(
+                Arc::clone(&host),
+                Bind::Address(SocketAddr::from((address, 0))),
+            )
+            .unwrap();
+            let port = server.endpoint().port.unwrap();
+            let remote = format!("\\\\{address}\\ovnfs");
+            let result = super::mapping::connect(
+                OsStr::new("Z:"),
+                OsStr::new(&remote),
+                port,
+                &server.endpoint().secret,
+            )
+            .and_then(|()| {
+                let read = std::fs::read("Z:\\source.txt");
+                let disconnected =
+                    super::mapping::disconnect(OsStr::new("Z:"), OsStr::new(&remote));
+                let bytes = read?;
+                disconnected?;
+                if bytes != b"source" {
+                    return Err(std::io::Error::other("mapped file contents differ"));
+                }
+                Ok(())
+            });
+            eprintln!("SMB address probe {address}:{port}: {result:?}");
+            results.push(result);
+            server.shutdown().unwrap();
+        }
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            results.iter().all(Result::is_ok),
+            "an SMB address probe failed"
+        );
     }
 }

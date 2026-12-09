@@ -39,6 +39,10 @@ jobs:
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'
+      - name: Compare Windows SMB loopback addresses
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::compares_loopback_smb_mappings -- --exact --ignored --nocapture'
       - name: Free legacy SMB port
         if: matrix.runner == 'windows-2022'
         shell: pwsh
@@ -48,28 +52,29 @@ jobs:
           Stop-Service -Name LanmanServer -Force -NoWait
           (Get-Service -Name LanmanServer).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
           Write-Host 'Stopped LanmanServer'
-          foreach ($name in @('srv', 'srv2', 'srvnet')) {
-            $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-            if ($null -eq $service -or $service.Status -eq 'Stopped') { continue }
-            $other = @($service.DependentServices | Where-Object {
-              $_.Status -eq 'Running' -and $_.Name -notin @('LanmanServer', 'Browser', 'srv', 'srv2', 'srvnet')
-            })
-            if ($other.Count) { throw "$name has running dependents: $($other.Name -join ', ')" }
-            Write-Host "Stopping $name"
-            Stop-Service -Name $name -NoWait
-            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-            Write-Host "Stopped $name"
-          }
-          $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 445)
+          $address = [Net.IPAddress]::Parse('127.31.41.53')
+          $socket = [Net.Sockets.Socket]::new(
+            [Net.Sockets.AddressFamily]::InterNetwork,
+            [Net.Sockets.SocketType]::Stream,
+            [Net.Sockets.ProtocolType]::Tcp)
           try {
-            $probe.Start()
-          } catch {
-            Get-Service -Name LanmanServer,srv,srv2,srvnet -ErrorAction SilentlyContinue | Format-Table Name,Status
-            netstat.exe -ano -p tcp
-            netsh.exe interface ipv4 show excludedportrange protocol=tcp
-            throw
+            $socket.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+            $socket.Bind([Net.IPEndPoint]::new($address, 445))
+            $socket.Listen(1)
+            $client = [Net.Sockets.TcpClient]::new()
+            try {
+              $client.Connect($address, 445)
+              if (-not $socket.Poll(2000000, [Net.Sockets.SelectMode]::SelectRead)) {
+                throw 'The specific-address listener did not receive the loopback connection'
+              }
+              $accepted = $socket.Accept()
+              $accepted.Dispose()
+              Write-Host "Reusable listener accepted a connection on $address`:445"
+            } finally {
+              $client.Dispose()
+            }
           } finally {
-            $probe.Stop()
+            $socket.Dispose()
           }
       - name: Exercise Windows launcher
         # stoop: unwrapped, this exercises stoop as the observer.
