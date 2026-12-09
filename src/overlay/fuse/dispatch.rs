@@ -188,14 +188,7 @@ fn setattr(body: &[u8]) -> io::Result<SetAttr> {
     })
 }
 
-fn append_dirent(
-    out: &mut Vec<u8>,
-    limit: usize,
-    ino: u64,
-    next: u64,
-    kind: Kind,
-    name: &[u8],
-) -> bool {
+fn append_dirent(out: &mut Vec<u8>, limit: usize, ino: u64, next: u64, name: &[u8]) -> bool {
     let Some(length) = 24usize
         .checked_add(name.len())
         .and_then(|n| n.checked_add(7))
@@ -210,7 +203,8 @@ fn append_dirent(
     put_u64(out, ino);
     put_u64(out, next);
     put_u32(out, name.len() as u32);
-    put_u32(out, kind_mode(kind) >> 12);
+    // The names-only snapshot does not record entry attributes.
+    put_u32(out, 0); // DT_UNKNOWN
     out.extend_from_slice(name);
     out.resize(start + length, 0);
     true
@@ -226,19 +220,15 @@ fn readdir(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
     let count = directory.listing.entries.len().saturating_add(2);
     while index < count {
         let next = (index + 1) as u64;
-        let (inode, kind, name): (u64, Kind, &[u8]) = match index {
-            0 => (req.nodeid, Kind::Dir, b"."),
-            1 => (directory.parent, Kind::Dir, b".."),
+        let (inode, name): (u64, &[u8]) = match index {
+            0 => (req.nodeid, b"."),
+            1 => (directory.parent, b".."),
             n => {
                 let item = &directory.listing.entries[n - 2];
-                (
-                    state.inode(item.node, req.nodeid)?,
-                    item.kind,
-                    item.name.as_bytes(),
-                )
+                (state.inode(item.node, req.nodeid)?, item.name.as_bytes())
             }
         };
-        if !append_dirent(&mut out, size, inode, next, kind, name) {
+        if !append_dirent(&mut out, size, inode, next, name) {
             break;
         }
         index += 1;

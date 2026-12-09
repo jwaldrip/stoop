@@ -140,6 +140,7 @@ fn dir_names(data: &[u8]) -> Vec<(String, u64)> {
     while offset < data.len() {
         let cookie = wire::get_u64(data, offset + 8).unwrap();
         let len = wire::get_u32(data, offset + 16).unwrap() as usize;
+        assert_eq!(wire::get_u32(data, offset + 20).unwrap(), 0); // DT_UNKNOWN
         let name = String::from_utf8(data[offset + 24..offset + 24 + len].to_vec()).unwrap();
         entries.push((name, cookie));
         offset += (24 + len + 7) & !7;
@@ -446,8 +447,7 @@ fn kernel_reads_and_partial_directory_pages_reach_the_recorder() {
     let trace = host.finish();
     let touched = &trace.touched[&fixture.0.join("data")];
     assert!(touched.read && touched.content);
-    let listed = &trace.touched[&fixture.0.join("second")];
-    assert!(listed.read && !listed.content);
+    assert!(!trace.touched.contains_key(&fixture.0.join("second")));
     assert!(trace.touched.contains_key(&fixture.0.join("absent")));
     let names = trace.listings[&fixture.0].names.as_ref().unwrap();
     assert!(names.contains(b"data".as_slice()));
