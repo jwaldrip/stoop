@@ -173,6 +173,8 @@ pub trait Server {
 
 #[cfg(unix)]
 mod host_unix;
+#[cfg(windows)]
+mod host_windows;
 mod nfs;
 mod recorder;
 #[cfg(unix)]

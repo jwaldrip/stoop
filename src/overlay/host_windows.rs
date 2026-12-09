@@ -1,0 +1,156 @@
+//! Windows host operations rooted at handles opened before the observed mount.
+
+use std::ffi::{c_void, OsStr};
+use std::fs::File;
+use std::io;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::ptr::{null, null_mut};
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: *mut c_void,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status: isize,
+    information: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct FileIdInfo {
+    volume_serial_number: u64,
+    file_id: [u8; 16],
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtCreateFile(
+        handle: *mut *mut c_void,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        status: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        disposition: u32,
+        options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandleEx(
+        handle: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        size: u32,
+    ) -> i32;
+}
+
+/// Open one name relative to an already opened directory, without following a reparse point.
+fn open_relative(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<File> {
+    let name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|&c| c == 0 || c == b'/' as u16 || c == b'\\' as u16)
+        || name == [b'.' as u16]
+        || name == [b'.' as u16, b'.' as u16]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a single path component",
+        ));
+    }
+    let length = u16::try_from(
+        name.len()
+            .checked_mul(2)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+    )
+    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name = UnicodeString {
+        length,
+        maximum_length: length,
+        buffer: name.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &name,
+        attributes: 0x40 | 0x1000,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let mut handle = null_mut();
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status,
+            null(),
+            0,
+            7,
+            disposition,
+            options | 0x0020_0000 | 0x0000_4000,
+            null(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// FileIdInfo keeps the full 128-bit ReFS identifier, not the legacy file index.
+fn file_id(file: &File) -> io::Result<FileIdInfo> {
+    let mut info = FileIdInfo {
+        volume_serial_number: 0,
+        file_id: [0; 16],
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            (&mut info as *mut FileIdInfo).cast(),
+            size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
