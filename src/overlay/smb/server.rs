@@ -245,7 +245,7 @@ fn response_bound(request: &[u8]) -> usize {
     let variable = match command {
         // An NTLM challenge inside SESSION_SETUP is a few hundred bytes.
         1 => return 1024,
-        8 => le32(request, 68).unwrap_or(0).min(65536) as usize,
+        8 => le32(request, 68).unwrap_or(0).min(MAX_FRAME as u32) as usize,
         11 => le32(request, 108).unwrap_or(0).min(65536) as usize,
         14 => le32(request, 92).unwrap_or(0).min(65536) as usize,
         16 => le32(request, 68).unwrap_or(0).min(65536) as usize,
@@ -1315,6 +1315,14 @@ mod shutdown_tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         (stream, peer)
+    }
+
+    #[test]
+    fn read_response_budget_covers_full_supported_read() {
+        let mut request = vec![0; 112];
+        put16(&mut request, 12, 8);
+        put32(&mut request, 68, MAX_FRAME as u32);
+        assert!(response_bound(&request) >= MAX_FRAME + 80);
     }
 
     #[test]
