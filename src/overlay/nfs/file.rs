@@ -63,9 +63,7 @@ impl State {
                     Some((n, Ok(a))) => {
                         out.u32(0);
                         post(out, Some(n), Some(&a));
-                        // The kernel's mount credentials are the same user as the Host process.
-                        // The Host remains authoritative on the operation itself.
-                        out.u32(requested & 0x3f);
+                        out.u32(requested & access_rights(&a));
                     }
                     Some((_, Err(e))) => {
                         out.u32(status(&e));
@@ -181,4 +179,49 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn access_rights(attr: &crate::overlay::Attr) -> u32 {
+    use crate::overlay::Kind;
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let permissions = if uid == 0 {
+        if attr.kind == Kind::Dir || attr.mode & 0o111 != 0 {
+            7
+        } else {
+            6
+        }
+    } else if uid == attr.uid {
+        (attr.mode >> 6) & 7
+    } else {
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; count.max(0) as usize];
+        let n = if count > 0 {
+            unsafe { libc::getgroups(count, groups.as_mut_ptr()) }
+        } else {
+            0
+        };
+        if gid == attr.gid || (n > 0 && groups[..n as usize].contains(&attr.gid)) {
+            (attr.mode >> 3) & 7
+        } else {
+            attr.mode & 7
+        }
+    };
+    let mut rights = if permissions & 4 != 0 { 1 } else { 0 };
+    if attr.kind == Kind::Dir {
+        if permissions & 1 != 0 {
+            rights |= 2;
+            if permissions & 2 != 0 {
+                rights |= 4 | 8 | 16;
+            }
+        }
+    } else {
+        if permissions & 2 != 0 {
+            rights |= 4 | 8;
+        }
+        if attr.kind == Kind::File && permissions & 1 != 0 {
+            rights |= 32;
+        }
+    }
+    rights
 }

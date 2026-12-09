@@ -122,8 +122,10 @@ pub(super) fn write_record(writer: &mut impl Write, data: &[u8]) -> io::Result<(
     if data.len() > MAX_RECORD {
         return Err(invalid("RPC record exceeds limit"));
     }
-    writer.write_all(&(LAST_FRAGMENT | data.len() as u32).to_be_bytes())?;
-    writer.write_all(data)
+    let mut framed = Vec::with_capacity(data.len() + 4);
+    framed.extend_from_slice(&(LAST_FRAGMENT | data.len() as u32).to_be_bytes());
+    framed.extend_from_slice(data);
+    writer.write_all(&framed)
 }
 
 fn invalid(message: &'static str) -> io::Error {

@@ -14,6 +14,8 @@ pub(super) struct State {
     pub(super) host: Arc<dyn Host>,
     pub(super) secret: String,
     pub(super) generation: u64,
+    pub(super) directories: super::directory::Directories,
+    pub(super) create_verifiers: std::sync::Mutex<std::collections::HashMap<Node, [u8; 8]>>,
 }
 
 impl State {
@@ -25,6 +27,8 @@ impl State {
         Ok(Self {
             host,
             secret,
+            directories: super::directory::Directories::default(),
+            create_verifiers: std::sync::Mutex::new(std::collections::HashMap::new()),
             generation: u64::from_be_bytes(generation),
         })
     }
@@ -110,6 +114,7 @@ pub(super) fn status(error: &io::Error) -> u32 {
     match error.raw_os_error() {
         Some(code) if code == libc::EPERM => 1,
         Some(code) if code == libc::ENOENT => 2,
+        Some(code) if code == libc::ENXIO => 6,
         Some(code) if code == libc::EACCES => 13,
         Some(code) if code == libc::EEXIST => 17,
         Some(code) if code == libc::EXDEV => 18,
@@ -124,6 +129,11 @@ pub(super) fn status(error: &io::Error) -> u32 {
         Some(code) if code == libc::ENOTEMPTY => 66,
         Some(code) if code == libc::EDQUOT => 69,
         Some(code) if code == libc::ESTALE => 70,
+        Some(code) if code == libc::ENOTSUP => 10004,
+        None if error.kind() == io::ErrorKind::NotFound => 2,
+        None if error.kind() == io::ErrorKind::PermissionDenied => 13,
+        None if error.kind() == io::ErrorKind::AlreadyExists => 17,
+        None if error.kind() == io::ErrorKind::Unsupported => 10004,
         _ => 5,
     }
 }

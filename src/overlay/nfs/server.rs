@@ -45,12 +45,16 @@ enum Listener {
 impl Listener {
     fn accept(&self) -> io::Result<Box<dyn Connection>> {
         match self {
-            Self::Tcp(listener) => listener
-                .accept()
-                .map(|(socket, _)| Box::new(socket) as Box<dyn Connection>),
-            Self::Unix(listener) => listener
-                .accept()
-                .map(|(socket, _)| Box::new(socket) as Box<dyn Connection>),
+            Self::Tcp(listener) => {
+                let (socket, _) = listener.accept()?;
+                socket.set_nonblocking(false)?;
+                Ok(Box::new(socket))
+            }
+            Self::Unix(listener) => {
+                let (socket, _) = listener.accept()?;
+                socket.set_nonblocking(false)?;
+                Ok(Box::new(socket))
+            }
         }
     }
     fn nonblocking(&self) -> io::Result<()> {
@@ -79,7 +83,7 @@ impl Drop for SocketPath {
 struct Active {
     endpoint: Endpoint,
     stop: Arc<AtomicBool>,
-    sockets: Arc<Mutex<Vec<Box<dyn Connection>>>>,
+    sockets: Arc<Mutex<std::collections::HashMap<u64, Box<dyn Connection>>>>,
     thread: Option<JoinHandle<()>>,
     socket_path: Option<SocketPath>,
 }
@@ -90,7 +94,7 @@ impl Running for Active {
     fn shutdown(&mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Ok(sockets) = self.sockets.lock() {
-            for socket in sockets.iter() {
+            for socket in sockets.values() {
                 let _ = socket.shutdown();
             }
         }
@@ -144,13 +148,17 @@ impl Server for NfsServer {
         listener.nonblocking()?;
         let endpoint = Endpoint { bind, port, secret };
         let stop = Arc::new(AtomicBool::new(false));
-        let sockets: Arc<Mutex<Vec<Box<dyn Connection>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sockets: Arc<Mutex<std::collections::HashMap<u64, Box<dyn Connection>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let host = Arc::new(super::virtual_host::VirtualHost::new(host));
         let shared = Arc::new(super::protocol::State::new(host, endpoint.secret.clone())?);
         let stopped = Arc::clone(&stop);
         let controls = Arc::clone(&sockets);
         let thread = thread::spawn(move || {
             let mut workers = Vec::new();
+            let mut next_connection = 0u64;
             while !stopped.load(Ordering::Acquire) {
+                workers.retain(|worker: &JoinHandle<()>| !worker.is_finished());
                 match listener.accept() {
                     Ok(mut socket) => {
                         if let Ok(control) = socket.duplicate() {
@@ -162,9 +170,12 @@ impl Server for NfsServer {
                                 let _ = control.shutdown();
                                 break;
                             }
-                            guard.push(control);
+                            next_connection = next_connection.wrapping_add(1);
+                            let id = next_connection;
+                            guard.insert(id, control);
                             drop(guard);
                             let shared = Arc::clone(&shared);
+                            let connections = Arc::clone(&controls);
                             workers.push(thread::spawn(move || {
                                 while let Ok(record) = xdr::read_record(&mut socket) {
                                     let Ok(reply) = rpc::answer(&record, |call, out| {
@@ -176,6 +187,9 @@ impl Server for NfsServer {
                                         break;
                                     }
                                 }
+                                if let Ok(mut sockets) = connections.lock() {
+                                    sockets.remove(&id);
+                                }
                             }));
                         }
                     }
@@ -183,6 +197,11 @@ impl Server for NfsServer {
                         thread::sleep(Duration::from_millis(10))
                     }
                     Err(_) => break,
+                }
+            }
+            if let Ok(sockets) = controls.lock() {
+                for socket in sockets.values() {
+                    let _ = socket.shutdown();
                 }
             }
             for worker in workers {
