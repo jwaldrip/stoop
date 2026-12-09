@@ -11,6 +11,7 @@ const NOT_SUPPORTED: u32 = 0xc00000bb;
 const NO_FILE: u32 = 0xc0000034;
 const NO_MORE: u32 = 0x80000006;
 const BAD_HANDLE: u32 = 0xc0000008;
+const MAX_TREE_OPENS: usize = 1024;
 const MAX_SNAPSHOTS: usize = 16;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES: usize = 65536;
@@ -468,6 +469,9 @@ impl Files {
         let b = &raw[64..];
         if b.len() < 56 || get16(b, 0) != Some(57) {
             return Err(INVALID);
+        }
+        if self.opened.len() >= MAX_TREE_OPENS {
+            return Err(0xc000009a);
         }
         let pos = get16(b, 44).ok_or(INVALID)? as usize;
         let len = get16(b, 46).ok_or(INVALID)? as usize;

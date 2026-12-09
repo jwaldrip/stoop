@@ -1891,3 +1891,26 @@ fn notify_completes_when_its_handle_or_tree_closes() {
         assert_eq!(statuses.get(&15), Some(&0x10b));
     }
 }
+
+#[test]
+fn per_tree_open_limit_rejects_before_creation_and_releases_on_close() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let handles: Vec<_> = (0..1024).map(|_| security_root(&mut client)).collect();
+    let name = utf16("after-limit.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    assert_eq!(u32at(&client.call(5, &create), 8), 0xc000009a);
+    assert!(!host.root.join("after-limit.txt").exists());
+    assert_eq!(close_named(&mut client, handles[0]), 0);
+    assert_eq!(u32at(&client.call(5, &create), 8), 0);
+    assert!(host.root.join("after-limit.txt").exists());
+}
