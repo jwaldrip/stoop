@@ -58,6 +58,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --bin stoop overlay::host_windows::tests::rename_directory_with_open_child_and_file_replacement -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate recorder parity
+        # stoop: unwrapped, these tests drive the embedded observer's recorder.
+        run: 'cargo test --locked --bin stoop overlay::recorder -- --nocapture'
       - name: Validate SMB bootstrap
         # stoop: unwrapped, these tests exercise the embedded SMB observer.
         run: 'cargo test --locked --bin stoop overlay::smb::server::smb1_bootstrap_tests -- --nocapture'

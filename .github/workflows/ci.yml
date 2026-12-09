@@ -122,6 +122,9 @@ jobs:
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
           cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_refuses_the_command
+      - name: Test recorder fault switches
+        # stoop: unwrapped, these tests exercise the embedded observer's recorder.
+        run: cargo test --locked --features fault-injection --bin stoop overlay::recorder
       - name: Refuse fault injection in release builds
         run: |
           if cargo check --release --features fault-injection --bin stoop > "$RUNNER_TEMP/fault-release.log" 2>&1; then
