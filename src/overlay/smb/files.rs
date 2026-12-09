@@ -3,7 +3,7 @@ use crate::overlay::{Attr, Host, Kind, Listing, NewKind, Node, SetAttr};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INVALID: u32 = 0xc000000d;
@@ -11,6 +11,11 @@ const NOT_SUPPORTED: u32 = 0xc00000bb;
 const NO_FILE: u32 = 0xc0000034;
 const NO_MORE: u32 = 0x80000006;
 const BAD_HANDLE: u32 = 0xc0000008;
+const MAX_SNAPSHOTS: usize = 16;
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRIES: usize = 65536;
+const MAX_DIRECTORY_ENTRIES: usize = 128;
+const MAX_WILDCARD_WORK: usize = 2_000_000;
 fn get16(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))
 }
@@ -77,8 +82,10 @@ fn text(raw: &[u8]) -> Result<String, u32> {
         return Err(INVALID);
     }
     let s = String::from_utf16(
-        &raw.chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        &raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     )
     .map_err(|_| INVALID)?;
@@ -137,6 +144,56 @@ fn response(data: &[u8]) -> Vec<u8> {
     b.extend_from_slice(data);
     b
 }
+#[derive(Default)]
+pub(super) struct ListingBudget {
+    count: usize,
+    bytes: usize,
+}
+
+struct Snapshot {
+    listing: Arc<Listing>,
+    bytes: usize,
+    budget: Arc<Mutex<ListingBudget>>,
+}
+
+impl Snapshot {
+    fn new(listing: Arc<Listing>, budget: &Arc<Mutex<ListingBudget>>) -> Result<Self, u32> {
+        if listing.entries.len() > MAX_SNAPSHOT_ENTRIES {
+            return Err(0xc000009a);
+        }
+        let bytes = listing
+            .entries
+            .iter()
+            .try_fold(
+                listing
+                    .entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::overlay::DirEntry>()),
+                |total, entry| total.checked_add(entry.name.len()),
+            )
+            .ok_or(0xc000009au32)?;
+        let mut used = budget.lock().unwrap();
+        if used.count >= MAX_SNAPSHOTS || bytes > MAX_SNAPSHOT_BYTES.saturating_sub(used.bytes) {
+            return Err(0xc000009a);
+        }
+        used.count += 1;
+        used.bytes += bytes;
+        Ok(Self {
+            listing,
+            bytes,
+            budget: Arc::clone(budget),
+        })
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let mut used = self.budget.lock().unwrap();
+        used.count -= 1;
+        used.bytes -= self.bytes;
+    }
+}
+
 struct Open {
     node: Node,
     export: u32,
@@ -148,7 +205,7 @@ struct Open {
     access: u32,
     dir: bool,
     cursor: usize,
-    listing: Option<Arc<Listing>>,
+    listing: Option<Snapshot>,
     pattern: String,
 }
 fn same_link(host: &dyn Host, parent: Node, name: &OsStr, expected: Node) -> bool {
@@ -160,12 +217,18 @@ pub(super) struct Files {
     locks: Arc<Locks>,
     host: Arc<dyn Host>,
     opened: HashMap<u64, Open>,
+    listing_budget: Arc<Mutex<ListingBudget>>,
 }
 impl Files {
-    pub(super) fn new(locks: Arc<Locks>, host: Arc<dyn Host>) -> Self {
+    pub(super) fn new(
+        locks: Arc<Locks>,
+        host: Arc<dyn Host>,
+        listing_budget: Arc<Mutex<ListingBudget>>,
+    ) -> Self {
         Self {
             locks,
             host,
+            listing_budget,
             opened: HashMap::new(),
         }
     }
@@ -687,41 +750,58 @@ impl Files {
             return Err(0xc0000022);
         }
         let length = get16(b, 26).ok_or(INVALID)? as usize;
-        if length > 1024 {
+        if length > 510 {
             return Err(INVALID);
         }
-        if length > 0 && o.listing.is_none() {
+        if length > 0 && (o.listing.is_none() || b[3] & 0x10 != 0) {
             let start = get16(b, 24).ok_or(INVALID)? as usize;
             if start < 96 {
                 return Err(INVALID);
             }
-            o.pattern = text(
+            let pattern = text(
                 raw.get(start..start.checked_add(length).ok_or(INVALID)?)
                     .ok_or(INVALID)?,
             )?;
-            if o.pattern.contains(['/', '\\', ':']) {
+            if pattern.contains(['/', '\\', ':']) {
                 return Err(INVALID);
             }
+            o.pattern = pattern;
         }
-        if o.listing.is_none() || b[3] & 0x11 != 0 {
-            let listing = host.list(o.node, true).map_err(err)?;
-            if listing.entries.len() > 65536
-                || listing.entries.iter().map(|e| e.name.len()).sum::<usize>() > 4 * 1024 * 1024
+        if o.listing.is_none() {
             {
-                return Err(0xc000009a);
+                let used = self.listing_budget.lock().unwrap();
+                if used.count >= MAX_SNAPSHOTS || used.bytes >= MAX_SNAPSHOT_BYTES {
+                    return Err(0xc000009a);
+                }
             }
-            o.listing = Some(listing);
+            let listing = host.list(o.node, true).map_err(err)?;
+            o.listing = Some(Snapshot::new(listing, &self.listing_budget)?);
+        }
+        if b[3] & 0x11 != 0 {
             o.cursor = 0;
         }
         let limit = (get32(b, 28).ok_or(INVALID)? as usize).min(65536);
-        let list = o.listing.as_ref().unwrap();
+        let list = &o.listing.as_ref().unwrap().listing;
         let mut data = Vec::new();
         let mut prev = None;
+        let mut emitted = 0usize;
+        let mut work = 0usize;
         while o.cursor < list.entries.len() {
             let e = &list.entries[o.cursor];
+            let entry_work = o.pattern.len().saturating_mul(e.name.len().max(1));
+            if entry_work > MAX_WILDCARD_WORK.saturating_sub(work) {
+                if data.is_empty() {
+                    return Err(0xc000009a);
+                }
+                break;
+            }
+            work += entry_work;
             if !wildcard(&o.pattern, &e.name.to_string_lossy()) {
                 o.cursor += 1;
                 continue;
+            }
+            if emitted == MAX_DIRECTORY_ENTRIES {
+                break;
             }
             let name = names(&e.name.to_string_lossy());
             let mut item = if class == 12 {
@@ -805,6 +885,7 @@ impl Files {
             }
             prev = Some(data.len());
             data.extend(item);
+            emitted += 1;
             o.cursor += 1;
             if b[3] & 2 != 0 {
                 break;

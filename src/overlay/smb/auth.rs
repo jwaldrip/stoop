@@ -44,8 +44,10 @@ fn decode16(p: &[u8]) -> io::Result<String> {
         return Err(invalid());
     }
     String::from_utf16(
-        &p.chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        &p.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
             .collect::<Vec<_>>(),
     )
     .map_err(|_| invalid())
@@ -371,7 +373,9 @@ mod tests {
 
     fn unhex(s: &str) -> Vec<u8> {
         s.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect()
     }
