@@ -19,13 +19,16 @@ struct Table {
     entries: HashMap<Node, Entry>,
 }
 pub(super) struct TestHost {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     table: Mutex<Table>,
 }
 impl TestHost {
     pub(super) fn new(root: PathBuf) -> Self {
+        Self::with_roots(vec![root])
+    }
+    pub(super) fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self {
-            root,
+            roots,
             table: Mutex::new(Table::default()),
         }
     }
@@ -108,8 +111,11 @@ fn attrs(m: &fs::Metadata) -> Attr {
     }
 }
 impl Host for TestHost {
-    fn root(&self, _: u32) -> Node {
-        self.register(&self.root).unwrap().0
+    fn export_count(&self) -> u32 {
+        self.roots.len() as u32
+    }
+    fn root(&self, export: u32) -> Node {
+        self.register(&self.roots[export as usize]).unwrap().0
     }
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
         self.register(&self.path(dir)?.join(name))

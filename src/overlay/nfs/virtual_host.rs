@@ -17,23 +17,32 @@ enum Object {
 #[derive(Default)]
 struct Table {
     next: u64,
-    host_to_view: HashMap<Node, Node>,
+    host_to_view: HashMap<(u32, Node), Node>,
+    exports: HashMap<Node, u32>,
     objects: HashMap<Node, Object>,
     names: HashMap<(Node, OsString), Node>,
     parents: HashMap<Node, Node>,
 }
 
 impl Table {
-    fn fresh(&mut self) -> Node {
+    fn fresh(&mut self, export: u32) -> Node {
         self.next = self.next.checked_add(1).expect("NFS node ids exhausted");
-        Node(self.next)
+        let node = Node(self.next);
+        self.exports.insert(node, export);
+        node
     }
-    fn host(&mut self, real: Node) -> Node {
-        if let Some(id) = self.host_to_view.get(&real) {
+    fn export(&self, node: Node) -> io::Result<u32> {
+        self.exports
+            .get(&node)
+            .copied()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
+    }
+    fn host(&mut self, export: u32, real: Node) -> Node {
+        if let Some(id) = self.host_to_view.get(&(export, real)) {
             return *id;
         }
-        let id = self.fresh();
-        self.host_to_view.insert(real, id);
+        let id = self.fresh(export);
+        self.host_to_view.insert((export, real), id);
         self.objects.insert(id, Object::Host(real));
         id
     }
@@ -69,6 +78,9 @@ impl VirtualHost {
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(super) fn export(&self, node: Node) -> io::Result<u32> {
+        self.lock().export(node)
     }
     fn object(&self, node: Node) -> io::Result<Object> {
         self.lock().object(node)
@@ -106,10 +118,13 @@ impl VirtualHost {
 }
 
 impl Host for VirtualHost {
+    fn export_count(&self) -> u32 {
+        self.inner.export_count()
+    }
     fn root(&self, export: u32) -> Node {
         let root = self.inner.root(export);
         let mut table = self.lock();
-        let id = table.host(root);
+        let id = table.host(export, root);
         table.parents.entry(id).or_insert(id);
         id
     }
@@ -134,7 +149,8 @@ impl Host for VirtualHost {
             if let Ok(existing) = table.lookup_virtual(dir, name) {
                 return Ok(existing);
             }
-            let id = table.fresh();
+            let export = table.export(dir)?;
+            let id = table.fresh(export);
             let mut a = Self::attributes(id);
             a.mode = 0o444;
             table.objects.insert(
@@ -150,7 +166,8 @@ impl Host for VirtualHost {
         let real = self.host_node(dir)?;
         let (child, a) = self.inner.lookup(real, name)?;
         let mut table = self.lock();
-        let id = table.host(child);
+        let export = table.export(dir)?;
+        let id = table.host(export, child);
         if a.kind == Kind::Dir {
             table.parents.insert(id, dir);
         }
@@ -257,7 +274,8 @@ impl Host for VirtualHost {
             let real = self.host_node(dir)?;
             let (node, a) = self.inner.create(real, name, kind, exclusive)?;
             let mut table = self.lock();
-            let node = table.host(node);
+            let export = table.export(dir)?;
+            let node = table.host(export, node);
             if a.kind == Kind::Dir {
                 table.parents.insert(node, dir);
             }
@@ -275,7 +293,8 @@ impl Host for VirtualHost {
                 Ok(existing)
             };
         }
-        let id = table.fresh();
+        let export = table.export(dir)?;
+        let id = table.fresh(export);
         let mut attr = Self::attributes(id);
         if let NewKind::File { mode } = kind {
             attr.mode = mode;
@@ -304,6 +323,10 @@ impl Host for VirtualHost {
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
     }
     fn rename(&self, fd: Node, from: &OsStr, td: Node, to: &OsStr) -> io::Result<()> {
+        let export = self.export(fd)?;
+        if export != self.export(td)? {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
         match (Self::is_virtual(from), Self::is_virtual(to)) {
             (false, false) => {
                 let source = self.host_node(fd)?;
@@ -313,7 +336,7 @@ impl Host for VirtualHost {
                 if let Some((real, attr)) = moved {
                     if attr.kind == Kind::Dir {
                         let mut table = self.lock();
-                        let node = table.host(real);
+                        let node = table.host(export, real);
                         table.parents.insert(node, td);
                     }
                 }
@@ -333,6 +356,9 @@ impl Host for VirtualHost {
         }
     }
     fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        if self.export(n)? != self.export(dir)? {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
         match self.object(n)? {
             Object::Host(real) if !Self::is_virtual(name) => {
                 self.inner.link(real, self.host_node(dir)?, name)
@@ -357,12 +383,13 @@ impl Host for VirtualHost {
     fn list(&self, dir: Node, attrs: bool) -> io::Result<Arc<Listing>> {
         let list = self.inner.list(self.host_node(dir)?, attrs)?;
         let mut table = self.lock();
+        let export = table.export(dir)?;
         let entries = list
             .entries
             .iter()
             .filter(|e| !Self::is_virtual(&e.name))
             .map(|e| {
-                let node = table.host(e.node);
+                let node = table.host(export, e.node);
                 if e.kind == Kind::Dir {
                     table.parents.insert(node, dir);
                 }

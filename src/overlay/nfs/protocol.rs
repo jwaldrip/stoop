@@ -11,7 +11,7 @@ use super::rpc::{Accept, Call};
 use super::xdr::{Decoder, Encoder};
 
 pub(super) struct State {
-    pub(super) host: Arc<dyn Host>,
+    pub(super) host: Arc<super::virtual_host::VirtualHost>,
     pub(super) secret: String,
     pub(super) generation: u64,
     pub(super) directories: super::directory::Directories,
@@ -19,7 +19,10 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(host: Arc<dyn Host>, secret: String) -> io::Result<Self> {
+    pub(super) fn new(
+        host: Arc<super::virtual_host::VirtualHost>,
+        secret: String,
+    ) -> io::Result<Self> {
         let mut generation = [0; 8];
         SystemRandom::new()
             .fill(&mut generation)
@@ -56,13 +59,25 @@ impl State {
             0 | 4 => (),
             1 => {
                 let path = input.opaque(1024)?;
-                if path != self.secret.as_bytes() {
-                    out.u32(13);
+                if let Some(index) = path
+                    .strip_prefix(self.secret.as_bytes())
+                    .and_then(|suffix| suffix.strip_prefix(b"/"))
+                {
+                    let export = std::str::from_utf8(index)
+                        .ok()
+                        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|index| *index < self.host.export_count());
+                    if let Some(export) = export {
+                        out.u32(0);
+                        self.handle(out, self.host.root(export))?;
+                        out.u32(1);
+                        out.u32(0);
+                    } else {
+                        out.u32(2);
+                    }
                 } else {
-                    out.u32(0);
-                    self.handle(out, self.host.root(0))?;
-                    out.u32(1);
-                    out.u32(0);
+                    out.u32(13);
                 }
             }
             2 => out.boolean(false),
@@ -76,11 +91,20 @@ impl State {
     }
 
     pub(super) fn handle(&self, out: &mut Encoder, node: Node) -> io::Result<()> {
-        out.opaque(&handle::encode(node, self.generation))
+        out.opaque(&handle::encode(
+            node,
+            self.generation,
+            self.host.export(node)?,
+        ))
     }
 
     pub(super) fn node(&self, input: &mut Decoder<'_>) -> io::Result<Option<Node>> {
-        Ok(handle::decode(input.opaque(64)?, self.generation))
+        Ok(
+            handle::decode(input.opaque(64)?, self.generation).and_then(|(node, export)| {
+                (export < self.host.export_count() && self.host.export(node).ok() == Some(export))
+                    .then_some(node)
+            }),
+        )
     }
 
     fn nfs(

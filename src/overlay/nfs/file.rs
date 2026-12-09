@@ -1,6 +1,6 @@
 //! Object-level NFSv3 operations.
 
-use crate::overlay::Node;
+use crate::overlay::{Host, Node};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, UNIX_EPOCH};
