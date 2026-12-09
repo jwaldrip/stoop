@@ -163,6 +163,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("## macos-latest", report.render(second))
         self.assertNotIn("fuse-userns record", report.render(second))
 
+    def test_network_observation_has_its_own_heading(self):
+        data = results()
+        data["observations"] = {"net-loopback": [
+            {"mode": "ptrace-default", "recorded": False, "second_skipped": False,
+             "record_messages": ["stoop: not recorded: network"], "second_messages": ["stoop: ran"]}]}
+        text = report.render(data)
+        self.assertIn("### Net loopback", text)
+        self.assertIn("ptrace-default | False | False | stoop: not recorded: network | stoop: ran", text)
+        self.assertNotIn("### Net loopback", report.render(results()))
+
 
 if __name__ == "__main__":
     unittest.main()

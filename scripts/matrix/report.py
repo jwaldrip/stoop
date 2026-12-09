@@ -76,6 +76,17 @@ def render(result):
             data = row.get(mode)
             cells.extend(_values(data, startup, mode) if data is not None else ["not measured"] * len(FIELDS))
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    observations = result.get("observations", {}).get("net-loopback", [])
+    if observations:
+        lines.extend(["", "### Net loopback", "",
+                      "| Mode | Recorded | Second run skipped | Record messages | Second run messages |",
+                      "| --- | --- | --- | --- | --- |"])
+        for item in observations:
+            cells = [item.get("mode", "unknown"), item.get("recorded", "unknown"),
+                     item.get("second_skipped", "unknown"),
+                     "; ".join(item.get("record_messages", [])) or "-",
+                     "; ".join(item.get("second_messages", [])) or "-"]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     return "\n".join(lines) + "\n"
 
 
