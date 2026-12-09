@@ -508,4 +508,136 @@ mod tests {
         assert!(trace.touched.contains_key(&root.join("src/main.rs")));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn kill_worker() {
+        let Some(root) = std::env::var_os("STOOP_KILL_FIXTURE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut server = NfsServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let spec = LaunchSpec {
+            argv: vec!["cargo".into(), "build".into(), "--offline".into()],
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                Some(root.join("target").into_os_string()),
+            )],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root,
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+        let _ = LinuxLauncher.launch(&spec, server.as_mut());
+    }
+
+    fn children(pid: u32) -> Vec<u32> {
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+        tasks
+            .filter_map(Result::ok)
+            .flat_map(|task| {
+                let data =
+                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                data.split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn tagged_processes(tag: &str) -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_string_lossy().parse().ok()?;
+                let args = std::fs::read(entry.path().join("cmdline")).ok()?;
+                if args.split(|b| *b == 0).any(|arg| arg == tag.as_bytes()) {
+                    Some(pid)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linux_launcher_kill_cleanup() {
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("stoop-linux-kill-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"kill-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("build.rs"), r#"
+fn main() {
+    let tag = std::env::var("STOOP_KILL_TAG").unwrap();
+    std::process::Command::new("setsid").args(["bash", "-c", "exec -a \"$1\" sleep 600", "_", &tag]).spawn().unwrap();
+    std::fs::write(std::env::var("STOOP_KILL_READY").unwrap(), "ready").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(600));
+}
+"#).unwrap();
+        let root = root.canonicalize().unwrap();
+        let ready = std::env::temp_dir().join(format!("stoop-linux-ready-{}", std::process::id()));
+        for target in ["stoop", "helper", "init"] {
+            let tag = format!("stoop-kill-{}-{target}", std::process::id());
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::launch_linux::tests::kill_worker",
+                    "--nocapture",
+                ])
+                .env("STOOP_KILL_FIXTURE", &root)
+                .env("STOOP_KILL_TAG", &tag)
+                .env("STOOP_KILL_READY", &ready)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !ready.exists() || tagged_processes(&tag).is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "fixture did not reach build script for {target}"
+                );
+                assert!(
+                    worker.try_wait().unwrap().is_none(),
+                    "fixture worker exited early for {target}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let helper = children(worker.id())[0];
+            let init = children(helper)[0];
+            let victim = match target {
+                "stoop" => worker.id(),
+                "helper" => helper,
+                _ => init,
+            };
+            assert_eq!(unsafe { libc::kill(victim as i32, libc::SIGKILL) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !tagged_processes(&tag).is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "surviving detached process after killing {target}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = worker.wait();
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(!mountinfo
+                .lines()
+                .any(|line| line.contains(" - nfs ") && line.contains("127.0.0.1:")));
+            assert!(root.join("Cargo.toml").exists());
+            assert!(root.join("src/main.rs").exists());
+            std::fs::remove_file(&ready).unwrap();
+            let _ = std::fs::remove_dir_all(root.join("target"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
