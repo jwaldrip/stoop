@@ -336,6 +336,15 @@ impl Client {
         let mut blob = vec![0; 28];
         blob[0] = 1;
         blob[1] = 1;
+        let mut attrs = field(challenge, 40);
+        while u16::from_le_bytes(attrs[..2].try_into().unwrap()) != 0 {
+            let id = u16::from_le_bytes(attrs[..2].try_into().unwrap());
+            let len = u16::from_le_bytes(attrs[2..4].try_into().unwrap()) as usize;
+            if id == 7 {
+                blob[8..16].copy_from_slice(&attrs[4..12]);
+            }
+            attrs = &attrs[4 + len..];
+        }
         blob[16..24].copy_from_slice(b"client12");
         blob.extend_from_slice(field(challenge, 40));
         blob.extend_from_slice(&[0; 4]);
@@ -1232,4 +1241,56 @@ fn rename_updates_every_open_handle_on_the_node() {
     assert!(!host.root.join("new.txt").exists());
     assert_eq!(fs::read(host.root.join("old.txt")).unwrap(), b"other");
     server.shutdown().unwrap();
+}
+
+#[test]
+fn smb_security_rejects_large_unauthenticated_frame_before_body() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.endpoint().port.unwrap())).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    stream.write_all(&[0, 0x0f, 0xff, 0xff]).unwrap();
+    let mut byte = [0];
+    match stream.read(&mut byte) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("unauthenticated oversized frame was not rejected: {result:?}"),
+    }
+}
+
+#[test]
+fn smb_security_rejects_replayed_signed_message() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut client = Client {
+        stream,
+        session: 0,
+        tree: 0,
+        key: None,
+        id: 0,
+    };
+    assert!(client.setup(&endpoint.secret));
+    let message = client.id;
+    assert_eq!(u32at(&client.call(13, &[4, 0, 0, 0]), 8), 0);
+    let mut packet = vec![0; 68];
+    packet[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut packet, 4, 64);
+    p16(&mut packet, 12, 13);
+    p16(&mut packet, 14, 4);
+    p32(&mut packet, 16, 8);
+    p64(&mut packet, 24, message);
+    p64(&mut packet, 40, client.session);
+    p16(&mut packet, 64, 4);
+    signature(&mut packet, &client.key.unwrap());
+    client.stream.write_all(&[0, 0, 0, 68]).unwrap();
+    client.stream.write_all(&packet).unwrap();
+    let mut byte = [0];
+    assert_eq!(client.stream.read(&mut byte).unwrap(), 0);
 }

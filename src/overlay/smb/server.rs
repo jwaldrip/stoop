@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_FRAME: usize = 1024 * 1024;
+const MAX_PREAUTH_FRAME: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 64;
 const INVALID: u32 = 0xc000000d;
 const LOGON_FAILURE: u32 = 0xc000006d;
@@ -71,7 +72,7 @@ impl Server for SmbServer {
             locks: Arc::new(super::locks::Locks::new()),
         });
         let state = Arc::clone(&shared);
-        let thread = thread::spawn(move || {
+        let thread = thread::Builder::new().spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !state.stop.load(Ordering::Acquire) {
                 let mut index = 0;
@@ -126,7 +127,7 @@ impl Server for SmbServer {
             for worker in workers {
                 let _ = worker.join();
             }
-        });
+        })?;
         Ok(Box::new(SmbRunning {
             endpoint: Endpoint {
                 bind: if matches!(bind, Bind::Loopback { .. }) {
@@ -637,8 +638,9 @@ struct WaitRequest {
     kind: WaitKind,
     canceled: Arc<AtomicBool>,
 }
+type PendingEntries = Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>;
 struct PendingSet {
-    entries: Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>,
+    entries: PendingEntries,
     workers: Vec<JoinHandle<()>>,
 }
 impl Drop for PendingSet {
@@ -689,7 +691,7 @@ fn wait_request(
     wait: WaitRequest,
     shared: Arc<Shared>,
     output: Arc<Mutex<TcpStream>>,
-    entries: Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>,
+    entries: PendingEntries,
 ) {
     let (status, body) = loop {
         if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
@@ -760,30 +762,30 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             }
         }
         let mut frame = [0u8; 4];
-        if stream
-            .set_read_timeout(if connection.key.is_none() {
-                Some(Duration::from_secs(10))
-            } else {
-                None
-            })
-            .is_err()
-            || stream.read_exact(&mut frame[..1]).is_err()
-        {
-            break;
-        }
         let deadline = if connection.key.is_none() {
             handshake_deadline
         } else {
+            if stream.set_read_timeout(None).is_err() || stream.read_exact(&mut frame[..1]).is_err()
+            {
+                break;
+            }
             std::time::Instant::now() + Duration::from_secs(10)
         };
-        if read_deadline(&mut stream, &mut frame[1..], deadline).is_err() {
-            break;
-        }
-        if frame[0] != 0 {
+        let header = if connection.key.is_none() {
+            &mut frame[..]
+        } else {
+            &mut frame[1..]
+        };
+        if read_deadline(&mut stream, header, deadline).is_err() || frame[0] != 0 {
             break;
         }
         let len = ((frame[1] as usize) << 16) | ((frame[2] as usize) << 8) | frame[3] as usize;
-        if !(64..=MAX_FRAME).contains(&len) {
+        let max_frame = if connection.key.is_none() {
+            MAX_PREAUTH_FRAME
+        } else {
+            MAX_FRAME
+        };
+        if !(64..=max_frame).contains(&len) {
             break;
         }
         let mut packet = vec![0; len];
