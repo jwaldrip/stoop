@@ -30,9 +30,9 @@ def results():
                                               "contract": 2, "input_count": 4}]},
             },
         },
-        "startup": {"native": {"p50_s": 0.01, "p95_s": 0.02},
-                    "ptrace": {"p50_s": 0.1, "p95_s": 0.2},
-                    "fuse-userns": {"p50_s": 0.3, "p95_s": 0.4}},
+        "startup": {"native": {"p50_ms": 10, "p95_ms": 20},
+                    "ptrace": {"p50_ms": 100, "p95_ms": 200},
+                    "fuse-userns": {"p50_ms": 300, "p95_ms": 400}},
         "checks": {
             "dominance": [{"name": "build / fuse-userns", "violations": []}],
             "reuse": [{"name": "fresh", "passed": True}],
@@ -65,7 +65,7 @@ class GateTests(unittest.TestCase):
         for mode in data["measurements"]["build"].values():
             mode["record"] = {"median_s": 10**30, "max_s": 10**40}
             mode["skip"] = {"median_s": 10**30, "max_s": 10**40}
-        data["startup"]["fuse-userns"] = {"p50_s": 10**30, "p95_s": 10**40}
+        data["startup"]["fuse-userns"] = {"p50_ms": 10**30, "p95_ms": 10**40}
         self.assertEqual(run_gate(data).returncode, 0)
 
     def test_missing_check_is_listed_and_only_fails_when_required(self):
@@ -172,6 +172,14 @@ class ReportTests(unittest.TestCase):
         self.assertIn("### Net loopback", text)
         self.assertIn("ptrace-default | False | False | stoop: not recorded: network | stoop: ran", text)
         self.assertNotIn("### Net loopback", report.render(results()))
+
+    def test_instrument_and_startup_refusal_are_visible(self):
+        data = results()
+        data["measurements"]["build"]["ptrace"]["record"]["source"] = "GitHub Actions jobs API, 1 s resolution"
+        data["startup"]["ptrace"] = {"reason": "not traced: mount refused", "samples_ms": []}
+        text = report.render(data)
+        self.assertIn("ptrace record median / max (s; GitHub Actions jobs API, 1 s resolution)", text)
+        self.assertIn("ptrace: not measured: not traced: mount refused", text)
 
 
 if __name__ == "__main__":

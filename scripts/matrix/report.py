@@ -8,8 +8,8 @@ from pathlib import Path
 import sys
 
 
-FIELDS = ("record median / max (s)", "skip median / max (s)",
-          "startup p50 / p95 (s)", "inputs", "tier / tracer")
+FIELDS = ("record median / max", "skip median / max",
+          "startup p50 / p95 (ms; driver time.perf_counter)", "inputs", "tier / tracer")
 
 
 def _cell(value):
@@ -36,6 +36,14 @@ def _mode_order(mode):
     return preferred.get(mode, 3), mode
 
 
+def _instrument(measurements, mode):
+    for row in measurements.values():
+        timing = row.get(mode, {}).get("record")
+        if isinstance(timing, dict) and timing.get("source"):
+            return timing["source"]
+    return "instrument not measured"
+
+
 def _values(data, startup, mode):
     records = data.get("records", [])
     if not isinstance(records, list):
@@ -50,7 +58,7 @@ def _values(data, startup, mode):
     return [
         _pair(data.get("record"), "median_s", "max_s"),
         _pair(data.get("skip"), "median_s", "max_s"),
-        _pair(startup.get(mode), "p50_s", "p95_s"),
+        _pair(startup.get(mode), "p50_ms", "p95_ms"),
         ", ".join(map(str, counts)) if counts else "not measured",
         "; ".join(f"{tier} / {tracer}" for tier, tracer in identities) if identities else "not measured",
     ]
@@ -67,7 +75,12 @@ def render(result):
         if not isinstance(modes, dict) or any(not isinstance(data, dict) for data in modes.values()):
             raise ValueError(f"{workload}: invalid mode measurements")
     modes = sorted({mode for row in measurements.values() for mode in row}, key=_mode_order)
-    columns = ["Workload"] + [f"{mode} {field}" for mode in modes for field in FIELDS]
+    columns = ["Workload"]
+    for mode in modes:
+        instrument = _instrument(measurements, mode)
+        columns.extend([f"{mode} {FIELDS[0]} (s; {instrument})",
+                        f"{mode} {FIELDS[1]} (s; {instrument})",
+                        *[f"{mode} {field}" for field in FIELDS[2:]]])
     lines = [f"## {_cell(result['runner'])}", "", "| " + " | ".join(columns) + " |",
              "| " + " | ".join(["---"] * len(columns)) + " |"]
     for workload, row in sorted(measurements.items()):
@@ -76,6 +89,12 @@ def render(result):
             data = row.get(mode)
             cells.extend(_values(data, startup, mode) if data is not None else ["not measured"] * len(FIELDS))
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    startup_failures = [(mode, data["reason"]) for mode, data in startup.items()
+                        if isinstance(data, dict) and data.get("reason")]
+    if startup_failures:
+        lines.extend(["", "### Startup measurement notes", ""])
+        for mode, reason in startup_failures:
+            lines.append(f"- {_cell(mode)}: not measured: {_cell(reason)}")
     observations = result.get("observations", {}).get("net-loopback", [])
     if observations:
         lines.extend(["", "### Net loopback", "",
