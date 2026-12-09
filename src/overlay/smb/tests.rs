@@ -22,6 +22,7 @@ struct TempHost {
     root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     read_calls: std::sync::atomic::AtomicUsize,
     write_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    lookup_probe: Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>>,
 }
 impl TempHost {
     fn new() -> Self {
@@ -41,6 +42,7 @@ impl TempHost {
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
             aliases: Mutex::new(HashMap::new()),
             write_block: Mutex::new(None),
+            lookup_probe: Mutex::new(None),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -116,6 +118,16 @@ impl Host for TempHost {
     }
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
         let path = self.path(dir)?.join(name);
+        let mut probe = self.lookup_probe.lock().unwrap();
+        if probe
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == path)
+        {
+            if let Some((_, sender)) = probe.take() {
+                let _ = sender.send(());
+            }
+        }
+        drop(probe);
         fs::symlink_metadata(&path)?;
         let alias = self.aliases.lock().unwrap().get(&path).copied();
         let node = alias.unwrap_or_else(|| self.intern(path));
@@ -2382,4 +2394,41 @@ fn reparse_open_refuses_read_write_and_truncate() {
     ];
     assert_eq!(statuses, [0xc0000010; 3]);
     assert_eq!(fs::read(target).unwrap(), b"outside");
+}
+
+#[test]
+fn disconnect_and_shutdown_preserve_replaced_delete_target() {
+    for disconnect in [true, false] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let mut client = security_client(server.endpoint());
+        let (status, handle) = open_named(&mut client, "stale.txt", 3);
+        assert_eq!(status, 0);
+        assert_eq!(delete_on_close_named(&mut client, handle), 0);
+        let old_path = host.root.join("stale.txt");
+        let moved_path = host.root.join("original.txt");
+        let node = host
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(node, path)| (*path == old_path).then_some(*node))
+            .unwrap();
+        fs::rename(&old_path, &moved_path).unwrap();
+        *host.entries.lock().unwrap().get_mut(&node).unwrap() = moved_path;
+        fs::write(&old_path, b"replacement").unwrap();
+        if disconnect {
+            let (seen, observed) = std::sync::mpsc::channel();
+            *host.lookup_probe.lock().unwrap() = Some((old_path.clone(), seen));
+            drop(client);
+            observed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            server.shutdown().unwrap();
+        } else {
+            server.shutdown().unwrap();
+            drop(client);
+        }
+        assert_eq!(fs::read(old_path).unwrap(), b"replacement");
+    }
 }
