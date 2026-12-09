@@ -239,7 +239,7 @@ impl Files {
                 let data = raw
                     .get(pos..pos.checked_add(n).ok_or(INVALID)?)
                     .ok_or(INVALID)?;
-                if pos < 112 || n > 1024 * 1024 {
+                if (n != 0 && pos < 112) || n > 1024 * 1024 {
                     return Err(INVALID);
                 }
                 let o = self.open(b, 16)?;
@@ -571,6 +571,15 @@ impl Files {
                 if class == 38 {
                     p64(&mut item, 72, e.node.0)
                 }
+                if matches!(class, 60 | 80) {
+                    if a.kind == Kind::Symlink {
+                        p32(&mut item, 68, 0xa000000c);
+                    }
+                    p64(&mut item, 72, e.node.0);
+                    if class == 80 {
+                        p64(&mut item, 80, e.node.0);
+                    }
+                }
             }
             item.extend(name);
             let padded = (item.len() + 7) & !7;
@@ -727,6 +736,9 @@ impl Files {
         }
         let n = get32(b, 4).ok_or(INVALID)? as usize;
         let pos = get16(b, 8).ok_or(INVALID)? as usize;
+        if n != 0 && pos < 96 {
+            return Err(INVALID);
+        }
         let data = raw
             .get(pos..pos.checked_add(n).ok_or(INVALID)?)
             .ok_or(INVALID)?;

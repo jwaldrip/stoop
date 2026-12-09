@@ -15,6 +15,7 @@ use std::time::SystemTime;
 struct TempHost {
     root: PathBuf,
     entries: Mutex<HashMap<Node, PathBuf>>,
+    listed_with_attributes: std::sync::atomic::AtomicBool,
 }
 impl TempHost {
     fn new() -> Self {
@@ -26,6 +27,7 @@ impl TempHost {
         Self {
             root: root.clone(),
             entries: Mutex::new(HashMap::from([(Node(1), root)])),
+            listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn path(&self, node: Node) -> io::Result<PathBuf> {
@@ -145,13 +147,29 @@ impl Host for TempHost {
         }
     }
     fn rename(&self, from: Node, name: &OsStr, to: Node, new_name: &OsStr) -> io::Result<()> {
-        fs::rename(self.path(from)?.join(name), self.path(to)?.join(new_name))
+        let old = self.path(from)?.join(name);
+        let new = self.path(to)?.join(new_name);
+        fs::rename(&old, &new)?;
+        for path in self.entries.lock().unwrap().values_mut() {
+            if let Ok(suffix) = path.strip_prefix(&old) {
+                *path = if suffix.as_os_str().is_empty() {
+                    new.clone()
+                } else {
+                    new.join(suffix)
+                };
+            }
+        }
+        Ok(())
     }
     fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
         fs::hard_link(self.path(n)?, self.path(dir)?.join(name))?;
         self.attr(n)
     }
     fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
+        if with_attrs {
+            self.listed_with_attributes
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut entries = Vec::new();
         for entry in fs::read_dir(self.path(dir)?)? {
             let entry = entry?;
@@ -348,7 +366,7 @@ impl Client {
 #[test]
 fn loopback_session_and_io() {
     let host = Arc::new(TempHost::new());
-    let mut server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
     let endpoint = server.endpoint().clone();
     let new_client = || {
         let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
@@ -428,6 +446,23 @@ fn loopback_session_and_io() {
     p64(&mut other_close, 8, other_id);
     p64(&mut other_close, 16, other_id);
     assert_eq!(u32at(&c.call(6, &other_close), 8), 0);
+    let target = utf16("renamed.txt");
+    let mut rename = vec![0u8; 32];
+    p16(&mut rename, 0, 33);
+    rename[2] = 1;
+    rename[3] = 10;
+    p16(&mut rename, 8, 96);
+    p64(&mut rename, 16, id);
+    p64(&mut rename, 24, id);
+    let mut body = vec![0u8; 20];
+    p32(&mut body, 16, target.len() as u32);
+    body.extend(target);
+    p32(&mut rename, 4, body.len() as u32);
+    rename.extend(body);
+    assert_eq!(u32at(&c.call(17, &rename), 8), 0);
+    p64(&mut read, 16, id);
+    p64(&mut read, 24, id);
+    assert_eq!(&c.call(8, &read)[80..], b"hello");
     let mut close = vec![0; 24];
     p16(&mut close, 0, 24);
     p64(&mut close, 8, id);
@@ -450,7 +485,7 @@ fn loopback_session_and_io() {
     p32(&mut query, 28, 4096);
     let r = c.call(14, &query);
     assert_eq!(u32at(&r, 8), 0);
-    assert_eq!(&r[84..104], utf16("sample.txt"));
+    assert_eq!(&r[84..106], utf16("renamed.txt"));
     let mut compound_create = vec![0u8; 120];
     compound_create[..4].copy_from_slice(b"\xfeSMB");
     p16(&mut compound_create, 4, 64);
@@ -527,6 +562,24 @@ fn loopback_session_and_io() {
     c.stream.write_all(&invalid).unwrap();
     let mut h = [0; 4];
     assert_eq!(c.stream.read(&mut h).unwrap(), 0);
-    server.shutdown().unwrap();
+    assert!(host
+        .listed_with_attributes
+        .load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(fs::read(host.root.join("renamed.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(host.root.join("chain.txt")).unwrap(), b"test");
+    let mut idle = new_client();
+    let mut negotiate = vec![0; 38];
+    p16(&mut negotiate, 0, 36);
+    p16(&mut negotiate, 2, 1);
+    p16(&mut negotiate, 36, 0x0210);
+    assert_eq!(u32at(&idle.call(0, &negotiate), 8), 0);
+    let (done, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(server.shutdown());
+    });
+    recv.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    drop(idle);
     drop(c);
 }
