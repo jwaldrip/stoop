@@ -1093,9 +1093,18 @@ impl WindowsHost {
                     first.own_entries_changed = true;
                 }
                 Ok(current) if current == first.identity => {}
-                _ => self
-                    .recorder
-                    .veto(format!("overlay directory changed: {}", path.display())),
+                current => {
+                    if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+                        eprintln!(
+                            "stoop: Windows Host directory identity mismatch {} expected={:?} actual={current:?} written={}",
+                            path.display(),
+                            first.identity,
+                            self.recorder.was_written(path)
+                        );
+                    }
+                    self.recorder
+                        .veto(format!("overlay directory changed: {}", path.display()));
+                }
             }
         }
     }
@@ -1502,6 +1511,7 @@ impl Host for WindowsHost {
             }
         }
         self.commit_change(change);
+        drop(file);
         self.parent_change(&alias, true);
         let mut table = self.table.lock().unwrap();
         if let Some(node) = table.identities.get(&(export, id)).copied() {
@@ -2199,5 +2209,38 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(145)); // ERROR_DIR_NOT_EMPTY
         assert!(fixture.0.join("empty").is_dir());
         assert_eq!(fs::read(fixture.0.join("nonempty/child")).unwrap(), b"old");
+    }
+    #[test]
+    fn windows_remove_temporary_directory_then_create_sibling() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("output")).unwrap();
+        let host = fixture.host();
+        let (output, _) = host.lookup(host.root(0), OsStr::new("output")).unwrap();
+        let (temporary, _) = host
+            .create(
+                output,
+                OsStr::new("temporary"),
+                NewKind::Dir { mode: 0o755 },
+                true,
+            )
+            .unwrap();
+        host.create(
+            temporary,
+            OsStr::new("child"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        host.remove(temporary, OsStr::new("child"), false).unwrap();
+        host.remove(output, OsStr::new("temporary"), true).unwrap();
+        host.create(
+            output,
+            OsStr::new("sibling"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        let trace = host.finish();
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
     }
 }
