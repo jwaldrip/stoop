@@ -208,7 +208,13 @@ fn populate_environment_fixture(root: &Path) {
     std::fs::create_dir(root.join("env")).unwrap();
     std::fs::create_dir(root.join("bin")).unwrap();
     std::fs::create_dir(root.join("other")).unwrap();
-    for name in ["bin/env", "bin/printenv", "bin/EnV.ExE", "other/env"] {
+    for name in [
+        "bin/env",
+        "bin/printenv",
+        "bin/EnV.ExE",
+        "bin/PrInTeNv.ExE",
+        "other/env",
+    ] {
         std::fs::write(root.join(name), b"program").unwrap();
     }
 }
@@ -219,6 +225,7 @@ fn environment_cases() -> Vec<(&'static str, bool)> {
         ("bin/env", true),
         ("bin/printenv", true),
         ("bin/EnV.ExE", cfg!(windows)),
+        ("bin/PrInTeNv.ExE", cfg!(windows)),
         ("other/env", false),
     ]
 }
