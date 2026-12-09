@@ -436,6 +436,14 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         if may_start {
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]).current_dir(cwd).process_group(0);
+            // THROWAWAY, never committed: the same test delay the fixed guard has.
+            eprintln!("stoop: overlay starting command");
+            if let Some(millis) = std::env::var("STOOP_TEST_OVERLAY_SPAWN_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+            {
+                std::thread::sleep(Duration::from_millis(millis));
+            }
             match command.spawn() {
                 Ok(mut child) => {
                     let _ = writeln!(control, "pid {}", child.id());

@@ -46,6 +46,6 @@ jobs:
           # The proof must use the current binary even if a previous build was recorded.
           STOOP_FULL: '1'
         run: cargo build --locked --bin stoop
-      - name: Exercise mounts and watchdog recovery
-        # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
-        run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+      - name: PROBE, never merge - old guard when its owner dies during the command start
+        # stoop: unwrapped, this probe deliberately mounts and kills the observer under test.
+        run: /bin/bash scripts/overlay-macos-start-probe.sh "$GITHUB_WORKSPACE/target/debug/stoop"
