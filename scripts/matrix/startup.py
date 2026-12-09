@@ -49,8 +49,12 @@ def measure(binary, runner):
             if mode == "dtrace":
                 run_env["STOOP_MACOS_TRACE"] = "dtrace"
             started = time.perf_counter()
-            process = subprocess.run(argv, cwd=root, env=run_env, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
+            try:
+                process = subprocess.run(argv, cwd=root, env=run_env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                item["reason"] = f"launch failed: {error}"
+                break
             elapsed_ms = (time.perf_counter() - started) * 1000
             log = evidence / "logs" / f"{mode}-{index:02}.log"
             log.parent.mkdir(parents=True, exist_ok=True)
