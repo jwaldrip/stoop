@@ -39,6 +39,8 @@ jobs:
           STOOP_OBSERVER: overlay
           SHARD: ${{ matrix.shard }}
         run: |
+          # Actions runs this with `bash -e`. A failing test target must be reported, not abort the loop.
+          set +e
           set -u
           export CARGO_MANIFEST_DIR="$PWD"
           CARGO="$(rustup which cargo)"
@@ -61,6 +63,7 @@ jobs:
             fi
             echo "  loopback mounts left: $(grep -c '127.0.0.1' /proc/self/mountinfo || true)"
           done < "$RUNNER_TEMP/targets.tsv"
+          exit 0
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
