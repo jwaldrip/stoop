@@ -179,19 +179,19 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/reuse-seed/stoop"
       - name: Record direct output under overlay
         id: direct_first
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh overlay {0}
         run: |
           printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
           printf 'ran\n' >> "$RUNNER_TEMP/direct-executions"
       - name: Replay direct output under overlay
         id: direct_second
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh overlay {0}
         run: |
           printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
           printf 'ran\n' >> "$RUNNER_TEMP/direct-executions"
       - name: Record dynamic output under overlay
         id: dynamic_first
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh overlay {0}
         run: |
           output_name=GITHUB
           output_name="${output_name}_OUTPUT"
@@ -199,7 +199,7 @@ jobs:
           printf 'ran\n' >> "$RUNNER_TEMP/dynamic-executions"
       - name: Replay dynamic output under overlay
         id: dynamic_second
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer overlay --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh overlay {0}
         run: |
           output_name=GITHUB
           output_name="${output_name}_OUTPUT"
@@ -207,13 +207,13 @@ jobs:
           printf 'ran\n' >> "$RUNNER_TEMP/dynamic-executions"
       - name: Record direct output under ptrace
         id: ptrace_first
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer ptrace --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh ptrace {0}
         run: |
           printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
           printf 'ran\n' >> "$RUNNER_TEMP/ptrace-executions"
       - name: Replay direct output under ptrace
         id: ptrace_second
-        shell: ${{ runner.temp }}/reuse-seed/stoop sh --observer ptrace --store ${{ runner.temp }}/file-command-store {0}
+        shell: bash scripts/probe/action-shell.sh ptrace {0}
         run: |
           printf 'probe=seen\n' >> "$GITHUB_OUTPUT"
           printf 'ran\n' >> "$RUNNER_TEMP/ptrace-executions"
