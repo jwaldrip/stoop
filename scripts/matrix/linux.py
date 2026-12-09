@@ -244,8 +244,13 @@ def startup(binary, evidence, results, env, tiers):
                 proof = None
             else:
                 store = evidence / "startup-stores" / f"{label}-{repeat}"
-                run, proof, _ = observed(binary, label, ["/usr/bin/true"], root, env, store, log, observer, tier)
-                status, seconds = run["record_exit"], run["record_seconds"]
+                run_env = env.copy()
+                if observer == "overlay" and tier != "auto":
+                    run_env["STOOP_OVERLAY_TIERS"] = tier
+                command = [str(binary), "run", "--root", str(root), "--store", str(store),
+                           "--key", "startup", "--observer", observer, "--", "/usr/bin/true"]
+                status, _, seconds = execute(command, root, run_env, log)
+                proof, _ = proof_at(store, "startup")
                 tracer = ((proof or {}).get("provenance") or {}).get("tracer")
                 expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
                 if proof is None or (expected and tracer != expected) or (observer == "overlay" and not str(tracer).startswith("overlay-")):
