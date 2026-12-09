@@ -67,6 +67,11 @@ def main():
              "from pathlib import Path; print('INNER_EXECUTED ' + Path('input.txt').read_text().strip())"])
     else:
         raise ValueError(f"unknown workload: {name}")
+    if marker := os.environ.get("MATRIX_MARKER"):
+        path = Path(marker)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as output:
+            output.write(f"{name}\n")
     print(f"MATRIX_WORKLOAD_OK {name}", flush=True)
 
 
