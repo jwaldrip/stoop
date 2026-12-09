@@ -6599,6 +6599,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 removed,
                 ignore: Some(ignore.patterns()),
                 allow_network: Some(o.allow_network),
+                view: None,
                 priors: Some(priors),
                 unplannable: merge_reasons(
                     &trace.unplannable,
@@ -7355,7 +7356,27 @@ fn compare_candidate(
     if listed && matches!(observation.seen, trace::identity::Seen::Dir(_)) && listing.is_none() {
         return Ok(Some(trace::identity::Skip::NotObserved));
     }
-    if trace::identity::matches(observation, post, listing) {
+    // The host omitted hidden entries when it recorded the snapshot. Compare the
+    // post-run snapshot through that same view rather than against raw host names.
+    let mut filtered = None;
+    if let trace::identity::Post::Dir { names: Some(_), .. } = post {
+        for hidden in &trace.overlay_hidden {
+            if hidden.parent() != Some(path) {
+                continue;
+            }
+            let Some(name) = hidden.file_name() else {
+                continue;
+            };
+            let candidate = filtered.get_or_insert_with(|| post.clone());
+            if let trace::identity::Post::Dir {
+                names: Some(names), ..
+            } = candidate
+            {
+                names.remove(name.as_encoded_bytes());
+            }
+        }
+    }
+    if trace::identity::matches(observation, filtered.as_ref().unwrap_or(post), listing) {
         Ok(None)
     } else {
         Err(())
@@ -9213,6 +9234,7 @@ mod lookup_seen_tests {
             removed: vec![],
             ignore: Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns()),
             allow_network: Some(false),
+            view: None,
             priors: None,
             unplannable: vec![],
             probes: BTreeMap::new(),
@@ -9320,6 +9342,7 @@ mod lookup_seen_tests {
             removed: vec![],
             ignore: Some(Ignore::new(&[], Some(&root.join(".stoopignore")), &[]).patterns()),
             allow_network: Some(false),
+            view: None,
             priors: None,
             unplannable: vec![],
             probes: BTreeMap::new(),

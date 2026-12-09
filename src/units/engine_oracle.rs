@@ -72,6 +72,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         removed: Vec::new(),
         ignore: Some(Vec::new()),
         allow_network: Some(false),
+        view: None,
         priors: None,
         unplannable: Vec::new(),
         probes: BTreeMap::new(),

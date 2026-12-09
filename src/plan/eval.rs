@@ -1499,6 +1499,7 @@ mod tests {
                 arch: "x86_64".into(),
                 tracer: "ptrace-seccomp".into(),
                 version: MIN_PLANNABLE_RECORDER_VERSION,
+                contract: None,
             }),
             env: BTreeMap::new(),
             inputs,
@@ -1506,6 +1507,7 @@ mod tests {
             removed: vec![],
             ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
             allow_network: Some(false),
+            view: None,
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),
@@ -1848,6 +1850,7 @@ mod tests {
                 arch: arch.into(),
                 tracer: tracer.into(),
                 version: MIN_PLANNABLE_RECORDER_VERSION,
+                contract: None,
             });
             f.install(vec![p]);
             if let Some((os, arch)) = host {

@@ -56,6 +56,9 @@ pub struct Proof {
     /// Whether the run accepted network access. Missing on proofs made before option identity.
     #[serde(default)]
     pub allow_network: Option<bool>,
+    /// Hash of the observed roots and overlay policy, absent for syscall tracers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     /// State of each written path before the run, or None for older proofs.
     #[serde(default)]
     pub priors: Option<Vec<Input>>,
@@ -142,6 +145,10 @@ impl Proof {
             &self.unplannable,
         ))
         .expect("signature fields serialize");
+        let bytes = match &self.view {
+            Some(view) => serde_json::to_vec(&(bytes, view)).expect("view serializes"),
+            None => bytes,
+        };
         format!("s-{}", blake3::hash(&bytes).to_hex())
     }
 
@@ -1094,6 +1101,7 @@ mod tests {
             removed: vec![],
             ignore: None,
             allow_network: None,
+            view: None,
             priors: None,
             unplannable: vec![],
             restore: None,
