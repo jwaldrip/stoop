@@ -16,6 +16,31 @@ impl State {
         input: &mut Decoder<'_>,
         out: &mut Encoder,
     ) -> io::Result<Accept> {
+        // Probe branch only: STOOP_NFS_TRACE prints each procedure and the status it replied with.
+        let start = out.data.len();
+        let traced = std::env::var_os("STOOP_NFS_TRACE").is_some();
+        let result = self.nfs_traced(proc, node, input, out);
+        if traced {
+            let status = out
+                .data
+                .get(start..start + 4)
+                .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            eprintln!(
+                "NFS proc={proc} node={:?} status={status:?} ok={}",
+                node.map(|node| node.0),
+                result.is_ok()
+            );
+        }
+        result
+    }
+
+    fn nfs_traced(
+        &self,
+        proc: u32,
+        node: Option<Node>,
+        input: &mut Decoder<'_>,
+        out: &mut Encoder,
+    ) -> io::Result<Accept> {
         match proc {
             2 | 4..=7 | 21 => self.file_op(proc, node, input, out)?,
             3 | 8..=15 => self.namespace_op(proc, node, input, out)?,

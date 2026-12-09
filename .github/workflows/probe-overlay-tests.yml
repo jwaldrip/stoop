@@ -13,6 +13,58 @@ env:
   STOOP_REPORT: "off"
 
 jobs:
+  repro:
+    name: overlay repro scenarios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make
+      - name: Build stoop
+        run: cargo build --locked --bin stoop
+      - name: Scenarios
+        run: |
+          set +e
+          set -u
+          BIN="$PWD/target/debug/stoop"
+          n=0
+          scenario() { # scenario <trace 0|1> <description> <setup script> <observed script> [<script between the two runs>]
+            n=$(( n + 1 ))
+            local dir="$RUNNER_TEMP/repro/$n/w" store="$RUNNER_TEMP/repro/$n/store"
+            mkdir -p "$dir" "$store"
+            echo "=== R$n: $2"
+            ( cd "$dir" && sh -c "$3" )
+            if [ "$1" = 1 ]; then export STOOP_NFS_TRACE=1; else unset STOOP_NFS_TRACE; fi
+            ( cd "$dir" && STOOP_STORE="$store" "$BIN" run --root . --observer overlay --key t -- sh -c "$4" ) 2>&1 | sed 's/^/    /'
+            echo "    stoop exit=${PIPESTATUS[0]}"
+            if [ -n "${5:-}" ]; then ( cd "$dir" && sh -c "$5" ); fi
+            echo "    --- second run"
+            ( cd "$dir" && STOOP_STORE="$store" "$BIN" run --root . --observer overlay --key t -- sh -c "$4" ) 2>&1 | grep -v '^NFS ' | sed 's/^/    /'
+          }
+          scenario 1 "write through a symlink that existed before the run (relative target)" \
+            'echo one > one; ln -s one link' 'echo x > link; echo "command exit=$?"'
+          scenario 1 "control: write through a symlink made during the run" \
+            'echo one > one' 'ln -s one l2 && echo x > l2; echo "command exit=$?"'
+          scenario 1 "read through a symlink that existed before the run" \
+            'echo one > one; ln -s one link' 'cat link; echo "command exit=$?"'
+          scenario 1 "open r+ (no create) through a symlink that existed before the run" \
+            'echo one > one; ln -s one link' 'python3 -c "f=open(\"link\",\"r+\"); f.write(\"z\"); f.close()"; echo "command exit=$?"'
+          scenario 0 "tar extract into a directory that existed before the run" \
+            'mkdir -p source/sub out; echo one > source/sub/in.txt; tar -cf a.tar -C source .' 'tar -xf a.tar -C out; echo "command exit=$?"'
+          scenario 0 "create a child, then chmod the directory that existed before the run" \
+            'mkdir out' 'echo x > out/f && chmod 750 out; echo "command exit=$?"'
+          scenario 0 "control: chmod a directory that existed before the run, no child created" \
+            'mkdir out' 'chmod 750 out; echo "command exit=$?"'
+          scenario 0 "rm -rf of a directory tree that existed before the run" \
+            'mkdir -p d/sub; echo a > d/a; echo b > d/sub/b' 'rm -rf d; echo "command exit=$?"'
+          scenario 0 "O_TMPFILE in the checkout" \
+            'true' 'python3 -c "import os; fd=os.open(\".\", os.O_TMPFILE|os.O_RDWR, 0o600); print(\"tmpfile ok\")"; echo "command exit=$?"'
+          scenario 0 "write to an ignored path, then remove it before the second run" \
+            'echo one > in.txt; echo report.xml > .stoopignore' 'cat in.txt > report.xml; echo "command exit=$?"' 'rm -f report.xml'
+          exit 0
+
   overlay-tests:
     name: overlay tests shard ${{ matrix.shard }}
     strategy:
