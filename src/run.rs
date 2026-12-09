@@ -3007,6 +3007,19 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             how: How::Untraced,
         };
     }
+    #[cfg(windows)]
+    if o.observer == Observer::Overlay {
+        if let Err(error) = crate::overlay::launch_windows::require_supported_build() {
+            eprintln!("stoop: {error}");
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(&o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
@@ -6932,10 +6945,20 @@ fn set_launch_kind(kind: Launch) {
     RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = matches!(kind, Launch::Unit));
 }
 
+fn overlay_platform_supported() -> bool {
+    #[cfg(windows)]
+    {
+        crate::overlay::launch_windows::require_supported_build().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(any(target_os = "macos", target_os = "linux"))
+    }
+}
+
 fn overlay_requested(options: &Opts) -> bool {
     options.observer == Observer::Overlay
-        || (options.observer == Observer::Auto
-            && cfg!(any(target_os = "macos", target_os = "linux", windows)))
+        || (options.observer == Observer::Auto && overlay_platform_supported())
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -6951,9 +6974,7 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => {
-            cfg!(any(target_os = "macos", target_os = "linux", windows)) || trace::supported()
-        }
+        Observer::Auto => overlay_platform_supported() || trace::supported(),
         Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {

@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_unsupported.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -16,6 +17,7 @@ on:
       - 'src/main.rs'
       - 'src/run.rs'
       - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_unsupported.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -39,6 +41,13 @@ jobs:
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'
+      - name: Validate Windows host write tracking
+        # stoop: unwrapped, these tests exercise the embedded observer.
+        run: |
+          cargo test --locked --bin stoop overlay::host_windows::tests::own_namespace_changes_do_not_veto_a_recorded_directory -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --bin stoop overlay::host_windows::tests::external_input_change_still_vetoes_after_own_directory_change -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate SMB bootstrap
         # stoop: unwrapped, these tests exercise the embedded SMB observer.
         run: 'cargo test --locked --bin stoop overlay::smb::server::smb1_bootstrap_tests -- --nocapture'
@@ -48,26 +57,12 @@ jobs:
         env:
           STOOP_SMB_TRACE: '1'
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
-      - name: Free legacy SMB port
+      - name: Verify unsupported Windows build
         if: matrix.runner == 'windows-2022'
         shell: pwsh
-        timeout-minutes: 2
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Stop-Service -Name LanmanServer -Force -NoWait
-          (Get-Service -Name LanmanServer).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-          Write-Host 'Stopped LanmanServer'
-          $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 445)
-          try {
-            $probe.Start()
-          } catch {
-            Get-Service -Name LanmanServer,srv,srv2,srvnet -ErrorAction SilentlyContinue | Format-Table Name,Status
-            netstat.exe -ano -p tcp
-            throw "Windows 2022 SMB port 445 remains unavailable: $_"
-          } finally {
-            $probe.Stop()
-          }
+        run: ./tests/overlay_windows_unsupported.ps1
       - name: Exercise Windows launcher
+        if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this exercises stoop as the observer.
         shell: pwsh
         env:

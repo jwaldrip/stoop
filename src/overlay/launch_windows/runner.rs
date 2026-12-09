@@ -40,6 +40,17 @@ fn build_number() -> io::Result<u32> {
     Ok(version.build)
 }
 
+pub(crate) fn require_supported_build() -> io::Result<()> {
+    let build = build_number()?;
+    if build < 26100 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported Windows build {build}; overlay requires build 26100 or later"),
+        ));
+    }
+    Ok(())
+}
+
 fn stream(mode: StdioMode) -> Stdio {
     match mode {
         StdioMode::Inherit => Stdio::inherit(),
@@ -85,6 +96,7 @@ pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<LaunchOutc
 }
 
 fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
+    require_supported_build().map_err(|e| error(e, false, false, None))?;
     debug(format_args!("launch starting"));
     let roots: Vec<PathBuf> = spec.roots.iter().map(|root| root.path.clone()).collect();
     sweep(&roots)
@@ -108,20 +120,10 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         ));
     }
-    let build = build_number().map_err(|e| error(e, false, false, None))?;
     let address = Ipv4Addr::LOCALHOST;
-    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
-    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
-        let source = if build < 26100 {
-            io::Error::new(
-                source.kind(),
-                format!("cannot bind SMB port 445 on {address}: {source}"),
-            )
-        } else {
-            source
-        };
-        error(source, false, false, None)
-    })?;
+    let bind = SocketAddr::from((address, 0));
+    let mut server =
+        SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
     let port = server.endpoint().port.ok_or_else(|| {
         error(
             io::Error::other("SMB server did not return a port"),

@@ -1,11 +1,11 @@
-//! Windows SMB launcher support.
+//! Windows SMB launcher support, requiring Windows build 26100 or later.
 
 mod mapping;
 mod process;
 mod recovery;
 mod runner;
 
-pub(crate) use runner::{guard_main, launch, sweep};
+pub(crate) use runner::{guard_main, launch, require_supported_build, sweep};
 
 use std::ffi::OsStr;
 use std::io;
