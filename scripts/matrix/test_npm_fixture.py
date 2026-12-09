@@ -27,8 +27,15 @@ class NpmFixtureTests(unittest.TestCase):
             }), encoding="utf-8")
             env = os.environ.copy()
             env.update({"npm_config_cache": str(cache), "npm_config_offline": "true",
-                        "npm_config_update_notifier": "false"})
+                        "npm_config_update_notifier": "false", "npm_config_logs_max": "10"})
+            control = [shutil.which("npm"), "ci", "--offline", "--no-audit", "--no-fund"]
+            if os.name == "nt":
+                control = [env.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline(control)]
+            check = subprocess.run(control, cwd=project, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(check.returncode, 0, check.stdout)
             before = sorted(path.name for path in logs.iterdir())
+            self.assertGreater(len(before), 1, "npm's normal logging should change the directory")
             process = subprocess.run([sys.executable, str(script), "npm"], cwd=project, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             self.assertEqual(process.returncode, 0, process.stdout)
