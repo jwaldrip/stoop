@@ -1,9 +1,11 @@
 //! The guard owns mount locks and remains the command's parent until teardown.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(feature = "fault-injection")]
+use std::ffi::OsStr;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -794,7 +796,7 @@ fn kill_descendants(
             }
             if child.parent == guard {
                 let mut raw = 0;
-                let result = unsafe { libc::waitpid(child.pid, &mut raw, libc::WNOANG) };
+                let result = unsafe { libc::waitpid(child.pid, &mut raw, libc::WNOHANG) };
                 if result == primary {
                     *primary_status = Some(raw);
                 }
