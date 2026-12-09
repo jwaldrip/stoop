@@ -1,6 +1,6 @@
 # Collector operations
 
-The main-branch deployment rail is enabled for an all-off first deployment. Owner setup alone does not deploy it.
+The main-branch deployment rail runs for pushes that change collector inputs after its tests pass. Owner setup alone does not deploy it.
 
 ## Shared passes setup
 
@@ -14,7 +14,7 @@ collector/terraform/owner-setup.sh passes-verify stoop-metrics 423865385875 stoo
 
 `passes-print` is read-only. `passes-apply` creates the `stoop-metrics-passes-run` service account and `stoop-metrics-passes` bucket only when absent. The bucket uses Standard storage in `us-central1`, uniform access, public-access prevention, disabled soft delete, a one-day staging lifecycle, and an eight-day verified-object custom-time lifecycle. It grants that account `roles/storage.objectUser` on the bucket and database-scoped `roles/datastore.user`. It grants `roles/iam.serviceAccountUser` to `stoop-metrics-deploy-apply` on the passes account and `roles/iam.serviceAccountTokenCreator` to the passes account on itself. It verifies these boundaries before setting the `STOOP_PASSES_PROVISIONED` repository variable. `passes-verify` checks them again. It does not read or replace the collector owner secret.
 
-CI adds Firestore TTL policies independently of owner setup. After setup, rerun the main-branch collector deployment to create the `stoop-passes` Cloud Run service with sharing off, then verify its revision and health before enabling sharing. When enabled, unauthenticated pass routes return 401. Provisioning alone does not enable sharing.
+CI adds Firestore TTL policies independently of owner setup. After setup, a qualifying main-branch collector deployment creates the `stoop-passes` Cloud Run service with sharing off by default and verifies its revision and health. An unauthenticated `POST /v1/pathsets` returns 410 while sharing is off. Enable sharing in a separate change after verification; the same request then returns 401. Provisioning alone does not deploy the service.
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries are the verified GitHub repository claim, cross-repository isolation, the phoneware/monorepo and jwaldrip/stoop allowlist, size and rate limits, create-only object URLs, BLAKE3 verification before promotion, and expiry. A repository's own jobs can publish or contest its passes.
 

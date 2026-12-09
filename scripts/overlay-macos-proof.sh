@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Exercise recording, mount ownership, watchdog cleanup, and stale mount repair.
+set -euo pipefail
+
+BIN="${1:?usage: overlay-macos-proof.sh /absolute/path/to/stoop}"
+case "$BIN" in /*) ;; *) echo "binary path must be absolute" >&2; exit 2 ;; esac
+# Action setup can export STOOP_NO_RECORD and other controls into later steps.
+# This proof owns its store and must exercise recording regardless of those settings.
+for name in "${!STOOP_@}"; do unset "$name"; done
+T=$(mktemp -d /tmp/stoop-macos-proof.XXXXXXXX)
+T=$(cd "$T" && pwd -P)
+export HOME="$T/home" TMPDIR="$T/tmp"
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin"
+export STOOP_SHIMS=off
+mkdir -p "$HOME/.cargo/bin" "$TMPDIR" "$T/one" "$T/two"
+W1="$T/one"
+W2="$T/two"
+OWNER="" WATCHDOG="" CHILD=""
+
+own_mounts() { mount | grep -F " on $T/" || true; }
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  for pid in "$WATCHDOG" "$OWNER" "$CHILD"; do
+    if [[ -n "$pid" ]]; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
+  if [[ -n "$OWNER" ]]; then wait "$OWNER" 2>/dev/null || true; fi
+  "$BIN" --version >/dev/null 2>&1 || true
+  if [[ -n "$(own_mounts)" ]]; then
+    echo "FAIL cleanup: mounts remain under $T" >&2
+    own_mounts >&2
+    echo "Evidence retained at $T" >&2
+    exit 1
+  fi
+  rm -rf "$T"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+die() { echo "FAIL $*" >&2; exit 1; }
+contains() { grep -Fq "$2" "$1" || { cat "$1" >&2; die "$3: expected $2"; }; }
+assert_clean() {
+  local label=$1 dir
+  if [[ -n "$(own_mounts)" ]]; then own_mounts >&2; die "$label left a test mount"; fi
+  if mount | grep '127[.]0[.]0[.]1'; then die "$label left a loopback mount"; fi
+  for dir in "$TMPDIR"/stoop-*; do
+    [[ ! -e "$dir" ]] || die "$label left socket directory $dir"
+  done
+  echo "PASS $label: mounts and socket directories clean"
+}
+run_expected() {
+  local label=$1 expected=$2 root=$3 store=$4 key=$5
+  shift 5
+  local out="$T/$label.out"
+  # exec: a subshell left waiting in the checkout would make the overlay stand down.
+  (cd "$root" && STOOP_STORE="$store" exec "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") >"$out" 2>&1 || {
+    cat "$out" >&2
+    die "$label failed"
+  }
+  contains "$out" "$expected" "$label"
+  assert_clean "$label"
+}
+wait_ready() {
+  local ready=$1 out=$2
+  for ((i=0; i<200; i++)); do
+    [[ -s "$ready" ]] && return 0
+    if ! kill -0 "$OWNER" 2>/dev/null; then cat "$out" >&2; die "owner exited before command started"; fi
+    sleep 0.05
+  done
+  cat "$out" >&2
+  die "command did not start"
+}
+wait_clean() {
+  local label=$1
+  for ((i=0; i<100; i++)); do
+    if [[ -z "$(own_mounts)" ]]; then
+      for ((j=0; j<40; j++)); do
+        local leftover=0 dir
+        for dir in "$TMPDIR"/stoop-*; do [[ ! -e "$dir" ]] || leftover=1; done
+        [[ $leftover == 0 ]] && { assert_clean "$label"; return; }
+        sleep 0.05
+      done
+      break
+    fi
+    sleep 0.1
+  done
+  own_mounts >&2
+  die "$label was not cleaned within 10 seconds"
+}
+start_long_run() {
+  local root=$1 store=$2 key=$3 ready=$4 release=$5 out=$6
+  (cd "$root" && exec env STOOP_STORE="$store" "$BIN" run --root "$root" --observer overlay --key "$key" -- /bin/sh -c \
+    '/bin/cat in >/dev/null; printf "%s\n" "$$" > "$1"; while [ ! -e "$2" ]; do /bin/sleep 0.1; done' \
+    sh "$ready" "$release") >"$out" 2>&1 &
+  OWNER=$!
+  wait_ready "$ready" "$out"
+  CHILD=$(cat "$ready")
+}
+
+echo input-one > "$W1/in"
+echo input-two > "$W2/in"
+echo unused-one > "$W1/unused"
+printf 'all:\n\tcat in > out\n' > "$W1/Makefile"
+run_expected record recorded "$W1" "$T/store-one" ordinary /usr/bin/make
+run_expected skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
+printf 'input-one-changed\n' > "$W1/in"
+run_expected changed-input recorded "$W1" "$T/store-one" ordinary /usr/bin/make
+run_expected changed-input-skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
+printf 'unused-content-changed\n' > "$W1/unused"
+run_expected unread-change 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
+
+start_long_run "$W1" "$T/store-kill" killed "$T/kill-ready" "$T/kill-release" "$T/kill.out"
+kill -KILL "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER=""
+wait_clean sigkill-owner
+if kill -0 "$CHILD" 2>/dev/null; then die "command survived owner SIGKILL"; fi
+CHILD=""
+
+start_long_run "$W1" "$T/store-stale" stale "$T/stale-ready" "$T/stale-release" "$T/stale.out"
+WATCHDOG=$(ps -axo pid=,args= | awk -v exe="$BIN" -v tmp="$TMPDIR/" '$2 == exe && $3 == "__overlay_guard" && index($0, tmp) {print $1}')
+[[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the watchdog for the test socket"
+# A stopped owner cannot remove the mounts itself in the instant before it is killed.
+kill -STOP "$OWNER"
+kill -KILL "$WATCHDOG" "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER="" WATCHDOG=""
+kill -KILL "$CHILD" 2>/dev/null || true
+CHILD=""
+[[ -n "$(own_mounts)" ]] || die "killing the watchdog did not leave a stale mount"
+"$BIN" --version >"$T/recovery.out" 2>&1 || { cat "$T/recovery.out" >&2; die "stale mount recovery failed"; }
+wait_clean stale-recovery
+
+guard_pid() {
+  ps -axo pid=,args= | awk -v exe="$BIN" -v tmp="$TMPDIR/" '$2 == exe && $3 == "__overlay_guard" && index($0, tmp) {print $1}'
+}
+
+# A stale mount is repaired even when its socket directory is gone and the repairing
+# stoop uses another temporary directory.
+start_long_run "$W1" "$T/store-orphan" orphan "$T/orphan-ready" "$T/orphan-release" "$T/orphan.out"
+WATCHDOG=$(guard_pid)
+[[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the guard for the orphan run"
+kill -STOP "$OWNER"
+kill -KILL "$WATCHDOG" "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER="" WATCHDOG=""
+kill -KILL "$CHILD" 2>/dev/null || true
+CHILD=""
+[[ -n "$(own_mounts)" ]] || die "killing the guard did not leave a stale mount"
+rm -rf "$TMPDIR"/stoop-*
+mkdir -p "$T/other-tmp"
+TMPDIR="$T/other-tmp" "$BIN" --version >"$T/orphan-recovery.out" 2>&1 || {
+  cat "$T/orphan-recovery.out" >&2; die "repair without a socket directory failed";
+}
+wait_clean stale-without-socket
+
+# When only the guard dies, the owner stops the command and removes the mounts itself.
+start_long_run "$W1" "$T/store-guard" guardless "$T/guard-ready" "$T/guard-release" "$T/guard.out"
+WATCHDOG=$(guard_pid)
+[[ "$WATCHDOG" =~ ^[0-9]+$ ]] || die "could not identify the guard for the guardless run"
+kill -KILL "$WATCHDOG"
+WATCHDOG=""
+for ((i=0; i<150; i++)); do
+  kill -0 "$OWNER" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$OWNER" 2>/dev/null; then cat "$T/guard.out" >&2; die "owner kept running after its guard died"; fi
+rc=0
+wait "$OWNER" || rc=$?
+OWNER=""
+[[ $rc -ne 0 ]] || { cat "$T/guard.out" >&2; die "owner reported success after its guard died"; }
+if grep -Fq recorded "$T/guard.out"; then cat "$T/guard.out" >&2; die "a proof was recorded without a guard"; fi
+wait_clean guard-killed
+if kill -0 "$CHILD" 2>/dev/null; then die "command survived the death of its guard"; fi
+CHILD=""
+
+# When the direct unmount is refused, Disk Arbitration removes the mounts.
+STOOP_TEST_OVERLAY_UMOUNT_REFUSED=1 run_expected refused-unmount recorded "$W1" "$T/store-refused" refused /usr/bin/make
+
+# A shell waiting in the checkout would lose its working folder to the mount, so the
+# overlay stands down, the command still runs, and the shell carries on afterwards.
+(cd "$W1" && STOOP_STORE="$T/store-waiting" "$BIN" run --root "$W1" --observer overlay --key waiting -- \
+  /bin/sh -c 'printf "run\n" >> "$1"' sh "$T/waiting-runs" && /bin/cat in) >"$T/waiting.out" 2>&1 || {
+    cat "$T/waiting.out" >&2; die "a shell waiting in the checkout lost its working folder";
+  }
+contains "$T/waiting.out" 'is working in' waiting-shell
+contains "$T/waiting.out" 'running without a proof' waiting-shell
+contains "$T/waiting.out" input-one-changed waiting-shell
+[[ $(wc -l < "$T/waiting-runs" | tr -d ' ') == 1 ]] || die "the command did not run exactly once beside a waiting shell"
+assert_clean waiting-shell
+
+# The owner dies while the guard is about to start the command. The command lives in the
+# checkout, so starting it needs the server. A guard that makes that start itself waits
+# on the dead mount for good and never removes it.
+printf '#!/bin/sh\nprintf "ran\\n" > "$1"\n' > "$W1/start.sh"
+chmod +x "$W1/start.sh"
+(cd "$W1" && exec env STOOP_STORE="$T/store-start" STOOP_DEBUG=1 STOOP_TEST_OVERLAY_SPAWN_DELAY_MS=2000 \
+  "$BIN" run --root "$W1" --observer overlay --key starting -- \
+  "$W1/start.sh" "$T/start-ran") >"$T/start.out" 2>&1 &
+OWNER=$!
+for ((i=0; i<200; i++)); do
+  grep -Fq 'overlay starting command' "$T/start.out" && break
+  kill -0 "$OWNER" 2>/dev/null || { cat "$T/start.out" >&2; die "owner exited before the command start"; }
+  sleep 0.05
+done
+grep -Fq 'overlay starting command' "$T/start.out" || { cat "$T/start.out" >&2; die "guard never reached the command start"; }
+kill -KILL "$OWNER"
+wait "$OWNER" 2>/dev/null || true
+OWNER=""
+wait_clean owner-died-during-start
+sleep 3
+[[ ! -e "$T/start-ran" ]] || die "command started after its owner died"
+[[ -z "$(guard_pid)" ]] || die "guard kept running after its owner died"
+echo "PASS owner-died-during-start: command never started and the guard exited"
+
+start_long_run "$W1" "$T/store-active" active "$T/active-ready" "$T/active-release" "$T/active.out"
+for variant in same-root shared-cargo; do
+  root="$W1"
+  [[ "$variant" == same-root ]] || root="$W2"
+  out="$T/$variant.out"
+  (cd "$root" && STOOP_STORE="$T/store-$variant" "$BIN" run --root "$root" --observer overlay --key "$variant" -- \
+    /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/$variant-runs") >"$out" 2>&1 || {
+      cat "$out" >&2; die "$variant fallback failed";
+    }
+  contains "$out" 'running without a proof' "$variant"
+  contains "$out" 'cannot lock overlay root' "$variant"
+  [[ $(wc -l < "$T/$variant-runs" | tr -d ' ') == 1 ]] || die "$variant command did not run exactly once"
+  kill -0 "$OWNER" 2>/dev/null || die "$variant interrupted the first owner"
+  own_mounts | grep -Fq " on $W1 " || die "$variant removed the first checkout mount"
+  own_mounts | grep -Fq " on $HOME/.cargo " || die "$variant removed the shared cargo mount"
+  echo "PASS $variant: fallback left the first mounts in place"
+done
+: > "$T/active-release"
+wait "$OWNER" || { cat "$T/active.out" >&2; die "active run failed"; }
+OWNER="" CHILD=""
+contains "$T/active.out" recorded 'active run'
+assert_clean active-run
+for variant in same-root shared-cargo; do
+  root="$W1"
+  [[ "$variant" == same-root ]] || root="$W2"
+  run_expected "$variant-after" recorded "$root" "$T/store-$variant" "$variant" \
+    /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/$variant-runs"
+  [[ $(wc -l < "$T/$variant-runs" | tr -d ' ') == 2 ]] || die "$variant did not run once after the lock was released"
+done
+
+echo 'PASS macOS overlay proof'
