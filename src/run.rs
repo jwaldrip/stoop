@@ -7027,7 +7027,8 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(windows)]
-    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])?;
+    crate::overlay::launch_windows::sweep(&[root.to_path_buf()])
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view root sweep: {e}")))?;
     let root = std::fs::canonicalize(root)?;
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -7098,8 +7099,11 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     #[cfg(windows)]
     {
         hash.update(crate::overlay::launch_windows::PATH_MODE.policy_text());
-        crate::overlay::launch_windows::sweep(&roots)?;
-        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone())?;
+        crate::overlay::launch_windows::sweep(&roots)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view roots sweep: {e}")))?;
+        let host = crate::overlay::host_windows::WindowsHost::new(&roots, hidden.clone()).map_err(
+            |e| std::io::Error::new(e.kind(), format!("overlay view host creation: {e}")),
+        )?;
         for (volume, id) in host.root_identities() {
             hash.update(&volume.to_le_bytes());
             hash.update(&id);
@@ -7238,13 +7242,16 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
 
-    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])?;
+    crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch root sweep: {e}")))?;
     let view = overlay_view(real_root, cx.store.path())?;
-    crate::overlay::launch_windows::sweep(&view.roots)?;
-    let host = Arc::new(crate::overlay::host_windows::WindowsHost::new(
-        &view.roots,
-        view.hidden.clone(),
-    )?);
+    crate::overlay::launch_windows::sweep(&view.roots)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch roots sweep: {e}")))?;
+    let host = Arc::new(
+        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone()).map_err(
+            |e| std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}")),
+        )?,
+    );
     let server_host: Arc<dyn Host> = host.clone();
     let spec = LaunchSpec {
         argv: argv.to_vec(),
