@@ -664,12 +664,21 @@ struct Slot(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Slot {
     fn acquire(count: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .ok()?;
-        Some(Self(Arc::clone(count)))
+        let mut current = count.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(count))),
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
