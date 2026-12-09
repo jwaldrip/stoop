@@ -81,8 +81,11 @@ def render(result):
         columns.extend([f"{mode} {FIELDS[0]} (s; {instrument})",
                         f"{mode} {FIELDS[1]} (s; {instrument})",
                         *[f"{mode} {field}" for field in FIELDS[2:]]])
-    lines = [f"## {_cell(result['runner'])}", "", "| " + " | ".join(columns) + " |",
-             "| " + " | ".join(["---"] * len(columns)) + " |"]
+    lines = [f"## {_cell(result['runner'])}", ""]
+    if result.get("not_run"):
+        lines.extend(["not run: no results artifact", ""])
+    lines.extend(["| " + " | ".join(columns) + " |",
+                  "| " + " | ".join(["---"] * len(columns)) + " |"])
     for workload, row in sorted(measurements.items()):
         cells = [workload]
         for mode in modes:

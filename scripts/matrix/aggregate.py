@@ -78,11 +78,14 @@ def combine(artifacts, expected, jobs):
         data = _load(path)
         runner = data.get("runner")
         reuses.setdefault(runner, []).extend(data.get("checks", {}).get("reuse", []))
-    missing = sorted(set(expected) - groups.keys())
-    if missing:
-        raise ValueError("missing runner results: " + ", ".join(missing))
     combined = []
     for runner in expected:
+        if runner not in groups:
+            startup = startups.get(runner, (None, {}))[1]
+            combined.append({"runner": runner, "not_run": True, "measurements": {},
+                             "startup": startup.get("modes", {}), "observations": {},
+                             "checks": {}, "failures": ["platform rows not run: no results artifact"]})
+            continue
         entries = groups[runner]
         first = entries[0][1]
         if not first.get("job_name"):

@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,6 +9,8 @@ from unittest.mock import patch
 import aggregate
 import dominance
 import fixtures
+import gate
+import report
 import linux
 import selection
 
@@ -27,6 +31,31 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("extra-a", data["expected"])
         with self.assertRaises(ValueError):
             selection.selection("workflow_dispatch", "1", "unknown", "", "")
+
+
+class WorkflowDependencyTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby YAML parser is unavailable")
+    def test_linux_and_windows_jobs_do_not_depend_on_macos_builds(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/overlay-matrix.yml"
+        command = [shutil.which("ruby"), "-r", "yaml", "-r", "json", "-e",
+                   "print JSON.generate(YAML.load_file(ARGV[0], aliases: true))", str(workflow)]
+        parsed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        jobs = json.loads(parsed.stdout)["jobs"]
+        def dependencies(name):
+            pending = list(jobs[name].get("needs", []))
+            found = set()
+            while pending:
+                item = pending.pop()
+                if item not in found:
+                    found.add(item)
+                    pending.extend(jobs[item].get("needs", []))
+            return found
+        for name in ("linux_x86", "linux_arm", "slim", "portable_windows", "startup_windows",
+                     "reuse_seed_windows", "reuse_read_windows"):
+            with self.subTest(job=name):
+                self.assertTrue(dependencies(name).isdisjoint({"build_mac_arm", "build_mac_x86"}))
+        jobs["linux_x86"]["needs"].append("build_mac_arm")
+        self.assertIn("build_mac_arm", dependencies("linux_x86"))
 
 
 class FixtureTests(unittest.TestCase):
@@ -78,6 +107,13 @@ class FixtureTests(unittest.TestCase):
 
 
 class AggregateTests(unittest.TestCase):
+    def test_missing_platform_is_not_run_and_fails_the_gate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = aggregate.combine(Path(temp), ["macos-latest"], {})[0]
+            self.assertTrue(result["not_run"])
+            self.assertIn("not run", report.render(result))
+            self.assertTrue(gate.inspect(result)[1])
+
     def test_split_slim_artifacts_retain_workloads_and_proof_origins(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
