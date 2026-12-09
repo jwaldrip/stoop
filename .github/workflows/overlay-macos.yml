@@ -40,6 +40,22 @@ jobs:
       - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
         with:
           scope: overlay-macos-${{ matrix.runner }}
+      - name: PROBE, never merge - who works in the workspace during a plain step
+        # stoop: unwrapped, this probe only lists processes.
+        run: |
+          echo "workspace: $GITHUB_WORKSPACE ; this shell: $$ ; its parent: $PPID"
+          lsof -a -d cwd -R 2>/dev/null | awk -v ws="$GITHUB_WORKSPACE" 'NR == 1 || index($0, ws)'
+          echo "--- ancestry of this shell"
+          pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done
+      - name: PROBE, never merge - who works in the workspace during a stoop shell step
+        shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: |
+          echo "workspace: $GITHUB_WORKSPACE ; this shell: $$ ; its parent: $PPID"
+          lsof -a -d cwd -R 2>/dev/null | awk -v ws="$GITHUB_WORKSPACE" 'NR == 1 || index($0, ws)'
+          echo "--- ancestry of this shell"
+          pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done
       - name: Build the revision under test
         shell: stoop sh {0}
         env:
