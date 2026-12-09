@@ -173,6 +173,7 @@ pub trait Server {
 
 #[cfg(unix)]
 mod host_unix;
+pub(crate) mod launch;
 mod nfs;
 mod recorder;
 #[cfg(unix)]
