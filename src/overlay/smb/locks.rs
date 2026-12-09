@@ -96,7 +96,8 @@ fn platform_name_eq(left: &str, right: &str) -> bool {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CompareStringOrdinal(
+        #[link_name = "CompareStringOrdinal"]
+        fn compare_string_ordinal(
             left: *const u16,
             left_len: i32,
             right: *const u16,
@@ -111,7 +112,7 @@ fn platform_name_eq(left: &str, right: &str) -> bool {
         return false;
     };
     // CompareStringOrdinal returns CSTR_EQUAL (2) for equal strings.
-    unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == 2 }
+    unsafe { compare_string_ordinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == 2 }
 }
 
 #[cfg(not(windows))]
