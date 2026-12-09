@@ -12,6 +12,26 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathMode {
+    DriveLetter,
+}
+
+impl PathMode {
+    pub(crate) fn policy_text(self) -> &'static [u8] {
+        match self {
+            Self::DriveLetter => b"windows-drive-letter\0",
+        }
+    }
+}
+
+pub(crate) const PATH_MODE: PathMode = PathMode::DriveLetter;
+
+pub(crate) struct LaunchOutcome {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) mode: PathMode,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CompareStringOrdinal(

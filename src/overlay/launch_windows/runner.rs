@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
-use super::{mapping, process, recovery, validate_roots};
+use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
 use crate::overlay::{Bind, Host, Server};
@@ -25,10 +25,6 @@ struct Version {
 extern "system" {
     fn RtlGetVersion(version: *mut Version) -> i32;
 }
-#[link(name = "shell32")]
-extern "system" {
-    fn IsUserAnAdmin() -> i32;
-}
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLogicalDrives() -> u32;
@@ -44,26 +40,6 @@ fn build_number() -> io::Result<u32> {
         return Err(io::Error::other("cannot determine Windows build"));
     }
     Ok(version.build)
-}
-
-fn setup_legacy_server() -> io::Result<()> {
-    if unsafe { IsUserAnAdmin() } == 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows builds before 26100 require elevation to stop the Server service and use SMB port 445"));
-    }
-    let status = Command::new("sc.exe")
-        .args(["config", "LanmanServer", "start=", "disabled"])
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(
-            "could not disable the Server service for SMB port 445",
-        ));
-    }
-    // A stopped service makes `net stop` exit nonzero; binding port 445 below is the
-    // authoritative check that the port is available.
-    let _ = Command::new("net.exe")
-        .args(["stop", "LanmanServer", "/y"])
-        .status()?;
-    Ok(())
 }
 
 fn stream(mode: StdioMode) -> Stdio {
@@ -96,9 +72,12 @@ pub(crate) fn sweep(roots: &[PathBuf]) -> io::Result<()> {
 }
 
 /// Start an SMB server for already-open host handles. Call `sweep` before constructing
-/// WindowsHost; this function also sweeps defensively before changing any paths.
-pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
-    launch_inner(&spec, host)
+/// WindowsHost; this function also sweeps defensively before mapping any drives.
+pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<LaunchOutcome, LaunchError> {
+    launch_inner(&spec, host).map(|status| LaunchOutcome {
+        status,
+        mode: PATH_MODE,
+    })
 }
 
 fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
@@ -124,9 +103,6 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         ));
     }
     let build = build_number().map_err(|e| error(e, false, false, None))?;
-    if build < 26100 {
-        setup_legacy_server().map_err(|e| error(e, false, false, None))?;
-    }
     let mut random = [0u8; 3];
     SystemRandom::new().fill(&mut random).map_err(|_| {
         error(
@@ -146,9 +122,17 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             random[2].clamp(1, 254),
         )
     };
-    let bind = SocketAddr::from((address, if build < 26100 { 445 } else { 0 }));
-    let mut server =
-        SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
+    let mut server = SmbServer::start(host, Bind::Address(bind)).map_err(|source| {
+        let source = if build < 26100 {
+            io::Error::new(
+                source.kind(),
+                format!("cannot bind SMB port 445; stop the Windows Server service and free the port: {source}"),
+            )
+        } else {
+            source
+        };
+        error(source, false, false, None)
+    })?;
     let port = server.endpoint().port.ok_or_else(|| {
         error(
             io::Error::other("SMB server did not return a port"),
@@ -174,6 +158,21 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     }
     let mut guard_command =
         Command::new(std::env::current_exe().map_err(|e| error(e, false, false, None))?);
+    let canonical_cwd =
+        std::fs::canonicalize(&spec.cwd).map_err(|e| error(e, false, false, None))?;
+    let command_cwd = roots
+        .iter()
+        .zip(&drives)
+        .find_map(|(root, drive)| {
+            contains_root(root, &canonical_cwd).then(|| {
+                let relative: PathBuf = canonical_cwd
+                    .components()
+                    .skip(root.components().count())
+                    .collect();
+                PathBuf::from(format!("{drive}\\")).join(relative)
+            })
+        })
+        .unwrap_or_else(|| spec.cwd.clone());
     guard_command
         .arg("__overlay_windows_guard")
         .arg(std::process::id().to_string())
@@ -207,16 +206,13 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                 return Err(io::Error::other("overlay watchdog failed to start"));
             }
             let remote = format!("\\\\{}\\{}", address, smb::share_name(index as u32));
-            let bind_link = build >= 26100;
-            recovery::mark(root, &drives[index], &remote, bind_link)?;
-            recovery::move_aside(root)?;
+            recovery::mark(root, &drives[index], &remote)?;
             mapping::connect(
                 OsStr::new(&drives[index]),
                 OsStr::new(&remote),
                 port,
                 &server.endpoint().secret,
             )?;
-            recovery::link(root, OsStr::new(&format!("{}\\", drives[index])), bind_link)?;
         }
         Ok(())
     })();
@@ -227,7 +223,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             let mut command = Command::new(&spec.argv[0]);
             command
                 .args(&spec.argv[1..])
-                .current_dir(&spec.cwd)
+                .current_dir(&command_cwd)
                 .stdin(stream(spec.stdin))
                 .stdout(stream(spec.stdout))
                 .stderr(stream(spec.stderr));

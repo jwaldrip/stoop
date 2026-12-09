@@ -13,18 +13,24 @@ if ($LASTEXITCODE -ne 0) { throw 'net use failed before launch' }
 
 $script = @'
 $ErrorActionPreference = 'Stop'
-$expected = $env:STOOP_ACCEPTANCE_ROOT
-if (-not [string]::Equals((Get-Location).Path, $expected, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Working directory changed: $((Get-Location).Path), expected $expected"
-}
 $resolved = (Resolve-Path -LiteralPath .).Path
-if (-not [string]::Equals($resolved, $expected, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Resolved checkout changed: $resolved, expected $expected"
+if (-not [string]::Equals((Get-Location).Path, $resolved, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Working directory and resolved path differ: $((Get-Location).Path), $resolved"
+}
+$driveRoot = [IO.Path]::GetPathRoot($resolved)
+if (-not $driveRoot -or $resolved.Substring($driveRoot.Length).TrimEnd('\') -ne 'nested') {
+    throw "Working directory is not nested under the mapped drive: $resolved"
+}
+if (-not (Test-Path -LiteralPath $env:STOOP_ACCEPTANCE_ROOT -PathType Container)) {
+    throw 'Original checkout disappeared during the command'
 }
 
 $uses = @(net.exe use)
 if ($LASTEXITCODE -ne 0) { throw 'net use failed inside the view' }
-$mapping = @($uses | Where-Object { $_ -match '\\\\(127\.[0-9]+\.[0-9]+\.[0-9]+)\\ovnfs(?:\s|$)' })
+$mapping = @($uses | Where-Object {
+    $_ -match [regex]::Escape($driveRoot.Substring(0, 2)) -and
+    $_ -match '\\\\(127\.[0-9]+\.[0-9]+\.[0-9]+)\\ovnfs(?:\s|$)'
+})
 if ($mapping.Count -ne 1) { throw "Expected one mapped checkout share, got: $($uses -join ' | ')" }
 $mapping[0] -match '\\\\(127\.[0-9]+\.[0-9]+\.[0-9]+)\\ovnfs' | Out-Null
 $address = $Matches[1]
@@ -38,22 +44,22 @@ if ($env:STOOP_ACCEPTANCE_LEGACY -eq '1') {
 }
 Write-Output "Observed SMB endpoint $($listeners[0])"
 
-if ([IO.File]::ReadAllText('first.txt') -ne 'first source') { throw 'First source mismatch' }
-if ([IO.File]::ReadAllText('nested\second.txt') -ne 'second source') { throw 'Second source mismatch' }
+if ([IO.File]::ReadAllText('..\first.txt') -ne 'first source') { throw 'First source mismatch' }
+if ([IO.File]::ReadAllText('second.txt') -ne 'second source') { throw 'Second source mismatch' }
 [IO.File]::WriteAllText('created.txt', 'created in the view')
 Move-Item -LiteralPath 'created.txt' -Destination 'renamed.txt'
 if ([IO.File]::ReadAllText('renamed.txt') -ne 'created in the view') { throw 'Rename content mismatch' }
 Remove-Item -LiteralPath 'renamed.txt'
 if (Test-Path -LiteralPath 'created.txt') { throw 'Created name survived rename' }
 if (Test-Path -LiteralPath 'renamed.txt') { throw 'Renamed file survived deletion' }
-$walk = @(Get-ChildItem -LiteralPath . -File -Recurse | ForEach-Object { $_.Name })
+$walk = @(Get-ChildItem -LiteralPath .. -File -Recurse | ForEach-Object { $_.Name })
 if ($walk -notcontains 'first.txt' -or $walk -notcontains 'second.txt') { throw "Tree walk missed source files: $walk" }
 Write-Output 'WINDOWS_OVERLAY_ACCEPTANCE_OK'
 '@
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $binary
-$start.WorkingDirectory = $checkout
+$start.WorkingDirectory = Join-Path $checkout 'nested'
 $start.UseShellExecute = $false
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
@@ -93,8 +99,8 @@ $item = Get-Item -LiteralPath $checkout -Force
 if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Checkout still has a reparse point' }
 if ([IO.File]::ReadAllText((Join-Path $checkout 'first.txt')) -ne 'first source') { throw 'First source changed' }
 if ([IO.File]::ReadAllText((Join-Path $checkout 'nested\second.txt')) -ne 'second source') { throw 'Second source changed' }
-if ((Test-Path -LiteralPath (Join-Path $checkout 'created.txt')) -or
-    (Test-Path -LiteralPath (Join-Path $checkout 'renamed.txt'))) { throw 'Temporary file survived cleanup' }
+if ((Test-Path -LiteralPath (Join-Path $checkout 'nested\created.txt')) -or
+    (Test-Path -LiteralPath (Join-Path $checkout 'nested\renamed.txt'))) { throw 'Temporary file survived cleanup' }
 foreach ($suffix in @('.stoop-overlay-marker', '.stoop-overlay-backup')) {
     if (Test-Path -LiteralPath (Join-Path $base ('.checkout' + $suffix))) { throw "Recovery artifact survived: $suffix" }
 }
@@ -102,7 +108,7 @@ $netAfter = @(net.exe use)
 if ($LASTEXITCODE -ne 0) { throw 'net use failed after launch' }
 $remaining = @($netAfter | Where-Object { $_ -match '\\\\127\.[0-9]+\.[0-9]+\.[0-9]+\\ovnfs(?:\s|$)' })
 if ($remaining.Count -ne 0) { throw "Overlay drive mapping survived: $remaining" }
-Write-Host "Checkout restored: $checkout"
+Write-Host "Original checkout intact: $checkout"
 Write-Host "Recorded source inputs: $($inputs -join ', ')"
 Write-Host "Network mappings before: $($netBefore -join ' | ')"
 Write-Host "Network mappings after: $($netAfter -join ' | ')"

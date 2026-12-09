@@ -27,6 +27,7 @@ jobs:
       matrix:
         runner: [windows-2022, windows-2025]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +46,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Stop-Service -Name LanmanServer -Force
           (Get-Service -Name LanmanServer).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+          foreach ($name in @('srv', 'srv2', 'srvnet')) {
+            $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if ($null -eq $service -or $service.Status -eq 'Stopped') { continue }
+            $other = @($service.DependentServices | Where-Object {
+              $_.Status -eq 'Running' -and $_.Name -notin @('LanmanServer', 'Browser', 'srv', 'srv2', 'srvnet')
+            })
+            if ($other.Count) { throw "$name has running dependents: $($other.Name -join ', ')" }
+            Stop-Service -Name $name
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+          }
           $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 445)
           try { $probe.Start() } finally { $probe.Stop() }
       - name: Exercise Windows launcher
