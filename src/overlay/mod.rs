@@ -157,6 +157,10 @@ pub trait Host: Send + Sync {
 pub enum Bind {
     /// A loopback TCP port, random unless given.
     Loopback { port: Option<u16> },
+    /// An explicit TCP address, for a launcher that must pick the address and port itself (a
+    /// per-run 127.x.y.z address, or port 445 on Windows builds whose SMB client cannot dial
+    /// another port). Port 0 means a random port.
+    Address(std::net::SocketAddr),
     /// A Unix socket in a 0700 directory (macOS NFS).
     UnixSocket(PathBuf),
 }
