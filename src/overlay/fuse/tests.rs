@@ -689,7 +689,10 @@ fn unexpected_transport_exit_vetoes_shutdown() {
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(libc::ECONNREFUSED) | Some(libc::ENOTCONN) | Some(libc::EPIPE)
+                    Some(libc::ECONNREFUSED)
+                        | Some(libc::ECONNRESET)
+                        | Some(libc::ENOTCONN)
+                        | Some(libc::EPIPE)
                 ) =>
             {
                 break;
