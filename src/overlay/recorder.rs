@@ -11,11 +11,33 @@ pub(crate) const MAX_PATHS: usize = 1 << 20;
 pub(crate) struct Recorder {
     trace: Mutex<Trace>,
     root: PathBuf,
+    path_dirs: Vec<PathBuf>,
     prior_bytes: Mutex<u64>,
 }
 
 impl Recorder {
     pub(crate) fn new(root: PathBuf) -> Self {
+        let path_dirs = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        Self::with_path_dirs(root, path_dirs)
+    }
+
+    pub(crate) fn with_path_dirs(
+        root: PathBuf,
+        path_dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let path_dirs = path_dirs
+            .into_iter()
+            .filter_map(|dir| {
+                let dir = if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir
+                };
+                std::fs::canonicalize(dir).ok()
+            })
+            .collect();
         let trace = Trace {
             seen: Some(Default::default()),
             ..Trace::default()
@@ -23,11 +45,20 @@ impl Recorder {
         Self {
             trace: Mutex::new(trace),
             root,
+            path_dirs,
             prior_bytes: Mutex::new(0),
         }
     }
 
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {
+        let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
+            && path.file_name().is_some_and(is_environment_command)
+            && path.parent().is_some_and(|parent| {
+                self.path_dirs.iter().any(|dir| dir == parent)
+                    || std::fs::canonicalize(parent)
+                        .ok()
+                        .is_some_and(|parent| self.path_dirs.contains(&parent))
+            });
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
@@ -50,12 +81,7 @@ impl Recorder {
                 route_physical: true,
                 appeared: false,
             });
-        if path
-            .file_name()
-            .is_some_and(|name| name == "env" || name == "printenv")
-        {
-            trace.reads_full_environment = true;
-        }
+        trace.reads_full_environment |= reads_environment;
     }
 
     /// `list` records its complete returned snapshot, even if the protocol only pages part of it.
@@ -87,7 +113,8 @@ impl Recorder {
         created_dir: bool,
     ) {
         let mut trace = self.trace.lock().unwrap();
-        if !trace.written.contains(path) && trace.written.len() >= MAX_PATHS {
+        let first_change = !trace.written.contains(path);
+        if first_change && trace.written.len() >= MAX_PATHS {
             if !trace
                 .unsound
                 .iter()
@@ -114,6 +141,16 @@ impl Recorder {
         if let (Ok(relative), Some(prior)) = (path.strip_prefix(&self.root), prior) {
             if let Some(key) = relative.to_str() {
                 let key = key.replace(std::path::MAIN_SEPARATOR, "/");
+                #[cfg(feature = "fault-injection")]
+                let bind_enabled = std::env::var_os("STOOP_TEST_NO_BOUND_PRIORS").is_none();
+                #[cfg(not(feature = "fault-injection"))]
+                let bind_enabled = true;
+                if bind_enabled
+                    && first_change
+                    && trace.touched.get(path).is_some_and(|touch| touch.content)
+                {
+                    trace.bound_priors.insert(key.clone());
+                }
                 trace.keys.insert(path.to_path_buf(), key.clone());
                 trace.priors.entry(key).or_insert(prior);
             } else {
@@ -180,6 +217,25 @@ impl Recorder {
         self.trace.lock().unwrap().written.contains(path)
     }
 }
+
+fn is_environment_command(name: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        name.to_str().is_some_and(|name| {
+            ["env", "printenv", "env.exe", "printenv.exe"]
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        name == "env" || name == "printenv"
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[path = "recorder_tests.rs"]
+mod recorder_tests;
 
 #[cfg(test)]
 mod tests {
