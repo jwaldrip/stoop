@@ -49,10 +49,14 @@ impl Ws {
             .env_remove("STOOP_ENV_SALT")
             .output()
             .unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        // Probe branch only: show each run's exit code and output when a test fails.
+        let code = out.status.code().unwrap_or(-1);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        eprintln!(
+            "PROBE-RUN {args:?} exit={code} | {}",
+            err.replace('\n', " | ")
+        );
+        (code, err)
     }
 
     fn sh(&self, script: &str) -> (i32, String) {
