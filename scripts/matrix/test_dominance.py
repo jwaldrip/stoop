@@ -183,6 +183,22 @@ class DominanceTests(unittest.TestCase):
             self.assertEqual(failure.returncode, 1, failure.stderr)
             self.assertEqual(json.loads(failure.stdout)[0]["path"], CHECKOUT + "/input")
 
+    def test_cli_refuses_a_collection_with_two_proofs(self):
+        trace = proof("ptrace-seccomp", [entry("input", "f:original")])
+        overlay = proof("overlay-nfs", [entry("input", "f:original")])
+        with tempfile.TemporaryDirectory() as directory:
+            trace_path = Path(directory) / "trace.json"
+            overlay_path = Path(directory) / "overlay.json"
+            trace_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [trace]}))
+            overlay_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [overlay]}))
+            command = [sys.executable, str(Path(dominance.__file__)), str(trace_path),
+                       str(overlay_path), "--checkout", CHECKOUT, "--root", CHECKOUT]
+            self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            overlay_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [overlay, overlay]}))
+            failure = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(failure.returncode, 2)
+            self.assertIn("expected exactly one proof", failure.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

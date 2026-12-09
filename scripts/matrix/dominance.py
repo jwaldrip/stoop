@@ -12,13 +12,13 @@ OVERLAY_TRACERS = {"overlay-nfs", "overlay-fuse", "overlay-smb"}
 
 
 def read_proof(path):
-    """Read the newest proof from a stoop store's proof collection."""
+    """Read exactly one proof from a fresh stoop store collection."""
     with open(path, encoding="utf-8") as source:
         collection = json.load(source)
     if not isinstance(collection, dict) or not isinstance(collection.get("proofs"), list):
         raise ValueError(f"{path}: expected a proof collection")
-    if not collection["proofs"] or not isinstance(collection["proofs"][0], dict):
-        raise ValueError(f"{path}: no proof in collection")
+    if len(collection["proofs"]) != 1 or not isinstance(collection["proofs"][0], dict):
+        raise ValueError(f"{path}: expected exactly one proof in collection")
     return collection["proofs"][0]
 
 
