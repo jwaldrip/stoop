@@ -16,6 +16,7 @@ struct TempHost {
     root: PathBuf,
     second: PathBuf,
     entries: Mutex<HashMap<Node, PathBuf>>,
+    aliases: Mutex<HashMap<PathBuf, Node>>,
     listed_with_attributes: std::sync::atomic::AtomicBool,
     list_calls: std::sync::atomic::AtomicUsize,
     root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -37,6 +38,7 @@ impl TempHost {
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             root_block: Mutex::new(None),
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
+            aliases: Mutex::new(HashMap::new()),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -113,7 +115,8 @@ impl Host for TempHost {
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
         let path = self.path(dir)?.join(name);
         fs::symlink_metadata(&path)?;
-        let node = self.intern(path);
+        let alias = self.aliases.lock().unwrap().get(&path).copied();
+        let node = alias.unwrap_or_else(|| self.intern(path));
         Ok((node, self.attr(node)?))
     }
     fn getattr(&self, n: Node) -> io::Result<Attr> {
@@ -172,15 +175,33 @@ impl Host for TempHost {
     fn remove(&self, dir: Node, name: &OsStr, is_dir: bool) -> io::Result<()> {
         let path = self.path(dir)?.join(name);
         if is_dir {
-            fs::remove_dir(path)
+            fs::remove_dir(&path)?;
         } else {
-            fs::remove_file(path)
+            fs::remove_file(&path)?;
         }
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(node) = aliases.remove(&path) {
+            let replacement = aliases
+                .iter()
+                .find_map(|(alias, id)| (*id == node).then(|| alias.clone()));
+            let mut entries = self.entries.lock().unwrap();
+            if entries.get(&node) == Some(&path) {
+                if let Some(replacement) = replacement {
+                    entries.insert(node, replacement);
+                }
+            }
+        }
+        Ok(())
     }
     fn rename(&self, from: Node, name: &OsStr, to: Node, new_name: &OsStr) -> io::Result<()> {
         let old = self.path(from)?.join(name);
         let new = self.path(to)?.join(new_name);
         fs::rename(&old, &new)?;
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(node) = aliases.remove(&old) {
+            aliases.insert(new.clone(), node);
+        }
+        drop(aliases);
         for path in self.entries.lock().unwrap().values_mut() {
             if let Ok(suffix) = path.strip_prefix(&old) {
                 *path = if suffix.as_os_str().is_empty() {
@@ -1913,4 +1934,103 @@ fn per_tree_open_limit_rejects_before_creation_and_releases_on_close() {
     assert_eq!(close_named(&mut client, handles[0]), 0);
     assert_eq!(u32at(&client.call(5, &create), 8), 0);
     assert!(host.root.join("after-limit.txt").exists());
+}
+
+fn hard_link_host() -> Arc<TempHost> {
+    let host = Arc::new(TempHost::new());
+    let first = host.root.join("first.txt");
+    let second = host.root.join("second.txt");
+    fs::write(&first, b"shared").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let node = host.intern(first.clone());
+    host.aliases
+        .lock()
+        .unwrap()
+        .extend([(first, node), (second, node)]);
+    host
+}
+
+#[test]
+fn pending_delete_and_rename_follow_the_selected_hard_link() {
+    let host = hard_link_host();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "first.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0);
+    assert_eq!(delete_on_close_named(&mut first, first_id), 0);
+    let (status, extra_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0, "another hard link must remain openable");
+    assert_eq!(rename_named(&mut second, second_id, "renamed.txt"), 0);
+    assert_eq!(close_named(&mut first, first_id), 0);
+    assert_eq!(close_named(&mut second, second_id), 0);
+    assert_eq!(close_named(&mut second, extra_id), 0);
+    assert!(!host.root.join("first.txt").exists());
+    assert_eq!(fs::read(host.root.join("renamed.txt")).unwrap(), b"shared");
+}
+
+#[test]
+fn independent_hard_link_delete_intents_are_preserved() {
+    let host = hard_link_host();
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut first = security_client(server.endpoint());
+    let mut second = security_client(server.endpoint());
+    let (status, first_id) = open_named(&mut first, "first.txt", 1);
+    assert_eq!(status, 0);
+    let (status, second_id) = open_named(&mut second, "second.txt", 1);
+    assert_eq!(status, 0);
+    assert_eq!(delete_on_close_named(&mut first, first_id), 0);
+    assert_eq!(delete_on_close_named(&mut second, second_id), 0);
+    assert_eq!(close_named(&mut first, first_id), 0);
+    assert_eq!(close_named(&mut second, second_id), 0);
+    assert!(!host.root.join("first.txt").exists());
+    assert!(!host.root.join("second.txt").exists());
+}
+
+#[test]
+fn clearing_one_disposition_preserves_other_open_delete_intents() {
+    for use_delete_on_close in [false, true] {
+        let host = Arc::new(TempHost::new());
+        fs::write(host.root.join("shared.txt"), b"data").unwrap();
+        let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let mut first = security_client(server.endpoint());
+        let mut second = security_client(server.endpoint());
+        let (status, first_id) = open_named(&mut first, "shared.txt", 1);
+        assert_eq!(status, 0);
+        let second_id = if use_delete_on_close {
+            let name = utf16("shared.txt");
+            let mut create = vec![0; 56];
+            p16(&mut create, 0, 57);
+            p32(&mut create, 24, 0x001f01ff);
+            p32(&mut create, 32, 7);
+            p32(&mut create, 36, 1);
+            p32(&mut create, 40, 0x1040);
+            p16(&mut create, 44, 120);
+            p16(&mut create, 46, name.len() as u16);
+            create.extend(name);
+            let reply = second.call(5, &create);
+            assert_eq!(u32at(&reply, 8), 0);
+            u64at(&reply, 128)
+        } else {
+            let (status, id) = open_named(&mut second, "shared.txt", 1);
+            assert_eq!(status, 0);
+            assert_eq!(delete_on_close_named(&mut second, id), 0);
+            id
+        };
+        let mut clear = vec![0; 32];
+        p16(&mut clear, 0, 33);
+        clear[2] = 1;
+        clear[3] = 13;
+        p32(&mut clear, 4, 1);
+        p16(&mut clear, 8, 96);
+        p64(&mut clear, 16, first_id);
+        p64(&mut clear, 24, first_id);
+        clear.push(0);
+        assert_eq!(u32at(&first.call(17, &clear), 8), 0);
+        assert_eq!(close_named(&mut second, second_id), 0);
+        assert_eq!(close_named(&mut first, first_id), 0);
+        assert!(!host.root.join("shared.txt").exists());
+    }
 }

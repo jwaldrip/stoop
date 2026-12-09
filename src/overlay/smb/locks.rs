@@ -35,20 +35,36 @@ struct Open {
     owner: u64,
     access: u32,
     share: u32,
+    link: u64,
+    disposition: bool,
+    delete_on_close: bool,
+}
+struct Link {
+    node: Node,
+    location: Location,
+    committed: bool,
 }
 #[derive(Default)]
 struct Opens {
     entries: Vec<Open>,
-    pending: HashMap<Node, Pending>,
+    links: HashMap<u64, Link>,
 }
 
-/// The name a node has in the shared namespace. Every tree's handles on one node read this, so a
-/// rename through one connection is seen by every other connection's handles.
 #[derive(Clone)]
 pub(super) struct Location {
     pub parent: Node,
     pub name: String,
     pub path: String,
+    pub export: u32,
+    pub directory: bool,
+}
+
+fn link_pending(opens: &Opens, link: u64) -> bool {
+    opens.links.get(&link).is_some_and(|value| value.committed)
+        || opens
+            .entries
+            .iter()
+            .any(|open| open.link == link && (open.disposition || open.delete_on_close))
 }
 
 pub(super) struct Locks {
@@ -58,7 +74,6 @@ pub(super) struct Locks {
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
     events: Mutex<VecDeque<(u64, u32, String, u32)>>,
-    locations: Mutex<HashMap<Node, Location>>,
 }
 impl Locks {
     pub(super) fn new() -> Self {
@@ -69,14 +84,20 @@ impl Locks {
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
             events: Mutex::new(VecDeque::new()),
-            locations: Mutex::new(HashMap::new()),
         }
     }
-    pub(super) fn location(&self, node: Node) -> Option<Location> {
-        self.locations.lock().unwrap().get(&node).cloned()
+    pub(super) fn location(&self, link: u64) -> Option<Location> {
+        self.opens
+            .lock()
+            .unwrap()
+            .links
+            .get(&link)
+            .map(|value| value.location.clone())
     }
-    pub(super) fn set_location(&self, node: Node, location: Location) {
-        self.locations.lock().unwrap().insert(node, location);
+    pub(super) fn set_location(&self, link: u64, location: Location) {
+        if let Some(value) = self.opens.lock().unwrap().links.get_mut(&link) {
+            value.location = location;
+        }
     }
     pub(super) fn allocate(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
@@ -134,30 +155,47 @@ impl Locks {
             .iter()
             .any(|o| o.node == node && o.owner == owner)
     }
-    pub(super) fn can_replace(&self, node: Node) -> bool {
+    pub(super) fn can_replace(&self, node: Node, parent: Node, name: &str, export: u32) -> bool {
         let opens = self.opens.lock().unwrap();
-        !opens.pending.contains_key(&node)
+        let pending = opens.links.iter().any(|(&id, link)| {
+            link.node == node
+                && link.location.parent == parent
+                && link.location.name == name
+                && link.location.export == export
+                && link_pending(&opens, id)
+        });
+        !pending
             && !opens
                 .entries
                 .iter()
-                .any(|o| o.node == node && o.share & 4 == 0)
+                .any(|open| open.node == node && open.share & 4 == 0)
     }
     pub(super) fn can_rebind(&self, owner: u64, node: Node) -> bool {
-        !self
-            .opens
-            .lock()
-            .unwrap()
+        let opens = self.opens.lock().unwrap();
+        let Some(link) = opens
             .entries
             .iter()
-            .any(|o| o.node == node && o.owner != owner)
+            .find(|open| open.owner == owner)
+            .map(|open| open.link)
+        else {
+            return false;
+        };
+        !opens
+            .entries
+            .iter()
+            .any(|open| open.node == node && open.owner != owner)
+            && !opens
+                .links
+                .iter()
+                .any(|(&id, value)| value.node == node && id != link && link_pending(&opens, id))
     }
     pub(super) fn rebind(&self, owner: u64, node: Node) {
         let mut opens = self.opens.lock().unwrap();
-        if let Some(open) = opens.entries.iter_mut().find(|o| o.owner == owner) {
-            let old = open.node;
+        if let Some(open) = opens.entries.iter_mut().find(|open| open.owner == owner) {
             open.node = node;
-            if let Some(pending) = opens.pending.remove(&old) {
-                opens.pending.insert(node, pending);
+            let link = open.link;
+            if let Some(value) = opens.links.get_mut(&link) {
+                value.node = node;
             }
         }
         drop(opens);
@@ -166,21 +204,48 @@ impl Locks {
             .lock()
             .unwrap()
             .iter_mut()
-            .filter(|l| l.owner == owner)
+            .filter(|lock| lock.owner == owner)
         {
             lock.node = node;
         }
     }
-    pub(super) fn release(&self, owner: u64) -> Option<Pending> {
-        self.held.lock().unwrap().retain(|x| x.owner != owner);
+    pub(super) fn release(&self, owner: u64) -> Vec<Pending> {
+        self.held.lock().unwrap().retain(|lock| lock.owner != owner);
         let mut opens = self.opens.lock().unwrap();
-        let index = opens.entries.iter().position(|x| x.owner == owner)?;
-        let node = opens.entries.remove(index).node;
-        if opens.entries.iter().any(|x| x.node == node) {
-            None
-        } else {
-            opens.pending.remove(&node)
+        let Some(index) = opens.entries.iter().position(|open| open.owner == owner) else {
+            return Vec::new();
+        };
+        let open = opens.entries.remove(index);
+        if open.disposition || open.delete_on_close {
+            if let Some(link) = opens.links.get_mut(&open.link) {
+                link.committed = true;
+            }
         }
+        if opens.entries.iter().any(|other| other.node == open.node) {
+            if !opens.entries.iter().any(|other| other.link == open.link)
+                && !link_pending(&opens, open.link)
+            {
+                opens.links.remove(&open.link);
+            }
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        opens.links.retain(|_, link| {
+            if link.node != open.node {
+                return true;
+            }
+            if link.committed {
+                pending.push(Pending {
+                    parent: link.location.parent,
+                    name: link.location.name.clone().into(),
+                    directory: link.location.directory,
+                    export: link.location.export,
+                    path: link.location.path.clone(),
+                });
+            }
+            false
+        });
+        pending
     }
     pub(super) fn reserve(
         &self,
@@ -188,12 +253,20 @@ impl Locks {
         owner: u64,
         access: u32,
         share: u32,
-    ) -> Result<(), u32> {
+        location: Location,
+    ) -> Result<u64, u32> {
         let mut opens = self.opens.lock().unwrap();
         if opens.entries.len() >= 4096 {
             return Err(0xc000009a);
         }
-        if opens.pending.contains_key(&node) {
+        let existing = opens.links.iter().find_map(|(&id, link)| {
+            (link.node == node
+                && link.location.parent == location.parent
+                && link.location.name == location.name
+                && link.location.export == location.export)
+                .then_some(id)
+        });
+        if existing.is_some_and(|id| link_pending(&opens, id)) {
             return Err(0xc0000056);
         }
         fn mask(access: u32) -> u32 {
@@ -217,24 +290,69 @@ impl Locks {
         {
             return Err(0xc0000043);
         }
+        let link = if let Some(link) = existing {
+            link
+        } else {
+            let id = self.allocate();
+            opens.links.insert(
+                id,
+                Link {
+                    node,
+                    location,
+                    committed: false,
+                },
+            );
+            id
+        };
         opens.entries.push(Open {
             node,
             owner,
             access,
             share,
+            link,
+            disposition: false,
+            delete_on_close: false,
         });
-        Ok(())
+        Ok(link)
     }
-    pub(super) fn pending(&self, node: Node, value: Option<Pending>) {
-        let mut opens = self.opens.lock().unwrap();
-        if let Some(value) = value {
-            opens.pending.insert(node, value);
-        } else {
-            opens.pending.remove(&node);
+    pub(super) fn mark_delete_on_close(&self, owner: u64) {
+        if let Some(open) = self
+            .opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|open| open.owner == owner)
+        {
+            open.delete_on_close = true;
         }
     }
-    pub(super) fn is_pending(&self, node: Node) -> bool {
-        self.opens.lock().unwrap().pending.contains_key(&node)
+    pub(super) fn set_disposition(&self, owner: u64, value: bool) {
+        if let Some(open) = self
+            .opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|open| open.owner == owner)
+        {
+            open.disposition = value;
+        }
+    }
+    pub(super) fn clear_link(&self, link: u64) {
+        let mut opens = self.opens.lock().unwrap();
+        if let Some(value) = opens.links.get_mut(&link) {
+            value.committed = false;
+        }
+        for open in &mut opens.entries {
+            if open.link == link {
+                open.disposition = false;
+                open.delete_on_close = false;
+            }
+        }
+    }
+    pub(super) fn is_pending(&self, link: u64) -> bool {
+        link_pending(&self.opens.lock().unwrap(), link)
     }
     pub(super) fn conflicts(
         &self,

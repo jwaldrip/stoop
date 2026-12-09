@@ -1,4 +1,4 @@
-use super::locks::{Element, Location, Locks, Pending};
+use super::locks::{Element, Location, Locks};
 use crate::overlay::{Attr, Host, Kind, Listing, NewKind, Node, SetAttr};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -197,6 +197,7 @@ impl Drop for Snapshot {
 
 struct Open {
     node: Node,
+    link: u64,
     export: u32,
     parent: Node,
     name: String,
@@ -260,7 +261,7 @@ impl Files {
                 return Err(BAD_HANDLE);
             }
             if let Some(o) = self.opened.get_mut(&id) {
-                if let Some(location) = self.locks.location(o.node) {
+                if let Some(location) = self.locks.location(o.link) {
                     o.parent = location.parent;
                     o.name = location.name;
                     o.path = location.path;
@@ -277,17 +278,23 @@ impl Files {
                 let manager = Arc::clone(&self.locks);
                 let _guard = manager.namespace.lock().unwrap();
                 let opened = self.opened.remove(&id).ok_or(BAD_HANDLE)?;
-                if let Some(pending) = manager
-                    .release(id)
-                    .filter(|p| same_link(host, p.parent, &p.name, opened.node))
-                {
-                    host.remove(pending.parent, &pending.name, pending.directory)
-                        .map_err(err)?;
-                    manager.emit(
-                        pending.export,
-                        &pending.path,
-                        if pending.directory { 2 } else { 1 },
-                    );
+                let mut failure = None;
+                for pending in manager.release(id) {
+                    if same_link(host, pending.parent, &pending.name, opened.node) {
+                        match host.remove(pending.parent, &pending.name, pending.directory) {
+                            Ok(()) => manager.emit(
+                                pending.export,
+                                &pending.path,
+                                if pending.directory { 2 } else { 1 },
+                            ),
+                            Err(error) => {
+                                failure.get_or_insert_with(|| err(error));
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = failure {
+                    return Err(error);
                 }
                 let mut r = vec![0; 60];
                 p16(&mut r, 0, 60);
@@ -560,7 +567,19 @@ impl Files {
             return Err(0xc0000121);
         }
         let id = self.locks.allocate();
-        manager.reserve(node, id, access, share)?;
+        let link = manager.reserve(
+            node,
+            id,
+            access,
+            share,
+            Location {
+                parent,
+                name: name.to_owned(),
+                path: resolved.canonical.clone(),
+                export: resolved.export,
+                directory: attr.kind == Kind::Dir,
+            },
+        )?;
         if truncate {
             match host.setattr(
                 node,
@@ -577,16 +596,7 @@ impl Files {
             }
         }
         if options & 0x1000 != 0 {
-            manager.pending(
-                node,
-                Some(Pending {
-                    parent,
-                    name: name.into(),
-                    directory: attr.kind == Kind::Dir,
-                    export: resolved.export,
-                    path: resolved.canonical.clone(),
-                }),
-            );
+            manager.mark_delete_on_close(id);
         }
         if action == 2 {
             manager.emit(
@@ -602,6 +612,7 @@ impl Files {
             id,
             Open {
                 node,
+                link,
                 export: resolved.export,
                 parent,
                 name: name.to_owned(),
@@ -932,7 +943,7 @@ impl Files {
                 p64(&mut x, 0, a.used);
                 p64(&mut x, 8, a.size);
                 p32(&mut x, 16, a.nlink);
-                x[20] = u8::from(self.locks.is_pending(o.node));
+                x[20] = u8::from(self.locks.is_pending(o.link));
                 x[21] = u8::from(o.dir);
                 x
             }
@@ -1153,7 +1164,9 @@ impl Files {
                 let destination = match host.lookup(target, OsStr::new(name)) {
                     Ok(_) if flags & 1 == 0 => return Err(0xc0000035),
                     Ok(_) if b[3] == 11 => return Err(NOT_SUPPORTED),
-                    Ok((node, _)) if !manager.can_replace(node) => return Err(0xc0000043),
+                    Ok((node, _)) if !manager.can_replace(node, target, name, o.export) => {
+                        return Err(0xc0000043)
+                    }
                     Ok((node, _)) => Some(node),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => return Err(err(e)),
@@ -1177,24 +1190,14 @@ impl Files {
                     o.name = name.to_owned();
                     o.path = parts.join("\\");
                     manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
-                    if manager.is_pending(o.node) {
-                        manager.pending(
-                            o.node,
-                            Some(Pending {
-                                parent: target,
-                                name: name.into(),
-                                directory: o.dir,
-                                export: o.export,
-                                path: o.path.clone(),
-                            }),
-                        );
-                    }
                     self.locks.set_location(
-                        o.node,
+                        o.link,
                         Location {
                             parent: target,
                             name: name.to_owned(),
                             path: parts.join("\\"),
+                            export: o.export,
+                            directory: o.dir,
                         },
                     );
                 } else {
@@ -1209,20 +1212,7 @@ impl Files {
                 if data.is_empty() {
                     return Err(INVALID);
                 }
-                manager.pending(
-                    o.node,
-                    if data[0] != 0 {
-                        Some(Pending {
-                            parent: o.parent,
-                            name: o.name.clone().into(),
-                            directory: o.dir,
-                            export: o.export,
-                            path: o.path.clone(),
-                        })
-                    } else {
-                        None
-                    },
-                );
+                manager.set_disposition(id, data[0] != 0);
             }
             64 => {
                 if o.access & 0x10000 == 0 {
@@ -1239,22 +1229,9 @@ impl Files {
                     host.remove(o.parent, OsStr::new(&o.name), o.dir)
                         .map_err(err)?;
                     manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
-                    manager.pending(o.node, None);
+                    manager.clear_link(o.link);
                 } else {
-                    manager.pending(
-                        o.node,
-                        if flags & 1 != 0 {
-                            Some(Pending {
-                                parent: o.parent,
-                                name: o.name.clone().into(),
-                                directory: o.dir,
-                                export: o.export,
-                                path: o.path.clone(),
-                            })
-                        } else {
-                            None
-                        },
-                    );
+                    manager.set_disposition(id, flags & 1 != 0);
                 }
             }
             19 | 20 => {
@@ -1289,11 +1266,13 @@ impl Drop for Files {
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
         for (id, opened) in &self.opened {
-            if let Some(pending) = manager
-                .release(*id)
-                .filter(|p| same_link(self.host.as_ref(), p.parent, &p.name, opened.node))
-            {
-                if self
+            for pending in manager.release(*id) {
+                if same_link(
+                    self.host.as_ref(),
+                    pending.parent,
+                    &pending.name,
+                    opened.node,
+                ) && self
                     .host
                     .remove(pending.parent, &pending.name, pending.directory)
                     .is_ok()
