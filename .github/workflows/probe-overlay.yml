@@ -1,0 +1,46 @@
+name: Probe overlay versus ptrace
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/overlay-vs-ptrace]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-overlay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  corpus:
+    name: Differential corpus (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install trial pytest
+        run: python -m pip install --require-hashes --retries 5 --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - name: Build stoop and warm Cargo dependencies
+        run: |
+          cargo build --locked --bin stoop
+          cp target/debug/stoop "$RUNNER_TEMP/stoop-probe"
+      - name: Measure corpus and startup
+        run: python scripts/probe/compare.py "$RUNNER_TEMP/stoop-probe"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: overlay-probe-${{ matrix.runner }}
+          path: ${{ runner.temp }}/overlay-probe-evidence/
+          if-no-files-found: warn
+          retention-days: 14
