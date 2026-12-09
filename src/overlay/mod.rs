@@ -189,6 +189,8 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) mod fuse;
 #[cfg(unix)]
 pub(crate) mod host_unix;
 pub(crate) mod nfs;
