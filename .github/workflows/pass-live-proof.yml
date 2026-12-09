@@ -1,0 +1,191 @@
+name: Shared pass live proof
+
+# This runs only after the proof itself is merged to main. It writes one unique
+# pass to this repository's namespace and never runs on a pull request.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pass-live-proof.yml']
+
+permissions: {}
+
+env:
+  STOOP_REPORT: 'off'
+  STOOP_LEARN_VOLATILE: '0'
+
+# stoop: exempt -- the workflow proves stoop's own shared-pass behavior
+jobs:
+  build:
+    if: github.repository_id == '1461965814' && github.repository_owner_id == '43164'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.binary.outputs.artifact }}
+      sha256: ${{ steps.binary.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build the client under test
+        run: cargo build --release --locked
+      - name: Identify the binary
+        id: binary
+        run: |
+          echo "artifact=stoop-pass-proof-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum target/release/stoop | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.binary.outputs.artifact }}
+          path: target/release/stoop
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROOF_NONCE: ${{ github.run_id }}.${{ github.run_attempt }}
+      PROOF_ORIGIN: https://stoop-passes-${{ vars.METRICS_GCP_PROJECT_NUMBER }}.us-central1.run.app
+      PROOF_SHA256: ${{ needs.build.outputs.sha256 }}
+    outputs:
+      nonce: ${{ steps.evidence.outputs.nonce }}
+      attempt: ${{ steps.evidence.outputs.attempt }}
+      key: ${{ steps.evidence.outputs.key }}
+    steps:
+      - &checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - &download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/pass-proof-bin
+      - &prepare
+        name: Check the binary and empty proof store
+        shell: bash
+        run: |
+          set -euo pipefail
+          stoop="$RUNNER_TEMP/pass-proof-bin/stoop"
+          chmod +x "$stoop"
+          printf '%s  %s\n' "$PROOF_SHA256" "$stoop" | sha256sum -c -
+          [[ "$PROOF_ORIGIN" =~ ^https://stoop-passes-[0-9]+\.us-central1\.run\.app$ ]]
+          test -n "$PROOF_NONCE"
+          test ! -e .stoop
+          test -z "${STOOP_STORE-}${STOOP_SYNC-}${STOOP_FULL-}${STOOP_SHADOW-}${STOOP_OFF-}${STOOP_NO_RECORD-}${STOOP_PASS_ENV-}"
+      - &start
+        name: Start the relay
+        id: start
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/pass-proof-bin/stoop" relay start --url "$PROOF_ORIGIN"
+          test -S "$RUNNER_TEMP/stoop/relay.sock"
+      - &command
+        name: Run the shared command
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          STOOP_PASS="$RUNNER_TEMP/stoop/relay.sock" STOOP_PASS_MODE=on \
+            "$RUNNER_TEMP/pass-proof-bin/stoop" run -- \
+            sh -c 'IFS= read -r line < Cargo.toml && printf "%s %s\n" "$1" "$line"' pass-proof "$PROOF_NONCE" \
+            > "$RUNNER_TEMP/pass-proof.out" 2> "$RUNNER_TEMP/pass-proof.err" || status=$?
+          cat "$RUNNER_TEMP/pass-proof.err" >&2
+          cat "$RUNNER_TEMP/pass-proof.out"
+          exit "$status"
+      - &flush
+        name: Flush the relay
+        shell: bash
+        run: '"$RUNNER_TEMP/pass-proof-bin/stoop" relay flush --deadline-ms 120000'
+      - name: Verify the service accepted the pass
+        id: evidence
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          rows = [json.loads(line) for line in (temp / 'stoop/ledger-v1.jsonl').read_text().splitlines()]
+          for row in rows:
+              print(json.dumps(row, sort_keys=True))
+          commands = [row for row in rows if 'decision' in row]
+          flushes = [row for row in rows if row.get('kind') == 'pass-flush']
+          assert len(commands) == 1 and len(flushes) == 1
+          command, flush = commands[0], flushes[0]
+          assert command['decision'] == 'recorded' and command['status'] == 0
+          assert command['origin'] is None and command['queue_failed'] is False
+          assert command['queued_instance'] and command['queued_instance'] == flush['instance_id']
+          assert flush['publish_queued'] == flush['published'] == 1
+          assert flush['publish_failed'] == flush['failed'] == flush['pending'] == 0
+          assert re.fullmatch(r'sh-[0-9a-f]{16}', command['key'])
+          assert (temp / 'pass-proof.out').read_text() == f"{os.environ['PROOF_NONCE']} [package]\n"
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f"nonce={os.environ['PROOF_NONCE']}", file=output)
+              print(f"attempt={os.environ['GITHUB_RUN_ATTEMPT']}", file=output)
+              print(f"key={command['key']}", file=output)
+          PY
+      - &stop
+        name: Stop the relay
+        if: always() && steps.start.outcome == 'success'
+        shell: bash
+        run: '"$RUNNER_TEMP/pass-proof-bin/stoop" relay stop'
+
+  reuse:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROOF_NONCE: ${{ needs.publish.outputs.nonce }}
+      PROOF_ORIGIN: https://stoop-passes-${{ vars.METRICS_GCP_PROJECT_NUMBER }}.us-central1.run.app
+      PROOF_SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - *checkout
+      - *download
+      - *prepare
+      - *start
+      - *command
+      - *flush
+      - name: Verify the later job used the published pass
+        shell: bash
+        env:
+          WRITER_KEY: ${{ needs.publish.outputs.key }}
+          WRITER_ATTEMPT: ${{ needs.publish.outputs.attempt }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          rows = [json.loads(line) for line in (temp / 'stoop/ledger-v1.jsonl').read_text().splitlines()]
+          for row in rows:
+              print(json.dumps(row, sort_keys=True))
+          commands = [row for row in rows if 'decision' in row]
+          flushes = [row for row in rows if row.get('kind') == 'pass-flush']
+          assert len(commands) == 1 and len(flushes) == 1
+          command, flush = commands[0], flushes[0]
+          assert command['decision'] == 'skipped' and command['status'] == 0
+          assert command['key'] == os.environ['WRITER_KEY']
+          assert command['origin'] == {
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': int(os.environ['WRITER_ATTEMPT']),
+          }
+          assert flush['publish_queued'] == flush['published'] == 0
+          assert flush['publish_failed'] == flush['failed'] == flush['pending'] == 0
+          assert (temp / 'pass-proof.out').read_text() == ''
+          assert f"pass from run {os.environ['GITHUB_RUN_ID']} attempt {os.environ['WRITER_ATTEMPT']}" in (temp / 'pass-proof.err').read_text()
+          PY
+      - *stop
