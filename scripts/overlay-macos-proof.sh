@@ -4,6 +4,9 @@ set -euo pipefail
 
 BIN="${1:?usage: overlay-macos-proof.sh /absolute/path/to/stoop}"
 case "$BIN" in /*) ;; *) echo "binary path must be absolute" >&2; exit 2 ;; esac
+# Action setup can export STOOP_NO_RECORD and other controls into later steps.
+# This proof owns its store and must exercise recording regardless of those settings.
+for name in "${!STOOP_@}"; do unset "$name"; done
 T=$(mktemp -d /tmp/stoop-macos-proof.XXXXXXXX)
 T=$(cd "$T" && pwd -P)
 export HOME="$T/home" TMPDIR="$T/tmp"
