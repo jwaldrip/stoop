@@ -63,15 +63,19 @@ def _class(identity):
     return None
 
 
-def _dominates(overlay_id, trace_id):
+def _comparison(overlay_id, trace_id):
     trace_class = _class(trace_id)
     overlay_class = _class(overlay_id)
-    if trace_class is None or overlay_class is None:
-        return False
-    # A directory listing is stronger than a directory kind, not a file kind.
-    if overlay_class == 2 and trace_id in {"fk", "xk"}:
-        return False
-    return overlay_class >= trace_class
+    if trace_class is None or overlay_class is None or overlay_class < trace_class:
+        return "missing-or-weaker"
+    if overlay_class == trace_class:
+        return "match" if overlay_id == trace_id else "differs"
+    compatible = (
+        (trace_id == "fk" and overlay_id.startswith("f:"))
+        or (trace_id == "xk" and overlay_id.startswith("x:"))
+        or (trace_id == "d" and overlay_id.startswith("dl:"))
+    )
+    return "match" if compatible else "differs"
 
 
 def _absent_ancestor(path, inputs, roots):
@@ -118,15 +122,9 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None):
             continue
         for identity in sorted(identities):
             observed = inputs.get(path, set())
-            if any(_dominates(candidate, identity) for candidate in observed):
-                continue
-            if identity == "a" and _absent_ancestor(path, inputs, roots):
-                continue
-            if identity in priors.get(path, set()) and (
-                identity in outputs.get(path, set()) or identity in observed
-            ):
-                continue
-            violations.append({
+            comparisons = {candidate: _comparison(candidate, identity) for candidate in observed}
+            differing = sorted(candidate for candidate, result in comparisons.items() if result == "differs")
+            details = {
                 "path": str(path),
                 "tracer_id": identity,
                 "overlay": {
@@ -135,7 +133,20 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None):
                     "outputs": sorted(outputs.get(path, set())),
                 },
                 "tried": ["D1", "D2", "D3"],
-            })
+            }
+            if differing:
+                for overlay_id in differing:
+                    violations.append({**details, "kind": "differs", "overlay_id": overlay_id})
+                continue
+            if "match" in comparisons.values():
+                continue
+            if identity == "a" and _absent_ancestor(path, inputs, roots):
+                continue
+            if identity in priors.get(path, set()) and (
+                identity in outputs.get(path, set()) or identity in observed
+            ):
+                continue
+            violations.append({**details, "kind": "missing-or-weaker"})
     return violations
 
 

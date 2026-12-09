@@ -37,6 +37,41 @@ class DominanceTests(unittest.TestCase):
                                         entry("extra", "x:hash")])
         self.assertEqual(compare(trace, overlay), [])
 
+    def test_same_class_changed_content_differs(self):
+        trace = proof("ptrace-seccomp", [entry("file", "f:before")])
+        overlay = proof("overlay-nfs", [entry("file", "f:after")])
+        failures = compare(trace, overlay)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["kind"], "differs")
+        self.assertEqual(failures[0]["path"], CHECKOUT + "/file")
+        self.assertEqual(failures[0]["tracer_id"], "f:before")
+        self.assertEqual(failures[0]["overlay_id"], "f:after")
+
+    def test_same_class_changed_directory_listing_differs(self):
+        trace = proof("ptrace-seccomp", [entry("dir", "dl:before")])
+        overlay = proof("overlay-nfs", [entry("dir", "dl:after")])
+        failures = compare(trace, overlay)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["kind"], "differs")
+        self.assertEqual(failures[0]["tracer_id"], "dl:before")
+        self.assertEqual(failures[0]["overlay_id"], "dl:after")
+
+    def test_file_kind_requires_matching_execute_bit(self):
+        trace = proof("ptrace-seccomp", [entry("file", "fk")])
+        self.assertEqual(compare(trace, proof("overlay-nfs", [entry("file", "f:hash")])), [])
+        failures = compare(trace, proof("overlay-nfs", [entry("file", "x:hash")]))
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["kind"], "differs")
+        self.assertEqual(failures[0]["path"], CHECKOUT + "/file")
+        self.assertEqual(failures[0]["tracer_id"], "fk")
+        self.assertEqual(failures[0]["overlay_id"], "x:hash")
+
+    def test_absent_input_and_present_overlay_are_different_states(self):
+        trace = proof("ptrace-seccomp", [entry("file", "a")])
+        failures = compare(trace, proof("overlay-nfs", [entry("file", "f:hash")]))
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["kind"], "differs")
+
     def test_d1_content_weakened_to_kind_is_a_violation(self):
         trace = proof("ptrace-seccomp", [entry("file", "f:one")])
         overlay = proof("overlay-nfs", [entry("file", "fk")])

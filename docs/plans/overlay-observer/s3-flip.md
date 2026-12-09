@@ -111,7 +111,7 @@ Input oids are produced; prior oids are not, and the planner hashes those blobs 
 - Let T be the ptrace proof and O the overlay proof, both recorded with the same command on byte-identical fixture trees.
 - Only T's inputs under O's roots count, excluding `/proc`, `/sys` and `/dev`.
 - For every `(p, x)` in T's inputs, at least one rule must hold:
-  - **D1:** O's inputs contain `(p, y)` where `y`'s class is at least `x`'s. Class order: `a`; kind (`d`, `fk`, `xk`); `dl:` covers `d`; content and link (`f:`, `x:`, `l:`).
+  - **D1:** O's inputs contain `(p, y)` where `y`'s class is at least `x`'s. Class order: `a`; kind (`d`, `fk`, `xk`); `dl:` covers `d`; content and link (`f:`, `x:`, `l:`). When the classes are equal the ids must be equal. When `y`'s class is higher it must agree with `x`'s kind (`f:` with `fk`, `x:` with `xk`, `dl:` with `d`). A pair that disagrees is its own violation kind, `differs`: the two observers saw different states, or the trees were not identical.
   - **D2:** `x = a`, and O's inputs contain `(q, a)` where `q` is a proper path-component prefix of `p` under the same root.
   - **D3:** `O.priors[p] == x`, and either `O.outputs[p] == x` or `O.inputs[p] == x`.
 - Records that appear only in O are allowed.
