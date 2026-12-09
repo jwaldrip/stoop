@@ -6,7 +6,7 @@ Confinement is dropped on every OS. Where the spec below describes it, read as f
 
 - The proof claim is: everything the command read through the observed view was recorded. Reads outside the observed roots, network, time and randomness are untracked by contract.
 - Observed roots: the checkout, plus tool-cache roots taken from PATH (`~/.cargo`, `~/.npm`, `$RUNNER_TOOL_CACHE`), plus any `--root PATH`. Everything else is untracked.
-- Linux: no `pivot_root`, no minimal `/dev`, no PID or IPC namespace tricks. The launcher still unshares a mount namespace, only so the mount dies with the namespace (free teardown), and mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid.
+- Linux: no `pivot_root` and no minimal `/dev`. The launcher unshares a mount namespace and a PID namespace. Neither restricts what the command may read: they exist only so teardown is unconditional, because when the namespace's init dies the kernel kills every descendant (setsid and daemonized children included) and destroys the private NFS mounts. It mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid, with a fresh procfs inside the private mount namespace.
 - macOS: no Seatbelt profile and no `sandbox_init`. Mount over the observed roots, with the watchdog below.
 - Windows: no confinement gate. Section 6's decision D1 and slice S9's canary-escape tests are removed; Windows is the same kind of observer as the others. D2 (host sockets) is moot: they stay reachable and untracked.
 - Unconditional teardown (section 7), the veto list, the `view` hash, and the `overlay-nfs` / `overlay-smb` observer kinds all stay. `confinement` in the provenance fields is dropped.

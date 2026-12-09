@@ -112,7 +112,13 @@ pub struct Statfs {
 /// the host, so a failed or killed run leaves the real checkout as the command left it, which is
 /// what `Trace::priors` needs.
 pub trait Host: Send + Sync {
+    /// How many exports this host serves. Valid `root` arguments are `0..export_count()`;
+    /// protocol servers must reject any other index before calling `root`.
+    fn export_count(&self) -> u32 {
+        1
+    }
     /// The root of an export. Export 0 is the checkout; further exports are extra observed roots.
+    /// Callers pass an index below `export_count()`.
     fn root(&self, export: u32) -> Node;
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)>;
     fn getattr(&self, node: Node) -> io::Result<Attr>;
