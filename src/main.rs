@@ -93,7 +93,7 @@ USAGE
   stoop stats [--json] [--store DIR]             show local savings and overhead
   stoop report [--dry-run] [--quiet]             report job totals when enabled
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
-  stoop forget [--volatile | --units] <key>     drop a proof, learned names, or a suite
+  stoop forget [--volatile] <key>               drop a proof or learned names
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -136,18 +136,17 @@ OPTIONS
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
   --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
-  --literal         treat placeholders as ordinary text (no changed-unit hooks)
+  --literal         treat legacy placeholders as ordinary text
   --quiet           print nothing about the decision
 
-CONFIGURATION
-  .stoop.toml       optional at the selected root; hook suites, option arity,
-                    full-verification policy, and `enabled = false` to turn off
-                    attribution passes. See https://stoop.build/docs/cli.html
+LEGACY PLACEHOLDERS
+  On a miss, stoop removes quoted {changed:...} and $STOOP_CHANGED arguments
+  and their owning options before running the full command. The hook variables
+  are empty for that command. Legacy .stoop.toml unit settings emit a warning;
+  declared option arities still guide placeholder removal.
 
 ENVIRONMENT
   STOOP_FULL=1      never skip; still record (nightly runs)
-  STOOP_RUN_NUMBER  positive run ordinal for configured verify_every
-  STOOP_DEFAULT_BRANCH  default branch override for hooked full verification
   STOOP_NO_RECORD=1 check proofs without recording or tracing a miss
   STOOP_SHADOW=1    run even when a proof matches
   STOOP_LOOKUP_TIMEOUT=300s  Limit proof loading, hashing, sync fetch and probes
@@ -414,10 +413,6 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         eprintln!("stoop: --status-fd is for stoop run only");
         return 2;
     }
-    if o.units_forget && cmd != "forget" {
-        eprintln!("stoop: --units is for stoop forget only");
-        return 2;
-    }
     if o.prune_outputs && cmd != "prune" {
         eprintln!("stoop: --outputs is for stoop prune only");
         return 2;
@@ -488,12 +483,6 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 }
                 Err(error) => eprintln!("{error}"),
             }
-            for (line, warning) in run::units::bundle::list(&suite_store_for(&o)) {
-                println!("{line}");
-                if let Some(warning) = warning {
-                    eprintln!("{warning}");
-                }
-            }
             let (root, proof_store, outputs, explicit) = match run::upkeep_paths(&o) {
                 Ok(paths) => paths,
                 Err(error) => {
@@ -530,27 +519,6 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 return 1;
             };
             let key = key.as_str();
-            if o.units_forget && o.volatile_forget {
-                eprintln!("stoop: --units and --volatile cannot be combined");
-                return 2;
-            }
-            if o.units_forget {
-                return match run::units::bundle::forget(&suite_store_for(&o), key) {
-                    Ok(true) => 0,
-                    Ok(false) => {
-                        eprintln!("stoop: no suite named {}", run::safe(key));
-                        1
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        eprintln!("stoop: suite {} is busy in another stoop", run::safe(key));
-                        1
-                    }
-                    Err(error) => {
-                        eprintln!("stoop: cannot forget suite: {error}");
-                        1
-                    }
-                };
-            }
             if o.volatile_forget {
                 return match run::forget_volatile(&o, &proof::sanitize(key)) {
                     Ok(true) => 0,
@@ -1178,12 +1146,6 @@ fn store_for(o: &Opts) -> proof::Store {
     proof::Store::new(run::store_for(o, &cwd, &root))
 }
 
-fn suite_store_for(o: &Opts) -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let root = run::root_for(o, &cwd);
-    run::store_for(o, &cwd, &root)
-}
-
 fn jobs_for(o: &Opts) -> job::JobStore {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(o, &cwd);
@@ -1255,7 +1217,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
             "--no-learn-volatile" => o.no_learn_volatile = true,
             "--volatile" => o.volatile_forget = true,
-            "--units" => o.units_forget = true,
+            "--units" => return Err("--units was removed with unit mode".into()),
             "--caller-skips" => o.caller_skips = true,
             "--no-metrics" => o.no_metrics = true,
             "--max-age" => o.max_age = Some(run::parse_age(&val("--max-age")?)?),
@@ -1700,7 +1662,7 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         *STATUS_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, false));
     }
     if !o.literal {
-        if let Err(error) = run::units::hook::parse(&o.argv) {
+        if let Err(error) = run::hook::parse(&o.argv) {
             eprintln!("stoop: {}", safe_workflow(&error));
             emit_decision(
                 fd,
@@ -1730,8 +1692,6 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         run::How::Unrecorded(_) => ("ran", "unrecorded", true),
         run::How::Failed => ("ran", "failed", true),
         run::How::Untraced => ("ran", "untraced", false),
-        run::How::Units => ("ran", "units", true),
-        run::How::UnitsSkipped => ("skipped", "units", true),
     };
     let started_command = status_launch_announced();
     let (decision, how) = if !started_command && decision == "ran" {

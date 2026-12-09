@@ -11,12 +11,10 @@ pub(crate) enum Measure {
         age_s: u64,
         inputs: u64,
     },
-    UnitSkip,
     Ran {
         command_ms: u64,
     },
     ExplainRun,
-    Units,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,12 +56,6 @@ impl Measure {
                     }
                 }
             }
-            Self::UnitSkip => {
-                c.checks = 1;
-                c.skipped = 1;
-                c.skipped_unknown = 1;
-                c.overhead_ms = invocation_ms;
-            }
             Self::Ran { command_ms } => {
                 c.checks = 1;
                 c.overhead_ms = invocation_ms.saturating_sub(command_ms);
@@ -72,7 +64,6 @@ impl Measure {
                 c.checks = 1;
                 c.overhead_ms = invocation_ms;
             }
-            Self::Units => c.checks = 1,
         }
         Some(c)
     }
@@ -155,16 +146,6 @@ mod tests {
                 }),
             ),
             (
-                Measure::UnitSkip,
-                Some(Counters {
-                    checks: 1,
-                    skipped: 1,
-                    skipped_unknown: 1,
-                    overhead_ms: 100,
-                    ..base
-                }),
-            ),
-            (
                 Measure::Ran { command_ms: 75 },
                 Some(Counters {
                     checks: 1,
@@ -184,7 +165,6 @@ mod tests {
                     ..base
                 }),
             ),
-            (Measure::Units, Some(Counters { checks: 1, ..base })),
         ];
         for (measure, expected) in cases {
             assert_eq!(measure.contribution(100), expected, "{measure:?}");

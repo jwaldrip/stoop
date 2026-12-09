@@ -538,9 +538,7 @@ mod recorded {
     }
 }
 
-/// A hooked suite after a change: the MCP `explain` tool reports the proof key of the legacy decision,
-/// not the first word of the attribution pass line that follows it (spec 4.16). Linux only, because
-/// the pass needs the tracer.
+/// Explain of a changed hooked command reports its whole-command proof key.
 #[cfg(target_os = "linux")]
 #[test]
 fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
@@ -590,10 +588,8 @@ fn explain_of_a_hooked_suite_after_a_change_reports_the_proof_key() {
         "the edited file caused the miss: {r}"
     );
     assert!(
-        sc(res)["lines"]
-            .to_string()
-            .contains("stoop: would run an attribution pass"),
-        "the pass line is printed: {r}"
+        sc(res)["lines"].to_string().contains("removed"),
+        "the full-command decision names the removed placeholder: {r}"
     );
     assert_eq!(sc(res)["key"], key.as_str(), "{r}");
     m.finish();
