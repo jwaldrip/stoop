@@ -120,6 +120,14 @@ pub trait Host: Send + Sync {
     /// The root of an export. Export 0 is the checkout; further exports are extra observed roots.
     /// Callers pass an index below `export_count()`.
     fn root(&self, export: u32) -> Node;
+    /// The real host path of an export's root, for servers that follow symlinks themselves (SMB)
+    /// and must map an absolute target that lies inside the export back into it. NFS clients
+    /// resolve such targets through the mount, which sits at the same path, so NFS ignores this.
+    /// `None` means the export has no meaningful host path.
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        let _ = export;
+        None
+    }
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)>;
     fn getattr(&self, node: Node) -> io::Result<Attr>;
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr>;
