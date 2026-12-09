@@ -57,7 +57,16 @@ jobs:
             $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
           }
           $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 445)
-          try { $probe.Start() } finally { $probe.Stop() }
+          try {
+            $probe.Start()
+          } catch {
+            Get-Service -Name LanmanServer,srv,srv2,srvnet -ErrorAction SilentlyContinue | Format-Table Name,Status
+            netstat.exe -ano -p tcp
+            netsh.exe interface ipv4 show excludedportrange protocol=tcp
+            throw
+          } finally {
+            $probe.Stop()
+          }
       - name: Exercise Windows launcher
         # stoop: unwrapped, this exercises stoop as the observer.
         shell: pwsh

@@ -92,6 +92,10 @@ if ($proof.provenance.tracer -ne 'overlay-smb') { throw "Wrong observer: $($proo
 $inputs = @($proof.inputs | ForEach-Object { $_.path -replace '\\', '/' })
 foreach ($expected in @('first.txt', 'nested/second.txt')) {
     if ($inputs -notcontains $expected) { throw "Missing input $expected; got: $inputs" }
+    $recordedInput = @($proof.inputs | Where-Object { ($_.path -replace '\\', '/') -eq $expected })
+    if ($recordedInput.Count -ne 1 -or $recordedInput[0].id -notmatch '^f:[0-9a-f]{64}$') {
+        throw "Input $expected has no content fingerprint: $($recordedInput | ConvertTo-Json -Compress)"
+    }
 }
 
 if (-not (Test-Path -LiteralPath $checkout -PathType Container)) { throw 'Checkout was not restored' }
