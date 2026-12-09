@@ -1212,6 +1212,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
                     "dtrace" => run::Observer::Dtrace,
                     _ => return Err("--observer must be auto, overlay, ptrace, or dtrace".into()),
                 };
+                o.observer_explicit = true;
             }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
