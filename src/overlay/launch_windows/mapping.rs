@@ -49,6 +49,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+    fn DefineDosDeviceW(flags: u32, name: *const u16, target: *const u16) -> i32;
     fn GetLogicalDrives() -> u32;
 }
 
@@ -81,6 +82,78 @@ extern "system" {
     fn SspiLocalFree(buffer: *mut c_void);
 }
 
+/// WNet can forget a disconnected connection while its DOS drive remains mapped.
+/// Remove only the exact redirector target recorded for this run.
+fn remove_orphaned_mapping(
+    name: &[u16],
+    drive: &OsStr,
+    expected_remote: &OsStr,
+    status: u32,
+) -> io::Result<()> {
+    let mut target = vec![0u16; 1024];
+    let length =
+        unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    if length == 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(2) && status == 2250 {
+            Ok(())
+        } else if error.raw_os_error() == Some(2) {
+            result(status)
+        } else {
+            Err(error)
+        };
+    }
+    let end = target.iter().position(|&ch| ch == 0).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "unterminated DOS drive target")
+    })?;
+    let target_name = std::ffi::OsString::from_wide(&target[..end]);
+    let target_name = target_name.to_string_lossy();
+    let prefix = format!(r"\Device\LanmanRedirector\;{}", drive.to_string_lossy());
+    let remote = expected_remote.to_string_lossy();
+    let expected = remote
+        .strip_prefix(r"\\")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid expected SMB share"))?;
+    let matches = target_name
+        .get(..prefix.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(&prefix))
+        && target_name
+            .get(prefix.len()..)
+            .and_then(|value| value.split_once('\\'))
+            .is_some_and(|(id, share)| {
+                id.len() == 16
+                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && share.eq_ignore_ascii_case(expected)
+            });
+    if !matches {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "drive belongs to another mapping",
+        ));
+    }
+    if unsafe { DefineDosDeviceW(0x1 | 0x2 | 0x4 | 0x8, name.as_ptr(), target.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut remaining = [0u16; 1024];
+    if unsafe {
+        QueryDosDeviceW(
+            name.as_ptr(),
+            remaining.as_mut_ptr(),
+            remaining.len() as u32,
+        )
+    } != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another DOS mapping remains on the drive",
+        ));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(2) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
 fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut value: Vec<u16> = value.encode_wide().collect();
     if value.contains(&0) {
@@ -173,7 +246,7 @@ pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<(
     }
     debug_mapping(drive, &name, "WNetGetConnection", status);
     if status == 2250 || status == 1201 {
-        return Ok(());
+        return remove_orphaned_mapping(&name, drive, expected_remote, status);
     }
     result(status)?;
     let end = remote
