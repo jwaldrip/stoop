@@ -544,16 +544,6 @@ pub(crate) fn cleanup_stale() -> io::Result<()> {
             continue;
         }
         let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
-        if std::env::var_os("STOOP_DEBUG").is_some() {
-            eprintln!(
-                "stoop: stale check owner={} source={}",
-                entry.f_owner,
-                OsStr::from_bytes(
-                    unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes()
-                )
-                .to_string_lossy()
-            );
-        }
         let Some(end) = from.windows(2).position(|pair| pair == b">:") else {
             continue;
         };
