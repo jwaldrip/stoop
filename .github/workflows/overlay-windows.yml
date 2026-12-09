@@ -78,7 +78,7 @@ jobs:
         shell: pwsh
         run: ./tests/overlay_windows_cargo.ps1
       - name: Exercise termination and recovery
-        if: matrix.runner == 'windows-2025'
+        if: always() && matrix.runner == 'windows-2025'
         # stoop: unwrapped, this terminates the observer under test.
         shell: pwsh
         run: ./tests/overlay_windows_termination.ps1
