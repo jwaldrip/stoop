@@ -5,6 +5,7 @@ on:
     branches: [feat/overlay-s9-windows]
     paths:
       - 'src/**'
+      - 'tests/overlay_windows_acceptance.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -13,6 +14,8 @@ on:
     paths:
       - 'src/overlay/**'
       - 'src/main.rs'
+      - 'src/run.rs'
+      - 'tests/overlay_windows_acceptance.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -35,3 +38,18 @@ jobs:
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'
+      - name: Free legacy SMB port
+        if: matrix.runner == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Stop-Service -Name LanmanServer -Force
+          (Get-Service -Name LanmanServer).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+          $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 445)
+          try { $probe.Start() } finally { $probe.Stop() }
+      - name: Exercise Windows launcher
+        # stoop: unwrapped, this exercises stoop as the observer.
+        shell: pwsh
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: ./tests/overlay_windows_acceptance.ps1
