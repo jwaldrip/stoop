@@ -192,5 +192,6 @@ pub trait Server {
 #[cfg(unix)]
 pub(crate) mod host_unix;
 mod recorder;
+mod smb;
 #[cfg(unix)]
 pub(crate) mod trace_adapter;
