@@ -17,6 +17,8 @@ def selection(event, repeats, tiers, extra_a, extra_b):
     values = [value.strip() for value in (tiers or "auto").split(",") if value.strip()]
     if count < 1 or not values or len(values) != len(set(values)) or any(value not in TIERS for value in values):
         raise ValueError("repeats must be positive and tiers must be distinct known tiers")
+    if "auto" not in values:
+        values.insert(0, "auto")
     linux = [
         {"runner": "ubuntu-24.04", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
         {"runner": "ubuntu-24.04-arm", "artifact": "matrix-bin-linux-arm64", "binary": "stoop"},

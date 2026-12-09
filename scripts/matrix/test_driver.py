@@ -21,7 +21,7 @@ class SelectionTests(unittest.TestCase):
     def test_dispatch_preserves_forced_tiers_and_optional_labels(self):
         data = selection.selection("workflow_dispatch", "2", "fuse-sudo,nfs-sudo", "extra-a", "")
         self.assertEqual(data["repeats"], [1, 2])
-        self.assertEqual(data["tiers"], "fuse-sudo,nfs-sudo")
+        self.assertEqual(data["tiers"], "auto,fuse-sudo,nfs-sudo")
         self.assertIn("extra-a", data["expected"])
         with self.assertRaises(ValueError):
             selection.selection("workflow_dispatch", "1", "unknown", "", "")
