@@ -416,13 +416,66 @@ pub(crate) fn catalog_ignore(
     Ok(Ignore::from_text(Some(text), extra, transient))
 }
 
+/// Read the ignore file where descriptor-relative opens are unavailable. Links are refused,
+/// never followed: the path is checked first and the open itself does not traverse a reparse point.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn catalog_ignore(
-    _root: &Path,
-    _extra: &[String],
-    _transient: &[String],
+    root: &Path,
+    extra: &[String],
+    transient: &[String],
 ) -> Result<Ignore, String> {
-    Err("unit universe is not available on this platform".into())
+    use std::io::Read;
+    let path = root.join(".stoopignore");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Ignore::from_text(None, extra, transient));
+        }
+        Err(error) => return Err(format!("cannot inspect .stoopignore: {error}")),
+        Ok(metadata) if is_link(&metadata) => {
+            return Err(".stoopignore is not a regular file within the size limit".into());
+        }
+        Ok(_) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link swapped in after the check opens as itself and is refused below.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("cannot safely open .stoopignore: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect .stoopignore: {error}"))?;
+    if !metadata.is_file() || metadata.len() > crate::ignore::FILE_LIMIT || is_link(&metadata) {
+        return Err(".stoopignore is not a regular file within the size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(crate::ignore::FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read .stoopignore: {error}"))?;
+    if bytes.len() as u64 > crate::ignore::FILE_LIMIT {
+        return Err(".stoopignore exceeds the size limit".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ".stoopignore is not UTF-8")?;
+    Ok(Ignore::from_text(Some(text), extra, transient))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: symlinks, junctions and other reparse points.
+        metadata.file_attributes() & 0x0000_0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -43,16 +43,18 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 
 ## How it works
 
-1. Watch: The command runs under a tracer, using ptrace and seccomp on Linux or opt-in DTrace on macOS. Every path the process tree opens, executes, looks up or lists is noted.
+1. Watch: By default, the command runs under a system-call tracer (ptrace and seccomp on Linux, opt-in DTrace on macOS). With `--observer overlay`, it runs through an overlay filesystem that records reads through its observed roots.
+   The observed view includes the checkout and selected tool-cache roots; reads outside those roots, network traffic, time, and randomness are not tracked. Unit-mode proofs are disabled for overlay runs.
+   Overlapping roots are dropped in selection order, with the checkout kept first. Any portion of a dropped ancestor outside the checkout remains untracked. Set `STOOP_DEBUG=1` to see dropped roots.
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
-4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network: the command runs and nothing is recorded.
+4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network makes the command run without recording a proof under the syscall tracer. The overlay does not track network use.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
-Proofs are specific to their operating system, architecture, tracer and tracer version. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. Proof format 8 uses the revised environment scan and file-command guard; older proof formats stay cold and must be recorded again. Update every reader sharing a store before relying on these checks. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown. A skip also reports the recorded run time when available; that time includes tracing overhead. macOS skips only with `STOOP_MACOS_TRACE=dtrace`; without it commands run untraced and never skip.
+Proofs are specific to their operating system, architecture, observer and observer version. Overlay proofs also include the observed roots and policy; they cannot be reused by ptrace or DTrace. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown.
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
@@ -137,7 +139,11 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-Tracing needs Linux on x86-64 or arm64, or macOS with DTrace turned on. On Linux stoop traces with `ptrace` and seccomp. On macOS it records only when `STOOP_MACOS_TRACE=dtrace` is set and `stoop doctor` reports that DTrace works on the host: passwordless `sudo` and a system where DTrace may trace the command (a CI runner, or a Mac whose SIP was changed with `csrutil enable --without dtrace` from recovery mode). Otherwise, and on Windows, stoop runs commands untraced, never records, and never skips. `STOOP_DTRACE_DIAGNOSTIC=1` on macOS runs the command once under DTrace and prints what it did without recording a proof. macOS tracing cannot see Mach IPC, so a read that a system service performs for the command is not in the proof; the blind spots section says what else it cannot show. There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
+`--observer auto` (the default) uses the existing tracer: ptrace and seccomp on Linux, or DTrace on macOS when `STOOP_MACOS_TRACE=dtrace` is set. `--observer overlay` explicitly selects the overlay filesystem on Linux, macOS, or Windows; it is never selected automatically. `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Linux overlay mounting needs a working passwordless sudo helper; the Windows overlay requires Windows build 26100 or later. An unavailable explicit overlay fails with a reason instead of running unobserved.
+
+DTrace needs passwordless `sudo` and a system where DTrace may trace the command (a CI runner, or a Mac whose SIP was changed with `csrutil enable --without dtrace` from recovery mode). Run `stoop doctor` to check the host. When the default tracer is unavailable, stoop runs commands untraced without recording or skipping. `STOOP_DTRACE_DIAGNOSTIC=1` on macOS runs the command once under DTrace and prints what it did without recording a proof. macOS tracing cannot see Mach IPC, so a read that a system service performs for the command is not in the proof; see the blind spots section for other limits.
+
+There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
 
 ### Wrapper status protocol
 
@@ -228,7 +234,7 @@ The script can change after the post-admission witness and before Bash opens it,
 
 stoop sees files. It can't see:
 
-- The network: A run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
+- The network: Overlay observations do not track network activity. A syscall-traced run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
 - The clock and randomness: Proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything. Run that nightly.
 - Services outside the process tree, and output written outside the repository.
 

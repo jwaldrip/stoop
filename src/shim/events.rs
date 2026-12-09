@@ -663,7 +663,7 @@ fn unsigned(event: &Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("event {key} is missing or invalid"))
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
