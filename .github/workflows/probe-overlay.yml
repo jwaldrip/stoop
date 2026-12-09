@@ -94,7 +94,7 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP/reuse-seed/stoop"
+          chmod +x "$RUNNER_TEMP/reuse-seed/stoop" "$RUNNER_TEMP/reuse-seed/reuse-command"
           root="$GITHUB_WORKSPACE"
           case "$SCENARIO" in
             fresh) ;;

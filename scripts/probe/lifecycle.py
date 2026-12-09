@@ -11,7 +11,7 @@ WORKSPACE = Path(os.environ['GITHUB_WORKSPACE']).resolve()
 TEMP = Path(os.environ['RUNNER_TEMP']).resolve()
 RESULTS = TEMP / 'lifecycle-evidence'
 HOME = Path(os.environ['HOME'])
-COMMAND = ['/bin/sh', '-c', 'cat scripts/probe/compare.py >/dev/null; echo REUSE_EXECUTED']
+COMMAND = [str(TEMP / 'reuse-seed' / 'reuse-command')]
 TRACERS = {'ptrace': 'ptrace-seccomp', 'overlay': 'overlay-nfs'}
 
 
@@ -78,6 +78,9 @@ def seed(binary):
     env = environment()
     seed_dir = TEMP / 'reuse-seed'
     seed_dir.mkdir(parents=True)
+    execute(['cc', '-static', '-O2', '-o', COMMAND[0],
+             str(WORKSPACE / 'scripts/probe/reuse_command.c')], cwd=WORKSPACE,
+            env=env, log=seed_dir / 'compile-command.log')
     store = WORKSPACE / '.stoop'
     if store.exists():
         raise RuntimeError('checkout already contains a proof store')

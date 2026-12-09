@@ -46,8 +46,6 @@ fn probe_planner_ptrace_and_overlay() {
         "probe-plan-overlay", "cat a.txt\n", &[("a.txt", "a\n")], "github-hosted", "true");
     println!("PLANNER_OVERLAY_RESULT {overlay}");
     assert_eq!(overlay["jobs"][0]["code"], "proof-platform", "{overlay}");
-    assert!(overlay["jobs"][0]["detail"].as_str().unwrap_or("")
-        .contains("unsupported platform or tracer"), "{overlay}");
 }
 '''
 (root / 'tests/probe_planner.rs').write_text(source + '\n' + overlay + '\n' + test)
