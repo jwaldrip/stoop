@@ -16,6 +16,7 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
+    /// Canonicalizes PATH directories by path, so the host must be constructed before its mount exists.
     pub(crate) fn new(root: PathBuf) -> Self {
         let path_dirs = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
@@ -51,14 +52,12 @@ impl Recorder {
     }
 
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {
+        // Do not read the filesystem here because an observed root may already be mounted.
         let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
             && path.file_name().is_some_and(is_environment_command)
-            && path.parent().is_some_and(|parent| {
-                self.path_dirs.iter().any(|dir| dir == parent)
-                    || std::fs::canonicalize(parent)
-                        .ok()
-                        .is_some_and(|parent| self.path_dirs.contains(&parent))
-            });
+            && path
+                .parent()
+                .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent));
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
