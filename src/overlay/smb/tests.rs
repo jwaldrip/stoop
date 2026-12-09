@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 struct TempHost {
     root: PathBuf,
+    second: PathBuf,
     entries: Mutex<HashMap<Node, PathBuf>>,
     listed_with_attributes: std::sync::atomic::AtomicBool,
 }
@@ -24,9 +25,12 @@ impl TempHost {
         let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let root = std::env::temp_dir().join(format!("stoop-smb-{suffix}"));
         fs::create_dir(&root).unwrap();
+        let second = std::env::temp_dir().join(format!("stoop-smb-{suffix}-extra"));
+        fs::create_dir(&second).unwrap();
         Self {
             root: root.clone(),
-            entries: Mutex::new(HashMap::from([(Node(1), root)])),
+            second: second.clone(),
+            entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -77,11 +81,16 @@ impl TempHost {
 impl Drop for TempHost {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
+        fs::remove_dir_all(&self.second).unwrap();
     }
 }
 impl Host for TempHost {
-    fn root(&self, _: u32) -> Node {
-        Node(1)
+    fn export_count(&self) -> u32 {
+        2
+    }
+    fn root(&self, export: u32) -> Node {
+        assert!(export < 2);
+        Node(u64::from(export) + 1)
     }
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
         let path = self.path(dir)?.join(name);
@@ -416,13 +425,31 @@ fn loopback_session_and_io() {
     drop(wrong);
     let mut c = new_client();
     assert!(c.setup(&endpoint.secret));
-    let invalid_name = utf16("\\\\localhost\\ovnfs-1");
+    let invalid_name = utf16("\\\\localhost\\ovnfs-2");
     let mut invalid_tree = vec![0; 8];
     p16(&mut invalid_tree, 0, 9);
     p16(&mut invalid_tree, 4, 72);
     p16(&mut invalid_tree, 6, invalid_name.len() as u16);
     invalid_tree.extend(invalid_name);
     assert_eq!(u32at(&c.call(3, &invalid_tree), 8), 0xc00000cc);
+    let extra_name = utf16("\\\\localhost\\OVNFS-1");
+    let mut extra_tree = vec![0; 8];
+    p16(&mut extra_tree, 0, 9);
+    p16(&mut extra_tree, 4, 72);
+    p16(&mut extra_tree, 6, extra_name.len() as u16);
+    extra_tree.extend(extra_name);
+    let extra = c.call(3, &extra_tree);
+    assert_eq!(u32at(&extra, 8), 0);
+    let base_tree = c.tree;
+    c.tree = u32at(&extra, 36);
+    let mut root_open = vec![0; 56];
+    p16(&mut root_open, 0, 57);
+    p32(&mut root_open, 24, 0x001f01ff);
+    p32(&mut root_open, 32, 7);
+    p32(&mut root_open, 36, 1);
+    p32(&mut root_open, 40, 1);
+    assert_eq!(u32at(&c.call(5, &root_open), 8), 0);
+    c.tree = base_tree;
     let name = utf16("\\\\localhost\\ovnfs");
     let mut tree = vec![0; 8];
     p16(&mut tree, 0, 9);
@@ -548,6 +575,31 @@ fn loopback_session_and_io() {
         p64(&mut close, 8, dir_id);
         p64(&mut close, 16, dir_id);
         assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        let mut root = vec![0; 56];
+        p16(&mut root, 0, 57);
+        p32(&mut root, 24, 0x001f01ff);
+        p32(&mut root, 32, 7);
+        p32(&mut root, 36, 1);
+        p32(&mut root, 40, 1);
+        let root = c.call(5, &root);
+        assert_eq!(u32at(&root, 8), 0);
+        let root_id = u64at(&root, 128);
+        let mut query = vec![0; 32];
+        p16(&mut query, 0, 33);
+        query[2] = 1;
+        p64(&mut query, 8, root_id);
+        p64(&mut query, 16, root_id);
+        p16(&mut query, 24, 96);
+        let pattern = utf16("dirlink");
+        p16(&mut query, 26, pattern.len() as u16);
+        p32(&mut query, 28, 4096);
+        query.extend(pattern);
+        let result = c.call(14, &query);
+        assert_eq!(u32at(&result, 8), 0);
+        assert_eq!(u32at(&result, 128) & 0x410, 0x410);
+        p64(&mut close, 8, root_id);
+        p64(&mut close, 16, root_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
         fs::remove_file(host.root.join("dirlink")).unwrap();
         fs::remove_dir(host.root.join("dir")).unwrap();
     }
@@ -559,6 +611,29 @@ fn loopback_session_and_io() {
     let r = c.call(8, &read);
     assert_eq!(u32at(&r, 8), 0);
     assert_eq!(&r[80..], b"hello");
+    for (kind, class) in [
+        (1, 4),
+        (1, 5),
+        (1, 18),
+        (1, 22),
+        (1, 34),
+        (1, 35),
+        (2, 1),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (2, 7),
+    ] {
+        let mut info = vec![0; 40];
+        p16(&mut info, 0, 41);
+        info[2] = kind;
+        info[3] = class;
+        p32(&mut info, 4, 4096);
+        p64(&mut info, 24, id);
+        p64(&mut info, 32, id);
+        let reply = c.call(16, &info);
+        assert_eq!(u32at(&reply, 8), 0, "query info type {kind} class {class}");
+    }
     let other = c.call(5, &create);
     assert_eq!(u32at(&other, 8), 0);
     let other_id = u64at(&other, 128);
@@ -595,9 +670,34 @@ fn loopback_session_and_io() {
     p32(&mut rename, 4, body.len() as u32);
     rename.extend(body);
     assert_eq!(u32at(&c.call(17, &rename), 8), 0);
+    let target = utf16("final.txt");
+    rename.truncate(32);
+    rename[3] = 65;
+    let mut body = vec![0u8; 20];
+    p32(&mut body, 0, 2);
+    p32(&mut body, 16, target.len() as u32);
+    body.extend(target);
+    p32(&mut rename, 4, body.len() as u32);
+    rename.extend(body);
+    assert_eq!(u32at(&c.call(17, &rename), 8), 0);
     p64(&mut read, 16, id);
     p64(&mut read, 24, id);
     assert_eq!(&c.call(8, &read)[80..], b"hello");
+    let mut set = vec![0u8; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 4;
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, id);
+    p64(&mut set, 24, id);
+    p32(&mut set, 4, 40);
+    set.extend([0; 40]);
+    assert_eq!(u32at(&c.call(17, &set), 8), 0);
+    set.truncate(32);
+    set[3] = 20;
+    p32(&mut set, 4, 8);
+    set.extend_from_slice(&5u64.to_le_bytes());
+    assert_eq!(u32at(&c.call(17, &set), 8), 0);
     let mut close = vec![0; 24];
     p16(&mut close, 0, 24);
     p64(&mut close, 8, id);
@@ -620,7 +720,7 @@ fn loopback_session_and_io() {
     p32(&mut query, 28, 4096);
     let r = c.call(14, &query);
     assert_eq!(u32at(&r, 8), 0);
-    assert_eq!(&r[84..106], utf16("renamed.txt"));
+    assert_eq!(&r[84..102], utf16("final.txt"));
     let mut compound_create = vec![0u8; 120];
     compound_create[..4].copy_from_slice(b"\xfeSMB");
     p16(&mut compound_create, 4, 64);
@@ -700,7 +800,7 @@ fn loopback_session_and_io() {
     assert!(host
         .listed_with_attributes
         .load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(fs::read(host.root.join("renamed.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(host.root.join("final.txt")).unwrap(), b"hello");
     assert_eq!(fs::read(host.root.join("chain.txt")).unwrap(), b"test");
     let mut idle = new_client();
     let mut negotiate = vec![0; 38];
@@ -826,6 +926,19 @@ fn shared_open_and_delete_pending() {
     let message = a.id - 1;
     cancel(&mut a, message, u64at(&pending, 32));
     assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
+    let mut disposition_ex = vec![0; 32];
+    p16(&mut disposition_ex, 0, 33);
+    disposition_ex[2] = 1;
+    disposition_ex[3] = 64;
+    p32(&mut disposition_ex, 4, 4);
+    p16(&mut disposition_ex, 8, 96);
+    p64(&mut disposition_ex, 16, first_id);
+    p64(&mut disposition_ex, 24, first_id);
+    disposition_ex.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(u32at(&a.call(17, &disposition_ex), 8), 0);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    disposition_ex[32..36].fill(0);
+    assert_eq!(u32at(&a.call(17, &disposition_ex), 8), 0);
     let mut disposition = vec![0; 32];
     p16(&mut disposition, 0, 33);
     disposition[2] = 1;

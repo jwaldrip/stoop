@@ -73,16 +73,33 @@ impl Locks {
             .iter()
             .any(|o| o.node == node && o.owner == owner)
     }
-    pub(super) fn rebind(&self, owner: u64, node: Node) {
-        if let Some(open) = self
+    pub(super) fn can_rebind(&self, owner: u64, node: Node) -> bool {
+        !self
             .opens
             .lock()
             .unwrap()
             .entries
-            .iter_mut()
-            .find(|o| o.owner == owner)
-        {
+            .iter()
+            .any(|o| o.node == node && o.owner != owner)
+    }
+    pub(super) fn rebind(&self, owner: u64, node: Node) {
+        let mut opens = self.opens.lock().unwrap();
+        if let Some(open) = opens.entries.iter_mut().find(|o| o.owner == owner) {
+            let old = open.node;
             open.node = node;
+            if let Some(pending) = opens.pending.remove(&old) {
+                opens.pending.insert(node, pending);
+            }
+        }
+        drop(opens);
+        for lock in self
+            .held
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|l| l.owner == owner)
+        {
+            lock.node = node;
         }
     }
     pub(super) fn release(&self, owner: u64) -> Option<Pending> {

@@ -542,18 +542,30 @@ impl Files {
                 if original.kind != Kind::File || original.size != 0 {
                     return Err(0xc0000022);
                 }
-                host.remove(o.parent, OsStr::new(&o.name), false)
-                    .map_err(err)?;
+                if !manager.can_rebind(id, o.node) {
+                    return Err(0xc0000043);
+                }
+                let mut nonce = [0u8; 16];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+                    .map_err(|_| 0xc0000001u32)?;
+                let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+                let staged = format!(".stoop-link-{suffix}");
                 let (node, _) = host
                     .create(
                         o.parent,
-                        OsStr::new(&o.name),
+                        OsStr::new(&staged),
                         NewKind::Symlink {
                             target: target.into(),
                         },
                         true,
                     )
                     .map_err(err)?;
+                if let Err(error) =
+                    host.rename(o.parent, OsStr::new(&staged), o.parent, OsStr::new(&o.name))
+                {
+                    let _ = host.remove(o.parent, OsStr::new(&staged), false);
+                    return Err(err(error));
+                }
                 manager.rebind(id, node);
                 o.node = node;
                 Vec::new()
