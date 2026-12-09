@@ -161,6 +161,7 @@ On macOS, further roots are added only when `CI` is `true` or `1`, case-insensit
 **All tiers.**
 - The command starts with its working directory resolved through the mount.
 - Between mount and teardown, stoop touches no path under a root except through `Host`.
+- A `Host`, and the `Recorder` inside it, is constructed before any of its roots is mounted. `Recorder::new` canonicalizes the PATH directories by path, and after the mount a path under a root resolves through stoop's own server. For the same reason `Recorder::touch` never reads the filesystem.
 - A FUSE shutdown that returns `WouldBlock` vetoes the proof.
 
 **What #292 (slice L1) must contain when it merges.**
