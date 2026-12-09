@@ -61,67 +61,69 @@ def _archive(source, target):
         raise RuntimeError("git archive failed")
 
 
-def prepare(source, seed):
+def prepare(source, seed, workloads=WORKLOADS):
     source, seed = Path(source), Path(seed)
     seed.mkdir(parents=True, exist_ok=False)
-    _archive(source, seed / "cargo")
-
-    npm = seed / "npm"
-    (npm / "src").mkdir(parents=True)
-    (npm / "tests").mkdir()
-    (npm / "package.json").write_text(json.dumps({
-        "name": "stoop-matrix-jest", "version": "1.0.0", "private": True,
-        "scripts": {"test": "jest"}, "devDependencies": {"jest": "29.7.0"},
-    }, indent=2) + "\n", encoding="utf-8")
-    (npm / "src/sum.js").write_text("module.exports = (a, b) => a + b;\n", encoding="utf-8")
-    (npm / "tests/sum.test.js").write_text(
-        "const sum = require('../src/sum');\ntest('adds inputs', () => expect(sum(19, 23)).toBe(42));\n",
-        encoding="utf-8")
-    npm_command = shutil.which("npm")
-    if not npm_command:
-        raise RuntimeError("npm is unavailable")
-    run([npm_command, "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
-    run([npm_command, "ci", "--no-audit", "--no-fund"], npm)
-    shutil.rmtree(npm / "node_modules")
-
-    trial_file = source / ".github/pytest-trial/driver.py"
-    tree = ast.parse(trial_file.read_text(encoding="utf-8"), filename=str(trial_file))
-    names = {"save", "unit_path", "project"}
-    definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    if {node.name for node in definitions} != names:
-        raise RuntimeError("pytest trial generator changed")
-    context = {"WORK": seed, "TESTS": 12, "json": json}
-    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(trial_file), "exec"), context)
-    context["project"]("pytest", unit_env=False, units_enabled=False)
-
-    make = seed / "make"
-    (make / "include").mkdir(parents=True)
-    (make / "include/answer.h").write_text("#define ANSWER 42\n", encoding="utf-8")
-    (make / "main.c").write_text(
-        '#include <stdio.h>\n#include "answer.h"\nint main(void) { printf("answer=%d\\n", ANSWER); return 0; }\n',
-        encoding="utf-8")
-    compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
-    if not compiler:
-        raise RuntimeError("a C compiler is unavailable")
-    (make / "Makefile").write_text(
-        'CC = ' + compiler.replace("\\", "/").replace(" ", "\\ ") + '\n'
-        'CFLAGS += -Iinclude -MMD -MP\nall: build/demo\n'
-        'build/demo: build/main.o\n\t$(CC) $^ -o $@\n'
-        'build/main.o: main.c | build\n\t$(CC) $(CFLAGS) -c $< -o $@\n'
-        'build:\n\tmkdir -p $@\n-include build/main.d\n', encoding="utf-8")
-
-    walk = seed / "walk" / "tree"
-    for i in range(200):
-        directory = walk / f"d{i:03}"
-        directory.mkdir(parents=True)
-        for j in range(100):
-            (directory / f"f{j:03}").write_bytes(f"{i:03}:{j:03}\n".encode())
-    nested = seed / "nested"
-    nested.mkdir()
-    (nested / "input.txt").write_text("nested input\n", encoding="utf-8")
-    for name in WORKLOADS:
+    if "cargo" in workloads:
+        _archive(source, seed / "cargo")
+    if "npm" in workloads:
+        npm = seed / "npm"
+        (npm / "src").mkdir(parents=True)
+        (npm / "tests").mkdir()
+        (npm / "package.json").write_text(json.dumps({
+            "name": "stoop-matrix-jest", "version": "1.0.0", "private": True,
+            "scripts": {"test": "jest"}, "devDependencies": {"jest": "29.7.0"},
+        }, indent=2) + "\n", encoding="utf-8")
+        (npm / "src/sum.js").write_text("module.exports = (a, b) => a + b;\n", encoding="utf-8")
+        (npm / "tests/sum.test.js").write_text(
+            "const sum = require('../src/sum');\ntest('adds inputs', () => expect(sum(19, 23)).toBe(42));\n",
+            encoding="utf-8")
+        npm_command = shutil.which("npm")
+        if not npm_command:
+            raise RuntimeError("npm is unavailable")
+        run([npm_command, "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
+        run([npm_command, "ci", "--no-audit", "--no-fund"], npm)
+        shutil.rmtree(npm / "node_modules")
+    if "pytest" in workloads:
+        trial_file = source / ".github/pytest-trial/driver.py"
+        tree = ast.parse(trial_file.read_text(encoding="utf-8"), filename=str(trial_file))
+        names = {"save", "unit_path", "project"}
+        definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        if {node.name for node in definitions} != names:
+            raise RuntimeError("pytest trial generator changed")
+        context = {"WORK": seed, "TESTS": 12, "json": json}
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(trial_file), "exec"), context)
+        context["project"]("pytest", unit_env=False, units_enabled=False)
+    if "make" in workloads:
+        make = seed / "make"
+        (make / "include").mkdir(parents=True)
+        (make / "include/answer.h").write_text("#define ANSWER 42\n", encoding="utf-8")
+        (make / "main.c").write_text(
+            '#include <stdio.h>\n#include "answer.h"\nint main(void) { printf("answer=%d\\n", ANSWER); return 0; }\n',
+            encoding="utf-8")
+        compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not compiler:
+            raise RuntimeError("a C compiler is unavailable")
+        (make / "Makefile").write_text(
+            'CC = ' + compiler.replace("\\", "/").replace(" ", "\\ ") + '\n'
+            'CFLAGS += -Iinclude -MMD -MP\nall: build/demo\n'
+            'build/demo: build/main.o\n\t$(CC) $^ -o $@\n'
+            'build/main.o: main.c | build\n\t$(CC) $(CFLAGS) -c $< -o $@\n'
+            'build:\n\tmkdir -p $@\n-include build/main.d\n', encoding="utf-8")
+    if "walk" in workloads:
+        walk = seed / "walk" / "tree"
+        for i in range(200):
+            directory = walk / f"d{i:03}"
+            directory.mkdir(parents=True)
+            for j in range(100):
+                (directory / f"f{j:03}").write_bytes(f"{i:03}:{j:03}\n".encode())
+    if "nested" in workloads:
+        nested = seed / "nested"
+        nested.mkdir()
+        (nested / "input.txt").write_text("nested input\n", encoding="utf-8")
+    for name in workloads:
         shutil.copy2(source / "scripts/matrix/workload.py", seed / name / ".matrix-workload.py")
-    fingerprints = {name: digest(seed / name) for name in WORKLOADS}
+    fingerprints = {name: digest(seed / name) for name in workloads}
     (seed / "fingerprints.json").write_text(json.dumps(fingerprints, indent=2) + "\n", encoding="utf-8")
     return fingerprints
 
