@@ -1,0 +1,57 @@
+name: Overlay FUSE rootless proof
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/overlay/**'
+      - '.github/workflows/overlay-fuse.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overlay-fuse-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  userns-fuse:
+    name: Rootless userns FUSE (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Probe the runner's unprivileged FUSE mount
+        # stoop: unwrapped -- tracing changes the namespace and privilege policy being measured
+        shell: bash
+        run: |
+          set -u
+          echo "KERNEL=$(uname -r)"
+          id
+          for path in /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/kernel/unprivileged_userns_clone /proc/sys/user/max_user_namespaces; do
+            if [ -r "$path" ]; then printf '%s=' "$path"; cat "$path"; else echo "$path=unavailable"; fi
+          done
+          ls -l /dev/fuse || true
+          if command -v fusermount3 >/dev/null 2>&1; then
+            command -v fusermount3
+            ls -l "$(command -v fusermount3)"
+          else
+            echo 'fusermount3=unavailable'
+          fi
+          probe=$(mktemp -d)
+          trap 'rmdir "$probe" || true' EXIT
+          unshare --user --map-root-user --mount --fork -- bash -c '
+            set -eu
+            mount --make-rprivate /
+            exec 3<>/dev/fuse
+            mount -i -t fuse -o fd=3,rootmode=40000,user_id=0,group_id=0,max_read=1048576 stoop "$1"
+            echo USERNS_FUSE_MOUNT=success
+            umount -l "$1"
+          ' bash "$probe"
+          result=$?
+          echo "USERNS_FUSE_MOUNT_EXIT=$result"
+          exit "$result"
