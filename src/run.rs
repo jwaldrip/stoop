@@ -3442,6 +3442,8 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         Some("STOOP_FULL is set".to_string())
     } else if env_switch("STOOP_SHADOW", true) && !explain {
         Some("STOOP_SHADOW is set".to_string())
+    } else if hook.is_some() && config_invalid {
+        Some("invalid hook configuration".to_string())
     } else {
         None
     };
