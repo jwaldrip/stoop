@@ -283,10 +283,7 @@ fn main() {
         ));
     }
     #[cfg(target_os = "macos")]
-    if let Err(error) = overlay::launch_unix::cleanup_stale() {
-        eprintln!("stoop: cannot repair a stale overlay mount: {error}");
-        std::process::exit(1);
-    }
+    overlay::launch_unix::repair_stale_at_startup();
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("__overlay_windows_guard"))
