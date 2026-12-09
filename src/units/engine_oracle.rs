@@ -64,6 +64,7 @@ fn proof(inputs: Vec<Input>) -> Proof {
         argv: Vec::new(),
         cwd: None,
         scope: None,
+        shell_identity: None,
         provenance: None,
         env: BTreeMap::new(),
         inputs,
