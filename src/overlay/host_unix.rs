@@ -435,9 +435,18 @@ impl UnixHost {
                         .veto("overlay prior target changed during capture");
                     return None;
                 }
+                let size = before.st_size.max(0) as u64;
+                if !self.recorder.reserve_prior(size) {
+                    return None;
+                }
                 let mut hasher = blake3::Hasher::new();
-                if hasher.update_reader(&mut file).is_err() {
-                    self.recorder.veto("overlay could not capture a file prior");
+                use std::io::Read;
+                let limit = size.saturating_add(1);
+                let mut reader = (&mut file).take(limit);
+                let read_ok = hasher.update_reader(&mut reader).is_ok();
+                if !read_ok || limit - reader.limit() != size {
+                    self.recorder
+                        .veto("overlay could not capture a stable file prior");
                     return None;
                 }
                 let after = stat_fd(&file).ok()?;

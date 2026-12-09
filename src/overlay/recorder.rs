@@ -11,6 +11,7 @@ pub(crate) const MAX_PATHS: usize = 1 << 20;
 pub(crate) struct Recorder {
     trace: Mutex<Trace>,
     root: PathBuf,
+    prior_bytes: Mutex<u64>,
 }
 
 impl Recorder {
@@ -22,6 +23,7 @@ impl Recorder {
         Self {
             trace: Mutex::new(trace),
             root,
+            prior_bytes: Mutex::new(0),
         }
     }
 
@@ -85,6 +87,18 @@ impl Recorder {
         created_dir: bool,
     ) {
         let mut trace = self.trace.lock().unwrap();
+        if !trace.written.contains(path) && trace.written.len() >= MAX_PATHS {
+            if !trace
+                .unsound
+                .iter()
+                .any(|reason| reason == "overlay recorder path limit exceeded")
+            {
+                trace
+                    .unsound
+                    .push("overlay recorder path limit exceeded".into());
+            }
+            return;
+        }
         trace.written.insert(path.to_path_buf());
         trace.file_command_writes.insert(path.to_path_buf());
         trace.footprint.entries.insert(path.to_path_buf());
@@ -106,6 +120,20 @@ impl Recorder {
                 trace
                     .unsound
                     .push("overlay write path is not valid UTF-8".into());
+            }
+        }
+    }
+
+    pub(crate) fn reserve_prior(&self, bytes: u64) -> bool {
+        let mut used = self.prior_bytes.lock().unwrap();
+        match used.checked_add(bytes) {
+            Some(total) if total <= identity::READ_HASH_BUDGET => {
+                *used = total;
+                true
+            }
+            _ => {
+                self.veto("overlay recorder prior hashing limit exceeded");
+                false
             }
         }
     }
@@ -189,5 +217,17 @@ mod tests {
         let names = trace.listings[path].names.as_ref().unwrap();
         assert!(names.contains(b"first".as_slice()));
         assert!(names.contains(b"second".as_slice()));
+    }
+
+    #[test]
+    fn prior_hash_budget_vetoes_without_allocating_the_input() {
+        let recorder = Recorder::new(PathBuf::from("/checkout"));
+        assert!(recorder.reserve_prior(identity::READ_HASH_BUDGET));
+        assert!(!recorder.reserve_prior(1));
+        assert!(recorder
+            .finish()
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("hashing limit")));
     }
 }
