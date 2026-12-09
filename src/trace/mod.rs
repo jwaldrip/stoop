@@ -269,19 +269,19 @@ pub struct Trace {
     /// Reasons the observation may be incomplete. A run with any is never recorded.
     pub unsound: Vec<String>,
     /// Unit-only reasons a launch cannot be used as proof.
+    #[allow(dead_code)]
     pub unit_refusals: Vec<String>,
     /// Raw outside lookups containing `..` that failed while a unit ran.
+    #[allow(dead_code)]
     pub dotdot_misses: Vec<String>,
     /// Missing outside referents reached through a final symlink in a unit launch, with the original link.
+    #[allow(dead_code)]
     pub link_misses: BTreeMap<PathBuf, PathBuf>,
     /// Exit status of the command (128 + signal when killed).
     pub status: i32,
     /// How the root finished. `status` alone cannot say: a normal exit with code 130 and a
     /// kill by signal 2 both report 130.
     pub exit_kind: ExitKind,
-    /// The root exited before any successful exec because the tracer child's execvp failed.
-    /// Its status remains the one reported by the root, normally 127.
-    pub exec_failed: bool,
     /// Each in-scope physical path the run wrote, to its key.
     pub keys: HashMap<PathBuf, String>,
     /// State of each in-scope key before the run first wrote it.

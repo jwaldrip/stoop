@@ -104,8 +104,7 @@ units = ["tests/**/test_*.py"]
 
 def env_for(*, bytecode=True, split=True):
     env = {key: value for key, value in os.environ.items() if not key.startswith('STOOP_')}
-    # This trial exercises local-mode completion on the hosted hardware; it does not
-    # claim that completion runs under stoop's ordinary CI policy.
+    # Exercise the legacy split switches without the hosted runner's CI markers.
     env.pop('CI', None)
     env.pop('GITHUB_ACTIONS', None)
     env.pop('PYTHONPYCACHEPREFIX', None)
@@ -157,10 +156,6 @@ def decision(lines):
             return 'full'
         if line.startswith('stoop: skip '):
             return 'skip'
-        if line.startswith('stoop: tracked ') and '; run ' in line:
-            return 'subset'
-        if line.startswith('stoop: attribution pass:'):
-            return 'pass'
     return 'unknown'
 
 
@@ -190,6 +185,11 @@ def run_case(name, label, root, cmd, env, *, binary=None):
         'stoop_lines': stoop_lines, 'bundles': states,
         'wrong_verdict': a == 0 and b != 0,
     }
+    if binary == STOOP:
+        warnings = [line for line in stoop_lines if line.startswith('stoop: unit mode has been removed;')]
+        assert len(warnings) == 1, f'{name}/{label}: expected one unit-mode warning, got {warnings}'
+        if item['decision'] == 'full':
+            assert any('removed' in line for line in stoop_lines), f'{name}/{label}: missing placeholder notice'
     # Only the explicitly supplied base binary is allowed to reproduce the old limitation.
     documented_skip = (
         name == 'stale-bytecode-control-base-units-off'
@@ -209,23 +209,13 @@ def run_case(name, label, root, cmd, env, *, binary=None):
     return item
 
 
-def expect(item, *, kind, launches, proofs, residue, status='ready',
-           stoop=0, direct=0, reason=None):
+def expect(item, *, kind, launches, stoop=0, direct=0, reason=None):
     name = f"{item['scenario']}/{item['step']}"
     checks = {'decision': kind, 'launches': launches, 'stoop_rc': stoop, 'direct_rc': direct}
     for key, expected in checks.items():
         actual = item[key]
         assert actual == expected, f'{name}: {key}: expected {expected!r}, found {actual!r}'
-    bundles = item['bundles']
-    assert len(bundles) == 1, f'{name}: expected one suite bundle, found {len(bundles)}'
-    bundle = bundles[0]
-    assert bundle['proof_count'] == proofs, f"{name}: expected {proofs} unit proofs, found {bundle['proof_count']}"
-    state = bundle['state'] or {}
-    assert state.get('status') == status, f"{name}: expected suite {status}, found {state}"
-    observed = bundle['residue'] or {}
-    expected_state, expected_count = residue
-    assert observed.get('state') == expected_state, f"{name}: expected residue {expected_state}, found {observed}"
-    assert observed.get('count') == expected_count, f"{name}: expected residue count {expected_count}, found {observed}"
+    assert not item['bundles'], f"{name}: unexpected unit bundles: {item['bundles']}"
     if reason:
         assert reason in '\n'.join(item['stoop_lines']), f'{name}: expected reason {reason!r}'
 
@@ -239,79 +229,68 @@ def append(root, path, text):
         file.write(text)
 
 def nested(env):
-    name = 'nested-unit-env'
+    name = 'nested-full-command'
     root, cmd = project(name)
-    common = {'proofs': TESTS, 'residue': ('confirmed', 0)}
-    step(name, '01-cold', root, cmd, env, kind='full', launches=TESTS + 1, **common)
-    step(name, '02-unchanged', root, cmd, env, kind='skip', launches=0, **common)
+    step(name, '01-cold', root, cmd, env, kind='full', launches=1)
+    step(name, '02-unchanged', root, cmd, env, kind='skip', launches=0)
     append(root, unit_path(4), '\n# changed one\n')
-    step(name, '03-edit-one', root, cmd, env, kind='subset', launches=1, **common)
+    step(name, '03-edit-one', root, cmd, env, kind='full', launches=1)
     append(root, unit_path(7), '\n# changed two A\n')
     append(root, unit_path(8), '\n# changed two B\n')
-    step(name, '04-edit-two', root, cmd, env, kind='subset', launches=1,
-         proofs=TESTS, residue=('none', 0))
+    step(name, '04-edit-two', root, cmd, env, kind='full', launches=1)
     append(root, 'src/only07.py', '\n# changed private source\n')
     append(root, 'src/only08.py', '\n# changed private source\n')
-    step(name, '05-two-private-sources', root, cmd, env, kind='full', launches=3, **common)
-    append(root, 'src/partial.py', '\n# changed input for three units\n')
-    step(name, '06-shared-source', root, cmd, env, kind='subset', launches=1,
-         proofs=TESTS, residue=('none', 0))
+    step(name, '05-two-private-sources', root, cmd, env, kind='full', launches=1)
+    append(root, 'src/partial.py', '\n# changed input for three tests\n')
+    step(name, '06-shared-source', root, cmd, env, kind='full', launches=1)
     append(root, 'tests/conftest.py', '\n# shared fixture change\n')
-    step(name, '07-conftest', root, cmd, env, kind='full', launches=TESTS + 1, **common)
+    step(name, '07-conftest', root, cmd, env, kind='full', launches=1)
     save(root / unit_path(TESTS), 'def test_new(base):\n    assert base == 10\n')
-    step(name, '08-add', root, cmd, env, kind='full', launches=TESTS + 2,
-         proofs=TESTS + 1, residue=('confirmed', 0))
+    step(name, '08-add', root, cmd, env, kind='full', launches=1)
     (root / unit_path(TESTS - 2)).unlink()
-    step(name, '09-delete', root, cmd, env, kind='full', launches=1,
-         proofs=TESTS, residue=('confirmed', 1))
+    step(name, '09-delete', root, cmd, env, kind='full', launches=1)
     old = root / unit_path(TESTS - 3)
     old.rename(old.with_name(f'test_{TESTS + 1:02}.py'))
-    after_delete = {'proofs': TESTS, 'residue': ('confirmed', 1)}
-    step(name, '10-rename', root, cmd, env, kind='full', launches=2, **after_delete)
+    step(name, '10-rename', root, cmd, env, kind='full', launches=1)
     test = root / unit_path(5)
     before = test.read_text(encoding='utf-8')
     save(test, before + '\ndef test_injected_failure():\n    assert False, "intentional trial failure"\n')
-    step(name, '11-failing-test', root, cmd, env, kind='full', launches=1,
-         stoop=1, direct=1, **after_delete)
+    step(name, '11-failing-test', root, cmd, env, kind='full', launches=1, stoop=1, direct=1)
     save(test, before)
-    step(name, '12-fixed-test', root, cmd, env, kind='skip', launches=0, **after_delete)
+    step(name, '12-fixed-test', root, cmd, env, kind='skip', launches=0)
     save(root / 'data/params.json', '[1, 2, 3, 4]\n')
-    step(name, '13-parameter-data', root, cmd, env, kind='full', launches=2, **after_delete)
+    step(name, '13-parameter-data', root, cmd, env, kind='full', launches=1)
     save(root / 'data/params.json', '[1, -1, 3]\n')
-    step(name, '14-parameter-data-fails', root, cmd, env, kind='full', launches=1,
-         stoop=1, direct=1, **after_delete)
+    step(name, '14-parameter-data-fails', root, cmd, env, kind='full', launches=1, stoop=1, direct=1)
     save(root / 'data/params.json', '[1, 2, 3]\n')
-    step(name, '15-parameter-data-fixed', root, cmd, env, kind='skip', launches=0, **after_delete)
+    step(name, '15-parameter-data-fixed', root, cmd, env, kind='skip', launches=0)
 
 
 def controls(env):
     name = 'nested-no-unit-env'
     root, cmd = project(name, unit_env=False)
-    step(name, '01-cold', root, cmd, env, kind='full', launches=2, proofs=0,
-         residue=('none', 0), status='disabled', reason='exited 0 without reading it')
+    step(name, '01-cold', root, cmd, env, kind='full', launches=1)
 
-    name = 'unit-per-launch-unit-env'
+    name = 'unit-placeholder'
     root, cmd = project(name, placeholder='unit')
-    common = {'proofs': TESTS, 'residue': ('confirmed', 0)}
-    step(name, '01-cold', root, cmd, env, kind='full', launches=TESTS + 1, **common)
+    step(name, '01-cold', root, cmd, env, kind='full', launches=1)
     append(root, unit_path(4), '\n# changed one\n')
-    step(name, '02-edit-one', root, cmd, env, kind='subset', launches=1, **common)
+    step(name, '02-edit-one', root, cmd, env, kind='full', launches=1)
     append(root, unit_path(7), '\n# changed two A\n')
     append(root, unit_path(8), '\n# changed two B\n')
-    step(name, '03-edit-two', root, cmd, env, kind='subset', launches=2, **common)
-    append(root, 'src/partial.py', '\n# changed input for three units\n')
-    step(name, '04-shared-source', root, cmd, env, kind='subset', launches=3, **common)
+    step(name, '03-edit-two', root, cmd, env, kind='full', launches=1)
+    append(root, 'src/partial.py', '\n# changed input for three tests\n')
+    step(name, '04-shared-source', root, cmd, env, kind='full', launches=1)
 
-    name = 'flat-unit-env'
+    name = 'flat-tests'
     root, cmd = project(name, flat=True)
-    step(name, '01-cold', root, cmd, env, kind='full', launches=TESTS + 1, **common)
+    step(name, '01-cold', root, cmd, env, kind='full', launches=1)
     append(root, unit_path(4, flat=True), '\n# changed one\n')
-    step(name, '02-edit-one', root, cmd, env, kind='full', launches=TESTS + 1, **common)
+    step(name, '02-edit-one', root, cmd, env, kind='full', launches=1)
 
 
 def legacy_stale_control(name, binary, *, expect_refusal):
-    # The units engine is explicitly disabled as well as STOOP_SPLIT being absent.
-    # This isolates the legacy whole-command cache from unit attribution.
+    # The optional base binary also runs with its former unit engine disabled.
     root, cmd = project(name, unit_env=False, units_enabled=False)
     env = env_for(bytecode=True, split=False)
 
@@ -347,29 +326,6 @@ def legacy_stale_control(name, binary, *, expect_refusal):
         check(BASE_TOUCH, 'skip', 0, expected_stoop=0, expected_direct=1)
 
 
-def stale_bytecode(env):
-    name = 'stale-bytecode'
-    root, cmd = project(name)
-    step(name, '01-cold', root, cmd, env, kind='full', launches=TESTS + 1,
-         proofs=TESTS, residue=('confirmed', 0))
-    step(name, '02-unchanged', root, cmd, env, kind='skip', launches=0,
-         proofs=TESTS, residue=('confirmed', 0))
-    test = root / unit_path(4)
-    before = test.read_text(encoding='utf-8')
-    failing = before.replace(' == ', ' != ', 1)
-    assert failing != before and len(failing.encode()) == len(before.encode())
-    stat = test.stat()
-    save(test, failing)
-    os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    step(name, '03-same-size-same-mtime', root, cmd, env, kind='subset', launches=1,
-         proofs=TESTS, residue=('confirmed', 0), stoop=1, direct=0)
-    forced = dict(env, STOOP_FULL='1')
-    step(name, '04-forced-full', root, cmd, forced, kind='full', launches=1,
-         proofs=TESTS, residue=('confirmed', 0), reason=REFUSAL)
-    # Refusal leaves the earlier whole proof and unit state in place.
-    os.utime(test, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
-    step(name, TOUCH, root, cmd, env, kind='subset', launches=1,
-         proofs=TESTS, residue=('confirmed', 0), stoop=1, direct=1)
 
 
 def main():
@@ -396,7 +352,6 @@ def main():
     legacy_stale_control('stale-bytecode-control-head-units-off', STOOP, expect_refusal=True)
     nested(env)
     controls(env)
-    stale_bytecode(env)
     print('TRIAL PASSED: results and timings are in the artifact.', flush=True)
 
 

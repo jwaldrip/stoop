@@ -540,7 +540,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     let first_err = stderr(&first);
     assert!(first.status.success(), "{first_err}");
     assert!(
-        first_err.contains("invalid unit configuration"),
+        first_err.contains("invalid hook configuration"),
         "{first_err}"
     );
     let proofs = snapshot(&work.store.join("proofs"));
@@ -566,7 +566,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
         .unwrap();
     let err = stderr(&failed);
     assert_eq!(failed.status.code(), Some(17), "{err}");
-    assert!(err.contains("invalid unit configuration"), "{err}");
+    assert!(err.contains("invalid hook configuration"), "{err}");
     assert!(
         !err.contains("stoop: dropped "),
         "hook-forced failure dropped a proof: {err}"

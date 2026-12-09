@@ -264,15 +264,29 @@ fn concurrent_install_replacement_never_seals_the_replacement() {
         .spawn()
         .unwrap();
     let started = Instant::now();
-    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+    let destination = loop {
+        if let Ok(contents) = fs::read_to_string(&ready) {
+            let path = PathBuf::from(contents);
+            if path.parent() == Some(home.as_path())
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(install_name)
+                && path.is_dir()
+            {
+                break path;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "publisher did not reach the checkpoint"
+        );
         assert!(
             child.try_wait().unwrap().is_none(),
             "publisher exited early"
         );
         std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(ready.exists(), "publisher did not reach the checkpoint");
-    let destination = PathBuf::from(fs::read_to_string(&ready).unwrap());
+    };
     let displaced = fixture.0.join("displaced-install");
     fs::rename(&destination, &displaced).unwrap();
     super::super::assets::private_dir(&destination).unwrap();
@@ -445,7 +459,9 @@ fn prune_live_owner_child() {
     let ready = PathBuf::from(std::env::var_os("STOOP_TEST_PRUNE_CHILD_READY").unwrap());
     let done = ready.with_extension("done");
     let session = Session::new_at(PathBuf::from(home), Vec::new()).unwrap();
-    fs::write(&ready, session.install().to_str().unwrap()).unwrap();
+    let pending = ready.with_extension("tmp");
+    fs::write(&pending, session.install().to_str().unwrap()).unwrap();
+    fs::rename(&pending, &ready).unwrap();
     let started = Instant::now();
     while !done.exists() && started.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(10));

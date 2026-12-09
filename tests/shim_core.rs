@@ -2,12 +2,13 @@
 #![cfg(debug_assertions)]
 
 mod common;
-mod support;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod units_common;
+#[path = "common/proof_digest.rs"]
+mod proof_digest;
+mod support;
 
 use common::shim::ShimFixture;
 #[cfg(unix)]
@@ -727,14 +728,14 @@ echo completed
         first["proofs"][0]["env_relevance"]["runtime_hooks"]["fake"],
         1
     );
-    let digest = units_common::model_proof_digest(&first["proofs"][0]);
+    let digest = proof_digest::model_proof_digest(&first["proofs"][0]);
     let second_output = success(&fixture.run(&argv, &force));
     assert!(second_output.contains("stoop: recorded"), "{second_output}");
     let second: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&proof_path).unwrap()).unwrap();
     assert_eq!(second["proofs"].as_array().unwrap().len(), 1, "{second}");
     assert_eq!(
-        units_common::model_proof_digest(&second["proofs"][0]),
+        proof_digest::model_proof_digest(&second["proofs"][0]),
         digest
     );
     let explanation = fixture.explain(&argv, &[("GITHUB_OUTPUT", destination)]);
@@ -759,7 +760,7 @@ echo completed
         "{retained}"
     );
     assert_eq!(
-        units_common::model_proof_digest(&retained["proofs"][0]),
+        proof_digest::model_proof_digest(&retained["proofs"][0]),
         digest
     );
 }
@@ -1438,60 +1439,6 @@ fn fake_windows_diagnostic_reports_names_and_never_records() {
         );
         assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
     }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-fn fake_unit_only_unset_name_refuses_the_unit_proof() {
-    let suite = units_common::Suite::new();
-    suite.executable(
-        "t",
-        r#"#!/bin/sh
-set -eu
-if [ "$#" -eq 0 ]; then set -- tests/a.t tests/b.t tests/c.t; fi
-for file in "$@"; do
-  content=$(cat "$file")
-  case "$content" in
-    *UNIT_PROBE*)
-      name="GITHUB_"
-      name="${name}STOOP_UNIT_PROBE"
-      /bin/sh "$EMIT" env get "$name"
-      value=$(printenv "$name" || :)
-      if [ "$value" = fail ]; then exit 1; fi
-      ;;
-  esac
-done
-"#,
-    );
-    let emitter = emitter();
-    let shim_home = ShimFixture::new("unit-home");
-    let env = [
-        ("STOOP_SHIMS", "fake"),
-        ("STOOP_SHIM_HOME", shim_home.home.to_str().unwrap()),
-        ("STOOP_SPLIT", "1"),
-        ("EMIT", emitter.to_str().unwrap()),
-    ];
-    let first = suite.hook(&env);
-    assert!(first.status.success(), "{}", output_text(&first));
-    suite.write("tests/b.t", "UNIT_PROBE\n");
-    let changed = suite.hook(&env);
-    let text = output_text(&changed);
-    assert_eq!(changed.status.code(), Some(125), "{text}");
-    assert!(
-        text.contains("not recorded for")
-            && text.contains("runtime hook evidence:")
-            && text.contains("GITHUB_STOOP_UNIT_PROBE"),
-        "{text}"
-    );
-    let mut fail_env = env.to_vec();
-    fail_env.push(("GITHUB_STOOP_UNIT_PROBE", "fail"));
-    let rerun = suite.hook(&fail_env);
-    let text = output_text(&rerun);
-    assert_eq!(rerun.status.code(), Some(1), "{text}");
-    assert!(!text.contains("stoop: skip"), "{text}");
 }
 
 #[cfg(unix)]

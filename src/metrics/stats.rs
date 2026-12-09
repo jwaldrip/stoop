@@ -560,7 +560,15 @@ mod tests {
             let store = store.clone();
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                update(&store, Measure::UnitSkip, Instant::now())
+                update(
+                    &store,
+                    Measure::Skip {
+                        duration_ms: None,
+                        age_s: 0,
+                        inputs: 0,
+                    },
+                    Instant::now(),
+                )
             }));
         }
         barrier.wait();

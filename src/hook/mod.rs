@@ -1,6 +1,11 @@
-//! Explicit changed-unit hooks. Slice 2a executes only their full-command form.
+//! Placeholder parsing for commands that run in full.
 
-use super::filter::Filter;
+pub(crate) mod config;
+mod registry;
+pub(crate) mod store;
+pub(super) use registry::diagnostic;
+
+use super::safe;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
@@ -9,10 +14,6 @@ pub(crate) struct Hook {
     pub original: Vec<OsString>,
     pub argv: Vec<OsString>,
     pub removed: Vec<OsString>,
-    #[allow(dead_code)]
-    pub spans: Vec<Vec<(usize, usize)>>,
-    pub placeholders: Vec<Vec<Placeholder>>,
-    pub shell_env_code: bool,
     pub placeholder: String,
 }
 
@@ -22,37 +23,6 @@ pub(crate) enum PlaceholderName {
     Units,
     Unit,
     ChangedInputs,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Base {
-    Cwd,
-    Root,
-    Abs,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Join {
-    Comma,
-    Space,
-    Newline,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileMode {
-    File,
-    Nul,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Placeholder {
-    pub name: PlaceholderName,
-    pub filter: Option<Filter>,
-    pub base: Base,
-    pub join: Option<Join>,
-    pub file: Option<FileMode>,
-    pub each: bool,
 }
 
 impl PlaceholderName {
@@ -121,17 +91,9 @@ fn lossy_shadow(text: &str) -> String {
     shown
 }
 
-fn segments(suffix: &str, name: PlaceholderName) -> Result<Placeholder, String> {
-    let mut placeholder = Placeholder {
-        name,
-        filter: None,
-        base: Base::Cwd,
-        join: None,
-        file: None,
-        each: false,
-    };
+fn segments(suffix: &str, name: PlaceholderName) -> Result<(), String> {
     if suffix.is_empty() {
-        return Ok(placeholder);
+        return Ok(());
     }
     if !suffix.starts_with(':') {
         return Err("invalid placeholder".into());
@@ -174,18 +136,6 @@ fn segments(suffix: &str, name: PlaceholderName) -> Result<Placeholder, String> 
                 return Err("conflicting placeholder modifiers".into());
             }
             *seen = true;
-            match part {
-                "cwd" => placeholder.base = Base::Cwd,
-                "root" => placeholder.base = Base::Root,
-                "abs" => placeholder.base = Base::Abs,
-                "comma" => placeholder.join = Some(Join::Comma),
-                "space" => placeholder.join = Some(Join::Space),
-                "newline" => placeholder.join = Some(Join::Newline),
-                "file" => placeholder.file = Some(FileMode::File),
-                "nul" => placeholder.file = Some(FileMode::Nul),
-                "each" => placeholder.each = true,
-                _ => unreachable!(),
-            }
             continue;
         }
         if name == PlaceholderName::ChangedInputs {
@@ -229,9 +179,8 @@ fn segments(suffix: &str, name: PlaceholderName) -> Result<Placeholder, String> 
         if pattern.is_empty() || pattern == "!" {
             return Err("empty pattern in placeholder filter".into());
         }
-        placeholder.filter = Some(Filter::inline(part));
     }
-    Ok(placeholder)
+    Ok(())
 }
 
 fn shell_code(argv: &[String]) -> Option<(usize, Option<usize>)> {
@@ -308,7 +257,7 @@ fn is_boundary(byte: Option<u8>) -> bool {
     !byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn spans(word: &str) -> Result<Vec<(usize, usize, Placeholder)>, String> {
+fn spans(word: &str) -> Result<Vec<(usize, usize)>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < word.len() {
@@ -325,10 +274,8 @@ fn spans(word: &str) -> Result<Vec<(usize, usize, Placeholder)>, String> {
                             quote_word(word)
                         )
                     })?;
-                    found = Some((
-                        end,
-                        segments(&word[j..end - 1], PlaceholderName::from_name(name))?,
-                    ));
+                    segments(&word[j..end - 1], PlaceholderName::from_name(name))?;
+                    found = Some(end);
                     break;
                 }
             }
@@ -339,10 +286,8 @@ fn spans(word: &str) -> Result<Vec<(usize, usize, Placeholder)>, String> {
                 if matches!(word.as_bytes().get(j), Some(b':') | Some(b'}') | None) {
                     let end = end_of(word, j)
                         .ok_or_else(|| format!("{} is cut off; {HINT}", quote_word(word)))?;
-                    found = Some((
-                        end,
-                        segments(&word[j..end - 1], PlaceholderName::from_name(name))?,
-                    ));
+                    segments(&word[j..end - 1], PlaceholderName::from_name(name))?;
+                    found = Some(end);
                     break;
                 }
             }
@@ -350,13 +295,13 @@ fn spans(word: &str) -> Result<Vec<(usize, usize, Placeholder)>, String> {
             if rest.starts_with(&env_plain) {
                 let end = i + env_plain.len();
                 if is_boundary(word.as_bytes().get(end).copied()) {
-                    found = Some((end, segments("", PlaceholderName::from_name(name))?));
+                    found = Some(end);
                     break;
                 }
             }
         }
-        if let Some((end, placeholder)) = found {
-            out.push((i, end, placeholder));
+        if let Some(end) = found {
+            out.push((i, end));
             i = end;
         } else {
             i += word[i..].chars().next().map_or(1, char::len_utf8);
@@ -451,9 +396,6 @@ fn ambiguous(name: &str) -> String {
 pub(crate) struct ParsedHook {
     argv: Vec<String>,
     spans: Vec<Vec<(usize, usize)>>,
-    placeholders: Vec<Vec<Placeholder>>,
-    shell_env_code: bool,
-    legacy_shell_exclusion_only: bool,
     placeholder: String,
     start: usize,
 }
@@ -462,8 +404,6 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
     let argv = shadows(exact);
     let shell = shell_code(&argv);
     let mut all = Vec::with_capacity(argv.len());
-    let mut placeholders = Vec::with_capacity(argv.len());
-    let mut legacy_shell_exclusion_only = false;
     let mut found = false;
     let mut env_code = false;
     let mut placeholder = String::new();
@@ -471,12 +411,7 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
         if exact[idx].to_str().is_some() && mangled(word) {
             return Err(MANGLED.to_string());
         }
-        let parsed_parts = spans(word)?;
-        let parts: Vec<_> = parsed_parts.iter().map(|(a, b, _)| (*a, *b)).collect();
-        let parsed: Vec<_> = parsed_parts
-            .into_iter()
-            .map(|(_, _, value)| value)
-            .collect();
+        let parts = spans(word)?;
         if let Some((code, zero)) = shell {
             if idx == code {
                 if parts.iter().any(|&(a, _)| word.as_bytes()[a] == b'{') {
@@ -489,12 +424,6 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
                     || word.contains("$STOOP_CHANGED_INPUTS_FILE")
                     || word.contains("${STOOP_CHANGED_INPUTS_FILE");
                 all.push(Vec::new());
-                legacy_shell_exclusion_only = parsed
-                    .iter()
-                    .filter_map(|item| item.filter.as_ref())
-                    .any(Filter::exclusion_only);
-                // Shell code keeps the 2a environment-only behavior. W4 filters belong in argv.
-                placeholders.push(Vec::new());
                 continue;
             }
             if !parts.is_empty() && zero.is_some_and(|zero| idx <= zero) {
@@ -522,7 +451,6 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
             found = true;
         }
         all.push(parts);
-        placeholders.push(parsed);
     }
     if !found && !env_code {
         return Ok(None);
@@ -531,9 +459,6 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
     Ok(Some(ParsedHook {
         argv,
         spans: all,
-        placeholders,
-        shell_env_code: env_code,
-        legacy_shell_exclusion_only,
         placeholder,
         start,
     }))
@@ -542,7 +467,7 @@ pub(crate) fn parse(exact: &[OsString]) -> Result<Option<ParsedHook>, String> {
 #[cfg(all(test, unix))]
 pub(crate) fn prepare(exact: &[OsString]) -> Result<Option<Hook>, String> {
     parse(exact)?
-        .map(|parsed| parsed.finish(exact, &[], false))
+        .map(|parsed| parsed.finish(exact, &[]))
         .transpose()
 }
 
@@ -718,34 +643,13 @@ impl ParsedHook {
         self,
         exact: &[OsString],
         options: &[OptionDeclaration],
-        has_default_universe: bool,
     ) -> Result<Hook, String> {
         let Self {
             argv,
             spans: all,
-            placeholders,
-            shell_env_code,
-            legacy_shell_exclusion_only,
             placeholder,
             start,
         } = self;
-        let mut inline = None;
-        for filter in placeholders
-            .iter()
-            .flatten()
-            .filter_map(|p| p.filter.as_ref())
-        {
-            if inline.is_some_and(|prior| prior != filter) {
-                return Err("two different unit filters in one command".into());
-            }
-            inline = Some(filter);
-        }
-        if legacy_shell_exclusion_only {
-            return Err("an exclusion-only filter needs a default unit universe".into());
-        }
-        if inline.is_some_and(Filter::exclusion_only) && !has_default_universe {
-            return Err("an exclusion-only filter needs a default unit universe".into());
-        }
         let remove = removals(&argv, &all, start, options)?;
         let mut exec = Vec::with_capacity(exact.len());
         let mut removed = Vec::new();
@@ -760,9 +664,6 @@ impl ParsedHook {
             original: exact.to_vec(),
             argv: exec,
             removed,
-            spans: all,
-            placeholders,
-            shell_env_code,
             placeholder,
         })
     }
@@ -773,7 +674,7 @@ pub(crate) fn normalize(word: &str) -> Result<String, String> {
     let parts = spans(word)?;
     let mut result = String::with_capacity(word.len());
     let mut cursor = 0;
-    for (start, end, _) in parts {
+    for (start, end) in parts {
         result.push_str(&word[cursor..start]);
         let token = &word[start..end];
         let mut normalized = None;
@@ -892,21 +793,6 @@ fn expanded_matches_parts(
         }
     }
     reachable[n * stride + m]
-}
-
-/// Argv text made safe to print on one line of stoop's output. Control characters become
-/// `\u{..}` text; then the plan CLI's escape neutralises `::` and `##[` (GitHub workflow
-/// commands), `%`, and bidirectional formatting characters.
-pub(crate) fn safe(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
-        } else {
-            shown.push(ch);
-        }
-    }
-    crate::plan::output::escape(&shown)
 }
 
 /// One argv word in single quotes, as refusals and cut-off messages show it.
@@ -1036,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_environment_placeholders_stay_separate_from_argument_spans() {
+    fn shell_environment_placeholders_leave_shell_code_in_the_full_command() {
         let argv: Vec<OsString> = [
             "sh",
             "-c",
@@ -1048,21 +934,12 @@ mod tests {
         .into_iter()
         .map(OsString::from)
         .collect();
-        let hook = parse(&argv)
-            .unwrap()
-            .unwrap()
-            .finish(&argv, &[], false)
-            .unwrap();
-        assert_eq!(hook.spans.len(), hook.placeholders.len());
-        for (spans, placeholders) in hook.spans.iter().zip(&hook.placeholders) {
-            assert_eq!(spans.len(), placeholders.len());
-        }
-        assert!(hook.shell_env_code);
+        let hook = parse(&argv).unwrap().unwrap().finish(&argv, &[]).unwrap();
         assert_eq!(hook.argv, argv[..4]);
     }
 
     #[test]
-    fn shell_operand_never_contributes_unit_filters() {
+    fn shell_operand_does_not_change_the_full_command() {
         for expression in [
             "${STOOP_CHANGED:-x}",
             "${STOOP_CHANGED:3}",
@@ -1082,19 +959,7 @@ mod tests {
                 .into_iter()
                 .map(OsString::from)
                 .collect();
-            let hook = parse(&argv)
-                .unwrap()
-                .unwrap()
-                .finish(&argv, &[], false)
-                .unwrap();
-            assert!(hook.shell_env_code, "{expression}");
-            assert!(
-                hook.placeholders
-                    .iter()
-                    .flatten()
-                    .all(|item| item.filter.is_none()),
-                "{expression}"
-            );
+            let hook = parse(&argv).unwrap().unwrap().finish(&argv, &[]).unwrap();
             assert_eq!(hook.argv, argv);
         }
     }

@@ -514,6 +514,7 @@ impl Seen {
         self.entries.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries
             .values()
