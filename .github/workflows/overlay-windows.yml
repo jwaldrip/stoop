@@ -42,6 +42,8 @@ jobs:
       - name: Compare Windows SMB loopback addresses
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this probes the embedded server and the OS SMB client.
+        env:
+          STOOP_SMB_TRACE: '1'
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::compares_loopback_smb_mappings -- --exact --ignored --nocapture'
       - name: Free legacy SMB port
         if: matrix.runner == 'windows-2022'
@@ -82,3 +84,27 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: ./tests/overlay_windows_acceptance.ps1
+      - name: Report Windows SMB client diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($name in @(
+              'Microsoft-Windows-SMBClient/Connectivity',
+              'Microsoft-Windows-SMBClient/Operational',
+              'Microsoft-Windows-SMBClient/Security')) {
+            Write-Host "SMB event log: $name"
+            try {
+              Get-WinEvent -LogName $name -MaxEvents 50 -ErrorAction Stop |
+                Format-List TimeCreated,Id,LevelDisplayName,Message | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot read ${name}: $_"
+            }
+          }
+          foreach ($command in @('Get-SmbConnection', 'Get-SmbClientConfiguration', 'Get-SmbClientNetworkInterface')) {
+            Write-Host "SMB client: $command"
+            try {
+              & $command -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot run ${command}: $_"
+            }
+          }
