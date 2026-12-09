@@ -472,7 +472,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         36 => {
             get_u64(req.body, 0)?;
-            Err(errno(libc::EAGAIN))
+            Err(errno(libc::ENOSYS))
         }
         38 => Ok(Vec::new()),
         _ => Err(errno(libc::ENOSYS)),

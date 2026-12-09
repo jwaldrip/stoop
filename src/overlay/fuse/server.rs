@@ -20,6 +20,7 @@ const QUEUE: usize = 64;
 struct Requests {
     stopping: bool,
     in_flight: usize,
+    reply_error: Option<String>,
 }
 
 type RequestGate = Arc<(Mutex<Requests>, Condvar)>;
@@ -47,6 +48,7 @@ impl Running for Active {
         &self.endpoint
     }
 
+    /// A WouldBlock result means a Host operation is still running; the caller must veto recording.
     fn shutdown(&mut self) -> io::Result<()> {
         let (lock, changed) = &*self.requests;
         lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
@@ -70,7 +72,10 @@ impl Running for Active {
                 "FUSE host requests remain in flight",
             ));
         }
-        Ok(())
+        match &requests.reply_error {
+            Some(error) => Err(io::Error::other(error.clone())),
+            None => Ok(()),
+        }
     }
 }
 
@@ -142,17 +147,16 @@ impl Server for FuseServer {
     }
 }
 
-fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
-    let request = match Request::parse(bytes) {
-        Ok(request) => request,
-        Err(_) => {
-            let unique = wire::get_u64(bytes, 8).ok()?;
-            return Some(wire::response(unique, -libc::EINVAL, &[]));
-        }
-    };
-    if request.opcode == 2 || request.opcode == 42 {
+pub(super) fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
+    let opcode = wire::get_u32(bytes, 4).ok()?;
+    let unique = wire::get_u64(bytes, 8).ok()?;
+    if unique == 0 || opcode == 2 || opcode == 42 {
         return None;
     }
+    let request = match Request::parse(bytes) {
+        Ok(request) => request,
+        Err(_) => return Some(wire::response(unique, -libc::EINVAL, &[])),
+    };
     let (error, body) = match dispatch::dispatch(state, &request) {
         Ok(body) => (0, body),
         Err(error) => (-error.raw_os_error().unwrap_or(libc::EIO), Vec::new()),
@@ -160,32 +164,52 @@ fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(wire::response(request.unique, error, &body))
 }
 
-fn write_response(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> bool {
-    while !stop.load(Ordering::Acquire) {
+fn write_response(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> io::Result<()> {
+    write_response_with(fd, bytes, stop, |fd, bytes| {
         let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if count == bytes.len() as isize {
-            return true;
+        if count < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(count as usize)
         }
-        if count >= 0 {
-            return false;
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN) => {
-                let mut pollfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                unsafe {
-                    libc::poll(&mut pollfd, 1, 20);
+    })
+}
+
+pub(super) fn write_response_with(
+    fd: RawFd,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    mut write: impl FnMut(RawFd, &[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match write(fd, bytes) {
+            Ok(count) if count == bytes.len() => return Ok(()),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short FUSE reply")),
+            Err(error) => match error.raw_os_error() {
+                Some(libc::ENOENT) => return Ok(()),
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => {
+                    let mut pollfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pollfd, 1, 20);
+                    }
                 }
-            }
-            _ => return false,
+                _ => return Err(error),
+            },
         }
     }
-    false
+    Ok(())
+}
+
+fn connection_gone(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENODEV) | Some(libc::EBADF) | Some(libc::EPIPE) | Some(libc::ENOTCONN)
+    )
 }
 
 fn serve(
@@ -254,8 +278,15 @@ fn serve(
     let mut buffer = vec![0u8; MAX_REQUEST];
     while !stop.load(Ordering::Acquire) {
         while let Ok(reply) = replies_rx.try_recv() {
-            if !write_response(raw, &reply, &stop) {
-                return;
+            if let Err(error) = write_response(raw, &reply, &stop) {
+                let terminal = connection_gone(&error);
+                let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                requests
+                    .reply_error
+                    .get_or_insert_with(|| format!("FUSE reply failed: {error}"));
+                if terminal {
+                    return;
+                }
             }
         }
         if let Some(request) = pending.take() {

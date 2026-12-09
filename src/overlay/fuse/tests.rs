@@ -241,7 +241,7 @@ fn invalid_requests_receive_errors_without_stopping_the_server() {
     let id = kernel.send(4, 1, &[0; 3]);
     assert_eq!(kernel.recv(id).0, -libc::EINVAL);
     let id = kernel.send(36, 0, &words64(&[999]));
-    assert_eq!(kernel.recv(id).0, -libc::EAGAIN);
+    assert_eq!(kernel.recv(id).0, -libc::ENOSYS);
     let id = kernel.send(44, 1, &[]);
     assert_eq!(kernel.recv(id).0, -libc::ENOSYS);
     let mut broken = vec![0; 40];
@@ -255,6 +255,50 @@ fn invalid_requests_receive_errors_without_stopping_the_server() {
     batch.extend_from_slice(&words64(&[1, 1]));
     kernel.send(42, 0, &batch);
     kernel.call(3, 1, &[]);
+}
+
+#[test]
+fn malformed_forgets_and_zero_unique_never_get_replies() {
+    let fixture = Fixture::new();
+    let state = super::state::State::new(fixture.host(), 0);
+    let mut header = vec![0; 40];
+    header[0..4].copy_from_slice(&41u32.to_ne_bytes());
+    header[8..16].copy_from_slice(&99u64.to_ne_bytes());
+    for opcode in [2u32, 42] {
+        header[4..8].copy_from_slice(&opcode.to_ne_bytes());
+        assert!(super::server::process(&state, &header).is_none());
+    }
+    header[4..8].copy_from_slice(&3u32.to_ne_bytes());
+    header[8..16].copy_from_slice(&0u64.to_ne_bytes());
+    assert!(super::server::process(&state, &header).is_none());
+    header[8..16].copy_from_slice(&99u64.to_ne_bytes());
+    let reply = super::server::process(&state, &header).unwrap();
+    assert_eq!(
+        i32::from_ne_bytes(reply[4..8].try_into().unwrap()),
+        -libc::EINVAL
+    );
+}
+
+#[test]
+fn stale_kernel_reply_is_dropped_and_the_next_reply_can_be_written() {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut attempts = 0;
+    let mut writer = |_: i32, data: &[u8]| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        } else {
+            Ok(data.len())
+        }
+    };
+    super::server::write_response_with(-1, b"old", &stop, &mut writer).unwrap();
+    super::server::write_response_with(-1, b"new", &stop, &mut writer).unwrap();
+    assert_eq!(attempts, 2);
+    let error = super::server::write_response_with(-1, b"broken", &stop, |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EBADF))
+    })
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EBADF));
 }
 
 #[test]

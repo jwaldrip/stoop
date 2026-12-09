@@ -1112,13 +1112,14 @@ impl Host for UnixHost {
             #[cfg(target_os = "linux")]
             {
                 unsafe {
-                    libc::renameat2(
+                    libc::syscall(
+                        libc::SYS_renameat2,
                         source.parent.as_raw_fd(),
                         source.name.as_ptr(),
                         target.parent.as_raw_fd(),
                         target.name.as_ptr(),
                         flags,
-                    )
+                    ) as libc::c_int
                 }
             }
             #[cfg(target_os = "macos")]
