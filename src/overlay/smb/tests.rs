@@ -5,124 +5,166 @@ use crate::overlay::{
 use ring::hmac;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-struct Memory {
-    entries: Mutex<HashMap<String, (u64, Vec<u8>)>>,
+struct TempHost {
+    root: PathBuf,
+    entries: Mutex<HashMap<Node, PathBuf>>,
 }
-impl Memory {
-    fn attr(kind: Kind, size: u64, id: u64) -> Attr {
-        Attr {
+impl TempHost {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).unwrap();
+        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let root = std::env::temp_dir().join(format!("stoop-smb-{suffix}"));
+        fs::create_dir(&root).unwrap();
+        Self {
+            root: root.clone(),
+            entries: Mutex::new(HashMap::from([(Node(1), root)])),
+        }
+    }
+    fn path(&self, node: Node) -> io::Result<PathBuf> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+    fn intern(&self, path: PathBuf) -> Node {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((node, _)) = entries.iter().find(|(_, p)| **p == path) {
+            return *node;
+        }
+        let node = Node(entries.len() as u64 + 2);
+        entries.insert(node, path);
+        node
+    }
+    fn attr(&self, node: Node) -> io::Result<Attr> {
+        let meta = fs::symlink_metadata(self.path(node)?)?;
+        let kind = if meta.is_dir() {
+            Kind::Dir
+        } else if meta.is_symlink() {
+            Kind::Symlink
+        } else {
+            Kind::File
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        Ok(Attr {
             kind,
             mode: 0o666,
             nlink: 1,
             uid: 0,
             gid: 0,
-            size,
-            used: size,
+            size: meta.len(),
+            used: meta.len(),
             rdev: (0, 0),
-            atime: SystemTime::UNIX_EPOCH,
-            mtime: SystemTime::UNIX_EPOCH,
-            ctime: SystemTime::UNIX_EPOCH,
-            birthtime: None,
-            fileid: id,
-        }
+            atime: meta.accessed().unwrap_or(modified),
+            mtime: modified,
+            ctime: modified,
+            birthtime: meta.created().ok(),
+            fileid: node.0,
+        })
     }
 }
-impl Host for Memory {
+impl Drop for TempHost {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+impl Host for TempHost {
     fn root(&self, _: u32) -> Node {
         Node(1)
     }
-    fn lookup(&self, _: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
-        let m = self.entries.lock().unwrap();
-        let (id, v) = m
-            .get(&name.to_string_lossy().to_string())
-            .ok_or(io::ErrorKind::NotFound)?;
-        Ok((Node(*id), Self::attr(Kind::File, v.len() as u64, *id)))
+    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        let path = self.path(dir)?.join(name);
+        fs::symlink_metadata(&path)?;
+        let node = self.intern(path);
+        Ok((node, self.attr(node)?))
     }
     fn getattr(&self, n: Node) -> io::Result<Attr> {
-        if n.0 == 1 {
-            return Ok(Self::attr(Kind::Dir, 0, 1));
-        }
-        let m = self.entries.lock().unwrap();
-        let (_, v) = m
-            .values()
-            .find(|(id, _)| *id == n.0)
-            .ok_or(io::ErrorKind::NotFound)?;
-        Ok(Self::attr(Kind::File, v.len() as u64, n.0))
+        self.attr(n)
     }
     fn setattr(&self, n: Node, s: &SetAttr) -> io::Result<Attr> {
-        let mut m = self.entries.lock().unwrap();
-        let (_, v) = m
-            .values_mut()
-            .find(|(id, _)| *id == n.0)
-            .ok_or(io::ErrorKind::NotFound)?;
         if let Some(size) = s.size {
-            v.resize(size as usize, 0)
+            OpenOptions::new()
+                .write(true)
+                .open(self.path(n)?)?
+                .set_len(size)?;
         }
-        Ok(Self::attr(Kind::File, v.len() as u64, n.0))
+        self.attr(n)
     }
-    fn readlink(&self, _: Node) -> io::Result<OsString> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn readlink(&self, n: Node) -> io::Result<OsString> {
+        Ok(fs::read_link(self.path(n)?)?.into_os_string())
     }
     fn read(&self, n: Node, off: u64, b: &mut [u8]) -> io::Result<(usize, bool)> {
-        let m = self.entries.lock().unwrap();
-        let (_, v) = m
-            .values()
-            .find(|(id, _)| *id == n.0)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let start = (off as usize).min(v.len());
-        let count = b.len().min(v.len() - start);
-        b[..count].copy_from_slice(&v[start..start + count]);
-        Ok((count, start + count == v.len()))
+        let mut file = fs::File::open(self.path(n)?)?;
+        file.seek(SeekFrom::Start(off))?;
+        let count = file.read(b)?;
+        Ok((count, off + count as u64 >= file.metadata()?.len()))
     }
     fn write(&self, n: Node, off: u64, b: &[u8]) -> io::Result<Attr> {
-        let mut m = self.entries.lock().unwrap();
-        let (_, v) = m
-            .values_mut()
-            .find(|(id, _)| *id == n.0)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let off = off as usize;
-        v.resize(v.len().max(off + b.len()), 0);
-        v[off..off + b.len()].copy_from_slice(b);
-        Ok(Self::attr(Kind::File, v.len() as u64, n.0))
+        let mut file = OpenOptions::new().write(true).open(self.path(n)?)?;
+        file.seek(SeekFrom::Start(off))?;
+        file.write_all(b)?;
+        self.attr(n)
     }
-    fn create(&self, _: Node, name: &OsStr, _: NewKind, _: bool) -> io::Result<(Node, Attr)> {
-        let mut m = self.entries.lock().unwrap();
-        let id = m.len() as u64 + 2;
-        m.insert(name.to_string_lossy().into(), (id, Vec::new()));
-        Ok((Node(id), Self::attr(Kind::File, 0, id)))
+    fn create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+    ) -> io::Result<(Node, Attr)> {
+        let path = self.path(dir)?.join(name);
+        match kind {
+            NewKind::File { .. } => {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(exclusive)
+                    .create(!exclusive)
+                    .open(&path)?;
+            }
+            NewKind::Dir { .. } => fs::create_dir(&path)?,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        }
+        let node = self.intern(path);
+        Ok((node, self.attr(node)?))
     }
-    fn remove(&self, _: Node, name: &OsStr, _: bool) -> io::Result<()> {
-        self.entries
-            .lock()
-            .unwrap()
-            .remove(&name.to_string_lossy().to_string())
-            .ok_or(io::ErrorKind::NotFound)?;
-        Ok(())
+    fn remove(&self, dir: Node, name: &OsStr, is_dir: bool) -> io::Result<()> {
+        let path = self.path(dir)?.join(name);
+        if is_dir {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
     }
-    fn rename(&self, _: Node, _: &OsStr, _: Node, _: &OsStr) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn rename(&self, from: Node, name: &OsStr, to: Node, new_name: &OsStr) -> io::Result<()> {
+        fs::rename(self.path(from)?.join(name), self.path(to)?.join(new_name))
     }
-    fn link(&self, _: Node, _: Node, _: &OsStr) -> io::Result<Attr> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        fs::hard_link(self.path(n)?, self.path(dir)?.join(name))?;
+        self.attr(n)
     }
-    fn list(&self, _: Node, _: bool) -> io::Result<Arc<Listing>> {
-        let m = self.entries.lock().unwrap();
-        Ok(Arc::new(Listing {
-            entries: m
-                .iter()
-                .map(|(name, (id, v))| DirEntry {
-                    name: name.into(),
-                    node: Node(*id),
-                    kind: Kind::File,
-                    attr: Some(Self::attr(Kind::File, v.len() as u64, *id)),
-                })
-                .collect(),
-        }))
+    fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(self.path(dir)?)? {
+            let entry = entry?;
+            let node = self.intern(entry.path());
+            let attr = self.attr(node)?;
+            entries.push(DirEntry {
+                name: entry.file_name(),
+                node,
+                kind: attr.kind,
+                attr: with_attrs.then_some(attr),
+            });
+        }
+        Ok(Arc::new(Listing { entries }))
     }
     fn statfs(&self) -> io::Result<Statfs> {
         Ok(Statfs::default())
@@ -305,9 +347,7 @@ impl Client {
 }
 #[test]
 fn loopback_session_and_io() {
-    let host = Arc::new(Memory {
-        entries: Mutex::new(HashMap::new()),
-    });
+    let host = Arc::new(TempHost::new());
     let mut server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
     let endpoint = server.endpoint().clone();
     let new_client = || {
@@ -366,6 +406,28 @@ fn loopback_session_and_io() {
     let r = c.call(8, &read);
     assert_eq!(u32at(&r, 8), 0);
     assert_eq!(&r[80..], b"hello");
+    let other = c.call(5, &create);
+    assert_eq!(u32at(&other, 8), 0);
+    let other_id = u64at(&other, 128);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, id);
+    p64(&mut lock, 16, id);
+    p64(&mut lock, 32, 5);
+    p32(&mut lock, 40, 0x12);
+    assert_eq!(u32at(&c.call(10, &lock), 8), 0);
+    p64(&mut read, 16, other_id);
+    p64(&mut read, 24, other_id);
+    assert_eq!(u32at(&c.call(8, &read), 8), 0xc0000054);
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&c.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&c.call(8, &read), 8), 0);
+    let mut other_close = vec![0; 24];
+    p16(&mut other_close, 0, 24);
+    p64(&mut other_close, 8, other_id);
+    p64(&mut other_close, 16, other_id);
+    assert_eq!(u32at(&c.call(6, &other_close), 8), 0);
     let mut close = vec![0; 24];
     p16(&mut close, 0, 24);
     p64(&mut close, 8, id);
@@ -389,6 +451,66 @@ fn loopback_session_and_io() {
     let r = c.call(14, &query);
     assert_eq!(u32at(&r, 8), 0);
     assert_eq!(&r[84..104], utf16("sample.txt"));
+    let mut compound_create = vec![0u8; 120];
+    compound_create[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut compound_create, 4, 64);
+    p16(&mut compound_create, 12, 5);
+    p16(&mut compound_create, 14, 1);
+    p32(&mut compound_create, 16, 8);
+    p64(&mut compound_create, 24, c.id);
+    c.id += 1;
+    p32(&mut compound_create, 36, c.tree);
+    p64(&mut compound_create, 40, c.session);
+    p16(&mut compound_create, 64, 57);
+    p32(&mut compound_create, 88, 0x001f01ff);
+    p32(&mut compound_create, 96, 7);
+    p32(&mut compound_create, 100, 3);
+    p32(&mut compound_create, 104, 0x40);
+    let name = utf16("chain.txt");
+    p16(&mut compound_create, 108, 120);
+    p16(&mut compound_create, 110, name.len() as u16);
+    compound_create.extend_from_slice(&name);
+    compound_create.resize((compound_create.len() + 7) & !7, 0);
+    let first_len = compound_create.len();
+    p32(&mut compound_create, 20, first_len as u32);
+    signature(&mut compound_create, &c.key.unwrap());
+    let mut compound_write = vec![0u8; 112];
+    compound_write[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut compound_write, 4, 64);
+    p16(&mut compound_write, 12, 9);
+    p16(&mut compound_write, 14, 1);
+    p32(&mut compound_write, 16, 12);
+    p64(&mut compound_write, 24, c.id);
+    c.id += 1;
+    p32(&mut compound_write, 36, u32::MAX);
+    p64(&mut compound_write, 40, u64::MAX);
+    p16(&mut compound_write, 64, 49);
+    p16(&mut compound_write, 66, 112);
+    p32(&mut compound_write, 68, 4);
+    p64(&mut compound_write, 80, u64::MAX);
+    p64(&mut compound_write, 88, u64::MAX);
+    compound_write.extend_from_slice(b"test");
+    signature(&mut compound_write, &c.key.unwrap());
+    compound_create.extend(compound_write);
+    let n = compound_create.len();
+    c.stream
+        .write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+        .unwrap();
+    c.stream.write_all(&compound_create).unwrap();
+    let mut frame = [0; 4];
+    c.stream.read_exact(&mut frame).unwrap();
+    let n = (frame[1] as usize) << 16 | (frame[2] as usize) << 8 | frame[3] as usize;
+    let mut reply = vec![0; n];
+    c.stream.read_exact(&mut reply).unwrap();
+    let next = u32at(&reply, 20) as usize;
+    assert_eq!(u32at(&reply, 8), 0);
+    assert_eq!(u32at(&reply[next..], 8), 0);
+    for segment in [&reply[..next], &reply[next..]] {
+        let sig = segment[48..64].to_vec();
+        let mut checked = segment.to_vec();
+        signature(&mut checked, &c.key.unwrap());
+        assert_eq!(sig, checked[48..64]);
+    }
     let mut invalid = vec![0u8; 68];
     invalid[..4].copy_from_slice(b"\xfeSMB");
     p16(&mut invalid, 4, 64);

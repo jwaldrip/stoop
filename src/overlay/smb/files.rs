@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INVALID: u32 = 0xc000000d;
 const NOT_SUPPORTED: u32 = 0xc00000bb;
@@ -44,6 +44,17 @@ fn time(t: std::time::SystemTime) -> u64 {
         .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
         .unwrap_or(0)
 }
+fn from_filetime(value: u64) -> Option<SystemTime> {
+    if value == 0 || value == u64::MAX {
+        return None;
+    }
+    let base = 116_444_736_000_000_000u64;
+    if value >= base {
+        UNIX_EPOCH.checked_add(Duration::from_nanos((value - base).checked_mul(100)?))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_nanos((base - value).checked_mul(100)?))
+    }
+}
 fn attrs(a: &Attr) -> u32 {
     match a.kind {
         Kind::Dir => 0x10,
@@ -61,7 +72,7 @@ fn put_attrs(b: &mut [u8], a: &Attr) {
     p32(b, 48, attrs(a));
 }
 fn text(raw: &[u8]) -> Result<String, u32> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err(INVALID);
     }
     let s = String::from_utf16(
@@ -129,6 +140,8 @@ struct Open {
     node: Node,
     parent: Node,
     name: String,
+    path: String,
+    access: u32,
     dir: bool,
     cursor: usize,
     listing: Option<Arc<Listing>>,
@@ -191,6 +204,9 @@ impl Files {
                 }
                 let off = get64(b, 8).ok_or(INVALID)?;
                 let o = self.open(b, 16)?;
+                if o.access & 1 == 0 {
+                    return Err(0xc0000022);
+                }
                 if o.dir {
                     return Err(0xc00000ba);
                 }
@@ -219,7 +235,7 @@ impl Files {
                 }
                 let pos = get16(b, 2).ok_or(INVALID)? as usize;
                 let n = get32(b, 4).ok_or(INVALID)? as usize;
-                let off = get64(b, 8).ok_or(INVALID)?;
+                let mut off = get64(b, 8).ok_or(INVALID)?;
                 let data = raw
                     .get(pos..pos.checked_add(n).ok_or(INVALID)?)
                     .ok_or(INVALID)?;
@@ -227,6 +243,12 @@ impl Files {
                     return Err(INVALID);
                 }
                 let o = self.open(b, 16)?;
+                if off == u64::MAX {
+                    off = host.getattr(o.node).map_err(err)?.size;
+                }
+                if o.access & 6 == 0 {
+                    return Err(0xc0000022);
+                }
                 if o.dir {
                     return Err(0xc00000ba);
                 }
@@ -279,6 +301,7 @@ impl Files {
                 self.locks.apply(o.node, owner, &elements)?;
                 Ok(vec![4, 0, 0, 0])
             }
+            11 => self.ioctl(raw, host),
             14 => self.directory(raw, host),
             16 => self.query(raw, host),
             17 => self.set(raw, host),
@@ -321,6 +344,25 @@ impl Files {
         let name = parts.last().copied().unwrap_or("");
         let options = get32(b, 40).ok_or(INVALID)?;
         let disposition = get32(b, 36).ok_or(INVALID)?;
+        let mut access = get32(b, 24).ok_or(INVALID)?;
+        if access & (0x1000_0000 | 0x0200_0000) != 0 {
+            access |= 0x001f_01ff;
+        }
+        if access & 0x8000_0000 != 0 {
+            access |= 0x0012_0089;
+        }
+        if access & 0x4000_0000 != 0 {
+            access |= 0x0012_0116;
+        }
+        if access & 0x2000_0000 != 0 {
+            access |= 0x0012_00a0;
+        }
+        if options & 0x1000 != 0 && access & 0x10000 == 0 {
+            return Err(0xc0000022);
+        }
+        if matches!(disposition, 0 | 4 | 5) && access & 2 == 0 {
+            return Err(0xc0000022);
+        }
         if disposition > 5 {
             return Err(INVALID);
         }
@@ -381,6 +423,8 @@ impl Files {
                 node,
                 parent,
                 name: name.to_owned(),
+                path: parts.join("\\"),
+                access,
                 dir: attr.kind == Kind::Dir,
                 cursor: 0,
                 listing: None,
@@ -394,6 +438,55 @@ impl Files {
         put_attrs(&mut out[8..], &attr);
         p64(&mut out, 64, id);
         p64(&mut out, 72, id);
+        Ok(out)
+    }
+    fn ioctl(&self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
+        let b = &raw[64..];
+        if b.len() < 56 || get16(b, 0) != Some(57) || get32(b, 48) != Some(1) {
+            return Err(INVALID);
+        }
+        let code = get32(b, 4).ok_or(INVALID)?;
+        let id = get64(b, 8).ok_or(INVALID)?;
+        let o = self.opened.get(&id).ok_or(BAD_HANDLE)?;
+        let max = get32(b, 44).ok_or(INVALID)? as usize;
+        let data = match code {
+            0x000900a8 => {
+                if host.getattr(o.node).map_err(err)?.kind != Kind::Symlink {
+                    return Err(0xc0000275);
+                }
+                let target = host.readlink(o.node).map_err(err)?;
+                let relative = !std::path::Path::new(&target).is_absolute();
+                let name = names(&target.to_string_lossy().replace('/', "\\"));
+                let size = 12usize
+                    .checked_add(name.len().checked_mul(2).ok_or(INVALID)?)
+                    .ok_or(INVALID)?;
+                if size > u16::MAX as usize {
+                    return Err(INVALID);
+                }
+                let mut data = vec![0; 20];
+                p32(&mut data, 0, 0xa000000c);
+                p16(&mut data, 4, size as u16);
+                p16(&mut data, 10, name.len() as u16);
+                p16(&mut data, 12, name.len() as u16);
+                p16(&mut data, 14, name.len() as u16);
+                p32(&mut data, 16, u32::from(relative));
+                data.extend_from_slice(&name);
+                data.extend_from_slice(&name);
+                data
+            }
+            _ => return Err(NOT_SUPPORTED),
+        };
+        if data.len() > max {
+            return Err(0xc0000023);
+        }
+        let mut out = vec![0; 48];
+        p16(&mut out, 0, 49);
+        p32(&mut out, 4, code);
+        p64(&mut out, 8, id);
+        p64(&mut out, 16, id);
+        p32(&mut out, 32, 112);
+        p32(&mut out, 36, data.len() as u32);
+        out.extend(data);
         Ok(out)
     }
     fn directory(&mut self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
@@ -534,11 +627,79 @@ impl Files {
                 p64(&mut x, 0, o.node.0);
                 x
             }
-            (1, 9) => {
-                let n = names(&format!("\\{}", o.name));
+            (1, 7 | 17) => vec![0; 4],
+            (1, 8) => o.access.to_le_bytes().to_vec(),
+            (1, 14) => vec![0; 8],
+            (1, 15) => return Err(0xc0000052),
+            (1, 16) => vec![0; 4],
+            (1, 9 | 48) => {
+                let n = names(&format!("{}{}", if b[3] == 9 { "\\" } else { "" }, o.path));
                 let mut x = vec![0; 4];
                 p32(&mut x, 0, n.len() as u32);
                 x.extend(n);
+                x
+            }
+            (1, 18) => {
+                let mut x = vec![0; 100];
+                p64(&mut x, 0, time(a.birthtime.unwrap_or(a.ctime)));
+                p64(&mut x, 8, time(a.atime));
+                p64(&mut x, 16, time(a.mtime));
+                p64(&mut x, 24, time(a.ctime));
+                p32(&mut x, 32, attrs(&a));
+                p64(&mut x, 40, a.used);
+                p64(&mut x, 48, a.size);
+                p32(&mut x, 56, a.nlink);
+                x[61] = u8::from(o.dir);
+                p64(&mut x, 64, o.node.0);
+                p32(&mut x, 76, o.access);
+                let n = names(&format!("\\{}", o.path));
+                p32(&mut x, 96, n.len() as u32);
+                x.extend(n);
+                x
+            }
+            (1, 28) => {
+                let mut x = vec![0; 16];
+                p64(&mut x, 0, a.size);
+                x
+            }
+            (1, 35) => {
+                let mut x = vec![0; 8];
+                p32(&mut x, 0, attrs(&a));
+                if a.kind == Kind::Symlink {
+                    p32(&mut x, 4, 0xa000000c);
+                }
+                x
+            }
+            (2, 1) => {
+                let label = names("stoop");
+                let mut x = vec![0; 18];
+                p32(&mut x, 8, 1);
+                p32(&mut x, 12, label.len() as u32);
+                x.extend(label);
+                x
+            }
+            (2, 4) => {
+                let mut x = vec![0; 8];
+                p32(&mut x, 0, 7);
+                p32(&mut x, 4, 0x20);
+                x
+            }
+            (2, 5) => {
+                let mut x = vec![0; 12];
+                p32(&mut x, 0, 0x00400007);
+                p32(&mut x, 4, 255);
+                p32(&mut x, 8, 8);
+                x.extend(names("NTFS"));
+                x
+            }
+            (2, 7) => {
+                let s = host.statfs().map_err(err)?;
+                let mut x = vec![0; 32];
+                p64(&mut x, 0, s.total_bytes / 4096);
+                p64(&mut x, 8, s.avail_bytes / 4096);
+                p64(&mut x, 16, s.free_bytes / 4096);
+                p32(&mut x, 24, 8);
+                p32(&mut x, 28, 512);
                 x
             }
             (2, 3) => {
@@ -575,7 +736,39 @@ impl Files {
             return Err(NOT_SUPPORTED);
         }
         match b[3] {
+            4 => {
+                if data.len() < 40 {
+                    return Err(INVALID);
+                }
+                if o.access & 0x100 == 0 {
+                    return Err(0xc0000022);
+                }
+                let flags = get32(data, 32).ok_or(INVALID)?;
+                let mode = if flags == 0 {
+                    None
+                } else {
+                    let mode = host.getattr(o.node).map_err(err)?.mode;
+                    Some(if flags & 1 != 0 {
+                        mode & !0o222
+                    } else {
+                        mode | 0o200
+                    })
+                };
+                host.setattr(
+                    o.node,
+                    &SetAttr {
+                        mode,
+                        atime: from_filetime(get64(data, 8).ok_or(INVALID)?),
+                        mtime: from_filetime(get64(data, 16).ok_or(INVALID)?),
+                        ..Default::default()
+                    },
+                )
+                .map_err(err)?;
+            }
             10 | 11 => {
+                if o.access & 0x10000 == 0 {
+                    return Err(0xc0000022);
+                }
                 if data.len() < 20 || get64(data, 8) != Some(0) {
                     return Err(INVALID);
                 }
@@ -613,11 +806,15 @@ impl Files {
                         .map_err(err)?;
                     o.parent = target;
                     o.name = name.to_owned();
+                    o.path = parts.join("\\");
                 } else {
                     host.link(o.node, target, OsStr::new(name)).map_err(err)?;
                 }
             }
             13 => {
+                if o.access & 0x10000 == 0 {
+                    return Err(0xc0000022);
+                }
                 if data.is_empty() {
                     return Err(INVALID);
                 }
@@ -625,6 +822,12 @@ impl Files {
             }
             19 | 20 => {
                 let size = get64(data, 0).ok_or(INVALID)?;
+                if o.access & 2 == 0 {
+                    return Err(0xc0000022);
+                }
+                if b[3] == 19 && size >= host.getattr(o.node).map_err(err)?.size {
+                    return Ok(vec![2, 0]);
+                }
                 host.setattr(
                     o.node,
                     &SetAttr {

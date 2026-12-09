@@ -40,7 +40,7 @@ fn utf16(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 fn decode16(p: &[u8]) -> io::Result<String> {
-    if p.len() % 2 != 0 {
+    if !p.len().is_multiple_of(2) {
         return Err(invalid());
     }
     String::from_utf16(

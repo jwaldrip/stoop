@@ -173,6 +173,7 @@ struct Connection {
     key: Option<[u8; 16]>,
     tree: bool,
     files: super::files::Files,
+    credits: u32,
 }
 impl Connection {
     fn new(locks: Arc<super::locks::Locks>) -> Self {
@@ -183,6 +184,7 @@ impl Connection {
             key: None,
             tree: false,
             files: super::files::Files::new(locks),
+            credits: 1,
         }
     }
     fn request(&mut self, raw: &[u8], shared: &Shared) -> io::Result<Vec<u8>> {
@@ -201,7 +203,7 @@ impl Connection {
             ));
         }
         let session = le64(raw, 40).unwrap();
-        if command != 0 && command != 1 {
+        if (command != 0 && command != 1) || self.key.is_some() {
             let Some(key) = self.key else {
                 return Ok(response(
                     raw,
@@ -210,6 +212,7 @@ impl Connection {
                     session,
                     le32(raw, 36).unwrap(),
                     None,
+                    0,
                 ));
             };
             if session != self.session || !signed(raw, &key) {
@@ -219,6 +222,28 @@ impl Connection {
                 ));
             }
         }
+        let charge = u32::from(le16(raw, 6).unwrap_or(0).max(1));
+        let length = if matches!(command, 8 | 9) {
+            le32(raw, 68).unwrap_or(0)
+        } else {
+            0
+        };
+        if charge > self.credits || length > charge.saturating_mul(65536) {
+            return Ok(response(
+                raw,
+                INVALID,
+                &error_body(),
+                le64(raw, 40).unwrap(),
+                le32(raw, 36).unwrap(),
+                self.key.as_ref(),
+                0,
+            ));
+        }
+        self.credits -= charge;
+        let grant = u32::from(le16(raw, 14).unwrap_or(1))
+            .min(512u32.saturating_sub(self.credits))
+            .max(1);
+        self.credits += grant;
         let body = &raw[64..];
         let mut out_session = session;
         let mut out_tree = le32(raw, 36).unwrap();
@@ -303,7 +328,7 @@ impl Connection {
                     let n = le16(body, 6).unwrap() as usize;
                     if off < 72
                         || off.checked_add(n).is_none_or(|end| end > raw.len())
-                        || n % 2 != 0
+                        || !n.is_multiple_of(2)
                     {
                         (INVALID, error_body())
                     } else {
@@ -334,7 +359,7 @@ impl Connection {
                     }
                 }
             }
-            5..=10 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
+            5..=11 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
                 match self.files.dispatch(command, raw, shared.host.as_ref()) {
                     Ok(body) => (0, body),
                     Err(status) => (status, error_body()),
@@ -350,13 +375,12 @@ impl Connection {
             &data,
             out_session,
             out_tree,
-            if status == 0 {
-                self.key.as_ref()
-            } else if command != 1 {
+            if status == 0 || command != 1 {
                 self.key.as_ref()
             } else {
                 None
             },
+            grant as u16,
         ))
     }
 }
@@ -377,6 +401,7 @@ fn response(
     session: u64,
     tree: u32,
     key: Option<&[u8; 16]>,
+    credits: u16,
 ) -> Vec<u8> {
     let mut out = vec![0u8; 64];
     out[..4].copy_from_slice(b"\xfeSMB");
@@ -384,7 +409,7 @@ fn response(
     put16(&mut out, 6, le16(request, 6).unwrap_or(1));
     put32(&mut out, 8, status);
     put16(&mut out, 12, le16(request, 12).unwrap());
-    put16(&mut out, 14, le16(request, 14).unwrap_or(1).clamp(1, 128));
+    put16(&mut out, 14, credits);
     put32(&mut out, 16, 1 | if key.is_some() { 8 } else { 0 });
     put64(&mut out, 24, le64(request, 24).unwrap());
     put32(&mut out, 36, tree);
@@ -413,28 +438,105 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         if stream.read_exact(&mut packet).is_err() {
             break;
         }
-        let mut responses = Vec::<Vec<u8>>::new();
+        let mut spans = Vec::new();
         let mut pos = 0usize;
         loop {
-            let Some(next) = le32(&packet[pos..], 20) else {
+            let Some(header) = packet.get(pos..pos.saturating_add(64)) else {
                 return;
             };
-            let next = next as usize;
+            if &header[..4] != b"\xfeSMB"
+                || le16(header, 4) != Some(64)
+                || le32(header, 16).unwrap_or(1) & 1 != 0
+            {
+                return;
+            }
+            let next = le32(header, 20).unwrap() as usize;
             let end = if next == 0 {
                 len
-            } else if next >= 64 && next % 8 == 0 && pos + next <= len {
+            } else if next >= 64
+                && next.is_multiple_of(8)
+                && pos
+                    .checked_add(next)
+                    .and_then(|n| n.checked_add(64))
+                    .is_some_and(|n| n <= len)
+            {
                 pos + next
             } else {
                 return;
             };
-            let Ok(reply) = connection.request(&packet[pos..end], &shared) else {
-                return;
-            };
-            responses.push(reply);
+            spans.push((pos, end));
             if next == 0 {
                 break;
             }
             pos = end;
+        }
+        let mut responses = Vec::<Vec<u8>>::new();
+        let mut chain_session = 0;
+        let mut chain_tree = 0;
+        let mut chain_handle = None;
+        let mut chain_failed = false;
+        for (index, (start, end)) in spans.into_iter().enumerate() {
+            let original = &packet[start..end];
+            let related = le32(original, 16).unwrap() & 4 != 0;
+            let mut resolved = original.to_vec();
+            if related {
+                if index == 0 {
+                    return;
+                }
+                if let Some(key) = connection.key {
+                    if !signed(original, &key) {
+                        return;
+                    }
+                    put64(&mut resolved, 40, chain_session);
+                    put32(&mut resolved, 36, chain_tree);
+                    let at = match le16(&resolved, 12).unwrap() {
+                        6 | 7 | 10 | 11 | 14 => Some(72),
+                        8 | 9 | 17 => Some(80),
+                        16 => Some(88),
+                        _ => None,
+                    };
+                    if let (Some(at), Some(handle)) = (at, chain_handle) {
+                        if le64(&resolved, at) == Some(u64::MAX)
+                            && le64(&resolved, at + 8) == Some(u64::MAX)
+                        {
+                            put64(&mut resolved, at, handle);
+                            put64(&mut resolved, at + 8, handle);
+                        }
+                    }
+                    sign(&mut resolved, &key);
+                } else {
+                    return;
+                }
+            } else {
+                chain_failed = false;
+                chain_handle = None;
+            }
+            let reply = if related && chain_failed {
+                response(
+                    &resolved,
+                    INVALID,
+                    &error_body(),
+                    chain_session,
+                    chain_tree,
+                    connection.key.as_ref(),
+                    1,
+                )
+            } else {
+                let Ok(reply) = connection.request(&resolved, &shared) else {
+                    return;
+                };
+                reply
+            };
+            chain_session = le64(&reply, 40).unwrap();
+            chain_tree = le32(&reply, 36).unwrap();
+            let status = le32(&reply, 8).unwrap();
+            if status & 0xc0000000 == 0xc0000000 && status != MORE {
+                chain_failed = true;
+            }
+            if status == 0 && le16(&resolved, 12) == Some(5) && reply.len() >= 144 {
+                chain_handle = le64(&reply, 128);
+            }
+            responses.push(reply);
         }
         let mut out = Vec::new();
         for i in 0..responses.len() {
