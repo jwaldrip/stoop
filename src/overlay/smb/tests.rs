@@ -410,6 +410,28 @@ fn cancel(client: &mut Client, message: u64, async_id: u64) {
 }
 
 #[test]
+fn logoff_retires_authenticated_connection() {
+    let host = Arc::new(TempHost::new());
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut client = Client {
+        stream,
+        session: 0,
+        tree: 0,
+        key: None,
+        id: 0,
+    };
+    assert!(client.setup(&endpoint.secret));
+    assert_eq!(u32at(&client.call(2, &[4, 0, 0, 0]), 8), 0);
+    let mut byte = [0];
+    assert_eq!(client.stream.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
 fn loopback_session_and_io() {
     let host = Arc::new(TempHost::new());
     let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();

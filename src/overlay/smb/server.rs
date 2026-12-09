@@ -393,6 +393,13 @@ impl Connection {
                     }
                 }
             }
+            2 => {
+                if body.len() != 4 || le16(body, 0) != Some(4) || le16(body, 2) != Some(0) {
+                    (INVALID, error_body())
+                } else {
+                    (0, vec![4, 0, 0, 0])
+                }
+            }
             3 => {
                 if body.len() < 8 || le16(body, 0) != Some(9) {
                     (INVALID, error_body())
@@ -845,6 +852,13 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         if spans.len() > 64 {
             return;
         }
+        if spans.len() != 1
+            && spans
+                .iter()
+                .any(|(start, _)| le16(&packet[*start..], 12) == Some(2))
+        {
+            return;
+        }
         let mut staged = BTreeSet::new();
         let mut total = 0u32;
         for &(start, end) in &spans {
@@ -1056,6 +1070,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             break;
         }
         if send_frame(&mut output.lock().unwrap(), &out).is_err() {
+            break;
+        }
+        if le16(&out, 12) == Some(2) && le32(&out, 8) == Some(0) {
             break;
         }
         for wait in waits {
