@@ -163,6 +163,10 @@ pub enum Bind {
     Address(std::net::SocketAddr),
     /// A Unix socket in a 0700 directory (macOS NFS).
     UnixSocket(PathBuf),
+    /// Open FUSE device descriptors in export order. The server duplicates them; the caller
+    /// retains ownership of the originals for mounting.
+    #[cfg(unix)]
+    Fuse { devices: Vec<std::os::fd::RawFd> },
 }
 
 /// What a client needs to mount a started server.

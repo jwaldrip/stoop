@@ -1,0 +1,327 @@
+use super::{
+    dispatch,
+    state::State,
+    wire::{self, Request, MAX_REQUEST},
+    FuseServer,
+};
+use crate::overlay::{Bind, Endpoint, Host, Running, Server};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixDatagram;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const WORKERS: usize = 4;
+const QUEUE: usize = 64;
+
+#[derive(Default)]
+struct Requests {
+    stopping: bool,
+    in_flight: usize,
+}
+
+type RequestGate = Arc<(Mutex<Requests>, Condvar)>;
+
+struct InFlight(RequestGate);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.0;
+        let mut requests = lock.lock().unwrap_or_else(|e| e.into_inner());
+        requests.in_flight -= 1;
+        changed.notify_all();
+    }
+}
+
+struct Active {
+    endpoint: Endpoint,
+    stop: Arc<AtomicBool>,
+    requests: RequestGate,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Running for Active {
+    fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
+        let (lock, changed) = &*self.requests;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
+        self.stop.store(true, Ordering::Release);
+        let mut failed = false;
+        for thread in self.threads.drain(..) {
+            failed |= thread.join().is_err();
+        }
+        if failed {
+            return Err(io::Error::other("FUSE transport thread panicked"));
+        }
+        let requests = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (requests, _) = changed
+            .wait_timeout_while(requests, Duration::from_millis(100), |state| {
+                state.in_flight != 0
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if requests.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "FUSE host requests remain in flight",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+    let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+impl Server for FuseServer {
+    fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
+        let Bind::Fuse { devices } = &bind else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FUSE requires device descriptors",
+            ));
+        };
+        if devices.is_empty() || devices.len() != host.export_count() as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FUSE requires one descriptor per export",
+            ));
+        }
+        let fds = devices
+            .iter()
+            .copied()
+            .map(duplicate)
+            .collect::<io::Result<Vec<_>>>()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut active = Active {
+            endpoint: Endpoint {
+                bind,
+                port: None,
+                secret: String::new(),
+            },
+            stop: Arc::clone(&stop),
+            requests: Arc::new((Mutex::new(Requests::default()), Condvar::new())),
+            threads: Vec::new(),
+        };
+        for (export, fd) in fds.into_iter().enumerate() {
+            let requests = Arc::clone(&active.requests);
+            let state = Arc::new(State::new(Arc::clone(&host), export as u32));
+            let stopped = Arc::clone(&stop);
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name(format!("stoop-fuse-{export}"))
+                .spawn(move || serve(fd, state, stopped, requests, ready_tx))?;
+            active.threads.push(thread);
+            ready_rx
+                .recv()
+                .map_err(|_| io::Error::other("FUSE worker setup failed"))??;
+        }
+        Ok(Box::new(active))
+    }
+}
+
+fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
+    let request = match Request::parse(bytes) {
+        Ok(request) => request,
+        Err(_) => {
+            let unique = wire::get_u64(bytes, 8).ok()?;
+            return Some(wire::response(unique, -libc::EINVAL, &[]));
+        }
+    };
+    if request.opcode == 2 || request.opcode == 42 {
+        return None;
+    }
+    let (error, body) = match dispatch::dispatch(state, &request) {
+        Ok(body) => (0, body),
+        Err(error) => (-error.raw_os_error().unwrap_or(libc::EIO), Vec::new()),
+    };
+    Some(wire::response(request.unique, error, &body))
+}
+
+fn write_response(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::Acquire) {
+        let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if count == bytes.len() as isize {
+            return true;
+        }
+        if count >= 0 {
+            return false;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe {
+                    libc::poll(&mut pollfd, 1, 20);
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn serve(
+    fd: OwnedFd,
+    state: Arc<State>,
+    stop: Arc<AtomicBool>,
+    gate: RequestGate,
+    ready: mpsc::SyncSender<io::Result<()>>,
+) {
+    let wake_pair = UnixDatagram::pair().and_then(|(read, write)| {
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        Ok((read, Arc::new(write)))
+    });
+    let (wake_read, wake_write) = match wake_pair {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let (requests_tx, requests_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    let requests_rx = Arc::new(Mutex::new(requests_rx));
+    let (replies_tx, replies_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    for index in 0..WORKERS {
+        let requests = Arc::clone(&requests_rx);
+        let replies = replies_tx.clone();
+        let wake = Arc::clone(&wake_write);
+        let state = Arc::clone(&state);
+        let gate = Arc::clone(&gate);
+        let spawn = thread::Builder::new()
+            .name(format!("stoop-fuse-worker-{index}"))
+            .spawn(move || loop {
+                let request = requests.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(request) = request else {
+                    break;
+                };
+                let _ = wake.send(&[1]);
+                let flight = {
+                    let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if requests.stopping {
+                        break;
+                    }
+                    requests.in_flight += 1;
+                    InFlight(Arc::clone(&gate))
+                };
+                let reply = process(&state, &request);
+                drop(flight);
+                if let Some(reply) = reply {
+                    if replies.send(reply).is_err() {
+                        break;
+                    }
+                    let _ = wake.send(&[1]);
+                }
+            });
+        if let Err(error) = spawn {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    }
+    let _ = ready.send(Ok(()));
+    drop(replies_tx);
+    let raw = fd.as_raw_fd();
+    let mut seen_request = false;
+    let mut pending = None;
+    let mut buffer = vec![0u8; MAX_REQUEST];
+    while !stop.load(Ordering::Acquire) {
+        while let Ok(reply) = replies_rx.try_recv() {
+            if !write_response(raw, &reply, &stop) {
+                return;
+            }
+        }
+        if let Some(request) = pending.take() {
+            match requests_tx.try_send(request) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(request)) => pending = Some(request),
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            }
+        }
+        let mut pollfds = [
+            libc::pollfd {
+                fd: raw,
+                events: if pending.is_none() { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let count = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 20) };
+        if count < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if count == 0 {
+            continue;
+        }
+        if pollfds[1].revents & libc::POLLIN != 0 {
+            let mut wake = [0u8; 64];
+            while wake_read.recv(&mut wake).is_ok() {}
+        }
+        let events = pollfds[0].revents;
+        if events & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if events & libc::POLLERR != 0 {
+            if seen_request {
+                break;
+            }
+            // A freshly opened /dev/fuse is not connected until its mount is installed.
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if events & libc::POLLIN == 0 || pending.is_some() {
+            continue;
+        }
+        let count = unsafe { libc::read(raw, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                continue;
+            }
+            if !seen_request && error.raw_os_error() == Some(libc::ENODEV) {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            break;
+        }
+        if count == 0 {
+            break;
+        }
+        seen_request = true;
+        pending = Some(buffer[..count as usize].to_vec());
+    }
+}
