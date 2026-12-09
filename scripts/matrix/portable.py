@@ -29,6 +29,17 @@ def _save(result):
     (evidence / "results.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def mount_snapshot():
+    command = ["mount"] if sys.platform == "darwin" else ["net", "use"]
+    process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace")
+    if process.returncode:
+        raise RuntimeError(f"cannot inspect mounts: {process.stdout}")
+    if sys.platform == "darwin":
+        return sorted(line for line in process.stdout.splitlines() if "matrix-portable" in line)
+    return sorted(line for line in process.stdout.splitlines() if "\\\\127." in line)
+
+
 def prepare(runner):
     result = _results(runner)
     _save(result)
@@ -40,6 +51,8 @@ def prepare(runner):
             for name in fixtures.WORKLOADS:
                 fixtures.restore(seed, BASE / "cases" / mode / name, name)
         (BASE / "startup").mkdir(parents=True, exist_ok=True)
+        (BASE / "file-command-root").mkdir(parents=True, exist_ok=True)
+        (BASE / "mounts-before.json").write_text(json.dumps(mount_snapshot()), encoding="utf-8")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         result["infrastructure_error"] = str(error)
         result["failures"].append(f"fixture preparation failed: {error}")
@@ -131,6 +144,28 @@ def collect(runner, steps):
                                         "proof": str(path.relative_to(evidence))})
             except (OSError, ValueError, TypeError) as error:
                 result["failures"].append(f"{workload} {label}: invalid proof: {error}")
+    first = steps.get("file_command_first", {})
+    second = steps.get("file_command_second", {})
+    marker = BASE / "file-command-marker"
+    count = len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
+    proof_dir = BASE / "file-command-store" / "proofs"
+    proof_exists = proof_dir.is_dir() and any(proof_dir.glob("*.json"))
+    file_passed = (first.get("outcome") == second.get("outcome") == "success"
+                   and first.get("outputs", {}).get("matrix") == "seen"
+                   and second.get("outputs", {}).get("matrix") == "seen"
+                   and count == 2 and not proof_exists)
+    result["checks"]["file_command"].append({
+        "name": "dynamic output", "passed": file_passed,
+        "detail": f"executions={count}; proof={proof_exists}; outputs={first.get('outputs')}/{second.get('outputs')}",
+    })
+    try:
+        before = set(json.loads((BASE / "mounts-before.json").read_text(encoding="utf-8")))
+        remaining = sorted(set(mount_snapshot()) - before)
+        result["checks"]["teardown"].append({"name": "normal exit mount cleanup", "passed": not remaining,
+                                               "detail": "\n".join(remaining)})
+    except (OSError, RuntimeError, ValueError) as error:
+        result["checks"]["teardown"].append({"name": "normal exit mount cleanup", "passed": False,
+                                               "detail": str(error)})
     _save(result)
     return result
 

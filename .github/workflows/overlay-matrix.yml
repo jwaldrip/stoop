@@ -779,6 +779,36 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
+      - name: File command first
+        id: file_command_first
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/file-command-root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/file-command-store
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: |
+          output_name=GITHUB
+          output_name="${output_name}_OUTPUT"
+          printf 'matrix=seen\n' >> "${!output_name}"
+          printf 'executed\n' >> "$RUNNER_TEMP/matrix-portable/file-command-marker"
+      - name: File command second
+        id: file_command_second
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/file-command-root
+        env:
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/file-command-store
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: |
+          output_name=GITHUB
+          output_name="${output_name}_OUTPUT"
+          printf 'matrix=seen\n' >> "${!output_name}"
+          printf 'executed\n' >> "$RUNNER_TEMP/matrix-portable/file-command-marker"
       - name: Unsupported Windows fallback
         if: always() && matrix.target.runner == 'windows-2022'
         run: python scripts/matrix/portable.py refusal --binary "${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}"
