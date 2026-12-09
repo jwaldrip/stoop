@@ -8,6 +8,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 python3 - "$1" <<'PY'
+import ctypes
 import hashlib
 import os
 import platform
@@ -29,12 +30,19 @@ fusermount = shutil.which('fusermount3')
 if not fusermount or not os.access('/dev/fuse', os.R_OK | os.W_OK):
     raise SystemExit('FAIL fuse-host proof: fusermount3 and read/write /dev/fuse are required')
 
+# Keep orphaned descendants in this proof's process tree, even if a guard exits
+# before a scan can inspect an elevated fusermount helper's environment.
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    raise OSError(ctypes.get_errno(), 'could not set proof subreaper')
+
 scratch = Path(tempfile.mkdtemp(prefix='stoop-fuse-host-proof.',
                                dir=os.environ.get('RUNNER_TEMP') or '/tmp')).resolve()
 # A space in the mountpoint exercises mountinfo escape decoding.
 root = scratch / 'checkout with space'
 workload = scratch / 'workload.py'
 markers = []
+tracked_runs = []
 
 # This program and its coordination files remain outside the observed checkout.
 workload.write_text(r'''import os
@@ -191,6 +199,44 @@ def process_table():
     return table
 
 
+def track_descendants(tracked):
+    table = process_table()
+    owners = {os.getpid()} | {
+        pid for pid, start in tracked.items()
+        if pid in table and table[pid][3] == start
+    }
+    while True:
+        children = {pid for pid, info in table.items() if info[1] in owners and pid not in owners}
+        if not children:
+            return
+        for pid in children:
+            tracked[pid] = table[pid][3]
+        owners.update(children)
+
+
+def reap_orphans(tracked):
+    for pid, start in tracked.items():
+        info = process_info(pid)
+        if info is not None and info[0] == 'Z' and info[1] == os.getpid() and info[3] == start:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+
+
+def wait_process(proc, tracked, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        track_descendants(tracked)
+        result = proc.poll()
+        if result is not None:
+            track_descendants(tracked)
+            return result
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(0.02)
+
+
 def marked_pids(marker):
     needle = b'STOOP_PROOF_RUN_ID=' + marker.encode()
     found = set()
@@ -205,7 +251,9 @@ def marked_pids(marker):
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
-            fail('process inspection', f'cannot inspect same-user process {item.name}')
+            # Other same-user processes can be non-dumpable. Run descendants
+            # are checked separately by PID and process start time.
+            continue
     return found
 
 
@@ -213,12 +261,14 @@ def live_tracked(tracked):
     live = []
     for pid, start in tracked.items():
         info = process_info(pid)
-        if info is not None and info[0] != 'Z' and info[3] == start:
+        if info is not None and info[3] == start:
             live.append(pid)
     return sorted(live)
 
 
 def teardown_state(marker, tracked):
+    track_descendants(tracked)
+    reap_orphans(tracked)
     marked = []
     for pid in marked_pids(marker):
         info = process_info(pid)
@@ -255,7 +305,7 @@ def send_kill(pid, start=None, marker=None):
         if marker is not None:
             try:
                 env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-            except (FileNotFoundError, ProcessLookupError):
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
                 return
             if b'STOOP_PROOF_RUN_ID=' + marker.encode() not in env:
                 return
@@ -268,6 +318,7 @@ def send_kill(pid, start=None, marker=None):
 
 
 def cleanup_run(label, marker, proc, tracked, mount_ids):
+    track_descendants(tracked)
     if proc is not None and proc.poll() is None:
         proc.kill()
     for pid in marked_pids(marker):
@@ -295,6 +346,10 @@ def cleanup_run(label, marker, proc, tracked, mount_ids):
         state = teardown_state(marker, tracked)
         if not any(state):
             return
+        for pid in state[0]:
+            send_kill(pid, marker=marker)
+        for pid in state[1]:
+            send_kill(pid, start=tracked[pid])
         if time.monotonic() >= deadline:
             fail(label, f'scratch cleanup failed; marked={state[0]}, '
                         f'tracked={state[1]}, mounts={state[2]}')
@@ -365,17 +420,19 @@ def run_case(label, store, expect_record):
     env['STOOP_STORE'] = str(store)
     log = scratch / f'{label}.log'
     proc = None
+    tracked = {}
+    tracked_runs.append(tracked)
     try:
         with log.open('wb') as output:
             proc = subprocess.Popen(command('ci', 'repeat'), cwd=root, env=env,
                                     stdin=subprocess.DEVNULL, stdout=output,
                                     stderr=subprocess.STDOUT)
-            result = proc.wait(timeout=90)
+            result = wait_process(proc, tracked, 90)
         text = log_text(log)
         print(f'--- {label} exit={result}\n{text}', end='', flush=True)
         if result != 0:
             fail(label, f'stoop exited {result}')
-        wait_clean(label, marker, {}, time.monotonic())
+        wait_clean(label, marker, tracked, time.monotonic())
         if expect_record:
             if not re.search(r'^stoop: recorded [0-9]+ inputs for ci$', text, re.MULTILINE):
                 fail(label, 'missing recorded proof')
@@ -384,7 +441,7 @@ def run_case(label, store, expect_record):
             fail(label, 'expected a skip without starting the workload')
         assert_manifest(label, before)
     finally:
-        cleanup_run(label, marker, proc, {}, set())
+        cleanup_run(label, marker, proc, tracked, set())
 
 
 def descendants(table, pid):
@@ -405,6 +462,7 @@ def signal_case(label, sig, fault=False):
     log = scratch / f'{label}.log'
     proc = None
     tracked = {}
+    tracked_runs.append(tracked)
     mount_ids = set()
     try:
         with log.open('wb') as output:
@@ -413,6 +471,7 @@ def signal_case(label, sig, fault=False):
                                     stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 60
             while not ready.exists():
+                track_descendants(tracked)
                 if proc.poll() is not None:
                     fail(label, f'stoop exited {proc.returncode} before readiness\n{log_text(log)}')
                 if time.monotonic() >= deadline:
@@ -442,14 +501,14 @@ def signal_case(label, sig, fault=False):
                 fail(label, 'command parent exited before shutdown')
             if b'__fuse_guard' not in guard_args:
                 fail(label, f'command parent is not __fuse_guard: {guard_args!r}')
-            tracked = {pid: table[pid][3] for pid in tree if pid in table}
+            tracked.update({pid: table[pid][3] for pid in tree if pid in table})
             print(f'{label}: mount_id={mounts[0][0]} guard={guard} setsid={grandchild}', flush=True)
+            started = time.monotonic()
             if sig is None:
                 release.write_text('release\n', encoding='utf-8')
             else:
                 os.kill(proc.pid, sig)
-            started = time.monotonic()
-            proc.wait(timeout=20)
+            wait_process(proc, tracked, 20)
             if sig is None and proc.returncode != 0:
                 fail(label, f'normal exit returned {proc.returncode}')
             if sig is not None and proc.returncode == 0:
@@ -459,6 +518,7 @@ def signal_case(label, sig, fault=False):
                 # the same deadline used by the positive teardown checker.
                 deadline = started + 20
                 while time.monotonic() < deadline:
+                    track_descendants(tracked)
                     info = process_info(grandchild)
                     if info is None or info[0] == 'Z' or info[3] != tracked[grandchild]:
                         fail(label, 'fault control did not leave the setsid grandchild alive')
@@ -492,21 +552,23 @@ def exit_status_case():
     env, marker = environment(label)
     log = scratch / f'{label}.log'
     proc = None
+    tracked = {}
+    tracked_runs.append(tracked)
     try:
         with log.open('wb') as output:
             proc = subprocess.Popen(command(label, 'exit37'), cwd=root, env=env,
                                     stdin=subprocess.DEVNULL, stdout=output,
                                     stderr=subprocess.STDOUT)
-            result = proc.wait(timeout=90)
+            result = wait_process(proc, tracked, 90)
         text = log_text(log)
         print(f'--- {label} exit={result}\n{text}', end='', flush=True)
         require_workload(label, text, {'exit37': 1})
         if result != 37:
             fail(label, f'expected 37, got {result}')
-        wait_clean(label, marker, {}, time.monotonic())
+        wait_clean(label, marker, tracked, time.monotonic())
         assert_manifest(label, before)
     finally:
-        cleanup_run(label, marker, proc, {}, set())
+        cleanup_run(label, marker, proc, tracked, set())
 
 
 try:
@@ -542,9 +604,13 @@ finally:
     mounts = host_mounts()
     remaining = {marker: sorted(marked_pids(marker)) for marker in markers}
     remaining = {marker: pids for marker, pids in remaining.items() if pids}
-    if mounts or remaining:
-        print(f'FAIL scratch retained at {scratch}: mounts={mounts}, processes={remaining}',
-              file=sys.stderr, flush=True)
+    for tracked in tracked_runs:
+        track_descendants(tracked)
+        reap_orphans(tracked)
+    remaining_tracked = sorted({pid for tracked in tracked_runs for pid in live_tracked(tracked)})
+    if mounts or remaining or remaining_tracked:
+        print(f'FAIL scratch retained at {scratch}: mounts={mounts}, processes={remaining}, '
+              f'tracked={remaining_tracked}', file=sys.stderr, flush=True)
         raise SystemExit(1)
     shutil.rmtree(scratch)
 PY
