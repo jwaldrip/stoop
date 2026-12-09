@@ -1,0 +1,940 @@
+use super::auth::{self, Exchange};
+use crate::overlay::{Bind, Endpoint, Host, Running, Server};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const INVALID: u32 = 0xc000000d;
+const LOGON_FAILURE: u32 = 0xc000006d;
+const MORE: u32 = 0xc0000016;
+const NOT_SUPPORTED: u32 = 0xc00000bb;
+const SESSION_DELETED: u32 = 0xc0000203;
+
+pub struct SmbServer;
+struct Shared {
+    stop: AtomicBool,
+    host: Arc<dyn Host>,
+    secret: String,
+    clients: Mutex<HashMap<u64, TcpStream>>,
+    guid: [u8; 16],
+    next_client: std::sync::atomic::AtomicU64,
+    locks: Arc<super::locks::Locks>,
+}
+struct SmbRunning {
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Server for SmbServer {
+    fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
+        let port = match bind {
+            Bind::Loopback { port } => port.unwrap_or(0),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SMB requires TCP loopback",
+                ))
+            }
+        };
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let mut random = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("random generator failed"))?;
+        let secret: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let mut guid = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut guid)
+            .map_err(|_| io::Error::other("random generator failed"))?;
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            host,
+            secret: secret.clone(),
+            clients: Mutex::new(HashMap::new()),
+            guid,
+            next_client: std::sync::atomic::AtomicU64::new(1),
+            locks: Arc::new(super::locks::Locks::new()),
+        });
+        let state = Arc::clone(&shared);
+        let thread = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
+            while !state.stop.load(Ordering::Acquire) {
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        let _ = workers.swap_remove(index).join();
+                    } else {
+                        index += 1;
+                    }
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let Ok(handle) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut clients = state.clients.lock().unwrap();
+                        if state.stop.load(Ordering::Acquire) {
+                            let _ = handle.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        let id = state.next_client.fetch_add(1, Ordering::Relaxed);
+                        clients.insert(id, handle);
+                        drop(clients);
+                        let shared = Arc::clone(&state);
+                        workers.push(thread::spawn(move || {
+                            serve(stream, Arc::clone(&shared));
+                            if let Some(handle) = shared.clients.lock().unwrap().remove(&id) {
+                                let _ = handle.shutdown(Shutdown::Both);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Ok(Box::new(SmbRunning {
+            endpoint: Endpoint {
+                bind: Bind::Loopback { port: Some(port) },
+                port: Some(port),
+                secret,
+            },
+            shared,
+            thread: Some(thread),
+        }))
+    }
+}
+impl Running for SmbRunning {
+    fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+    fn shutdown(&mut self) -> io::Result<()> {
+        self.shared.stop.store(true, Ordering::Release);
+        for (_, client) in self.shared.clients.lock().unwrap().drain() {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| io::Error::other("SMB listener panicked"))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for SmbRunning {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn le16(p: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(p.get(at..at + 2)?.try_into().ok()?))
+}
+fn le32(p: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(p.get(at..at + 4)?.try_into().ok()?))
+}
+fn le64(p: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(p.get(at..at + 8)?.try_into().ok()?))
+}
+fn put16(p: &mut [u8], at: usize, n: u16) {
+    p[at..at + 2].copy_from_slice(&n.to_le_bytes());
+}
+fn put32(p: &mut [u8], at: usize, n: u32) {
+    p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+fn put64(p: &mut [u8], at: usize, n: u64) {
+    p[at..at + 8].copy_from_slice(&n.to_le_bytes());
+}
+fn error_body() -> Vec<u8> {
+    vec![9, 0, 0, 0, 0, 0, 0, 0]
+}
+fn sign(packet: &mut [u8], key: &[u8]) {
+    packet[48..64].fill(0);
+    let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), packet);
+    packet[48..64].copy_from_slice(&digest.as_ref()[..16]);
+}
+fn signed(packet: &[u8], key: &[u8]) -> bool {
+    if packet.len() < 64 || le32(packet, 16).unwrap_or(0) & 8 == 0 {
+        return false;
+    }
+    let mut copy = packet.to_vec();
+    sign(&mut copy, key);
+    #[allow(deprecated)]
+    ring::constant_time::verify_slices_are_equal(&copy[48..64], &packet[48..64]).is_ok()
+}
+struct Tree {
+    export: Option<u32>,
+    files: super::files::Files,
+}
+
+struct Connection {
+    negotiated: bool,
+    pending: Option<Exchange>,
+    session: u64,
+    client_guid: [u8; 16],
+    client_caps: u32,
+    client_security: u16,
+    client_dialects: Vec<u16>,
+    key: Option<[u8; 16]>,
+    trees: HashMap<u32, Tree>,
+    next_tree: u32,
+    locks: Arc<super::locks::Locks>,
+    credits: u32,
+}
+impl Connection {
+    fn new(locks: Arc<super::locks::Locks>) -> Self {
+        Self {
+            negotiated: false,
+            pending: None,
+            session: 0,
+            client_guid: [0; 16],
+            client_caps: 0,
+            client_security: 0,
+            client_dialects: Vec::new(),
+            key: None,
+            trees: HashMap::new(),
+            next_tree: 1,
+            locks,
+            credits: 1,
+        }
+    }
+    fn request(&mut self, raw: &[u8], shared: &Shared) -> io::Result<Vec<u8>> {
+        if raw.len() < 64 || &raw[..4] != b"\xfeSMB" || le16(raw, 4) != Some(64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid SMB header",
+            ));
+        }
+        let command = le16(raw, 12).unwrap();
+        let flags = le32(raw, 16).unwrap();
+        if flags & 1 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected SMB response",
+            ));
+        }
+        let session = le64(raw, 40).unwrap();
+        if (command != 0 && command != 1) || self.key.is_some() {
+            let Some(key) = self.key else {
+                return Ok(response(
+                    raw,
+                    SESSION_DELETED,
+                    &error_body(),
+                    session,
+                    le32(raw, 36).unwrap(),
+                    None,
+                    0,
+                ));
+            };
+            if session != self.session || !signed(raw, &key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid SMB signature",
+                ));
+            }
+        }
+        let charge = u32::from(le16(raw, 6).unwrap_or(0).max(1));
+        let length = if matches!(command, 8 | 9) {
+            le32(raw, 68).unwrap_or(0)
+        } else {
+            0
+        };
+        if length > 65536 {
+            return Ok(response(
+                raw,
+                INVALID,
+                &error_body(),
+                session,
+                le32(raw, 36).unwrap(),
+                self.key.as_ref(),
+                0,
+            ));
+        }
+        if charge > self.credits || length > charge.saturating_mul(65536) {
+            return Ok(response(
+                raw,
+                INVALID,
+                &error_body(),
+                le64(raw, 40).unwrap(),
+                le32(raw, 36).unwrap(),
+                self.key.as_ref(),
+                0,
+            ));
+        }
+        self.credits -= charge;
+        let grant = u32::from(le16(raw, 14).unwrap_or(1))
+            .min(512u32.saturating_sub(self.credits))
+            .max(1);
+        self.credits += grant;
+        let body = &raw[64..];
+        let mut out_session = session;
+        let mut out_tree = le32(raw, 36).unwrap();
+        let (status, data) = match command {
+            0 => {
+                if self.negotiated || body.len() < 36 || le16(body, 0) != Some(36) {
+                    (INVALID, error_body())
+                } else {
+                    let count = le16(body, 2).unwrap() as usize;
+                    if count == 0
+                        || 36 + 2 * count > body.len()
+                        || !(0..count).any(|i| le16(body, 36 + 2 * i) == Some(0x0210))
+                    {
+                        (NOT_SUPPORTED, error_body())
+                    } else {
+                        self.negotiated = true;
+                        self.client_security = le16(body, 4).unwrap();
+                        self.client_caps = le32(body, 8).unwrap();
+                        self.client_guid.copy_from_slice(&body[12..28]);
+                        self.client_dialects = (0..count)
+                            .map(|i| le16(body, 36 + 2 * i).unwrap())
+                            .collect();
+                        let hint = auth::hint();
+                        let mut b = vec![0u8; 64];
+                        put16(&mut b, 0, 65);
+                        put16(&mut b, 2, 3);
+                        put16(&mut b, 4, 0x0210);
+                        b[8..24].copy_from_slice(&shared.guid);
+                        put32(&mut b, 28, 65536);
+                        put32(&mut b, 32, 65536);
+                        put32(&mut b, 36, 65536);
+                        put16(&mut b, 56, 128);
+                        put16(&mut b, 58, hint.len() as u16);
+                        b.extend(hint);
+                        (0, b)
+                    }
+                }
+            }
+            1 => {
+                if !self.negotiated || body.len() < 24 || le16(body, 0) != Some(25) || body[2] != 0
+                {
+                    (INVALID, error_body())
+                } else {
+                    let off = le16(body, 12).unwrap() as usize;
+                    let n = le16(body, 14).unwrap() as usize;
+                    if off < 88 || off.checked_add(n).is_none_or(|end| end > raw.len()) {
+                        (INVALID, error_body())
+                    } else if session == 0 && self.pending.is_none() && self.key.is_none() {
+                        match Exchange::start(&raw[off..off + n]) {
+                            Ok((exchange, token)) => {
+                                let mut bytes = [0u8; 8];
+                                SystemRandom::new()
+                                    .fill(&mut bytes)
+                                    .map_err(|_| io::Error::other("random generator failed"))?;
+                                self.session = u64::from_le_bytes(bytes).max(1);
+                                out_session = self.session;
+                                self.pending = Some(exchange);
+                                (MORE, session_reply(&token))
+                            }
+                            Err(_) => (LOGON_FAILURE, error_body()),
+                        }
+                    } else if session == self.session
+                        && self.pending.is_some()
+                        && self.key.is_none()
+                    {
+                        match self
+                            .pending
+                            .take()
+                            .unwrap()
+                            .finish(&raw[off..off + n], &shared.secret)
+                        {
+                            Ok((key, token)) => {
+                                self.key = Some(key);
+                                (0, session_reply(&token))
+                            }
+                            Err(_) => (LOGON_FAILURE, error_body()),
+                        }
+                    } else {
+                        (LOGON_FAILURE, error_body())
+                    }
+                }
+            }
+            3 => {
+                if body.len() < 8 || le16(body, 0) != Some(9) {
+                    (INVALID, error_body())
+                } else {
+                    let off = le16(body, 4).unwrap() as usize;
+                    let n = le16(body, 6).unwrap() as usize;
+                    if off < 72
+                        || off.checked_add(n).is_none_or(|end| end > raw.len())
+                        || !n.is_multiple_of(2)
+                    {
+                        (INVALID, error_body())
+                    } else {
+                        let words: Vec<u16> = raw[off..off + n]
+                            .chunks_exact(2)
+                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                            .collect();
+                        let Ok(path) = String::from_utf16(&words) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid share name",
+                            ));
+                        };
+                        let parts: Vec<_> = path.split('\\').collect();
+                        let share = parts.last().copied().unwrap_or("");
+                        let lower = share.to_ascii_lowercase();
+                        let export = if lower == "ovnfs" {
+                            Some(0)
+                        } else {
+                            lower
+                                .strip_prefix("ovnfs-")
+                                .and_then(|n| n.parse::<u32>().ok())
+                                .filter(|&n| n > 0 && super::share_name(n) == lower)
+                        };
+                        let ipc = share.eq_ignore_ascii_case("IPC$");
+                        if parts.len() != 4
+                            || !parts[0].is_empty()
+                            || !parts[1].is_empty()
+                            || parts[2].is_empty()
+                            || (!ipc && export.is_none_or(|n| n >= shared.host.export_count()))
+                        {
+                            (0xc00000cc, error_body())
+                        } else {
+                            let Some(next) = self.next_tree.checked_add(1) else {
+                                return Err(io::Error::other("SMB tree identifier exhausted"));
+                            };
+                            out_tree = self.next_tree;
+                            self.next_tree = next;
+                            self.trees.insert(
+                                out_tree,
+                                Tree {
+                                    export: if ipc { None } else { export },
+                                    files: super::files::Files::new(
+                                        Arc::clone(&self.locks),
+                                        Arc::clone(&shared.host),
+                                    ),
+                                },
+                            );
+                            let mut b = vec![0; 16];
+                            put16(&mut b, 0, 16);
+                            b[2] = if ipc { 2 } else { 1 };
+                            put32(&mut b, 12, 0x001f01ff);
+                            (0, b)
+                        }
+                    }
+                }
+            }
+            4 => {
+                if body.len() < 4 || le16(body, 0) != Some(4) {
+                    (INVALID, error_body())
+                } else if self.trees.remove(&out_tree).is_some() {
+                    (0, vec![4, 0, 0, 0])
+                } else {
+                    (0xc00000c9, error_body())
+                }
+            }
+            11 if matches!(
+                le32(body, 4),
+                Some(0x00140204 | 0x001401fc | 0x00060194 | 0x000601b0)
+            ) =>
+            {
+                if !self.trees.contains_key(&out_tree) {
+                    (0xc00000c9, error_body())
+                } else if body.len() < 56 || le16(body, 0) != Some(57) || le32(body, 48) != Some(1)
+                {
+                    (INVALID, error_body())
+                } else {
+                    let code = le32(body, 4).unwrap();
+                    if le64(body, 8) != Some(u64::MAX) || le64(body, 16) != Some(u64::MAX) {
+                        (INVALID, error_body())
+                    } else if code == 0x001401fc {
+                        (NOT_SUPPORTED, error_body())
+                    } else if code == 0x00060194 || code == 0x000601b0 {
+                        (0xc000019c, error_body())
+                    } else {
+                        let offset = le32(body, 24).unwrap() as usize;
+                        let count = le32(body, 28).unwrap() as usize;
+                        let max = le32(body, 44).unwrap() as usize;
+                        if offset < 120
+                            || offset.checked_add(count).is_none_or(|end| end > raw.len())
+                            || count < 24
+                        {
+                            (INVALID, error_body())
+                        } else {
+                            let input = &raw[offset..offset + count];
+                            let dialects = le16(input, 22).unwrap() as usize;
+                            let valid = count == 24 + 2 * dialects
+                                && le32(input, 0) == Some(self.client_caps)
+                                && input[4..20] == self.client_guid
+                                && le16(input, 20) == Some(self.client_security)
+                                && dialects == self.client_dialects.len()
+                                && (0..dialects).all(|i| {
+                                    le16(input, 24 + 2 * i) == Some(self.client_dialects[i])
+                                });
+                            if !valid {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "negotiate validation mismatch",
+                                ));
+                            }
+                            if max < 24 {
+                                (0xc0000023, error_body())
+                            } else {
+                                let mut b = vec![0; 72];
+                                put16(&mut b, 0, 49);
+                                put32(&mut b, 4, code);
+                                put64(&mut b, 8, u64::MAX);
+                                put64(&mut b, 16, u64::MAX);
+                                put32(&mut b, 32, 112);
+                                put32(&mut b, 36, 24);
+                                b[52..68].copy_from_slice(&shared.guid);
+                                put16(&mut b, 68, 3);
+                                put16(&mut b, 70, 0x0210);
+                                (0, b)
+                            }
+                        }
+                    }
+                }
+            }
+            5..=11 | 14 | 16 | 17 => match self.trees.get_mut(&out_tree) {
+                Some(Tree {
+                    export: Some(export),
+                    files,
+                }) => match files.dispatch(command, raw, *export, shared.host.as_ref()) {
+                    Ok(body) => (0, body),
+                    Err(status) => (status, error_body()),
+                },
+                Some(_) => (NOT_SUPPORTED, error_body()),
+                None => (0xc00000c9, error_body()),
+            },
+            13 => (0, vec![4, 0, 0, 0]),
+            15 => (NOT_SUPPORTED, error_body()),
+            _ => (NOT_SUPPORTED, error_body()),
+        };
+        Ok(response(
+            raw,
+            status,
+            &data,
+            out_session,
+            out_tree,
+            if status == 0 || command != 1 {
+                self.key.as_ref()
+            } else {
+                None
+            },
+            grant as u16,
+        ))
+    }
+}
+fn session_reply(token: &[u8]) -> Vec<u8> {
+    let mut b = vec![0; 8];
+    put16(&mut b, 0, 9);
+    if !token.is_empty() {
+        put16(&mut b, 4, 72);
+        put16(&mut b, 6, token.len() as u16);
+        b.extend_from_slice(token);
+    }
+    b
+}
+fn response(
+    request: &[u8],
+    status: u32,
+    data: &[u8],
+    session: u64,
+    tree: u32,
+    key: Option<&[u8; 16]>,
+    credits: u16,
+) -> Vec<u8> {
+    let mut out = vec![0u8; 64];
+    out[..4].copy_from_slice(b"\xfeSMB");
+    put16(&mut out, 4, 64);
+    put16(&mut out, 6, le16(request, 6).unwrap_or(1));
+    put32(&mut out, 8, status);
+    put16(&mut out, 12, le16(request, 12).unwrap());
+    put16(&mut out, 14, credits);
+    put32(&mut out, 16, 1 | if key.is_some() { 8 } else { 0 });
+    put64(&mut out, 24, le64(request, 24).unwrap());
+    put32(&mut out, 36, tree);
+    put64(&mut out, 40, session);
+    out.extend_from_slice(data);
+    if let Some(k) = key {
+        sign(&mut out, k);
+    }
+    out
+}
+enum WaitKind {
+    Lock {
+        node: crate::overlay::Node,
+        owner: u64,
+        elements: Vec<super::locks::Element>,
+    },
+    Notify {
+        generation: u64,
+        export: u32,
+        directory: String,
+        filter: u32,
+        tree: bool,
+    },
+}
+struct WaitRequest {
+    message: u64,
+    async_id: u64,
+    request: Vec<u8>,
+    key: [u8; 16],
+    kind: WaitKind,
+    canceled: Arc<AtomicBool>,
+}
+struct PendingSet {
+    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    workers: Vec<JoinHandle<()>>,
+}
+impl Drop for PendingSet {
+    fn drop(&mut self) {
+        for value in self.entries.lock().unwrap().values() {
+            value.store(true, Ordering::Release);
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+fn mark_async(packet: &mut [u8], async_id: u64, key: &[u8; 16]) {
+    put32(packet, 16, 1 | 2 | 8);
+    put64(packet, 32, async_id);
+    sign(packet, key);
+}
+fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    let n = data.len();
+    if n > 0xffffff {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SMB response too large",
+        ));
+    }
+    stream.write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])?;
+    stream.write_all(data)
+}
+fn wait_request(
+    wait: WaitRequest,
+    shared: Arc<Shared>,
+    output: Arc<Mutex<TcpStream>>,
+    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+) {
+    let (status, body) = loop {
+        if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+            break (0xc0000120, error_body());
+        }
+        match &wait.kind {
+            WaitKind::Notify {
+                generation,
+                export,
+                directory,
+                filter,
+                tree,
+            } if shared
+                .locks
+                .matches(*generation, *export, directory, *filter, *tree) =>
+            {
+                break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            WaitKind::Lock {
+                node,
+                owner,
+                elements,
+            } => {
+                let _guard = shared.locks.namespace.lock().unwrap();
+                if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+                    break (0xc0000120, error_body());
+                }
+                if !shared.locks.owns(*node, *owner) {
+                    break (0xc0000128, error_body());
+                }
+                match shared.locks.apply(*node, *owner, elements) {
+                    Ok(()) => {
+                        break (0, vec![4, 0, 0, 0]);
+                    }
+                    Err(0xc0000055) => {}
+                    Err(status) => break (status, error_body()),
+                }
+            }
+            _ => {}
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let session = le64(&wait.request, 40).unwrap();
+    let mut reply = response(&wait.request, status, &body, session, 0, Some(&wait.key), 0);
+    mark_async(&mut reply, wait.async_id, &wait.key);
+    let _ = send_frame(&mut output.lock().unwrap(), &reply);
+    entries.lock().unwrap().remove(&wait.message);
+}
+fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
+    let mut connection = Connection::new(Arc::clone(&shared.locks));
+    let Ok(output_stream) = stream.try_clone() else {
+        return;
+    };
+    let _ = output_stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let output = Arc::new(Mutex::new(output_stream));
+    let mut pending = PendingSet {
+        entries: Arc::new(Mutex::new(HashMap::new())),
+        workers: Vec::new(),
+    };
+    while !shared.stop.load(Ordering::Acquire) {
+        let mut i = 0;
+        while i < pending.workers.len() {
+            if pending.workers[i].is_finished() {
+                let _ = pending.workers.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+        let mut frame = [0u8; 4];
+        if stream.read_exact(&mut frame).is_err() {
+            break;
+        }
+        if frame[0] != 0 {
+            break;
+        }
+        let len = ((frame[1] as usize) << 16) | ((frame[2] as usize) << 8) | frame[3] as usize;
+        if !(64..=MAX_FRAME).contains(&len) {
+            break;
+        }
+        let mut packet = vec![0; len];
+        if stream.read_exact(&mut packet).is_err() {
+            break;
+        }
+        let mut spans = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let Some(header) = packet.get(pos..pos.saturating_add(64)) else {
+                return;
+            };
+            if &header[..4] != b"\xfeSMB"
+                || le16(header, 4) != Some(64)
+                || le32(header, 16).unwrap_or(1) & 1 != 0
+            {
+                return;
+            }
+            let next = le32(header, 20).unwrap() as usize;
+            let end = if next == 0 {
+                len
+            } else if next >= 64
+                && next.is_multiple_of(8)
+                && pos
+                    .checked_add(next)
+                    .and_then(|n| n.checked_add(64))
+                    .is_some_and(|n| n <= len)
+            {
+                pos + next
+            } else {
+                return;
+            };
+            spans.push((pos, end));
+            if next == 0 {
+                break;
+            }
+            pos = end;
+        }
+        if spans.len() == 1 && le16(&packet, 12) == Some(12) {
+            let Some(key) = connection.key else {
+                return;
+            };
+            if le64(&packet, 40) != Some(connection.session) || !signed(&packet, &key) {
+                return;
+            }
+            let _guard = shared.locks.namespace.lock().unwrap();
+            if let Some(cancel) = pending
+                .entries
+                .lock()
+                .unwrap()
+                .get(&le64(&packet, 24).unwrap())
+            {
+                cancel.store(true, Ordering::Release);
+            }
+            continue;
+        }
+        let standalone = spans.len() == 1;
+        let mut waits = Vec::new();
+        let mut responses = Vec::<Vec<u8>>::new();
+        let mut chain_session = 0;
+        let mut chain_tree = 0;
+        let mut chain_handle = None;
+        let mut chain_failed = false;
+        for (index, (start, end)) in spans.into_iter().enumerate() {
+            let original = &packet[start..end];
+            let generation = shared.locks.generation();
+            let related = le32(original, 16).unwrap() & 4 != 0;
+            let mut resolved = original.to_vec();
+            if related {
+                if index == 0 {
+                    return;
+                }
+                if let Some(key) = connection.key {
+                    if !signed(original, &key) {
+                        return;
+                    }
+                    put64(&mut resolved, 40, chain_session);
+                    put32(&mut resolved, 36, chain_tree);
+                    let at = match le16(&resolved, 12).unwrap() {
+                        6 | 7 | 10 | 11 | 14 => Some(72),
+                        8 | 9 | 17 => Some(80),
+                        16 => Some(88),
+                        _ => None,
+                    };
+                    if let (Some(at), Some(handle)) = (at, chain_handle) {
+                        if le64(&resolved, at) == Some(u64::MAX)
+                            && le64(&resolved, at + 8) == Some(u64::MAX)
+                        {
+                            put64(&mut resolved, at, handle);
+                            put64(&mut resolved, at + 8, handle);
+                        }
+                    }
+                    sign(&mut resolved, &key);
+                } else {
+                    return;
+                }
+            } else {
+                chain_failed = false;
+                chain_handle = None;
+            }
+            let mut reply = if related && chain_failed {
+                response(
+                    &resolved,
+                    INVALID,
+                    &error_body(),
+                    chain_session,
+                    chain_tree,
+                    connection.key.as_ref(),
+                    1,
+                )
+            } else {
+                let Ok(reply) = connection.request(&resolved, &shared) else {
+                    return;
+                };
+                reply
+            };
+            if standalone {
+                let command = le16(&resolved, 12).unwrap();
+                let status = le32(&reply, 8).unwrap();
+                let tree = le32(&resolved, 36).unwrap();
+                let kind = match (command, status, connection.trees.get(&tree)) {
+                    (
+                        10,
+                        0xc0000055,
+                        Some(Tree {
+                            export: Some(_),
+                            files,
+                        }),
+                    ) => match files.lock_plan(&resolved[64..]) {
+                        Ok((node, owner, elements, false)) => Some(WaitKind::Lock {
+                            node,
+                            owner,
+                            elements,
+                        }),
+                        _ => None,
+                    },
+                    (
+                        15,
+                        NOT_SUPPORTED,
+                        Some(Tree {
+                            export: Some(_),
+                            files,
+                        }),
+                    ) => match files.notify_node(&resolved[64..]) {
+                        Ok((export, directory, filter, tree)) => Some(WaitKind::Notify {
+                            generation,
+                            export,
+                            directory,
+                            filter,
+                            tree,
+                        }),
+                        Err(error) => {
+                            let credits = le16(&reply, 14).unwrap();
+                            reply = response(
+                                &resolved,
+                                error,
+                                &error_body(),
+                                connection.session,
+                                tree,
+                                connection.key.as_ref(),
+                                credits,
+                            );
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let (Some(kind), Some(key)) = (kind, connection.key) {
+                    let message = le64(&resolved, 24).unwrap();
+                    let canceled = Arc::new(AtomicBool::new(false));
+                    let mut entries = pending.entries.lock().unwrap();
+                    if entries.contains_key(&message) {
+                        return;
+                    }
+                    entries.insert(message, Arc::clone(&canceled));
+                    drop(entries);
+                    let async_id = shared.locks.allocate();
+                    put32(&mut reply, 8, 0x103);
+                    mark_async(&mut reply, async_id, &key);
+                    waits.push(WaitRequest {
+                        message,
+                        async_id,
+                        request: resolved.clone(),
+                        key,
+                        kind,
+                        canceled,
+                    });
+                }
+            }
+            chain_session = le64(&reply, 40).unwrap();
+            chain_tree = le32(&reply, 36).unwrap();
+            let status = le32(&reply, 8).unwrap();
+            if status & 0xc0000000 == 0xc0000000 && status != MORE {
+                chain_failed = true;
+            }
+            if status == 0 && le16(&resolved, 12) == Some(5) && reply.len() >= 144 {
+                chain_handle = le64(&reply, 128);
+            }
+            responses.push(reply);
+        }
+        let mut out = Vec::new();
+        for i in 0..responses.len() {
+            let mut r = std::mem::take(&mut responses[i]);
+            if i + 1 < responses.len() {
+                let padded = (r.len() + 7) & !7;
+                r.resize(padded, 0);
+                put32(&mut r, 20, padded as u32);
+                if let Some(key) = connection.key {
+                    if le32(&r, 16).unwrap() & 8 != 0 {
+                        sign(&mut r, &key);
+                    }
+                }
+            }
+            out.extend(r);
+        }
+        if out.len() > 0xffffff {
+            break;
+        }
+        if send_frame(&mut output.lock().unwrap(), &out).is_err() {
+            break;
+        }
+        for wait in waits {
+            let state = Arc::clone(&shared);
+            let writer = Arc::clone(&output);
+            let entries = Arc::clone(&pending.entries);
+            pending.workers.push(thread::spawn(move || {
+                wait_request(wait, state, writer, entries)
+            }));
+        }
+    }
+}

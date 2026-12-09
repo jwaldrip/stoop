@@ -196,3 +196,4 @@ pub(crate) mod host_windows;
 mod recorder;
 #[cfg(unix)]
 pub(crate) mod trace_adapter;
+mod smb;
