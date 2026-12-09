@@ -511,6 +511,10 @@ fn loopback_session_and_io() {
     p16(&mut create, 44, 120);
     p16(&mut create, 46, name.len() as u16);
     create.extend(name);
+    let mut invalid_create = create.clone();
+    p32(&mut invalid_create, 40, 0x41);
+    assert_eq!(u32at(&c.call(5, &invalid_create), 8), 0xc000000d);
+    assert!(!host.root.join("sample.txt").exists());
     let r = c.call(5, &create);
     assert_eq!(u32at(&r, 8), 0);
     assert_eq!(r[66], 0);
@@ -644,6 +648,9 @@ fn loopback_session_and_io() {
     let r = c.call(8, &read);
     assert_eq!(u32at(&r, 8), 0);
     assert_eq!(&r[80..], b"hello");
+    p64(&mut read, 24, id + 1);
+    assert_eq!(u32at(&c.call(8, &read), 8), 0xc0000008);
+    p64(&mut read, 24, id);
     for (kind, class) in [
         (1, 4),
         (1, 5),
@@ -1028,5 +1035,71 @@ fn shared_open_and_delete_pending() {
     p64(&mut close, 16, held_id);
     assert_eq!(u32at(&b.call(6, &close), 8), 0);
     assert!(!host.root.join("shared.txt").exists());
+    let stale_name = utf16("stale.txt");
+    let mut stale_create = create[..56].to_vec();
+    p16(&mut stale_create, 46, stale_name.len() as u16);
+    stale_create.extend(stale_name);
+    let stale = a.call(5, &stale_create);
+    assert_eq!(u32at(&stale, 8), 0);
+    let stale_id = u64at(&stale, 128);
+    let mut disposition = vec![0; 32];
+    p16(&mut disposition, 0, 33);
+    disposition[2] = 1;
+    disposition[3] = 13;
+    p32(&mut disposition, 4, 1);
+    p16(&mut disposition, 8, 96);
+    p64(&mut disposition, 16, stale_id);
+    p64(&mut disposition, 24, stale_id);
+    disposition.push(1);
+    assert_eq!(u32at(&a.call(17, &disposition), 8), 0);
+    let stale_node = host
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, p)| **p == host.root.join("stale.txt"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    fs::rename(host.root.join("stale.txt"), host.root.join("old-stale.txt")).unwrap();
+    *host.entries.lock().unwrap().get_mut(&stale_node).unwrap() = host.root.join("old-stale.txt");
+    fs::write(host.root.join("stale.txt"), b"replacement").unwrap();
+    p64(&mut close, 8, stale_id);
+    p64(&mut close, 16, stale_id);
+    assert_eq!(u32at(&a.call(6, &close), 8), 0);
+    assert_eq!(
+        fs::read(host.root.join("stale.txt")).unwrap(),
+        b"replacement"
+    );
+    let replay_id = b.id;
+    assert_eq!(u32at(&b.call(13, &[4, 0, 0, 0]), 8), 0);
+    let mut replay = vec![0u8; 68];
+    replay[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut replay, 4, 64);
+    p16(&mut replay, 12, 13);
+    p16(&mut replay, 14, 4);
+    p32(&mut replay, 16, 8);
+    p64(&mut replay, 24, replay_id);
+    p32(&mut replay, 36, b.tree);
+    p64(&mut replay, 40, b.session);
+    p16(&mut replay, 64, 4);
+    signature(&mut replay, &b.key.unwrap());
+    b.stream.write_all(&[0, 0, 0, 68]).unwrap();
+    b.stream.write_all(&replay).unwrap();
+    let mut closed = [0];
+    assert_eq!(b.stream.read(&mut closed).unwrap(), 0);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn explicit_loopback_bind_uses_requested_address() {
+    let host = Arc::new(TempHost::new());
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut server = SmbServer::start(host, Bind::Address(address)).unwrap();
+    let Bind::Address(actual) = server.endpoint().bind else {
+        panic!("wrong bind kind");
+    };
+    assert_eq!(actual.ip(), address.ip());
+    assert_ne!(actual.port(), 0);
+    let _stream = TcpStream::connect(actual).unwrap();
     server.shutdown().unwrap();
 }

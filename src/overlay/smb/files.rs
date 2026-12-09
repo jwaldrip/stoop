@@ -171,6 +171,9 @@ impl Files {
     }
     fn open(&self, b: &[u8], offset: usize) -> Result<&Open, u32> {
         let id = get64(b, offset).ok_or(INVALID)?;
+        if get64(b, offset + 8) != Some(id) {
+            return Err(BAD_HANDLE);
+        }
         self.opened.get(&id).ok_or(BAD_HANDLE)
     }
     pub(super) fn dispatch(
@@ -181,6 +184,18 @@ impl Files {
         host: &dyn Host,
     ) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
+        let handle_offset = match command {
+            6 | 7 | 10 | 11 | 14 => Some(8),
+            8 | 9 | 17 => Some(16),
+            16 => Some(24),
+            _ => None,
+        };
+        if let Some(offset) = handle_offset {
+            let id = get64(b, offset).ok_or(INVALID)?;
+            if get64(b, offset + 8) != Some(id) {
+                return Err(BAD_HANDLE);
+            }
+        }
         match command {
             5 => self.create(raw, host, export),
             6 => {
@@ -321,7 +336,7 @@ impl Files {
             return Err(INVALID);
         }
         let count = get16(b, 2).ok_or(INVALID)? as usize;
-        if count == 0 || count > (b.len() - 24) / 24 {
+        if count == 0 || count > 128 || count > (b.len() - 24) / 24 {
             return Err(INVALID);
         }
         let owner = get64(b, 8).ok_or(INVALID)?;
@@ -628,6 +643,7 @@ impl Files {
                 }
                 manager.rebind(id, node);
                 o.node = node;
+                o.reparse = true;
                 manager.emit(o.export, &o.path, 0x4);
                 Vec::new()
             }
@@ -681,7 +697,13 @@ impl Files {
             }
         }
         if o.listing.is_none() || b[3] & 0x11 != 0 {
-            o.listing = Some(host.list(o.node, true).map_err(err)?);
+            let listing = host.list(o.node, true).map_err(err)?;
+            if listing.entries.len() > 65536
+                || listing.entries.iter().map(|e| e.name.len()).sum::<usize>() > 4 * 1024 * 1024
+            {
+                return Err(0xc000009a);
+            }
+            o.listing = Some(listing);
             o.cursor = 0;
         }
         let limit = (get32(b, 28).ok_or(INVALID)? as usize).min(65536);
@@ -1018,17 +1040,33 @@ impl Files {
                     target = node;
                 }
                 let name = parts[parts.len() - 1];
-                match host.lookup(target, OsStr::new(name)) {
-                    Ok(_) if data[0] == 0 => return Err(0xc0000035),
+                let flags = if b[3] == 65 {
+                    get32(data, 0).ok_or(INVALID)?
+                } else {
+                    u32::from(data[0])
+                };
+                if (b[3] == 65 && flags & !3 != 0) || (b[3] != 65 && flags > 1) {
+                    return Err(INVALID);
+                }
+                let destination = match host.lookup(target, OsStr::new(name)) {
+                    Ok(_) if flags & 1 == 0 => return Err(0xc0000035),
                     Ok(_) if b[3] == 11 => return Err(NOT_SUPPORTED),
                     Ok((node, _)) if !manager.can_replace(node) => return Err(0xc0000043),
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Ok((node, _)) => Some(node),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => return Err(err(e)),
-                }
+                };
                 if matches!(b[3], 10 | 65) {
                     if !same_link(host, o.parent, OsStr::new(&o.name), o.node) {
                         return Err(NO_FILE);
+                    }
+                    let current = match host.lookup(target, OsStr::new(name)) {
+                        Ok((node, _)) => Some(node),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(err(error)),
+                    };
+                    if current != destination {
+                        return Err(0xc0000022);
                     }
                     host.rename(o.parent, OsStr::new(&o.name), target, OsStr::new(name))
                         .map_err(err)?;
