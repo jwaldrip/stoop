@@ -284,6 +284,14 @@ fn main() {
         eprintln!("stoop: cannot repair a stale overlay mount: {error}");
         std::process::exit(1);
     }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("__overlay_windows_guard"))
+    {
+        std::process::exit(overlay::launch_windows::guard_main(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        ));
+    }
     let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();

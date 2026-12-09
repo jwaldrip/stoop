@@ -1,0 +1,37 @@
+name: Overlay Windows
+
+on:
+  push:
+    branches: [feat/overlay-s9-windows]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/overlay-windows.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/overlay/**'
+      - 'src/main.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/overlay-windows.yml'
+
+jobs:
+  windows-overlay:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Report Windows build
+        run: '[System.Environment]::OSVersion.Version | Format-List'
+      - name: Build launcher
+        # stoop: unwrapped, this builds and exercises the observer itself.
+        run: cargo build --locked --bin stoop
+      - name: Validate root selection
+        # stoop: unwrapped, observer self-tests must not be nested in another observer.
+        run: cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture

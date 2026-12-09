@@ -1,0 +1,1032 @@
+use super::{digest::*, server::SmbServer};
+use crate::overlay::{
+    Attr, Bind, DirEntry, Host, Kind, Listing, NewKind, Node, Server, SetAttr, Statfs,
+};
+use ring::hmac;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+struct TempHost {
+    root: PathBuf,
+    second: PathBuf,
+    entries: Mutex<HashMap<Node, PathBuf>>,
+    listed_with_attributes: std::sync::atomic::AtomicBool,
+}
+impl TempHost {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).unwrap();
+        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let root = std::env::temp_dir().join(format!("stoop-smb-{suffix}"));
+        fs::create_dir(&root).unwrap();
+        let second = std::env::temp_dir().join(format!("stoop-smb-{suffix}-extra"));
+        fs::create_dir(&second).unwrap();
+        Self {
+            root: root.clone(),
+            second: second.clone(),
+            entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
+            listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn path(&self, node: Node) -> io::Result<PathBuf> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+    fn intern(&self, path: PathBuf) -> Node {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((node, _)) = entries.iter().find(|(_, p)| **p == path) {
+            return *node;
+        }
+        let node = Node(entries.len() as u64 + 2);
+        entries.insert(node, path);
+        node
+    }
+    fn attr(&self, node: Node) -> io::Result<Attr> {
+        let meta = fs::symlink_metadata(self.path(node)?)?;
+        let kind = if meta.is_dir() {
+            Kind::Dir
+        } else if meta.is_symlink() {
+            Kind::Symlink
+        } else {
+            Kind::File
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        Ok(Attr {
+            kind,
+            mode: 0o666,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: meta.len(),
+            used: meta.len(),
+            rdev: (0, 0),
+            atime: meta.accessed().unwrap_or(modified),
+            mtime: modified,
+            ctime: modified,
+            birthtime: meta.created().ok(),
+            fileid: node.0,
+        })
+    }
+}
+impl Drop for TempHost {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+        fs::remove_dir_all(&self.second).unwrap();
+    }
+}
+impl Host for TempHost {
+    fn export_count(&self) -> u32 {
+        2
+    }
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        match export {
+            0 => Some(self.root.clone()),
+            1 => Some(self.second.clone()),
+            _ => None,
+        }
+    }
+    fn root(&self, export: u32) -> Node {
+        assert!(export < 2);
+        Node(u64::from(export) + 1)
+    }
+    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        let path = self.path(dir)?.join(name);
+        fs::symlink_metadata(&path)?;
+        let node = self.intern(path);
+        Ok((node, self.attr(node)?))
+    }
+    fn getattr(&self, n: Node) -> io::Result<Attr> {
+        self.attr(n)
+    }
+    fn setattr(&self, n: Node, s: &SetAttr) -> io::Result<Attr> {
+        if let Some(size) = s.size {
+            OpenOptions::new()
+                .write(true)
+                .open(self.path(n)?)?
+                .set_len(size)?;
+        }
+        self.attr(n)
+    }
+    fn readlink(&self, n: Node) -> io::Result<OsString> {
+        Ok(fs::read_link(self.path(n)?)?.into_os_string())
+    }
+    fn read(&self, n: Node, off: u64, b: &mut [u8]) -> io::Result<(usize, bool)> {
+        let mut file = fs::File::open(self.path(n)?)?;
+        file.seek(SeekFrom::Start(off))?;
+        let count = file.read(b)?;
+        Ok((count, off + count as u64 >= file.metadata()?.len()))
+    }
+    fn write(&self, n: Node, off: u64, b: &[u8]) -> io::Result<Attr> {
+        let mut file = OpenOptions::new().write(true).open(self.path(n)?)?;
+        file.seek(SeekFrom::Start(off))?;
+        file.write_all(b)?;
+        self.attr(n)
+    }
+    fn create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+    ) -> io::Result<(Node, Attr)> {
+        let path = self.path(dir)?.join(name);
+        match kind {
+            NewKind::File { .. } => {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(exclusive)
+                    .create(!exclusive)
+                    .open(&path)?;
+            }
+            NewKind::Dir { .. } => fs::create_dir(&path)?,
+            #[cfg(unix)]
+            NewKind::Symlink { target } => std::os::unix::fs::symlink(target, &path)?,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        }
+        let node = self.intern(path);
+        Ok((node, self.attr(node)?))
+    }
+    fn remove(&self, dir: Node, name: &OsStr, is_dir: bool) -> io::Result<()> {
+        let path = self.path(dir)?.join(name);
+        if is_dir {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+    fn rename(&self, from: Node, name: &OsStr, to: Node, new_name: &OsStr) -> io::Result<()> {
+        let old = self.path(from)?.join(name);
+        let new = self.path(to)?.join(new_name);
+        fs::rename(&old, &new)?;
+        for path in self.entries.lock().unwrap().values_mut() {
+            if let Ok(suffix) = path.strip_prefix(&old) {
+                *path = if suffix.as_os_str().is_empty() {
+                    new.clone()
+                } else {
+                    new.join(suffix)
+                };
+            }
+        }
+        Ok(())
+    }
+    fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        fs::hard_link(self.path(n)?, self.path(dir)?.join(name))?;
+        self.attr(n)
+    }
+    fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
+        if with_attrs {
+            self.listed_with_attributes
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(self.path(dir)?)? {
+            let entry = entry?;
+            let node = self.intern(entry.path());
+            let attr = self.attr(node)?;
+            entries.push(DirEntry {
+                name: entry.file_name(),
+                node,
+                kind: attr.kind,
+                attr: with_attrs.then_some(attr),
+            });
+        }
+        Ok(Arc::new(Listing { entries }))
+    }
+    fn statfs(&self) -> io::Result<Statfs> {
+        Ok(Statfs::default())
+    }
+}
+fn p16(b: &mut [u8], i: usize, v: u16) {
+    b[i..i + 2].copy_from_slice(&v.to_le_bytes())
+}
+fn p32(b: &mut [u8], i: usize, v: u32) {
+    b[i..i + 4].copy_from_slice(&v.to_le_bytes())
+}
+fn p64(b: &mut [u8], i: usize, v: u64) {
+    b[i..i + 8].copy_from_slice(&v.to_le_bytes())
+}
+fn u32at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn u64at(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+fn utf16(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+fn der(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if bytes.len() < 128 {
+        out.push(bytes.len() as u8);
+    } else if bytes.len() < 256 {
+        out.extend([0x81, bytes.len() as u8]);
+    } else {
+        out.extend([0x82, (bytes.len() >> 8) as u8, bytes.len() as u8]);
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+fn spnego_initial(token: &[u8]) -> Vec<u8> {
+    let mechanism = [0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 2, 10];
+    let mut fields = der(0xa0, &der(0x30, &der(6, &mechanism)));
+    fields.extend(der(0xa2, &der(4, token)));
+    let mut body = der(6, &[0x2b, 6, 1, 5, 5, 2]);
+    body.extend(der(0xa0, &der(0x30, &fields)));
+    der(0x60, &body)
+}
+fn spnego_reply(token: &[u8]) -> Vec<u8> {
+    der(0xa1, &der(0x30, &der(0xa2, &der(4, token))))
+}
+
+fn field(b: &[u8], i: usize) -> &[u8] {
+    let n = u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as usize;
+    let start = u32at(b, i + 4) as usize;
+    &b[start..start + n]
+}
+fn put_field(b: &mut Vec<u8>, i: usize, v: &[u8]) {
+    let pos = b.len() as u32;
+    p16(b, i, v.len() as u16);
+    p16(b, i + 2, v.len() as u16);
+    p32(b, i + 4, pos);
+    b.extend_from_slice(v)
+}
+fn signature(b: &mut [u8], key: &[u8]) {
+    b[48..64].fill(0);
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), b);
+    b[48..64].copy_from_slice(&tag.as_ref()[..16])
+}
+struct Client {
+    stream: TcpStream,
+    session: u64,
+    tree: u32,
+    key: Option<[u8; 16]>,
+    id: u64,
+}
+impl Client {
+    fn call(&mut self, command: u16, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 64];
+        p[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut p, 4, 64);
+        p16(&mut p, 12, command);
+        p16(&mut p, 14, 4);
+        p64(&mut p, 24, self.id);
+        self.id += 1;
+        p32(&mut p, 36, self.tree);
+        p64(&mut p, 40, self.session);
+        if self.key.is_some() && command != 1 {
+            p32(&mut p, 16, 8)
+        }
+        p.extend_from_slice(body);
+        if let Some(key) = self.key {
+            if command != 1 {
+                signature(&mut p, &key)
+            }
+        }
+        let n = p.len();
+        self.stream
+            .write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+            .unwrap();
+        self.stream.write_all(&p).unwrap();
+        let mut h = [0; 4];
+        self.stream
+            .read_exact(&mut h)
+            .unwrap_or_else(|e| panic!("SMB command {command}: {e}"));
+        let n = ((h[1] as usize) << 16) | ((h[2] as usize) << 8) | h[3] as usize;
+        let mut out = vec![0; n];
+        self.stream.read_exact(&mut out).unwrap();
+        if let Some(key) = self.key {
+            let actual = out[48..64].to_vec();
+            let mut copy = out.clone();
+            signature(&mut copy, &key);
+            assert_eq!(actual, copy[48..64]);
+        }
+        out
+    }
+    fn setup(&mut self, password: &str) -> bool {
+        let mut n = vec![0u8; 38];
+        p16(&mut n, 0, 36);
+        p16(&mut n, 2, 1);
+        p16(&mut n, 36, 0x0210);
+        assert_eq!(u32at(&self.call(0, &n), 8), 0);
+        let mut token = vec![0u8; 32];
+        token[..8].copy_from_slice(b"NTLMSSP\0");
+        p32(&mut token, 8, 1);
+        p32(&mut token, 12, 0x00880211);
+        let token = spnego_initial(&token);
+        let mut b = vec![0u8; 24];
+        p16(&mut b, 0, 25);
+        p16(&mut b, 12, 88);
+        p16(&mut b, 14, token.len() as u16);
+        b.extend(token);
+        let r = self.call(1, &b);
+        assert_eq!(u32at(&r, 8), 0xc0000016);
+        self.session = u64at(&r, 40);
+        let offset = r.windows(8).position(|w| w == b"NTLMSSP\0").unwrap();
+        let challenge = &r[offset..];
+        let mut blob = vec![0; 28];
+        blob[0] = 1;
+        blob[1] = 1;
+        blob[16..24].copy_from_slice(b"client12");
+        blob.extend_from_slice(field(challenge, 40));
+        blob.extend_from_slice(&[0; 4]);
+        let key = ntlmv2_key(password, "ovnfs", "WORKGROUP");
+        let mut proof_input = challenge[24..32].to_vec();
+        proof_input.extend_from_slice(&blob);
+        let proof = hmac_md5(&key, &proof_input);
+        let mut nt = proof.to_vec();
+        nt.extend(blob);
+        let sessionkey = hmac_md5(&key, &proof);
+        let mut a = vec![0; 64];
+        a[..8].copy_from_slice(b"NTLMSSP\0");
+        p32(&mut a, 8, 3);
+        p32(&mut a, 60, u32at(challenge, 20));
+        for (i, v) in [
+            vec![],
+            nt,
+            utf16("WORKGROUP"),
+            utf16("ovnfs"),
+            utf16("CLIENT"),
+            vec![],
+        ]
+        .iter()
+        .enumerate()
+        {
+            put_field(&mut a, 12 + 8 * i, v)
+        }
+        let a = spnego_reply(&a);
+        let mut b = vec![0; 24];
+        p16(&mut b, 0, 25);
+        p16(&mut b, 12, 88);
+        p16(&mut b, 14, a.len() as u16);
+        b.extend(a);
+        let out = self.call(1, &b);
+        if u32at(&out, 8) != 0 {
+            return false;
+        }
+        let sig = out[48..64].to_vec();
+        let mut copy = out.clone();
+        signature(&mut copy, &sessionkey);
+        assert_eq!(sig, copy[48..64]);
+        self.key = Some(sessionkey);
+        true
+    }
+}
+fn receive_async(client: &mut Client) -> Vec<u8> {
+    let mut header = [0u8; 4];
+    client.stream.read_exact(&mut header).unwrap();
+    let len = (header[1] as usize) << 16 | (header[2] as usize) << 8 | header[3] as usize;
+    let mut packet = vec![0; len];
+    client.stream.read_exact(&mut packet).unwrap();
+    let expected = packet[48..64].to_vec();
+    let mut copy = packet.clone();
+    signature(&mut copy, &client.key.unwrap());
+    assert_eq!(expected, copy[48..64]);
+    assert_eq!(u32at(&packet, 16) & 3, 3);
+    packet
+}
+fn cancel(client: &mut Client, message: u64, async_id: u64) {
+    let mut packet = vec![0u8; 68];
+    packet[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut packet, 4, 64);
+    p16(&mut packet, 12, 12);
+    p32(&mut packet, 16, 10);
+    p64(&mut packet, 24, message);
+    p64(&mut packet, 32, async_id);
+    p64(&mut packet, 40, client.session);
+    p16(&mut packet, 64, 4);
+    signature(&mut packet, &client.key.unwrap());
+    client.stream.write_all(&[0, 0, 0, 68]).unwrap();
+    client.stream.write_all(&packet).unwrap();
+}
+
+#[test]
+fn loopback_session_and_io() {
+    let host = Arc::new(TempHost::new());
+    let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let new_client = || {
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        }
+    };
+    let mut wrong = new_client();
+    assert!(!wrong.setup("incorrect"));
+    drop(wrong);
+    let mut c = new_client();
+    assert!(c.setup(&endpoint.secret));
+    let invalid_name = utf16("\\\\localhost\\ovnfs-2");
+    let mut invalid_tree = vec![0; 8];
+    p16(&mut invalid_tree, 0, 9);
+    p16(&mut invalid_tree, 4, 72);
+    p16(&mut invalid_tree, 6, invalid_name.len() as u16);
+    invalid_tree.extend(invalid_name);
+    assert_eq!(u32at(&c.call(3, &invalid_tree), 8), 0xc00000cc);
+    let extra_name = utf16("\\\\localhost\\OVNFS-1");
+    let mut extra_tree = vec![0; 8];
+    p16(&mut extra_tree, 0, 9);
+    p16(&mut extra_tree, 4, 72);
+    p16(&mut extra_tree, 6, extra_name.len() as u16);
+    extra_tree.extend(extra_name);
+    let extra = c.call(3, &extra_tree);
+    assert_eq!(u32at(&extra, 8), 0);
+    let base_tree = c.tree;
+    c.tree = u32at(&extra, 36);
+    let mut root_open = vec![0; 56];
+    p16(&mut root_open, 0, 57);
+    p32(&mut root_open, 24, 0x001f01ff);
+    p32(&mut root_open, 32, 7);
+    p32(&mut root_open, 36, 1);
+    p32(&mut root_open, 40, 1);
+    assert_eq!(u32at(&c.call(5, &root_open), 8), 0);
+    c.tree = base_tree;
+    let name = utf16("\\\\localhost\\ovnfs");
+    let mut tree = vec![0; 8];
+    p16(&mut tree, 0, 9);
+    p16(&mut tree, 4, 72);
+    p16(&mut tree, 6, name.len() as u16);
+    tree.extend(name);
+    let r = c.call(3, &tree);
+    assert_eq!(u32at(&r, 8), 0);
+    c.tree = u32at(&r, 36);
+    let mut ioctl = vec![0; 56];
+    p16(&mut ioctl, 0, 57);
+    p32(&mut ioctl, 4, 0x00140204);
+    p64(&mut ioctl, 8, u64::MAX);
+    p64(&mut ioctl, 16, u64::MAX);
+    p32(&mut ioctl, 24, 120);
+    p32(&mut ioctl, 28, 26);
+    p32(&mut ioctl, 44, 24);
+    p32(&mut ioctl, 48, 1);
+    let mut validation = vec![0; 26];
+    p16(&mut validation, 22, 1);
+    p16(&mut validation, 24, 0x0210);
+    ioctl.extend(validation);
+    let verified = c.call(11, &ioctl);
+    assert_eq!(u32at(&verified, 8), 0);
+    assert_eq!(&verified[134..136], &0x0210u16.to_le_bytes());
+    p32(&mut ioctl, 4, 0x001401fc);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc00000bb);
+    p32(&mut ioctl, 4, 0x00060194);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc000019c);
+    let old_tree = c.tree;
+    let ipc = utf16("\\\\localhost\\IPC$");
+    let mut tree = vec![0; 8];
+    p16(&mut tree, 0, 9);
+    p16(&mut tree, 4, 72);
+    p16(&mut tree, 6, ipc.len() as u16);
+    tree.extend(ipc);
+    let ipc = c.call(3, &tree);
+    assert_eq!(u32at(&ipc, 8), 0);
+    c.tree = u32at(&ipc, 36);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc000019c);
+    p32(&mut ioctl, 4, 0x0011c017);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc00000bb);
+    c.tree = old_tree;
+    let name = utf16("sample.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    create[3] = 9;
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let r = c.call(5, &create);
+    assert_eq!(u32at(&r, 8), 0);
+    assert_eq!(r[66], 0);
+    let id = u64at(&r, 128);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 5);
+    p64(&mut write, 16, id);
+    p64(&mut write, 24, id);
+    write.extend_from_slice(b"hello");
+    assert_eq!(u32at(&c.call(9, &write), 8), 0);
+    #[cfg(unix)]
+    {
+        let mut link_create = create[..56].to_vec();
+        let name = utf16("alias");
+        p16(&mut link_create, 46, name.len() as u16);
+        link_create.extend(name);
+        let link = c.call(5, &link_create);
+        assert_eq!(u32at(&link, 8), 0);
+        let link_id = u64at(&link, 128);
+        let target = utf16("sample.txt");
+        let mut reparse = vec![0u8; 20];
+        p32(&mut reparse, 0, 0xa000000c);
+        p16(&mut reparse, 4, (12 + target.len()) as u16);
+        p16(&mut reparse, 10, target.len() as u16);
+        p32(&mut reparse, 16, 1);
+        reparse.extend_from_slice(&target);
+        let mut request = vec![0u8; 56];
+        p16(&mut request, 0, 57);
+        p32(&mut request, 4, 0x000900a4);
+        p64(&mut request, 8, link_id);
+        p64(&mut request, 16, link_id);
+        p32(&mut request, 24, 120);
+        p32(&mut request, 28, reparse.len() as u32);
+        p32(&mut request, 48, 1);
+        request.extend(reparse);
+        assert_eq!(u32at(&c.call(11, &request), 8), 0);
+        let mut readlink = vec![0u8; 56];
+        p16(&mut readlink, 0, 57);
+        p32(&mut readlink, 4, 0x000900a8);
+        p64(&mut readlink, 8, link_id);
+        p64(&mut readlink, 16, link_id);
+        p32(&mut readlink, 44, 4096);
+        p32(&mut readlink, 48, 1);
+        let result = c.call(11, &readlink);
+        assert_eq!(u32at(&result, 8), 0);
+        assert_eq!(u32at(&result, 112), 0xa000000c);
+        let mut close = vec![0; 24];
+        p16(&mut close, 0, 24);
+        p64(&mut close, 8, link_id);
+        p64(&mut close, 16, link_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        let followed = c.call(5, &link_create);
+        assert_eq!(u32at(&followed, 8), 0);
+        assert_ne!(u32at(&followed, 120) & 0x400, 0);
+        let followed_id = u64at(&followed, 128);
+        p64(&mut close, 8, followed_id);
+        p64(&mut close, 16, followed_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        fs::remove_file(host.root.join("alias")).unwrap();
+        fs::create_dir(host.root.join("dir")).unwrap();
+        std::os::unix::fs::symlink("dir", host.root.join("dirlink")).unwrap();
+        let mut dir_create = create[..56].to_vec();
+        let name = utf16("dirlink");
+        p32(&mut dir_create, 40, 1);
+        p16(&mut dir_create, 46, name.len() as u16);
+        dir_create.extend(name);
+        let dir = c.call(5, &dir_create);
+        assert_eq!(u32at(&dir, 8), 0);
+        assert_eq!(u32at(&dir, 120) & 0x410, 0x410);
+        let dir_id = u64at(&dir, 128);
+        p64(&mut close, 8, dir_id);
+        p64(&mut close, 16, dir_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        let mut root = vec![0; 56];
+        p16(&mut root, 0, 57);
+        p32(&mut root, 24, 0x001f01ff);
+        p32(&mut root, 32, 7);
+        p32(&mut root, 36, 1);
+        p32(&mut root, 40, 1);
+        let root = c.call(5, &root);
+        assert_eq!(u32at(&root, 8), 0);
+        let root_id = u64at(&root, 128);
+        let mut query = vec![0; 32];
+        p16(&mut query, 0, 33);
+        query[2] = 1;
+        p64(&mut query, 8, root_id);
+        p64(&mut query, 16, root_id);
+        p16(&mut query, 24, 96);
+        let pattern = utf16("dirlink");
+        p16(&mut query, 26, pattern.len() as u16);
+        p32(&mut query, 28, 4096);
+        query.extend(pattern);
+        let result = c.call(14, &query);
+        assert_eq!(u32at(&result, 8), 0);
+        assert_eq!(u32at(&result, 128) & 0x410, 0x410);
+        p64(&mut close, 8, root_id);
+        p64(&mut close, 16, root_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        std::os::unix::fs::symlink(host.root.join("dir"), host.root.join("abslink")).unwrap();
+        let mut absolute = create[..56].to_vec();
+        let abs_name = utf16("abslink");
+        p32(&mut absolute, 40, 1);
+        p16(&mut absolute, 46, abs_name.len() as u16);
+        absolute.extend(abs_name);
+        let abs = c.call(5, &absolute);
+        assert_eq!(u32at(&abs, 8), 0);
+        assert_eq!(u32at(&abs, 120) & 0x410, 0x410);
+        let abs_id = u64at(&abs, 128);
+        p64(&mut close, 8, abs_id);
+        p64(&mut close, 16, abs_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        fs::remove_file(host.root.join("abslink")).unwrap();
+        std::os::unix::fs::symlink("/outside-stoop-export", host.root.join("outside")).unwrap();
+        let mut outside = create[..56].to_vec();
+        let outside_name = utf16("outside");
+        p32(&mut outside, 40, 1);
+        p16(&mut outside, 46, outside_name.len() as u16);
+        outside.extend(outside_name);
+        assert_eq!(u32at(&c.call(5, &outside), 8), 0xc000003a);
+        fs::remove_file(host.root.join("outside")).unwrap();
+        fs::remove_file(host.root.join("dirlink")).unwrap();
+        fs::remove_dir(host.root.join("dir")).unwrap();
+    }
+    let mut read = vec![0; 48];
+    p16(&mut read, 0, 49);
+    p32(&mut read, 4, 5);
+    p64(&mut read, 16, id);
+    p64(&mut read, 24, id);
+    let r = c.call(8, &read);
+    assert_eq!(u32at(&r, 8), 0);
+    assert_eq!(&r[80..], b"hello");
+    for (kind, class) in [
+        (1, 4),
+        (1, 5),
+        (1, 18),
+        (1, 22),
+        (1, 34),
+        (1, 35),
+        (2, 1),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (2, 7),
+    ] {
+        let mut info = vec![0; 40];
+        p16(&mut info, 0, 41);
+        info[2] = kind;
+        info[3] = class;
+        p32(&mut info, 4, 4096);
+        p64(&mut info, 24, id);
+        p64(&mut info, 32, id);
+        let reply = c.call(16, &info);
+        assert_eq!(u32at(&reply, 8), 0, "query info type {kind} class {class}");
+    }
+    let other = c.call(5, &create);
+    assert_eq!(u32at(&other, 8), 0);
+    let other_id = u64at(&other, 128);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, id);
+    p64(&mut lock, 16, id);
+    p64(&mut lock, 32, 5);
+    p32(&mut lock, 40, 0x12);
+    assert_eq!(u32at(&c.call(10, &lock), 8), 0);
+    p64(&mut read, 16, other_id);
+    p64(&mut read, 24, other_id);
+    assert_eq!(u32at(&c.call(8, &read), 8), 0xc0000054);
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&c.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&c.call(8, &read), 8), 0);
+    let mut other_close = vec![0; 24];
+    p16(&mut other_close, 0, 24);
+    p64(&mut other_close, 8, other_id);
+    p64(&mut other_close, 16, other_id);
+    assert_eq!(u32at(&c.call(6, &other_close), 8), 0);
+    let target = utf16("renamed.txt");
+    let mut rename = vec![0u8; 32];
+    p16(&mut rename, 0, 33);
+    rename[2] = 1;
+    rename[3] = 10;
+    p16(&mut rename, 8, 96);
+    p64(&mut rename, 16, id);
+    p64(&mut rename, 24, id);
+    let mut body = vec![0u8; 20];
+    p32(&mut body, 16, target.len() as u32);
+    body.extend(target);
+    p32(&mut rename, 4, body.len() as u32);
+    rename.extend(body);
+    assert_eq!(u32at(&c.call(17, &rename), 8), 0);
+    let target = utf16("final.txt");
+    rename.truncate(32);
+    rename[3] = 65;
+    let mut body = vec![0u8; 20];
+    p32(&mut body, 0, 2);
+    p32(&mut body, 16, target.len() as u32);
+    body.extend(target);
+    p32(&mut rename, 4, body.len() as u32);
+    rename.extend(body);
+    assert_eq!(u32at(&c.call(17, &rename), 8), 0);
+    p64(&mut read, 16, id);
+    p64(&mut read, 24, id);
+    assert_eq!(&c.call(8, &read)[80..], b"hello");
+    let mut set = vec![0u8; 32];
+    p16(&mut set, 0, 33);
+    set[2] = 1;
+    set[3] = 4;
+    p16(&mut set, 8, 96);
+    p64(&mut set, 16, id);
+    p64(&mut set, 24, id);
+    p32(&mut set, 4, 40);
+    set.extend([0; 40]);
+    assert_eq!(u32at(&c.call(17, &set), 8), 0);
+    set.truncate(32);
+    set[3] = 20;
+    p32(&mut set, 4, 8);
+    set.extend_from_slice(&5u64.to_le_bytes());
+    assert_eq!(u32at(&c.call(17, &set), 8), 0);
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, id);
+    p64(&mut close, 16, id);
+    assert_eq!(u32at(&c.call(6, &close), 8), 0);
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 1);
+    let r = c.call(5, &create);
+    assert_eq!(u32at(&r, 8), 0);
+    let root = u64at(&r, 128);
+    let mut query = vec![0; 32];
+    p16(&mut query, 0, 33);
+    query[2] = 12;
+    p64(&mut query, 8, root);
+    p64(&mut query, 16, root);
+    p32(&mut query, 28, 4096);
+    let r = c.call(14, &query);
+    assert_eq!(u32at(&r, 8), 0);
+    assert_eq!(&r[84..102], utf16("final.txt"));
+    let mut compound_create = vec![0u8; 120];
+    compound_create[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut compound_create, 4, 64);
+    p16(&mut compound_create, 12, 5);
+    p16(&mut compound_create, 14, 1);
+    p32(&mut compound_create, 16, 8);
+    p64(&mut compound_create, 24, c.id);
+    c.id += 1;
+    p32(&mut compound_create, 36, c.tree);
+    p64(&mut compound_create, 40, c.session);
+    p16(&mut compound_create, 64, 57);
+    p32(&mut compound_create, 88, 0x001f01ff);
+    p32(&mut compound_create, 96, 7);
+    p32(&mut compound_create, 100, 3);
+    p32(&mut compound_create, 104, 0x40);
+    let name = utf16("chain.txt");
+    p16(&mut compound_create, 108, 120);
+    p16(&mut compound_create, 110, name.len() as u16);
+    compound_create.extend_from_slice(&name);
+    compound_create.resize((compound_create.len() + 7) & !7, 0);
+    let first_len = compound_create.len();
+    p32(&mut compound_create, 20, first_len as u32);
+    signature(&mut compound_create, &c.key.unwrap());
+    let mut compound_write = vec![0u8; 112];
+    compound_write[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut compound_write, 4, 64);
+    p16(&mut compound_write, 12, 9);
+    p16(&mut compound_write, 14, 1);
+    p32(&mut compound_write, 16, 12);
+    p64(&mut compound_write, 24, c.id);
+    c.id += 1;
+    p32(&mut compound_write, 36, u32::MAX);
+    p64(&mut compound_write, 40, u64::MAX);
+    p16(&mut compound_write, 64, 49);
+    p16(&mut compound_write, 66, 112);
+    p32(&mut compound_write, 68, 4);
+    p64(&mut compound_write, 80, u64::MAX);
+    p64(&mut compound_write, 88, u64::MAX);
+    compound_write.extend_from_slice(b"test");
+    signature(&mut compound_write, &c.key.unwrap());
+    compound_create.extend(compound_write);
+    let n = compound_create.len();
+    c.stream
+        .write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+        .unwrap();
+    c.stream.write_all(&compound_create).unwrap();
+    let mut frame = [0; 4];
+    c.stream.read_exact(&mut frame).unwrap();
+    let n = (frame[1] as usize) << 16 | (frame[2] as usize) << 8 | frame[3] as usize;
+    let mut reply = vec![0; n];
+    c.stream.read_exact(&mut reply).unwrap();
+    let next = u32at(&reply, 20) as usize;
+    assert_eq!(u32at(&reply, 8), 0);
+    assert_eq!(u32at(&reply[next..], 8), 0);
+    for segment in [&reply[..next], &reply[next..]] {
+        let sig = segment[48..64].to_vec();
+        let mut checked = segment.to_vec();
+        signature(&mut checked, &c.key.unwrap());
+        assert_eq!(sig, checked[48..64]);
+    }
+    let mut invalid = vec![0u8; 68];
+    invalid[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut invalid, 4, 64);
+    p16(&mut invalid, 12, 13);
+    p16(&mut invalid, 14, 1);
+    p32(&mut invalid, 16, 8);
+    p64(&mut invalid, 24, c.id);
+    p32(&mut invalid, 36, c.tree);
+    p64(&mut invalid, 40, c.session);
+    p16(&mut invalid, 64, 4);
+    signature(&mut invalid, &c.key.unwrap());
+    invalid[48] ^= 1;
+    c.stream.write_all(&[0, 0, 0, invalid.len() as u8]).unwrap();
+    c.stream.write_all(&invalid).unwrap();
+    let mut h = [0; 4];
+    assert_eq!(c.stream.read(&mut h).unwrap(), 0);
+    assert!(host
+        .listed_with_attributes
+        .load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(fs::read(host.root.join("final.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(host.root.join("chain.txt")).unwrap(), b"test");
+    let mut idle = new_client();
+    let mut negotiate = vec![0; 38];
+    p16(&mut negotiate, 0, 36);
+    p16(&mut negotiate, 2, 1);
+    p16(&mut negotiate, 36, 0x0210);
+    assert_eq!(u32at(&idle.call(0, &negotiate), 8), 0);
+    let (done, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(server.shutdown());
+    });
+    recv.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    drop(idle);
+    drop(c);
+}
+
+#[test]
+fn shared_open_and_delete_pending() {
+    let host = Arc::new(TempHost::new());
+    let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let endpoint = server.endpoint().clone();
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        };
+        assert!(client.setup(&endpoint.secret));
+        let path = utf16("\\\\localhost\\ovnfs");
+        let mut tree = vec![0; 8];
+        p16(&mut tree, 0, 9);
+        p16(&mut tree, 4, 72);
+        p16(&mut tree, 6, path.len() as u16);
+        tree.extend(path);
+        let reply = client.call(3, &tree);
+        assert_eq!(u32at(&reply, 8), 0);
+        client.tree = u32at(&reply, 36);
+        client
+    };
+    let mut a = connect();
+    let mut b = connect();
+    let name = utf16("shared.txt");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 3);
+    p32(&mut create, 40, 0x40);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let first = a.call(5, &create);
+    assert_eq!(u32at(&first, 8), 0);
+    let first_id = u64at(&first, 128);
+    let mut conflicting = create.clone();
+    p32(&mut conflicting, 32, 0);
+    p32(&mut conflicting, 36, 4);
+    assert_eq!(u32at(&b.call(5, &conflicting), 8), 0xc0000043);
+    let second = b.call(5, &create);
+    assert_eq!(u32at(&second, 8), 0);
+    let second_id = u64at(&second, 128);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, first_id);
+    p64(&mut lock, 16, first_id);
+    p64(&mut lock, 32, 10);
+    p32(&mut lock, 40, 0x12);
+    assert_eq!(u32at(&a.call(10, &lock), 8), 0);
+    let mut waiting = lock.clone();
+    p64(&mut waiting, 8, second_id);
+    p64(&mut waiting, 16, second_id);
+    p32(&mut waiting, 40, 2);
+    let pending = b.call(10, &waiting);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let message = b.id - 1;
+    let async_id = u64at(&pending, 32);
+    cancel(&mut b, message, async_id);
+    assert_eq!(u32at(&receive_async(&mut b), 8), 0xc0000120);
+    let pending = b.call(10, &waiting);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&a.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&receive_async(&mut b), 8), 0);
+    p32(&mut waiting, 40, 4);
+    assert_eq!(u32at(&b.call(10, &waiting), 8), 0);
+    let mut root_open = vec![0; 56];
+    p16(&mut root_open, 0, 57);
+    p32(&mut root_open, 24, 0x001f01ff);
+    p32(&mut root_open, 32, 7);
+    p32(&mut root_open, 36, 1);
+    p32(&mut root_open, 40, 1);
+    let root = a.call(5, &root_open);
+    assert_eq!(u32at(&root, 8), 0);
+    let root_id = u64at(&root, 128);
+    let mut notify = vec![0; 32];
+    p16(&mut notify, 0, 32);
+    p32(&mut notify, 4, 4096);
+    p64(&mut notify, 8, root_id);
+    p64(&mut notify, 16, root_id);
+    p32(&mut notify, 24, 0x1f);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, second_id);
+    p64(&mut write, 24, second_id);
+    write.push(42);
+    assert_eq!(u32at(&b.call(9, &write), 8), 0);
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0x10c);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let message = a.id - 1;
+    cancel(&mut a, message, u64at(&pending, 32));
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
+    p32(&mut notify, 24, 1);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    assert_eq!(u32at(&b.call(9, &write), 8), 0);
+    a.stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+        .unwrap();
+    let mut probe = [0; 1];
+    assert!(matches!(
+        a.stream.read(&mut probe).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    a.stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let message = a.id - 1;
+    cancel(&mut a, message, u64at(&pending, 32));
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
+    let mut disposition_ex = vec![0; 32];
+    p16(&mut disposition_ex, 0, 33);
+    disposition_ex[2] = 1;
+    disposition_ex[3] = 64;
+    p32(&mut disposition_ex, 4, 4);
+    p16(&mut disposition_ex, 8, 96);
+    p64(&mut disposition_ex, 16, first_id);
+    p64(&mut disposition_ex, 24, first_id);
+    disposition_ex.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(u32at(&a.call(17, &disposition_ex), 8), 0);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    disposition_ex[32..36].fill(0);
+    assert_eq!(u32at(&a.call(17, &disposition_ex), 8), 0);
+    let mut disposition = vec![0; 32];
+    p16(&mut disposition, 0, 33);
+    disposition[2] = 1;
+    disposition[3] = 13;
+    p32(&mut disposition, 4, 1);
+    p16(&mut disposition, 8, 96);
+    p64(&mut disposition, 16, first_id);
+    p64(&mut disposition, 24, first_id);
+    disposition.push(1);
+    assert_eq!(u32at(&a.call(17, &disposition), 8), 0);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    let mut close = vec![0; 24];
+    p16(&mut close, 0, 24);
+    p64(&mut close, 8, first_id);
+    p64(&mut close, 16, first_id);
+    assert_eq!(u32at(&a.call(6, &close), 8), 0);
+    assert!(host.root.join("shared.txt").exists());
+    p64(&mut close, 8, second_id);
+    p64(&mut close, 16, second_id);
+    assert_eq!(u32at(&b.call(6, &close), 8), 0);
+    assert!(!host.root.join("shared.txt").exists());
+    let held = b.call(5, &create);
+    assert_eq!(u32at(&held, 8), 0);
+    let held_id = u64at(&held, 128);
+    let mut delete_on_close = create.clone();
+    p32(&mut delete_on_close, 40, 0x1040);
+    let delete = a.call(5, &delete_on_close);
+    assert_eq!(u32at(&delete, 8), 0);
+    let delete_id = u64at(&delete, 128);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    p64(&mut close, 8, delete_id);
+    p64(&mut close, 16, delete_id);
+    assert_eq!(u32at(&a.call(6, &close), 8), 0);
+    assert!(host.root.join("shared.txt").exists());
+    p64(&mut close, 8, held_id);
+    p64(&mut close, 16, held_id);
+    assert_eq!(u32at(&b.call(6, &close), 8), 0);
+    assert!(!host.root.join("shared.txt").exists());
+    server.shutdown().unwrap();
+}
