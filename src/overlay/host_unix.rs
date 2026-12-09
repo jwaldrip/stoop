@@ -247,6 +247,8 @@ fn wall_time(seconds: i64, nanos: i64) -> SystemTime {
     }
 }
 
+// libc's stat field widths differ between Darwin and Linux.
+#[allow(clippy::unnecessary_cast)]
 fn attrs(stat: &libc::stat) -> io::Result<Attr> {
     Ok(Attr {
         kind: kind(stat)?,
@@ -271,6 +273,7 @@ fn attrs(stat: &libc::stat) -> io::Result<Attr> {
     })
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn observed(stat: &libc::stat, alias: &Alias) -> io::Result<Seen> {
     let dev = stat.st_dev as u64;
     let ino = stat.st_ino;
@@ -397,6 +400,7 @@ impl Table {
         Ok((Arc::clone(handle), path.clone()))
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn intern(
         &mut self,
         alias: Alias,
@@ -516,6 +520,7 @@ impl UnixHost {
         }
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn before_change(
         &self,
         alias: &Alias,
@@ -566,6 +571,7 @@ impl UnixHost {
         }
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn current(&self, entry: &Entry) -> io::Result<(libc::stat, Alias)> {
         for alias in &entry.aliases {
             if let Ok(stat) = stat_at(&alias.parent, &alias.name) {
@@ -1003,6 +1009,7 @@ impl Host for UnixHost {
         self.lookup(dir, name)
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         let (parent, path) = table.directory(dir)?;
@@ -1031,6 +1038,7 @@ impl Host for UnixHost {
         Ok(())
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
@@ -1142,6 +1150,7 @@ impl Host for UnixHost {
         attrs(&updated)
     }
 
+    #[allow(clippy::useless_conversion)]
     fn statfs(&self) -> io::Result<Statfs> {
         let table = self.table.lock().unwrap();
         let root = *table.roots.first().ok_or_else(|| errno(libc::EINVAL))?;
