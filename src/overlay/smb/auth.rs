@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn exchange_checks_password_and_mic() {
-        for password in ["correct", "wrong"] {
+        for (password, tamper) in [("correct", false), ("wrong", false), ("correct", true)] {
             let mut negotiate = vec![0u8; 32];
             negotiate[..8].copy_from_slice(NTLM);
             negotiate[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -378,7 +378,7 @@ mod tests {
             let proof = hmac_md5(&key, &data);
             let mut nt = proof.to_vec();
             nt.extend_from_slice(&blob);
-            let mut packet = vec![0u8; 64];
+            let mut packet = vec![0u8; 80];
             packet[..8].copy_from_slice(NTLM);
             packet[8..12].copy_from_slice(&3u32.to_le_bytes());
             packet[60..64].copy_from_slice(&flags.to_le_bytes());
@@ -395,8 +395,16 @@ mod tests {
             {
                 put_field(&mut packet, 12 + 8 * i, value);
             }
+            let session = hmac_md5(&key, &proof);
+            let mut transcript = negotiate.clone();
+            transcript.extend_from_slice(&challenge);
+            transcript.extend_from_slice(&packet);
+            packet[64..80].copy_from_slice(&hmac_md5(&session, &transcript));
+            if tamper {
+                packet[64] ^= 1;
+            }
             let result = exchange.finish(&packet, "correct");
-            if password == "correct" {
+            if password == "correct" && !tamper {
                 assert_eq!(result.unwrap().0, hmac_md5(&key, &proof));
             } else {
                 assert!(result.is_err());

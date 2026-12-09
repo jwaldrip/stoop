@@ -41,6 +41,7 @@ struct Opens {
 
 pub(super) struct Locks {
     next: AtomicU64,
+    generation: AtomicU64,
     held: Mutex<Vec<Lock>>,
     pub namespace: Mutex<()>,
     opens: Mutex<Opens>,
@@ -49,6 +50,7 @@ impl Locks {
     pub(super) fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
             held: Mutex::new(Vec::new()),
             namespace: Mutex::new(()),
             opens: Mutex::new(Opens::default()),
@@ -56,6 +58,32 @@ impl Locks {
     }
     pub(super) fn allocate(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
+    }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    pub(super) fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+    pub(super) fn owns(&self, node: Node, owner: u64) -> bool {
+        self.opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|o| o.node == node && o.owner == owner)
+    }
+    pub(super) fn rebind(&self, owner: u64, node: Node) {
+        if let Some(open) = self
+            .opens
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|o| o.owner == owner)
+        {
+            open.node = node;
+        }
     }
     pub(super) fn release(&self, owner: u64) -> Option<Pending> {
         self.held.lock().unwrap().retain(|x| x.owner != owner);

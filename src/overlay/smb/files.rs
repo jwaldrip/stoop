@@ -141,6 +141,7 @@ struct Open {
     export: u32,
     parent: Node,
     name: String,
+    followed_link: bool,
     path: String,
     access: u32,
     dir: bool,
@@ -269,40 +270,8 @@ impl Files {
                 Ok(r)
             }
             10 => {
-                if b.len() < 48 || get16(b, 0) != Some(48) {
-                    return Err(INVALID);
-                }
-                let count = get16(b, 2).ok_or(INVALID)? as usize;
-                if count == 0 || count > (b.len() - 24) / 24 {
-                    return Err(INVALID);
-                }
-                let owner = get64(b, 8).ok_or(INVALID)?;
-                let o = self.opened.get(&owner).ok_or(BAD_HANDLE)?;
-                if o.dir {
-                    return Err(0xc0000010);
-                }
-                let mut elements = Vec::with_capacity(count);
-                for i in 0..count {
-                    let at = 24 + i * 24;
-                    let offset = get64(b, at).ok_or(INVALID)?;
-                    let length = get64(b, at + 8).ok_or(INVALID)?;
-                    let flags = get32(b, at + 16).ok_or(INVALID)?;
-                    let kind = flags & 7;
-                    if flags & !0x17 != 0
-                        || !matches!(kind, 1 | 2 | 4)
-                        || kind == 4 && flags & 0x10 != 0
-                        || offset.checked_add(length).is_none()
-                    {
-                        return Err(INVALID);
-                    }
-                    elements.push(Element {
-                        offset,
-                        length,
-                        exclusive: kind == 2,
-                        unlock: kind == 4,
-                    });
-                }
-                self.locks.apply(o.node, owner, &elements)?;
+                let (node, owner, elements, _) = self.lock_plan(b)?;
+                self.locks.apply(node, owner, &elements)?;
                 Ok(vec![4, 0, 0, 0])
             }
             11 => self.ioctl(raw, host),
@@ -311,6 +280,57 @@ impl Files {
             17 => self.set(raw, host),
             _ => Err(NOT_SUPPORTED),
         }
+    }
+    pub(super) fn lock_plan(&self, b: &[u8]) -> Result<(Node, u64, Vec<Element>, bool), u32> {
+        if b.len() < 48 || get16(b, 0) != Some(48) {
+            return Err(INVALID);
+        }
+        let count = get16(b, 2).ok_or(INVALID)? as usize;
+        if count == 0 || count > (b.len() - 24) / 24 {
+            return Err(INVALID);
+        }
+        let owner = get64(b, 8).ok_or(INVALID)?;
+        let o = self.opened.get(&owner).ok_or(BAD_HANDLE)?;
+        if o.dir {
+            return Err(0xc0000010);
+        }
+        let mut elements = Vec::with_capacity(count);
+        let mut immediate = false;
+        for i in 0..count {
+            let at = 24 + i * 24;
+            let offset = get64(b, at).ok_or(INVALID)?;
+            let length = get64(b, at + 8).ok_or(INVALID)?;
+            let flags = get32(b, at + 16).ok_or(INVALID)?;
+            let kind = flags & 7;
+            if flags & !0x17 != 0
+                || !matches!(kind, 1 | 2 | 4)
+                || kind == 4 && flags & 0x10 != 0
+                || offset.checked_add(length).is_none()
+            {
+                return Err(INVALID);
+            }
+            immediate |= flags & 0x10 != 0;
+            elements.push(Element {
+                offset,
+                length,
+                exclusive: kind == 2,
+                unlock: kind == 4,
+            });
+        }
+        Ok((o.node, owner, elements, immediate))
+    }
+    pub(super) fn notify_node(&self, b: &[u8]) -> Result<Node, u32> {
+        if b.len() < 32 || get16(b, 0) != Some(32) || get32(b, 4).unwrap_or(0) == 0 {
+            return Err(INVALID);
+        }
+        let open = self.open(b, 8)?;
+        if !open.dir {
+            return Err(0xc0000103);
+        }
+        if open.access & 1 == 0 {
+            return Err(0xc0000022);
+        }
+        Ok(open.node)
     }
     fn create(&mut self, raw: &[u8], host: &dyn Host, export: u32) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
@@ -330,25 +350,12 @@ impl Files {
                     .ok_or(INVALID)?,
             )?
         };
-        let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
-        if parts
-            .iter()
-            .any(|p| *p == ".." || *p == "." || p.contains(':'))
-        {
-            return Err(INVALID);
-        }
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
-        let mut parent = host.root(export);
-        for part in parts.iter().take(parts.len().saturating_sub(1)) {
-            let (node, attr) = host.lookup(parent, OsStr::new(part)).map_err(err)?;
-            if attr.kind != Kind::Dir {
-                return Err(0xc0000103);
-            }
-            parent = node;
-        }
-        let name = parts.last().copied().unwrap_or("");
         let options = get32(b, 40).ok_or(INVALID)?;
+        let resolved = super::path::resolve(host, export, &path, options & 0x00200000 == 0)?;
+        let parent = resolved.parent;
+        let name = resolved.name.as_str();
         let disposition = get32(b, 36).ok_or(INVALID)?;
         let share = get32(b, 32).ok_or(INVALID)?;
         if share & !7 != 0 {
@@ -378,40 +385,31 @@ impl Files {
         }
         let mut action = 1u32;
         let mut truncate = false;
-        let (node, mut attr) = if name.is_empty() {
-            (parent, host.getattr(parent).map_err(err)?)
-        } else {
-            match host.lookup(parent, OsStr::new(name)) {
-                Ok((node, attr)) => {
-                    if disposition == 2 {
-                        return Err(0xc0000035);
-                    }
-                    if matches!(disposition, 0 | 4 | 5) {
-                        if attr.kind == Kind::Dir {
-                            return Err(0xc00000ba);
-                        }
-                        truncate = true;
-                        action = 3;
-                        (node, attr)
-                    } else {
-                        (node, attr)
-                    }
+        let (node, mut attr) = match resolved.found {
+            Some((node, attr)) => {
+                if disposition == 2 {
+                    return Err(0xc0000035);
                 }
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && matches!(disposition, 0 | 2 | 3 | 5) =>
-                {
-                    let kind = if options & 1 != 0 {
-                        NewKind::Dir { mode: 0o777 }
-                    } else {
-                        NewKind::File { mode: 0o666 }
-                    };
-                    action = 2;
-                    host.create(parent, OsStr::new(name), kind, true)
-                        .map_err(err)?
+                if matches!(disposition, 0 | 4 | 5) {
+                    if attr.kind == Kind::Dir {
+                        return Err(0xc00000ba);
+                    }
+                    truncate = true;
+                    action = 3;
                 }
-                Err(e) => return Err(err(e)),
+                (node, attr)
             }
+            None if matches!(disposition, 0 | 2 | 3 | 5) => {
+                let kind = if options & 1 != 0 {
+                    NewKind::Dir { mode: 0o777 }
+                } else {
+                    NewKind::File { mode: 0o666 }
+                };
+                action = 2;
+                host.create(parent, OsStr::new(name), kind, true)
+                    .map_err(err)?
+            }
+            None => return Err(NO_FILE),
         };
         if options & 1 != 0 && attr.kind != Kind::Dir {
             return Err(0xc0000103);
@@ -456,7 +454,8 @@ impl Files {
                 export,
                 parent,
                 name: name.to_owned(),
-                path: parts.join("\\"),
+                path: path.trim_matches(['\\', '/']).to_owned(),
+                followed_link: resolved.followed,
                 access,
                 dir: attr.kind == Kind::Dir,
                 cursor: 0,
@@ -468,18 +467,23 @@ impl Files {
         p16(&mut out, 0, 89);
         p32(&mut out, 4, action);
         put_attrs(&mut out[8..], &attr);
+        if resolved.followed {
+            p32(&mut out, 56, attrs(&attr) | 0x400);
+        }
         p64(&mut out, 64, id);
         p64(&mut out, 72, id);
         Ok(out)
     }
-    fn ioctl(&self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
+    fn ioctl(&mut self, raw: &[u8], host: &dyn Host) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];
         if b.len() < 56 || get16(b, 0) != Some(57) || get32(b, 48) != Some(1) {
             return Err(INVALID);
         }
         let code = get32(b, 4).ok_or(INVALID)?;
         let id = get64(b, 8).ok_or(INVALID)?;
-        let o = self.opened.get(&id).ok_or(BAD_HANDLE)?;
+        let manager = Arc::clone(&self.locks);
+        let _guard = manager.namespace.lock().unwrap();
+        let o = self.opened.get_mut(&id).ok_or(BAD_HANDLE)?;
         let max = get32(b, 44).ok_or(INVALID)? as usize;
         let data = match code {
             0x000900a8 => {
@@ -505,6 +509,54 @@ impl Files {
                 data.extend_from_slice(&name);
                 data.extend_from_slice(&name);
                 data
+            }
+            0x000900a4 => {
+                if o.access & (2 | 0x100) == 0 {
+                    return Err(0xc0000022);
+                }
+                let offset = get32(b, 24).ok_or(INVALID)? as usize;
+                let count = get32(b, 28).ok_or(INVALID)? as usize;
+                if offset < 120 {
+                    return Err(INVALID);
+                }
+                let input = raw
+                    .get(offset..offset.checked_add(count).ok_or(INVALID)?)
+                    .ok_or(INVALID)?;
+                if input.len() < 20
+                    || get32(input, 0) != Some(0xa000000c)
+                    || get16(input, 4).map(usize::from) != Some(input.len() - 8)
+                {
+                    return Err(INVALID);
+                }
+                let start = 20usize
+                    .checked_add(get16(input, 8).ok_or(INVALID)? as usize)
+                    .ok_or(INVALID)?;
+                let length = get16(input, 10).ok_or(INVALID)? as usize;
+                let target = text(
+                    input
+                        .get(start..start.checked_add(length).ok_or(INVALID)?)
+                        .ok_or(INVALID)?,
+                )?
+                .replace('\\', "/");
+                let original = host.getattr(o.node).map_err(err)?;
+                if original.kind != Kind::File || original.size != 0 {
+                    return Err(0xc0000022);
+                }
+                host.remove(o.parent, OsStr::new(&o.name), false)
+                    .map_err(err)?;
+                let (node, _) = host
+                    .create(
+                        o.parent,
+                        OsStr::new(&o.name),
+                        NewKind::Symlink {
+                            target: target.into(),
+                        },
+                        true,
+                    )
+                    .map_err(err)?;
+                manager.rebind(id, node);
+                o.node = node;
+                Vec::new()
             }
             _ => return Err(NOT_SUPPORTED),
         };
@@ -595,7 +647,24 @@ impl Files {
                 p64(&mut item, 32, time(a.ctime));
                 p64(&mut item, 40, a.size);
                 p64(&mut item, 48, a.used);
-                p32(&mut item, 56, attrs(&a));
+                let directory_link = if a.kind == Kind::Symlink {
+                    let path = if o.path.is_empty() {
+                        e.name.to_string_lossy().into_owned()
+                    } else {
+                        format!("{}\\{}", o.path, e.name.to_string_lossy())
+                    };
+                    super::path::resolve(host, o.export, &path, true)
+                        .ok()
+                        .and_then(|r| r.found)
+                        .is_some_and(|(_, target)| target.kind == Kind::Dir)
+                } else {
+                    false
+                };
+                p32(
+                    &mut item,
+                    56,
+                    attrs(&a) | if directory_link { 0x10 } else { 0 },
+                );
                 p32(&mut item, 60, name.len() as u32);
                 if class == 37 {
                     p64(&mut item, 96, e.node.0)
@@ -699,15 +768,43 @@ impl Files {
                 x.extend(n);
                 x
             }
+            (1, 22) => {
+                if o.dir {
+                    Vec::new()
+                } else {
+                    let name = names("::$DATA");
+                    let mut x = vec![0; 24];
+                    p32(&mut x, 4, name.len() as u32);
+                    p64(&mut x, 8, a.size);
+                    p64(&mut x, 16, a.used);
+                    x.extend(name);
+                    x
+                }
+            }
             (1, 28) => {
                 let mut x = vec![0; 16];
                 p64(&mut x, 0, a.size);
                 x
             }
+            (1, 34) => {
+                let mut x = vec![0; 56];
+                p64(&mut x, 0, time(a.birthtime.unwrap_or(a.ctime)));
+                p64(&mut x, 8, time(a.atime));
+                p64(&mut x, 16, time(a.mtime));
+                p64(&mut x, 24, time(a.ctime));
+                p64(&mut x, 32, a.used);
+                p64(&mut x, 40, a.size);
+                p32(&mut x, 48, attrs(&a));
+                x
+            }
             (1, 35) => {
                 let mut x = vec![0; 8];
-                p32(&mut x, 0, attrs(&a));
-                if a.kind == Kind::Symlink {
+                p32(
+                    &mut x,
+                    0,
+                    attrs(&a) | if o.followed_link { 0x400 } else { 0 },
+                );
+                if a.kind == Kind::Symlink || o.followed_link {
                     p32(&mut x, 4, 0xa000000c);
                 }
                 x
@@ -812,7 +909,7 @@ impl Files {
                 )
                 .map_err(err)?;
             }
-            10 | 11 => {
+            10 | 11 | 65 => {
                 if o.access & 0x10000 == 0 {
                     return Err(0xc0000022);
                 }
@@ -848,7 +945,7 @@ impl Files {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(err(e)),
                 }
-                if b[3] == 10 {
+                if matches!(b[3], 10 | 65) {
                     host.rename(o.parent, OsStr::new(&o.name), target, OsStr::new(name))
                         .map_err(err)?;
                     o.parent = target;
@@ -887,6 +984,33 @@ impl Files {
                         None
                     },
                 );
+            }
+            64 => {
+                if o.access & 0x10000 == 0 {
+                    return Err(0xc0000022);
+                }
+                let flags = get32(data, 0).ok_or(INVALID)?;
+                if flags & !0x1f != 0 {
+                    return Err(INVALID);
+                }
+                if flags & 1 != 0 && flags & 2 != 0 {
+                    host.remove(o.parent, OsStr::new(&o.name), o.dir)
+                        .map_err(err)?;
+                    manager.pending(o.node, None);
+                } else {
+                    manager.pending(
+                        o.node,
+                        if flags & 1 != 0 {
+                            Some(Pending {
+                                parent: o.parent,
+                                name: o.name.clone().into(),
+                                directory: o.dir,
+                            })
+                        } else {
+                            None
+                        },
+                    );
+                }
             }
             19 | 20 => {
                 let size = get64(data, 0).ok_or(INVALID)?;

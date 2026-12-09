@@ -27,6 +27,7 @@ struct Shared {
     host: Arc<dyn Host>,
     secret: String,
     clients: Mutex<Vec<TcpStream>>,
+    guid: [u8; 16],
     locks: Arc<super::locks::Locks>,
 }
 struct SmbRunning {
@@ -53,11 +54,16 @@ impl Server for SmbServer {
             .fill(&mut random)
             .map_err(|_| io::Error::other("random generator failed"))?;
         let secret: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let mut guid = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut guid)
+            .map_err(|_| io::Error::other("random generator failed"))?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             host,
             secret: secret.clone(),
             clients: Mutex::new(Vec::new()),
+            guid,
             locks: Arc::new(super::locks::Locks::new()),
         });
         let state = Arc::clone(&shared);
@@ -176,6 +182,10 @@ struct Connection {
     negotiated: bool,
     pending: Option<Exchange>,
     session: u64,
+    client_guid: [u8; 16],
+    client_caps: u32,
+    client_security: u16,
+    client_dialects: Vec<u16>,
     key: Option<[u8; 16]>,
     trees: HashMap<u32, Tree>,
     next_tree: u32,
@@ -188,6 +198,10 @@ impl Connection {
             negotiated: false,
             pending: None,
             session: 0,
+            client_guid: [0; 16],
+            client_caps: 0,
+            client_security: 0,
+            client_dialects: Vec::new(),
             key: None,
             trees: HashMap::new(),
             next_tree: 1,
@@ -268,12 +282,18 @@ impl Connection {
                         (NOT_SUPPORTED, error_body())
                     } else {
                         self.negotiated = true;
+                        self.client_security = le16(body, 4).unwrap();
+                        self.client_caps = le32(body, 8).unwrap();
+                        self.client_guid.copy_from_slice(&body[12..28]);
+                        self.client_dialects = (0..count)
+                            .map(|i| le16(body, 36 + 2 * i).unwrap())
+                            .collect();
                         let hint = auth::hint();
                         let mut b = vec![0u8; 64];
                         put16(&mut b, 0, 65);
                         put16(&mut b, 2, 3);
                         put16(&mut b, 4, 0x0210);
-                        let _ = SystemRandom::new().fill(&mut b[8..24]);
+                        b[8..24].copy_from_slice(&shared.guid);
                         put32(&mut b, 28, 1024 * 1024);
                         put32(&mut b, 32, 1024 * 1024);
                         put32(&mut b, 36, 1024 * 1024);
@@ -403,6 +423,69 @@ impl Connection {
                     (0xc00000c9, error_body())
                 }
             }
+            11 if matches!(
+                le32(body, 4),
+                Some(0x00140204 | 0x001401fc | 0x00060194 | 0x000601b0)
+            ) =>
+            {
+                if !self.trees.contains_key(&out_tree) {
+                    (0xc00000c9, error_body())
+                } else if body.len() < 56 || le16(body, 0) != Some(57) || le32(body, 48) != Some(1)
+                {
+                    (INVALID, error_body())
+                } else {
+                    let code = le32(body, 4).unwrap();
+                    if le64(body, 8) != Some(u64::MAX) || le64(body, 16) != Some(u64::MAX) {
+                        (INVALID, error_body())
+                    } else if code == 0x001401fc {
+                        (NOT_SUPPORTED, error_body())
+                    } else if code == 0x00060194 || code == 0x000601b0 {
+                        (0xc000019c, error_body())
+                    } else {
+                        let offset = le32(body, 24).unwrap() as usize;
+                        let count = le32(body, 28).unwrap() as usize;
+                        let max = le32(body, 44).unwrap() as usize;
+                        if offset < 120
+                            || offset.checked_add(count).is_none_or(|end| end > raw.len())
+                            || count < 24
+                        {
+                            (INVALID, error_body())
+                        } else {
+                            let input = &raw[offset..offset + count];
+                            let dialects = le16(input, 22).unwrap() as usize;
+                            let valid = count == 24 + 2 * dialects
+                                && le32(input, 0) == Some(self.client_caps)
+                                && input[4..20] == self.client_guid
+                                && le16(input, 20) == Some(self.client_security)
+                                && dialects == self.client_dialects.len()
+                                && (0..dialects).all(|i| {
+                                    le16(input, 24 + 2 * i) == Some(self.client_dialects[i])
+                                });
+                            if !valid {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "negotiate validation mismatch",
+                                ));
+                            }
+                            if max < 24 {
+                                (0xc0000023, error_body())
+                            } else {
+                                let mut b = vec![0; 72];
+                                put16(&mut b, 0, 49);
+                                put32(&mut b, 4, code);
+                                put64(&mut b, 8, u64::MAX);
+                                put64(&mut b, 16, u64::MAX);
+                                put32(&mut b, 32, 112);
+                                put32(&mut b, 36, 24);
+                                b[52..68].copy_from_slice(&shared.guid);
+                                put16(&mut b, 68, 3);
+                                put16(&mut b, 70, 0x0210);
+                                (0, b)
+                            }
+                        }
+                    }
+                }
+            }
             5..=11 | 14 | 16 | 17 => match self.trees.get_mut(&out_tree) {
                 Some(Tree {
                     export: Some(export),
@@ -418,6 +501,9 @@ impl Connection {
             15 => (NOT_SUPPORTED, error_body()),
             _ => (NOT_SUPPORTED, error_body()),
         };
+        if status == 0 && matches!(command, 5 | 6 | 9 | 10 | 17) {
+            shared.locks.changed();
+        }
         Ok(response(
             raw,
             status,
@@ -469,8 +555,107 @@ fn response(
     }
     out
 }
+enum WaitKind {
+    Lock {
+        node: crate::overlay::Node,
+        owner: u64,
+        elements: Vec<super::locks::Element>,
+    },
+    Notify {
+        generation: u64,
+    },
+}
+struct WaitRequest {
+    message: u64,
+    async_id: u64,
+    request: Vec<u8>,
+    key: [u8; 16],
+    kind: WaitKind,
+    canceled: Arc<AtomicBool>,
+}
+struct PendingSet {
+    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    workers: Vec<JoinHandle<()>>,
+}
+impl Drop for PendingSet {
+    fn drop(&mut self) {
+        for value in self.entries.lock().unwrap().values() {
+            value.store(true, Ordering::Release);
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+fn mark_async(packet: &mut [u8], async_id: u64, key: &[u8; 16]) {
+    put32(packet, 16, 1 | 2 | 8);
+    put64(packet, 32, async_id);
+    sign(packet, key);
+}
+fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    let n = data.len();
+    if n > 0xffffff {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SMB response too large",
+        ));
+    }
+    stream.write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])?;
+    stream.write_all(data)
+}
+fn wait_request(
+    wait: WaitRequest,
+    shared: Arc<Shared>,
+    output: Arc<Mutex<TcpStream>>,
+    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+) {
+    let (status, body) = loop {
+        if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+            break (0xc0000120, error_body());
+        }
+        match &wait.kind {
+            WaitKind::Notify { generation } if shared.locks.generation() != *generation => {
+                break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            WaitKind::Lock {
+                node,
+                owner,
+                elements,
+            } => {
+                let _guard = shared.locks.namespace.lock().unwrap();
+                if !shared.locks.owns(*node, *owner) {
+                    break (0xc0000128, error_body());
+                }
+                match shared.locks.apply(*node, *owner, elements) {
+                    Ok(()) => {
+                        shared.locks.changed();
+                        break (0, vec![4, 0, 0, 0]);
+                    }
+                    Err(0xc0000055) => {}
+                    Err(status) => break (status, error_body()),
+                }
+            }
+            _ => {}
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let session = le64(&wait.request, 40).unwrap();
+    let mut reply = response(&wait.request, status, &body, session, 0, Some(&wait.key), 0);
+    mark_async(&mut reply, wait.async_id, &wait.key);
+    let _ = send_frame(&mut output.lock().unwrap(), &reply);
+    entries.lock().unwrap().remove(&wait.message);
+}
 fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
     let mut connection = Connection::new(Arc::clone(&shared.locks));
+    let Ok(output_stream) = stream.try_clone() else {
+        return;
+    };
+    let _ = output_stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let output = Arc::new(Mutex::new(output_stream));
+    let mut pending = PendingSet {
+        entries: Arc::new(Mutex::new(HashMap::new())),
+        workers: Vec::new(),
+    };
     while !shared.stop.load(Ordering::Acquire) {
         let mut frame = [0u8; 4];
         if stream.read_exact(&mut frame).is_err() {
@@ -519,6 +704,25 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             }
             pos = end;
         }
+        if spans.len() == 1 && le16(&packet, 12) == Some(12) {
+            let Some(key) = connection.key else {
+                return;
+            };
+            if le64(&packet, 40) != Some(connection.session) || !signed(&packet, &key) {
+                return;
+            }
+            if let Some(cancel) = pending
+                .entries
+                .lock()
+                .unwrap()
+                .get(&le64(&packet, 24).unwrap())
+            {
+                cancel.store(true, Ordering::Release);
+            }
+            continue;
+        }
+        let standalone = spans.len() == 1;
+        let mut waits = Vec::new();
         let mut responses = Vec::<Vec<u8>>::new();
         let mut chain_session = 0;
         let mut chain_tree = 0;
@@ -526,6 +730,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         let mut chain_failed = false;
         for (index, (start, end)) in spans.into_iter().enumerate() {
             let original = &packet[start..end];
+            let generation = shared.locks.generation();
             let related = le32(original, 16).unwrap() & 4 != 0;
             let mut resolved = original.to_vec();
             if related {
@@ -560,7 +765,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                 chain_failed = false;
                 chain_handle = None;
             }
-            let reply = if related && chain_failed {
+            let mut reply = if related && chain_failed {
                 response(
                     &resolved,
                     INVALID,
@@ -576,6 +781,73 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                 };
                 reply
             };
+            if standalone {
+                let command = le16(&resolved, 12).unwrap();
+                let status = le32(&reply, 8).unwrap();
+                let tree = le32(&resolved, 36).unwrap();
+                let kind = match (command, status, connection.trees.get(&tree)) {
+                    (
+                        10,
+                        0xc0000055,
+                        Some(Tree {
+                            export: Some(_),
+                            files,
+                        }),
+                    ) => match files.lock_plan(&resolved[64..]) {
+                        Ok((node, owner, elements, false)) => Some(WaitKind::Lock {
+                            node,
+                            owner,
+                            elements,
+                        }),
+                        _ => None,
+                    },
+                    (
+                        15,
+                        NOT_SUPPORTED,
+                        Some(Tree {
+                            export: Some(_),
+                            files,
+                        }),
+                    ) => match files.notify_node(&resolved[64..]) {
+                        Ok(_) => Some(WaitKind::Notify { generation }),
+                        Err(error) => {
+                            let credits = le16(&reply, 14).unwrap();
+                            reply = response(
+                                &resolved,
+                                error,
+                                &error_body(),
+                                connection.session,
+                                tree,
+                                connection.key.as_ref(),
+                                credits,
+                            );
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let (Some(kind), Some(key)) = (kind, connection.key) {
+                    let message = le64(&resolved, 24).unwrap();
+                    let canceled = Arc::new(AtomicBool::new(false));
+                    let mut entries = pending.entries.lock().unwrap();
+                    if entries.contains_key(&message) {
+                        return;
+                    }
+                    entries.insert(message, Arc::clone(&canceled));
+                    drop(entries);
+                    let async_id = shared.locks.allocate();
+                    put32(&mut reply, 8, 0x103);
+                    mark_async(&mut reply, async_id, &key);
+                    waits.push(WaitRequest {
+                        message,
+                        async_id,
+                        request: resolved.clone(),
+                        key,
+                        kind,
+                        canceled,
+                    });
+                }
+            }
             chain_session = le64(&reply, 40).unwrap();
             chain_tree = le32(&reply, 36).unwrap();
             let status = le32(&reply, 8).unwrap();
@@ -605,18 +877,16 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         if out.len() > 0xffffff {
             break;
         }
-        let hdr = [
-            0,
-            (out.len() >> 16) as u8,
-            (out.len() >> 8) as u8,
-            out.len() as u8,
-        ];
-        if stream
-            .write_all(&hdr)
-            .and_then(|_| stream.write_all(&out))
-            .is_err()
-        {
+        if send_frame(&mut output.lock().unwrap(), &out).is_err() {
             break;
+        }
+        for wait in waits {
+            let state = Arc::clone(&shared);
+            let writer = Arc::clone(&output);
+            let entries = Arc::clone(&pending.entries);
+            pending.workers.push(thread::spawn(move || {
+                wait_request(wait, state, writer, entries)
+            }));
         }
     }
 }

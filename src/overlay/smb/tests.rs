@@ -133,6 +133,8 @@ impl Host for TempHost {
                     .open(&path)?;
             }
             NewKind::Dir { .. } => fs::create_dir(&path)?,
+            #[cfg(unix)]
+            NewKind::Symlink { target } => std::os::unix::fs::symlink(target, &path)?,
             _ => return Err(io::ErrorKind::Unsupported.into()),
         }
         let node = self.intern(path);
@@ -363,6 +365,34 @@ impl Client {
         true
     }
 }
+fn receive_async(client: &mut Client) -> Vec<u8> {
+    let mut header = [0u8; 4];
+    client.stream.read_exact(&mut header).unwrap();
+    let len = (header[1] as usize) << 16 | (header[2] as usize) << 8 | header[3] as usize;
+    let mut packet = vec![0; len];
+    client.stream.read_exact(&mut packet).unwrap();
+    let expected = packet[48..64].to_vec();
+    let mut copy = packet.clone();
+    signature(&mut copy, &client.key.unwrap());
+    assert_eq!(expected, copy[48..64]);
+    assert_eq!(u32at(&packet, 16) & 3, 3);
+    packet
+}
+fn cancel(client: &mut Client, message: u64, async_id: u64) {
+    let mut packet = vec![0u8; 68];
+    packet[..4].copy_from_slice(b"\xfeSMB");
+    p16(&mut packet, 4, 64);
+    p16(&mut packet, 12, 12);
+    p32(&mut packet, 16, 10);
+    p64(&mut packet, 24, message);
+    p64(&mut packet, 32, async_id);
+    p64(&mut packet, 40, client.session);
+    p16(&mut packet, 64, 4);
+    signature(&mut packet, &client.key.unwrap());
+    client.stream.write_all(&[0, 0, 0, 68]).unwrap();
+    client.stream.write_all(&packet).unwrap();
+}
+
 #[test]
 fn loopback_session_and_io() {
     let host = Arc::new(TempHost::new());
@@ -402,6 +432,38 @@ fn loopback_session_and_io() {
     let r = c.call(3, &tree);
     assert_eq!(u32at(&r, 8), 0);
     c.tree = u32at(&r, 36);
+    let mut ioctl = vec![0; 56];
+    p16(&mut ioctl, 0, 57);
+    p32(&mut ioctl, 4, 0x00140204);
+    p64(&mut ioctl, 8, u64::MAX);
+    p64(&mut ioctl, 16, u64::MAX);
+    p32(&mut ioctl, 24, 120);
+    p32(&mut ioctl, 28, 26);
+    p32(&mut ioctl, 44, 24);
+    p32(&mut ioctl, 48, 1);
+    let mut validation = vec![0; 26];
+    p16(&mut validation, 22, 1);
+    p16(&mut validation, 24, 0x0210);
+    ioctl.extend(validation);
+    let verified = c.call(11, &ioctl);
+    assert_eq!(u32at(&verified, 8), 0);
+    assert_eq!(&verified[134..136], &0x0210u16.to_le_bytes());
+    p32(&mut ioctl, 4, 0x001401fc);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc00000bb);
+    p32(&mut ioctl, 4, 0x00060194);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc000019c);
+    let old_tree = c.tree;
+    let ipc = utf16("\\\\localhost\\IPC$");
+    let mut tree = vec![0; 8];
+    p16(&mut tree, 0, 9);
+    p16(&mut tree, 4, 72);
+    p16(&mut tree, 6, ipc.len() as u16);
+    tree.extend(ipc);
+    let ipc = c.call(3, &tree);
+    assert_eq!(u32at(&ipc, 8), 0);
+    c.tree = u32at(&ipc, 36);
+    assert_eq!(u32at(&c.call(11, &ioctl), 8), 0xc000019c);
+    c.tree = old_tree;
     let name = utf16("sample.txt");
     let mut create = vec![0; 56];
     p16(&mut create, 0, 57);
@@ -423,6 +485,72 @@ fn loopback_session_and_io() {
     p64(&mut write, 24, id);
     write.extend_from_slice(b"hello");
     assert_eq!(u32at(&c.call(9, &write), 8), 0);
+    #[cfg(unix)]
+    {
+        let mut link_create = create[..56].to_vec();
+        let name = utf16("alias");
+        p16(&mut link_create, 46, name.len() as u16);
+        link_create.extend(name);
+        let link = c.call(5, &link_create);
+        assert_eq!(u32at(&link, 8), 0);
+        let link_id = u64at(&link, 128);
+        let target = utf16("sample.txt");
+        let mut reparse = vec![0u8; 20];
+        p32(&mut reparse, 0, 0xa000000c);
+        p16(&mut reparse, 4, (12 + target.len()) as u16);
+        p16(&mut reparse, 10, target.len() as u16);
+        p32(&mut reparse, 16, 1);
+        reparse.extend_from_slice(&target);
+        let mut request = vec![0u8; 56];
+        p16(&mut request, 0, 57);
+        p32(&mut request, 4, 0x000900a4);
+        p64(&mut request, 8, link_id);
+        p64(&mut request, 16, link_id);
+        p32(&mut request, 24, 120);
+        p32(&mut request, 28, reparse.len() as u32);
+        p32(&mut request, 48, 1);
+        request.extend(reparse);
+        assert_eq!(u32at(&c.call(11, &request), 8), 0);
+        let mut readlink = vec![0u8; 56];
+        p16(&mut readlink, 0, 57);
+        p32(&mut readlink, 4, 0x000900a8);
+        p64(&mut readlink, 8, link_id);
+        p64(&mut readlink, 16, link_id);
+        p32(&mut readlink, 44, 4096);
+        p32(&mut readlink, 48, 1);
+        let result = c.call(11, &readlink);
+        assert_eq!(u32at(&result, 8), 0);
+        assert_eq!(u32at(&result, 112), 0xa000000c);
+        let mut close = vec![0; 24];
+        p16(&mut close, 0, 24);
+        p64(&mut close, 8, link_id);
+        p64(&mut close, 16, link_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        let followed = c.call(5, &link_create);
+        assert_eq!(u32at(&followed, 8), 0);
+        assert_ne!(u32at(&followed, 120) & 0x400, 0);
+        let followed_id = u64at(&followed, 128);
+        p64(&mut close, 8, followed_id);
+        p64(&mut close, 16, followed_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        fs::remove_file(host.root.join("alias")).unwrap();
+        fs::create_dir(host.root.join("dir")).unwrap();
+        std::os::unix::fs::symlink("dir", host.root.join("dirlink")).unwrap();
+        let mut dir_create = create[..56].to_vec();
+        let name = utf16("dirlink");
+        p32(&mut dir_create, 40, 1);
+        p16(&mut dir_create, 46, name.len() as u16);
+        dir_create.extend(name);
+        let dir = c.call(5, &dir_create);
+        assert_eq!(u32at(&dir, 8), 0);
+        assert_eq!(u32at(&dir, 120) & 0x410, 0x410);
+        let dir_id = u64at(&dir, 128);
+        p64(&mut close, 8, dir_id);
+        p64(&mut close, 16, dir_id);
+        assert_eq!(u32at(&c.call(6, &close), 8), 0);
+        fs::remove_file(host.root.join("dirlink")).unwrap();
+        fs::remove_dir(host.root.join("dir")).unwrap();
+    }
     let mut read = vec![0; 48];
     p16(&mut read, 0, 49);
     p32(&mut read, 4, 5);
@@ -642,6 +770,62 @@ fn shared_open_and_delete_pending() {
     let second = b.call(5, &create);
     assert_eq!(u32at(&second, 8), 0);
     let second_id = u64at(&second, 128);
+    let mut lock = vec![0; 48];
+    p16(&mut lock, 0, 48);
+    p16(&mut lock, 2, 1);
+    p64(&mut lock, 8, first_id);
+    p64(&mut lock, 16, first_id);
+    p64(&mut lock, 32, 10);
+    p32(&mut lock, 40, 0x12);
+    assert_eq!(u32at(&a.call(10, &lock), 8), 0);
+    let mut waiting = lock.clone();
+    p64(&mut waiting, 8, second_id);
+    p64(&mut waiting, 16, second_id);
+    p32(&mut waiting, 40, 2);
+    let pending = b.call(10, &waiting);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let message = b.id - 1;
+    let async_id = u64at(&pending, 32);
+    cancel(&mut b, message, async_id);
+    assert_eq!(u32at(&receive_async(&mut b), 8), 0xc0000120);
+    let pending = b.call(10, &waiting);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    p32(&mut lock, 40, 4);
+    assert_eq!(u32at(&a.call(10, &lock), 8), 0);
+    assert_eq!(u32at(&receive_async(&mut b), 8), 0);
+    p32(&mut waiting, 40, 4);
+    assert_eq!(u32at(&b.call(10, &waiting), 8), 0);
+    let mut root_open = vec![0; 56];
+    p16(&mut root_open, 0, 57);
+    p32(&mut root_open, 24, 0x001f01ff);
+    p32(&mut root_open, 32, 7);
+    p32(&mut root_open, 36, 1);
+    p32(&mut root_open, 40, 1);
+    let root = a.call(5, &root_open);
+    assert_eq!(u32at(&root, 8), 0);
+    let root_id = u64at(&root, 128);
+    let mut notify = vec![0; 32];
+    p16(&mut notify, 0, 32);
+    p32(&mut notify, 4, 4096);
+    p64(&mut notify, 8, root_id);
+    p64(&mut notify, 16, root_id);
+    p32(&mut notify, 24, 0x1f);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, second_id);
+    p64(&mut write, 24, second_id);
+    write.push(42);
+    assert_eq!(u32at(&b.call(9, &write), 8), 0);
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0x10c);
+    let pending = a.call(15, &notify);
+    assert_eq!(u32at(&pending, 8), 0x103);
+    let message = a.id - 1;
+    cancel(&mut a, message, u64at(&pending, 32));
+    assert_eq!(u32at(&receive_async(&mut a), 8), 0xc0000120);
     let mut disposition = vec![0; 32];
     p16(&mut disposition, 0, 33);
     disposition[2] = 1;
@@ -661,6 +845,23 @@ fn shared_open_and_delete_pending() {
     assert!(host.root.join("shared.txt").exists());
     p64(&mut close, 8, second_id);
     p64(&mut close, 16, second_id);
+    assert_eq!(u32at(&b.call(6, &close), 8), 0);
+    assert!(!host.root.join("shared.txt").exists());
+    let held = b.call(5, &create);
+    assert_eq!(u32at(&held, 8), 0);
+    let held_id = u64at(&held, 128);
+    let mut delete_on_close = create.clone();
+    p32(&mut delete_on_close, 40, 0x1040);
+    let delete = a.call(5, &delete_on_close);
+    assert_eq!(u32at(&delete, 8), 0);
+    let delete_id = u64at(&delete, 128);
+    assert_eq!(u32at(&a.call(5, &create), 8), 0xc0000056);
+    p64(&mut close, 8, delete_id);
+    p64(&mut close, 16, delete_id);
+    assert_eq!(u32at(&a.call(6, &close), 8), 0);
+    assert!(host.root.join("shared.txt").exists());
+    p64(&mut close, 8, held_id);
+    p64(&mut close, 16, held_id);
     assert_eq!(u32at(&b.call(6, &close), 8), 0);
     assert!(!host.root.join("shared.txt").exists());
     server.shutdown().unwrap();
