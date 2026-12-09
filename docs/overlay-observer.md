@@ -189,7 +189,7 @@ pub trait Host: Send + Sync {
 
 **Windows:**
 - **The command tree:** kill-on-job-close kills it when stoop dies.
-- **The watchdog:** it breaks away from the job, waits on stoop's process handle, then cancels the drive mappings.
+- **The watchdog:** it runs outside the command's job, waits on stoop's process handle, then cancels the drive mappings. If an enclosing job kills both stoop and the watchdog, the next start repairs the mappings.
 - **Next start:** each start repairs anything left over.
 - **Stale mappings:** a random 127.x.y.z address per run avoids error 1219 when a stale mapping survives [INFERENCE].
 

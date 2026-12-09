@@ -1,7 +1,6 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -168,8 +167,17 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     }
     let mut guard_command =
         Command::new(std::env::current_exe().map_err(|e| error(e, false, false, None))?);
-    let canonical_cwd =
-        std::fs::canonicalize(&spec.cwd).map_err(|e| error(e, false, false, None))?;
+    let canonical_cwd = std::fs::canonicalize(&spec.cwd).map_err(|source| {
+        error(
+            io::Error::new(
+                source.kind(),
+                format!("cannot resolve command directory: {source}"),
+            ),
+            false,
+            false,
+            None,
+        )
+    })?;
     let command_cwd = roots
         .iter()
         .zip(&drives)
@@ -189,11 +197,18 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         .args(&roots)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x0100_0000);
-    let mut guard = guard_command
-        .spawn()
-        .map_err(|e| error(e, false, false, None))?;
+        .stderr(Stdio::null());
+    let mut guard = guard_command.spawn().map_err(|source| {
+        error(
+            io::Error::new(
+                source.kind(),
+                format!("cannot start overlay watchdog: {source}"),
+            ),
+            false,
+            false,
+            None,
+        )
+    })?;
     let mut ready = [0u8; 1];
     let armed = guard
         .stdout
