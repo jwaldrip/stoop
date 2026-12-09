@@ -680,6 +680,8 @@ enum WaitKind {
         elements: Vec<super::locks::Element>,
     },
     Notify {
+        node: crate::overlay::Node,
+        owner: u64,
         generation: u64,
         export: u32,
         directory: String,
@@ -851,16 +853,27 @@ fn wait_request(
         }
         match &wait.kind {
             WaitKind::Notify {
+                node,
+                owner,
                 generation,
                 export,
                 directory,
                 filter,
                 tree,
-            } if shared
-                .locks
-                .matches(*generation, *export, directory, *filter, *tree) =>
-            {
-                break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+            } => {
+                let _guard = shared.locks.namespace.lock().unwrap();
+                if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
+                    break (0xc0000120, error_body());
+                }
+                if !shared.locks.owns(*node, *owner) {
+                    break (0x0000010b, error_body());
+                }
+                if shared
+                    .locks
+                    .matches(*generation, *export, directory, *filter, *tree)
+                {
+                    break (0x0000010c, vec![9, 0, 0, 0, 0, 0, 0, 0]);
+                }
             }
             WaitKind::Lock {
                 node,
@@ -882,7 +895,6 @@ fn wait_request(
                     Err(status) => break (status, error_body()),
                 }
             }
-            _ => {}
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -1166,13 +1178,17 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
                             files,
                         }),
                     ) => match files.notify_node(&resolved[64..]) {
-                        Ok((export, directory, filter, tree)) => Some(WaitKind::Notify {
-                            generation,
-                            export,
-                            directory,
-                            filter,
-                            tree,
-                        }),
+                        Ok((node, owner, export, directory, filter, tree)) => {
+                            Some(WaitKind::Notify {
+                                node,
+                                owner,
+                                generation,
+                                export,
+                                directory,
+                                filter,
+                                tree,
+                            })
+                        }
                         Err(error) => {
                             let credits = le16(&reply, 14).unwrap();
                             reply = response(

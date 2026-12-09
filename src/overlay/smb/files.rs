@@ -439,7 +439,7 @@ impl Files {
         }
         Ok((o.node, owner, elements, immediate))
     }
-    pub(super) fn notify_node(&self, b: &[u8]) -> Result<(u32, String, u32, bool), u32> {
+    pub(super) fn notify_node(&self, b: &[u8]) -> Result<(Node, u64, u32, String, u32, bool), u32> {
         if b.len() < 32 || get16(b, 0) != Some(32) || get32(b, 4).unwrap_or(0) == 0 {
             return Err(INVALID);
         }
@@ -455,7 +455,14 @@ impl Files {
         if flags & !1 != 0 || filter == 0 || filter & !0xfff != 0 {
             return Err(INVALID);
         }
-        Ok((open.export, open.path.clone(), filter, flags & 1 != 0))
+        Ok((
+            open.node,
+            get64(b, 8).ok_or(INVALID)?,
+            open.export,
+            open.path.clone(),
+            filter,
+            flags & 1 != 0,
+        ))
     }
     fn create(&mut self, raw: &[u8], host: &dyn Host, export: u32) -> Result<Vec<u8>, u32> {
         let b = &raw[64..];

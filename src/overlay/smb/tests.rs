@@ -1838,3 +1838,56 @@ fn aggregate_receive_budget_rejects_excess_and_releases_on_disconnect() {
     let mut resumed = security_client(&endpoint);
     assert_eq!(u32at(&resumed.call(13, &[4, 0, 0, 0]), 8), 0);
 }
+
+#[test]
+fn notify_completes_when_its_handle_or_tree_closes() {
+    for disconnect_tree in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let mut client = security_client(server.endpoint());
+        let handle = security_root(&mut client);
+        let mut notify = vec![0; 32];
+        p16(&mut notify, 0, 32);
+        p32(&mut notify, 4, 1024);
+        p64(&mut notify, 8, handle);
+        p64(&mut notify, 16, handle);
+        p32(&mut notify, 24, 1);
+        assert_eq!(u32at(&client.call(15, &notify), 8), 0x103);
+
+        let command = if disconnect_tree { 4 } else { 6 };
+        let mut body = if disconnect_tree {
+            vec![4, 0, 0, 0]
+        } else {
+            let mut close = vec![0; 24];
+            p16(&mut close, 0, 24);
+            p64(&mut close, 8, handle);
+            p64(&mut close, 16, handle);
+            close
+        };
+        let mut packet = vec![0; 64];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, command);
+        p16(&mut packet, 14, 4);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, client.id);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        packet.append(&mut body);
+        signature(&mut packet, &client.key.unwrap());
+        let n = packet.len();
+        client
+            .stream
+            .write_all(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+            .unwrap();
+        client.stream.write_all(&packet).unwrap();
+        let mut statuses = HashMap::new();
+        for _ in 0..2 {
+            let reply = read_frame(&mut client);
+            let command = u16::from_le_bytes(reply[12..14].try_into().unwrap());
+            statuses.insert(command, u32at(&reply, 8));
+        }
+        assert_eq!(statuses.get(&command), Some(&0));
+        assert_eq!(statuses.get(&15), Some(&0x10b));
+    }
+}
