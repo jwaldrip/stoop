@@ -100,6 +100,8 @@ func integerClaim(fields map[string]json.RawMessage, name string) (int64, error)
 type Identity struct {
 	Repository, RepositoryID, OwnerID, CheckRunID string
 	WorkflowRef, JobWorkflowRef, Ref, EventName   string
+	RunID, RunAttempt, WorkflowSHA, SHA, Actor    string
+	ExpiresAt                                     int64
 }
 
 func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
@@ -203,10 +205,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
 		return zero, ErrInvalid
 	}
-	var workflowRef, jobWorkflowRef, ref, eventName string
+	var workflowRef, jobWorkflowRef, ref, eventName, runID, runAttempt, workflowSHA, sha, actor string
 	for name, value := range map[string]*string{
 		"workflow_ref": &workflowRef, "job_workflow_ref": &jobWorkflowRef,
-		"ref": &ref, "event_name": &eventName,
+		"ref": &ref, "event_name": &eventName, "run_id": &runID,
+		"run_attempt": &runAttempt, "workflow_sha": &workflowSHA, "sha": &sha, "actor": &actor,
 	} {
 		if _, exists := fields[name]; exists {
 			*value, err = stringClaim(fields, name)
@@ -216,7 +219,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		}
 	}
 	return Identity{Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID,
-		WorkflowRef: workflowRef, JobWorkflowRef: jobWorkflowRef, Ref: ref, EventName: eventName}, nil
+		WorkflowRef: workflowRef, JobWorkflowRef: jobWorkflowRef, Ref: ref, EventName: eventName,
+		RunID: runID, RunAttempt: runAttempt, WorkflowSHA: workflowSHA, SHA: sha, Actor: actor, ExpiresAt: exp}, nil
 }
 
 type jwk struct {

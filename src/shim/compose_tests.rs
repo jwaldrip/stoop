@@ -48,39 +48,6 @@ fn ignore() -> Ignore {
 }
 
 #[test]
-fn overlay_drops_outside_hook_reads_but_refuses_unobserved_inside_reads() {
-    let fixture = Fixture::new();
-    let outside = Fixture::new();
-    let outside_file = outside.file("outside");
-    let inside_file = fixture.file("inside");
-    let mut trace = Trace {
-        overlay_view: Some("view".into()),
-        overlay_roots: vec![fixture.0.clone()],
-        ..Trace::default()
-    };
-    let collection = Collected {
-        evidence: Evidence::default(),
-        files: vec![
-            event(outside_file.clone(), true),
-            event(inside_file.clone(), true),
-        ],
-        problems: vec![],
-    };
-    apply(
-        &mut trace,
-        collection,
-        &ignore(),
-        &fixture.0,
-        &fixture.0,
-        None,
-        true,
-    );
-    assert_eq!(trace.unsound.len(), 1);
-    assert!(trace.unsound[0].contains(inside_file.to_str().unwrap()));
-    assert!(!trace.unsound[0].contains(outside_file.to_str().unwrap()));
-}
-
-#[test]
 fn additions_preserve_existing_trace_state_and_refuse_uncovered_files() {
     let fixture = Fixture::new();
     let covered = fixture.file("input");

@@ -141,25 +141,6 @@ pub(crate) fn apply_pinned(
         let path = match path {
             FilePath::Utf8(path) => path,
             FilePath::Raw(hex) => {
-                #[cfg(unix)]
-                if trace.overlay_view.is_some() {
-                    use std::os::unix::ffi::OsStringExt;
-                    if let Some(bytes) = super::events::decode_hex(&hex) {
-                        let raw = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-                        let resolved = std::fs::canonicalize(&raw).ok().or_else(|| {
-                            let parent = std::fs::canonicalize(raw.parent()?).ok()?;
-                            Some(parent.join(raw.file_name()?))
-                        });
-                        if resolved.as_ref().is_some_and(|path| {
-                            !trace
-                                .overlay_roots
-                                .iter()
-                                .any(|root| path.starts_with(root))
-                        }) {
-                            continue;
-                        }
-                    }
-                }
                 trace.unsound.push(reason(format!(
                     "the {runtime} hook saw {op} a non-UTF-8 path ({hex})"
                 )));
@@ -177,21 +158,6 @@ pub(crate) fn apply_pinned(
             let parent = std::fs::canonicalize(path.parent()?).ok()?;
             Some(parent.join(path.file_name()?))
         });
-        // The overlay only observes its exports. Runtime events elsewhere are
-        // outside its contract and must not be promoted into proof evidence.
-        if trace.overlay_view.is_some()
-            && resolved
-                .as_ref()
-                .or(physical_path.as_ref())
-                .is_some_and(|path| {
-                    !trace
-                        .overlay_roots
-                        .iter()
-                        .any(|root| path.starts_with(root))
-                })
-        {
-            continue;
-        }
         if resolved.as_ref().is_some_and(|path| {
             ignore.is_ignored(&to_key(root, path))
                 || ignore.is_ignored(&to_key(real_root, path))
