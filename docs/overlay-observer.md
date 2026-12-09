@@ -6,7 +6,7 @@ Confinement is dropped on every OS. Where the spec below describes it, read as f
 
 - The proof claim is: everything the command read through the observed view was recorded. Reads outside the observed roots, network, time and randomness are untracked by contract.
 - Observed roots: the checkout, plus tool-cache roots taken from PATH (`~/.cargo`, `~/.npm`, `$RUNNER_TOOL_CACHE`), plus any `--root PATH`. Everything else is untracked.
-- Linux: no `pivot_root`, no minimal `/dev`, no PID or IPC namespace tricks. The launcher still unshares a mount namespace, only so the mount dies with the namespace (free teardown), and mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid.
+- Linux: no `pivot_root` and no minimal `/dev`. The launcher unshares a mount namespace and a PID namespace. Neither restricts what the command may read: they exist only so teardown is unconditional, because when the namespace's init dies the kernel kills every descendant (setsid and daemonized children included) and destroys the private NFS mounts. It mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid, with a fresh procfs inside the private mount namespace.
 - macOS: no Seatbelt profile and no `sandbox_init`. Mount over the observed roots, with the watchdog below.
 - Windows: no confinement gate. Section 6's decision D1 and slice S9's canary-escape tests are removed; Windows is the same kind of observer as the others. D2 (host sockets) is moot: they stay reachable and untracked.
 - Unconditional teardown (section 7), the veto list, the `view` hash, and the `overlay-nfs` / `overlay-smb` observer kinds all stay. `confinement` in the provenance fields is dropped.
@@ -102,7 +102,7 @@ pub trait Host: Send + Sync {
 - A lookup that finds the path, a getattr or access check, or an SMB create or query-info sets `touched[p].read`.
 - A read also sets `.content`.
 - A readlink marks the link itself.
-- A listing sets `.listed` and stores `listings[dir]` from the names the server actually returned.
+- A listing sets `.listed` and stores `listings[dir]` from every name in the snapshot `Host::list` returns, recorded at call time even if a protocol client pages through only part of it. This is a dependency on the full directory content: it can only over-invalidate, never under-record. Protocol servers page the returned snapshot without further `Host` calls.
 - An SMB listing also marks every returned entry `.read`, because Windows can answer later stats from it.
 - A failed lookup inside a root is still recorded as touched, so the path is recorded as absent (`a`).
 - On first access, `seen[p]` stores the server's own fstat of the path.
@@ -219,6 +219,7 @@ pub trait Host: Send + Sync {
 **S4. run.rs integration.** Depends on S1.
 - Owns: trace/mod.rs, version.rs, proof.rs, run.rs, main.rs (doctor) and README.
 - Covers: observer selection (`auto`, `overlay`, `ptrace`, `dtrace`), the `view` and `contract` fields, the network contract, unit-mode refusal, and the shim footprint built from server-side writes (compose.rs:230-252).
+- Must apply the Unix `Host`'s hidden-name filter (its exported `hidden()` set) when validating overlay listings through `identity::matches`. `Host::list` omits those names from recorded listings, so comparing against the raw directory listing returns Changed: a safe false veto that S4 removes.
 - Done when:
   - record then skip works;
   - editing a recorded input forces a run, while editing an unrecorded file still skips;
