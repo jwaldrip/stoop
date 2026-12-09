@@ -17,6 +17,7 @@ struct TempHost {
     second: PathBuf,
     entries: Mutex<HashMap<Node, PathBuf>>,
     aliases: Mutex<HashMap<PathBuf, Node>>,
+    reparse_node: Mutex<Option<Node>>,
     listed_with_attributes: std::sync::atomic::AtomicBool,
     list_calls: std::sync::atomic::AtomicUsize,
     root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -40,6 +41,7 @@ impl TempHost {
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             root_block: Mutex::new(None),
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
+            reparse_node: Mutex::new(None),
             aliases: Mutex::new(HashMap::new()),
             write_block: Mutex::new(None),
             lookup_probe: Mutex::new(None),
@@ -65,7 +67,9 @@ impl TempHost {
     }
     fn attr(&self, node: Node) -> io::Result<Attr> {
         let meta = fs::symlink_metadata(self.path(node)?)?;
-        let kind = if meta.is_dir() {
+        let kind = if *self.reparse_node.lock().unwrap() == Some(node) {
+            Kind::Symlink
+        } else if meta.is_dir() {
             Kind::Dir
         } else if meta.is_symlink() {
             Kind::Symlink
@@ -2638,4 +2642,79 @@ fn filesystem_queries_return_variable_data_on_overflow() {
     assert_eq!(&attributes[72 + 12..], &utf16("NT"));
     assert_eq!(u32at(&query(&mut client, 5, 11), 8), 0xc0000004);
     assert_eq!(u32at(&query(&mut client, 5, 20), 8), 0);
+}
+
+fn with_reparse_handle(test: impl FnOnce(&mut Client, u64, &TempHost)) {
+    let host = Arc::new(TempHost::new());
+    let path = host.root.join("reparse");
+    fs::write(&path, b"original").unwrap();
+    *host.reparse_node.lock().unwrap() = Some(host.intern(path));
+    let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let name = utf16("reparse");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 0x00200040);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let reply = client.call(5, &create);
+    assert_eq!(u32at(&reply, 8), 0);
+    test(&mut client, u64at(&reply, 128), &host);
+    assert_eq!(fs::read(host.root.join("reparse")).unwrap(), b"original");
+}
+
+#[test]
+fn reparse_handle_refuses_read() {
+    with_reparse_handle(|client, id, host| {
+        let mut read = vec![0; 48];
+        p16(&mut read, 0, 49);
+        p32(&mut read, 4, 1);
+        p64(&mut read, 16, id);
+        p64(&mut read, 24, id);
+        assert_eq!(u32at(&client.call(8, &read), 8), 0xc0000010);
+        assert_eq!(host.read_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn reparse_handle_refuses_write() {
+    with_reparse_handle(|client, id, _| {
+        let mut write = vec![0; 48];
+        p16(&mut write, 0, 49);
+        p16(&mut write, 2, 112);
+        p32(&mut write, 4, 1);
+        p64(&mut write, 16, id);
+        p64(&mut write, 24, id);
+        write.push(b'X');
+        assert_eq!(u32at(&client.call(9, &write), 8), 0xc0000010);
+    });
+}
+
+fn assert_reparse_handle_refuses_truncate(info_class: u8) {
+    with_reparse_handle(|client, id, _| {
+        let mut truncate = vec![0; 32];
+        p16(&mut truncate, 0, 33);
+        truncate[2] = 1;
+        truncate[3] = info_class;
+        p32(&mut truncate, 4, 8);
+        p16(&mut truncate, 8, 96);
+        p64(&mut truncate, 16, id);
+        p64(&mut truncate, 24, id);
+        truncate.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(u32at(&client.call(17, &truncate), 8), 0xc0000010);
+    });
+}
+
+#[test]
+fn reparse_handle_refuses_allocation_size_truncate() {
+    assert_reparse_handle_refuses_truncate(19);
+}
+
+#[test]
+fn reparse_handle_refuses_end_of_file_truncate() {
+    assert_reparse_handle_refuses_truncate(20);
 }
