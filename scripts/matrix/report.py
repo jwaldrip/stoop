@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Render the recorded matrix measurements as Markdown."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+
+
+FIELDS = ("record median / max (s)", "skip median / max (s)",
+          "startup p50 / p95 (s)", "inputs", "tier / tracer")
+
+
+def _cell(value):
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return f"{value:.6f}"
+
+
+def _pair(values, first, second):
+    if not isinstance(values, dict):
+        return "not measured"
+    left, right = _number(values.get(first)), _number(values.get(second))
+    if left is None or right is None:
+        return "not measured"
+    return f"{left} / {right}"
+
+
+def _mode_order(mode):
+    preferred = {"native": 0, "ptrace": 1, "dtrace": 2}
+    return preferred.get(mode, 3), mode
+
+
+def _values(data, startup, mode):
+    records = data.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError(f"{mode}: records must be a list")
+    if any(not isinstance(record, dict) for record in records):
+        raise ValueError(f"{mode}: invalid record")
+    counts = sorted({record["input_count"] for record in records
+                     if isinstance(record.get("input_count"), int)
+                     and not isinstance(record.get("input_count"), bool)})
+    identities = sorted({(str(record.get("tier") or "-"), str(record.get("tracer") or "-"))
+                         for record in records})
+    return [
+        _pair(data.get("record"), "median_s", "max_s"),
+        _pair(data.get("skip"), "median_s", "max_s"),
+        _pair(startup.get(mode), "p50_s", "p95_s"),
+        ", ".join(map(str, counts)) if counts else "not measured",
+        "; ".join(f"{tier} / {tracer}" for tier, tracer in identities) if identities else "not measured",
+    ]
+
+
+def render(result):
+    if not isinstance(result, dict) or not isinstance(result.get("runner"), str):
+        raise ValueError("result needs a runner name")
+    measurements = result.get("measurements", {})
+    startup = result.get("startup", {})
+    if not isinstance(measurements, dict) or not isinstance(startup, dict):
+        raise ValueError("measurements and startup must be objects")
+    for workload, modes in measurements.items():
+        if not isinstance(modes, dict) or any(not isinstance(data, dict) for data in modes.values()):
+            raise ValueError(f"{workload}: invalid mode measurements")
+    modes = sorted({mode for row in measurements.values() for mode in row}, key=_mode_order)
+    columns = ["Workload"] + [f"{mode} {field}" for mode in modes for field in FIELDS]
+    lines = [f"## {_cell(result['runner'])}", "", "| " + " | ".join(columns) + " |",
+             "| " + " | ".join(["---"] * len(columns)) + " |"]
+    for workload, row in sorted(measurements.items()):
+        cells = [workload]
+        for mode in modes:
+            data = row.get(mode)
+            cells.extend(_values(data, startup, mode) if data is not None else ["not measured"] * len(FIELDS))
+        lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+    reports = []
+    for path in args.results:
+        try:
+            with path.open(encoding="utf-8") as source:
+                reports.append(render(json.load(source)))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError) as error:
+            print(f"{path}: cannot render results: {error}", file=sys.stderr)
+            return 1
+    print("\n".join(report.rstrip("\n") for report in reports))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

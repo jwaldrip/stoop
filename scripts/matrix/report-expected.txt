@@ -1,0 +1,5 @@
+## ubuntu-24.04
+
+| Workload | native record median / max (s) | native skip median / max (s) | native startup p50 / p95 (s) | native inputs | native tier / tracer | ptrace record median / max (s) | ptrace skip median / max (s) | ptrace startup p50 / p95 (s) | ptrace inputs | ptrace tier / tracer | fuse-userns record median / max (s) | fuse-userns skip median / max (s) | fuse-userns startup p50 / p95 (s) | fuse-userns inputs | fuse-userns tier / tracer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| build | 1.000000 / 2.000000 | not measured | 0.010000 / 0.020000 | not measured | not measured | 3.000000 / 4.000000 | 0.500000 / 0.600000 | 0.100000 / 0.200000 | 3 | - / ptrace-seccomp | 5.000000 / 6.000000 | 0.700000 / 0.800000 | 0.300000 / 0.400000 | 4 | fuse-userns / overlay-fuse |
