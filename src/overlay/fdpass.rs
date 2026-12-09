@@ -1,0 +1,164 @@
+//! Pass a FUSE device from a privileged mount namespace to the observer.
+
+use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+
+/// A single byte associates one SCM_RIGHTS descriptor with one message.
+pub(crate) fn send_fd(socket: &UnixStream, fd: RawFd) -> io::Result<()> {
+    let mut byte = [b'F'];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: byte.len(),
+    };
+    // usize gives cmsghdr the alignment required by CMSG_FIRSTHDR.
+    let mut control = [0usize; 8];
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as usize;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as usize;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
+    }
+    loop {
+        let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+        if sent == 1 {
+            return Ok(());
+        }
+        if sent >= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "incomplete descriptor message",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Receive exactly one descriptor, already close-on-exec. Every received fd is owned even on error.
+pub(crate) fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: byte.len(),
+    };
+    let mut control = [0usize; 8];
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = mem::size_of_val(&control);
+    let received = loop {
+        let result = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if result >= 0 {
+            break result;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let mut fds = Vec::new();
+    let mut valid = received == 1 && byte == [b'F'] && msg.msg_flags & libc::MSG_CTRUNC == 0;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let header = libc::CMSG_LEN(0) as usize;
+                let length = (*cmsg).cmsg_len.saturating_sub(header);
+                valid &= length.is_multiple_of(mem::size_of::<RawFd>());
+                for index in 0..length / mem::size_of::<RawFd>() {
+                    let raw =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>().add(index));
+                    fds.push(OwnedFd::from_raw_fd(raw));
+                }
+            } else {
+                valid = false;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if !valid || fds.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected one FUSE descriptor",
+        ));
+    }
+    Ok(fds.pop().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::{Bind, Server};
+    use std::io::Write;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn passed_descriptor_serves_fuse_requests_and_is_cloexec() {
+        let root = std::env::temp_dir().join(format!("stoop-fdpass-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let host = Arc::new(
+            crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&root), []).unwrap(),
+        );
+        let (kernel, device) = UnixDatagram::pair().unwrap();
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        send_fd(&sender, device.as_raw_fd()).unwrap();
+        drop(device);
+        let received = receive_fd(&receiver).unwrap();
+        assert_ne!(
+            unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        let mut server = crate::overlay::fuse::FuseServer::start(
+            host,
+            Bind::Fuse {
+                devices: vec![received.as_raw_fd()],
+            },
+        )
+        .unwrap();
+        drop(received);
+        let mut request = Vec::new();
+        request.extend_from_slice(&56u32.to_ne_bytes());
+        request.extend_from_slice(&26u32.to_ne_bytes());
+        request.extend_from_slice(&1u64.to_ne_bytes());
+        request.extend_from_slice(&0u64.to_ne_bytes());
+        request.extend_from_slice(&[0u8; 16]);
+        for value in [7u32, 31, 131072, 0] {
+            request.extend_from_slice(&value.to_ne_bytes());
+        }
+        kernel.send(&request).unwrap();
+        let mut reply = [0u8; 256];
+        let n = kernel.recv(&mut reply).unwrap();
+        assert!(n >= 40);
+        assert_eq!(u64::from_ne_bytes(reply[8..16].try_into().unwrap()), 1);
+        assert_eq!(i32::from_ne_bytes(reply[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(reply[16..20].try_into().unwrap()), 7);
+        server.shutdown().unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_message_without_descriptor() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(b"F").unwrap();
+        assert_eq!(
+            receive_fd(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

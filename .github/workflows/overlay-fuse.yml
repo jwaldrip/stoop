@@ -1,4 +1,4 @@
-name: Overlay FUSE rootless proof
+name: Overlay FUSE proof
 
 on:
   pull_request:
@@ -17,41 +17,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  userns-fuse:
-    name: Rootless userns FUSE (${{ matrix.runner }})
+  descriptor:
+    name: FUSE descriptor handoff (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Probe the runner's unprivileged FUSE mount
-        # stoop: unwrapped -- tracing changes the namespace and privilege policy being measured
-        shell: bash
-        run: |
-          set -u
-          echo "KERNEL=$(uname -r)"
-          id
-          for path in /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/kernel/unprivileged_userns_clone /proc/sys/user/max_user_namespaces; do
-            if [ -r "$path" ]; then printf '%s=' "$path"; cat "$path"; else echo "$path=unavailable"; fi
-          done
-          ls -l /dev/fuse || true
-          if command -v fusermount3 >/dev/null 2>&1; then
-            command -v fusermount3
-            ls -l "$(command -v fusermount3)"
-          else
-            echo 'fusermount3=unavailable'
-          fi
-          probe=$(mktemp -d)
-          trap 'rmdir "$probe" || true' EXIT
-          unshare --user --map-root-user --mount --fork -- bash -c '
-            set -eu
-            mount --make-rprivate /
-            exec 3<>/dev/fuse
-            mount -i -t fuse -o fd=3,rootmode=40000,user_id=0,group_id=0,max_read=1048576 stoop "$1"
-            echo USERNS_FUSE_MOUNT=success
-            umount -l "$1"
-          ' bash "$probe"
-          result=$?
-          echo "USERNS_FUSE_MOUNT_EXIT=$result"
-          exit "$result"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Serve a transferred descriptor
+        # stoop: unwrapped -- the test observes descriptor ownership and server shutdown
+        run: cargo test --locked --bin stoop overlay::fdpass::tests -- --nocapture

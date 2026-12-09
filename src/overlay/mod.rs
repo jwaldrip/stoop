@@ -214,6 +214,8 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod fdpass;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) mod fuse;
 #[cfg(unix)]
