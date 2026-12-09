@@ -37,6 +37,16 @@ pub(crate) struct Request<'a> {
 /// their status, but never include response contents or request credentials.
 #[cfg(unix)]
 pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u16, &'static str> {
+    let command = Command::new(request.executable);
+    request_with_command(request, output, command)
+}
+
+#[cfg(unix)]
+fn request_with_command(
+    request: Request<'_>,
+    output: &mut impl Write,
+    mut command: Command,
+) -> Result<u16, &'static str> {
     if !valid_url(request.url)
         || !matches!(request.method, "GET" | "POST" | "PUT")
         || request.headers.iter().any(|(name, value)| {
@@ -80,7 +90,7 @@ pub(crate) fn request(request: Request<'_>, output: &mut impl Write) -> Result<u
     if !request.executable.is_absolute() {
         return Err("invalid HTTP transport");
     }
-    let mut command = Command::new(request.executable);
+    // The production caller supplies the command for the validated executable.
     crate::journal::configure_locked_helper(&mut command);
     command.process_group(0);
     command
@@ -333,20 +343,18 @@ pub(crate) fn service_origin(url: &str) -> Option<&str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Duration;
 
     #[test]
     fn a_stalled_helper_is_terminated_at_the_deadline() {
-        let dir = std::env::temp_dir().join(format!("stoop-http-timeout-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let executable = dir.join("curl");
-        std::fs::write(&executable, "#!/bin/sh\n/bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = Path::new("/bin/sh");
+        let mut command = Command::new(executable);
+        command.args(["-c", "exec /bin/sleep 30", "--"]);
         let started = Instant::now();
-        let result = request(
+        let result = request_with_command(
             Request {
-                executable: &executable,
+                executable,
                 method: "GET",
                 url: "http://127.0.0.1:1",
                 headers: &[],
@@ -355,9 +363,9 @@ mod tests {
                 deadline: started + Duration::from_millis(100),
             },
             &mut std::io::sink(),
+            command,
         );
         assert_eq!(result, Err("HTTP request timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
