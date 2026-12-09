@@ -71,17 +71,23 @@ foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store
 $start.Environment['STOOP_ACCEPTANCE_ROOT'] = $checkout
 $start.Environment['STOOP_ACCEPTANCE_LEGACY'] = if ($env:RUNNER_LABEL -eq 'windows-2022') { '1' } else { '0' }
 $start.Environment['STOOP_SHIMS'] = 'off'
+$start.Environment['STOOP_DEBUG'] = '1'
 $start.Environment['STOOP_REPORT'] = 'off'
 $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
 $start.Environment.Remove('RUNNER_TOOL_CACHE') | Out-Null
 $process = [Diagnostics.Process]::Start($start)
 $stdout = $process.StandardOutput.ReadToEndAsync()
 $stderr = $process.StandardError.ReadToEndAsync()
-$process.WaitForExit()
+$timedOut = -not $process.WaitForExit(90000)
+if ($timedOut) {
+    $process.Kill()
+    $process.WaitForExit()
+}
 $output = $stdout.GetAwaiter().GetResult()
 $errors = $stderr.GetAwaiter().GetResult()
 Write-Host $output
 Write-Host $errors
+if ($timedOut) { throw 'stoop launcher timed out' }
 if ($process.ExitCode -ne 0) { throw "stoop exited $($process.ExitCode)" }
 if ($output -notmatch 'WINDOWS_OVERLAY_ACCEPTANCE_OK') { throw 'Command did not complete in the view' }
 if ($errors -notmatch 'stoop: recorded') { throw 'stoop did not record a proof' }

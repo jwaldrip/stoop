@@ -49,6 +49,12 @@ fn stream(mode: StdioMode) -> Stdio {
     }
 }
 
+fn debug(message: std::fmt::Arguments<'_>) {
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        eprintln!("stoop: windows overlay: {message}");
+    }
+}
+
 fn error(
     source: io::Error,
     child_started: bool,
@@ -81,10 +87,12 @@ pub(crate) fn launch(spec: LaunchSpec, host: Arc<dyn Host>) -> Result<LaunchOutc
 }
 
 fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, LaunchError> {
+    debug(format_args!("launch starting"));
     let roots: Vec<PathBuf> = spec.roots.iter().map(|root| root.path.clone()).collect();
     sweep(&roots)
         .and_then(|()| validate_roots(&roots))
         .map_err(|e| error(e, false, false, None))?;
+    debug(format_args!("roots validated"));
     if spec.argv.is_empty()
         || spec
             .roots
@@ -142,6 +150,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         )
     })?;
+    debug(format_args!("listening on {address}:{port}"));
     let used = unsafe { GetLogicalDrives() };
     let drives: Vec<String> = (3..26)
         .rev()
@@ -201,6 +210,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         ));
     }
+    debug(format_args!("watchdog armed"));
     let setup = (|| -> io::Result<()> {
         for (index, root) in roots.iter().enumerate() {
             if guard.try_wait()?.is_some() {
@@ -208,12 +218,14 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             }
             let remote = format!("\\\\{}\\{}", address, smb::share_name(index as u32));
             recovery::mark(root, &drives[index], &remote)?;
+            debug(format_args!("mapping {} to {remote}", drives[index]));
             mapping::connect(
                 OsStr::new(&drives[index]),
                 OsStr::new(&remote),
                 port,
                 &server.endpoint().secret,
             )?;
+            debug(format_args!("mapped {}", drives[index]));
         }
         Ok(())
     })();
@@ -221,6 +233,10 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     let result = match setup {
         Err(e) => Err(e),
         Ok(()) => {
+            debug(format_args!(
+                "starting command in {}",
+                command_cwd.display()
+            ));
             let mut command = Command::new(&spec.argv[0]);
             command
                 .args(&spec.argv[1..])
@@ -248,6 +264,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         }
     };
     drop(guard.stdin.take());
+    debug(format_args!("waiting for watchdog teardown"));
     let guard_result = guard.wait();
     let mut teardown = match guard_result {
         Ok(status) if status.success() => Ok(()),
@@ -256,6 +273,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             .rev()
             .try_for_each(|root| recovery::restore(root, true)),
     };
+    debug(format_args!("watchdog teardown finished"));
     if let Err(shutdown) = server.shutdown() {
         if teardown.is_ok() {
             teardown = Err(shutdown);
