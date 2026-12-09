@@ -18,6 +18,7 @@ struct TempHost {
     entries: Mutex<HashMap<Node, PathBuf>>,
     listed_with_attributes: std::sync::atomic::AtomicBool,
     list_calls: std::sync::atomic::AtomicUsize,
+    root_block: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     read_calls: std::sync::atomic::AtomicUsize,
 }
 impl TempHost {
@@ -34,6 +35,7 @@ impl TempHost {
             second: second.clone(),
             list_calls: std::sync::atomic::AtomicUsize::new(0),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
+            root_block: Mutex::new(None),
             entries: Mutex::new(HashMap::from([(Node(1), root), (Node(2), second)])),
             listed_with_attributes: std::sync::atomic::AtomicBool::new(false),
         }
@@ -100,6 +102,11 @@ impl Host for TempHost {
         }
     }
     fn root(&self, export: u32) -> Node {
+        let block = self.root_block.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         assert!(export < 2);
         Node(u64::from(export) + 1)
     }
@@ -446,6 +453,130 @@ fn logoff_retires_authenticated_connection() {
     assert_eq!(u32at(&client.call(2, &[4, 0, 0, 0]), 8), 0);
     let mut byte = [0];
     assert_eq!(client.stream.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn shutdown_and_drop_close_idle_and_partial_connections() {
+    for drop_only in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+        let endpoint = server.endpoint().clone();
+        let connect = || {
+            let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut client = Client {
+                stream,
+                session: 0,
+                tree: 0,
+                key: None,
+                id: 0,
+            };
+            assert!(client.setup(&endpoint.secret));
+            client
+        };
+        let idle = connect();
+        let mut partial = connect();
+        partial
+            .stream
+            .write_all(&[0, 0, 0, 68, 0xfe, b'S'])
+            .unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            let result = if drop_only {
+                drop(server);
+                Ok(())
+            } else {
+                server.shutdown()
+            };
+            let _ = finished.send(result);
+        });
+        let result = done.recv_timeout(std::time::Duration::from_secs(3));
+        drop(idle);
+        drop(partial);
+        shutdown.join().unwrap();
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "shutdown or drop did not close idle and partial connections: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn shutdown_and_drop_are_bounded_when_host_stalls() {
+    for drop_only in [false, true] {
+        let host = Arc::new(TempHost::new());
+        let mut server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let endpoint = server.endpoint().clone();
+        let stream = TcpStream::connect(("127.0.0.1", endpoint.port.unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            session: 0,
+            tree: 0,
+            key: None,
+            id: 0,
+        };
+        assert!(client.setup(&endpoint.secret));
+        let name = utf16("\\\\localhost\\ovnfs");
+        let mut tree = vec![0; 8];
+        p16(&mut tree, 0, 9);
+        p16(&mut tree, 4, 72);
+        p16(&mut tree, 6, name.len() as u16);
+        tree.extend(name);
+        let response = client.call(3, &tree);
+        assert_eq!(u32at(&response, 8), 0);
+        client.tree = u32at(&response, 36);
+
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *host.root_block.lock().unwrap() = Some((entered, resume));
+        let mut packet = vec![0; 120];
+        packet[..4].copy_from_slice(b"\xfeSMB");
+        p16(&mut packet, 4, 64);
+        p16(&mut packet, 12, 5);
+        p16(&mut packet, 14, 4);
+        p32(&mut packet, 16, 8);
+        p64(&mut packet, 24, client.id);
+        p32(&mut packet, 36, client.tree);
+        p64(&mut packet, 40, client.session);
+        p16(&mut packet, 64, 57);
+        p32(&mut packet, 88, 0x001f01ff);
+        p32(&mut packet, 96, 7);
+        p32(&mut packet, 100, 1);
+        p32(&mut packet, 104, 1);
+        signature(&mut packet, &client.key.unwrap());
+        client.stream.write_all(&[0, 0, 0, 120]).unwrap();
+        client.stream.write_all(&packet).unwrap();
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            let result = if drop_only {
+                drop(server);
+                Ok(())
+            } else {
+                server.shutdown()
+            };
+            let _ = finished.send(result.map_err(|e| e.kind()));
+        });
+        let result = done.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = release.send(());
+        drop(client);
+        shutdown.join().unwrap();
+        assert!(
+            if drop_only {
+                matches!(result, Ok(Ok(())))
+            } else {
+                matches!(result, Ok(Err(io::ErrorKind::TimedOut)))
+            },
+            "shutdown or drop did not respect its deadline: {result:?}"
+        );
+    }
 }
 
 #[test]
