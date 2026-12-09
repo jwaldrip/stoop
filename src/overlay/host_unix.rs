@@ -464,9 +464,25 @@ impl UnixHost {
         parent: Option<(u64, u64)>,
         created_dir: bool,
     ) -> PendingChange {
+        if !self.recorder.was_written(&alias.path) {
+            let current = match stat {
+                Some(stat) => observed(stat, alias),
+                None => Ok(Seen::Absent),
+            };
+            match current {
+                Ok(current) => self.recorder.verify_before_change(&alias.path, &current),
+                Err(_) => self
+                    .recorder
+                    .veto("overlay could not verify an input before changing it"),
+            }
+        }
         PendingChange {
             path: alias.path.clone(),
-            prior: self.snapshot(alias, stat),
+            prior: if self.recorder.was_written(&alias.path) {
+                None
+            } else {
+                self.snapshot(alias, stat)
+            },
             inode: stat.map(|s| (s.st_dev as u64, s.st_ino)),
             parent,
             created_dir,
@@ -1231,6 +1247,22 @@ mod host_tests {
             &BTreeSet::new()
         )
         .is_err());
+    }
+
+    #[test]
+    fn outside_mutation_before_own_write_still_vetoes() {
+        let f = Fixture::new();
+        let path = f.0.join("data");
+        std::fs::write(&path, b"initial").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("data")).unwrap();
+        std::fs::write(&path, b"outside change").unwrap();
+        host.write(node, 0, b"own write").unwrap();
+        let trace = host.finish();
+        assert!(trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("changed before write")));
     }
 
     #[test]

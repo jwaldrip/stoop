@@ -2,7 +2,6 @@
 
 use crate::trace::identity::{self, ListSeen, Observation, Seen};
 use crate::trace::Trace;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -119,12 +118,31 @@ impl Recorder {
         }
     }
 
+    /// Detect a changed input before a write makes the ordinary post-run comparison ineligible.
+    pub(crate) fn verify_before_change(&self, path: &Path, current: &Seen) {
+        let mut trace = self.trace.lock().unwrap();
+        if trace.written.contains(path) {
+            return;
+        }
+        let changed = trace
+            .seen
+            .as_ref()
+            .and_then(|seen| seen.get(path))
+            .is_some_and(|first| &first.seen != current);
+        if changed {
+            let reason = format!("overlay input changed before write: {}", path.display());
+            if !trace.unsound.contains(&reason) {
+                trace.unsound.push(reason);
+            }
+        }
+    }
+
     pub(crate) fn finish(self) -> Trace {
         self.trace.into_inner().unwrap()
     }
 
-    pub(crate) fn written(&self) -> BTreeSet<PathBuf> {
-        self.trace.lock().unwrap().written.iter().cloned().collect()
+    pub(crate) fn was_written(&self, path: &Path) -> bool {
+        self.trace.lock().unwrap().written.contains(path)
     }
 }
 
