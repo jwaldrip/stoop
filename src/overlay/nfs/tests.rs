@@ -10,6 +10,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
+fn explicit_address_binds_exact_interface() {
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
+    let root = PathBuf::from("/tmp").join(format!("stoop-nfs-address-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let mut server = NfsServer::start(
+        Arc::new(TestHost::new(root.clone())),
+        Bind::Address(address),
+    )
+    .unwrap();
+    let port = server.endpoint().port.unwrap();
+    assert_ne!(port, 0);
+    let stream = TcpStream::connect(SocketAddr::new(address.ip(), port)).unwrap();
+    assert_eq!(
+        stream.peer_addr().unwrap(),
+        SocketAddr::new(address.ip(), port)
+    );
+    server.shutdown().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn appledouble_is_private_and_not_listed() {
     use crate::overlay::{Host, NewKind};
     use std::ffi::OsStr;
