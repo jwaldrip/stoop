@@ -156,7 +156,7 @@ pub(crate) fn records(store: &Path, now: u64, max_age: u64) -> Result<Vec<Record
             .collect()),
         Err(Damage::Replace(why) | Damage::Keep(why)) => Err(format!(
             "stoop: hook records are unavailable ({}); running the command as typed",
-            super::hook::safe(&why)
+            super::safe(&why)
         )),
     }
 }
@@ -186,7 +186,7 @@ pub(crate) fn record(store: &Path, record: Record) -> Result<(), String> {
         Err(Damage::Replace(replaced)) => {
             repaired = Some(format!(
                 "stoop: hook records were replaced because {}; running the full command",
-                super::hook::safe(&replaced)
+                super::safe(&replaced)
             ));
             Catalog {
                 version: 1,
@@ -196,7 +196,7 @@ pub(crate) fn record(store: &Path, record: Record) -> Result<(), String> {
         Err(Damage::Keep(kept)) => {
             return Err(format!(
                 "stoop: hook records are kept as they are ({}); running the full command without recording it",
-                super::hook::safe(&kept)
+                super::safe(&kept)
             ));
         }
     };
@@ -250,7 +250,7 @@ pub(crate) fn forget(store: &Path, key: &str) -> Result<bool, String> {
         Err(Damage::Replace(reason) | Damage::Keep(reason)) => {
             return Err(format!(
                 "stoop: hook records are unavailable ({})",
-                super::hook::safe(&reason)
+                super::safe(&reason)
             ));
         }
     };

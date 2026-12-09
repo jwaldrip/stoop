@@ -1,8 +1,22 @@
 //! The decision: skip, or run and learn.
 
-#[path = "units/mod.rs"]
-pub(crate) mod units;
-pub(crate) use units::hook::safe;
+#[path = "hook/mod.rs"]
+pub(crate) mod hook;
+
+/// Argv text made safe to print on one line of stoop's output. Control characters become
+/// `\u{..}` text; then the plan CLI's escape neutralises `::` and `##[` (GitHub workflow
+/// commands), `%`, and bidirectional formatting characters.
+pub(crate) fn safe(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            shown.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            shown.push(ch);
+        }
+    }
+    crate::plan::output::escape(&shown)
+}
 
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
@@ -69,8 +83,6 @@ pub struct Opts {
     pub no_learn_volatile: bool,
     /// `stoop forget --volatile KEY`: forget what was learned instead of a proof.
     pub volatile_forget: bool,
-    /// `stoop forget --units ID`: forget a suite bundle instead of a whole proof.
-    pub units_forget: bool,
     /// Record runs that used the network (their results are invisible to a file trace).
     pub allow_network: bool,
     /// Extra text searched for runner variable names (a CI step's script body).
@@ -340,7 +352,7 @@ fn default_key(argv: &[std::ffi::OsString], rel_cwd: &str, scope: Option<&str>) 
 }
 
 fn hook_key_with_config(
-    hook: &units::hook::Hook,
+    hook: &hook::Hook,
     label: Option<&str>,
     cwd: &str,
     scope: Option<&str>,
@@ -382,12 +394,7 @@ fn hook_key_with_config(
 }
 
 #[cfg(all(test, unix))]
-fn hook_key(
-    hook: &units::hook::Hook,
-    label: Option<&str>,
-    cwd: &str,
-    scope: Option<&str>,
-) -> String {
+fn hook_key(hook: &hook::Hook, label: Option<&str>, cwd: &str, scope: Option<&str>) -> String {
     hook_key_with_config(hook, label, cwd, scope, None, false)
 }
 
@@ -785,8 +792,6 @@ fn added_environment_reason(value: &str) -> &'static str {
     }
 }
 
-// The decision keeps an environment miss conservative for changed-unit execution,
-// even when the only displayed difference is a changed input.
 fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
     if reason_code == "environment" && why.starts_with("input ") {
         "input"
@@ -807,17 +812,8 @@ mod env_diagnostics_tests {
     }
 
     #[test]
-    fn an_environment_miss_for_a_hook_requires_the_full_command() {
-        assert!(conservative_hook_environment(true, false, "environment"));
-        assert!(!conservative_hook_environment(false, false, "environment"));
-        assert!(!conservative_hook_environment(true, true, "environment"));
-        assert!(!conservative_hook_environment(true, false, "input"));
-    }
-
-    #[test]
-    fn input_reason_does_not_change_the_conservative_environment_decision() {
+    fn reported_reason_distinguishes_input_from_environment() {
         let reason_code = "environment";
-        assert!(conservative_hook_environment(true, false, reason_code));
         assert_eq!(
             reported_reason_code(reason_code, "input watched changed"),
             "input"
@@ -868,7 +864,7 @@ mod env_diagnostics_tests {
         proof.allow_network = Some(false);
         if trace::supported() {
             proof.ignore = Some(
-                units::universe::catalog_ignore(&root, &[], &[])
+                crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
                     .patterns(),
             );
@@ -1189,7 +1185,7 @@ mod env_diagnostics_tests {
             proof.allow_network = Some(false);
             if trace::supported() {
                 proof.ignore = Some(
-                    units::universe::catalog_ignore(&root, &[], &[])
+                    crate::ignore::catalog_ignore(&root, &[], &[])
                         .unwrap()
                         .patterns(),
                 );
@@ -1277,7 +1273,7 @@ mod env_diagnostics_tests {
         older.allow_network = Some(false);
         if trace::supported() {
             older.ignore = Some(
-                units::universe::catalog_ignore(&root, &[], &[])
+                crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
                     .patterns(),
             );
@@ -2129,12 +2125,6 @@ pub enum How {
     Unrecorded(String),
     Failed,
     Untraced,
-    /// A unit launch of an attribution pass (spec 3.3). Each unit's proof is kept apart from the
-    /// whole-command proof, so this outcome is never a step proof.
-    Units,
-    /// A hooked run that skipped because no unit is affected (spec 3.10, step E16). It names no proof, and the
-    /// journal blocks it like a unit launch.
-    UnitsSkipped,
 }
 
 #[allow(dead_code)]
@@ -2191,7 +2181,6 @@ struct Runtime {
     store: Option<PathBuf>,
     launched: bool,
     exit_kind: trace::ExitKind,
-    unit_run: bool,
     diagnostic: bool,
     lookup_timed_out: bool,
     lookup_deadline: Option<Instant>,
@@ -2347,20 +2336,14 @@ fn set_exit_kind(kind: trace::ExitKind) {
 }
 
 fn command_finished(started: Instant, status: i32) {
-    let unit_run = RUNTIME.with(|runtime| {
+    RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         runtime.report.command_ms = runtime
             .report
             .command_ms
             .saturating_add(milliseconds(started));
-        runtime.unit_run
     });
-    if unit_run {
-        let key = RUNTIME.with(|runtime| runtime.borrow().key.clone());
-        set_unless_finished(LaunchState::Running { key, traced: false });
-    } else {
-        set_launch_state(LaunchState::Finished { status });
-    }
+    set_launch_state(LaunchState::Finished { status });
 }
 
 fn command_not_started(started: Instant, previously_started: bool) {
@@ -2429,7 +2412,7 @@ fn hook_max_age(o: &Opts) -> u64 {
         .unwrap_or(DEFAULT_MAX_AGE)
 }
 
-type RecoveredHooks = Vec<(units::hook::Hook, String)>;
+type RecoveredHooks = Vec<(hook::Hook, String)>;
 
 fn recover_hooks(
     o: &Opts,
@@ -2440,7 +2423,7 @@ fn recover_hooks(
     max_age: u64,
 ) -> (Vec<String>, Result<RecoveredHooks, String>, bool) {
     let mut warnings = Vec::new();
-    let records = match units::hook_store::records(store, now(), max_age) {
+    let records = match hook::store::records(store, now(), max_age) {
         Ok(records) => records,
         Err(warning) => {
             if !o.quiet {
@@ -2449,19 +2432,19 @@ fn recover_hooks(
             return (warnings, Ok(Vec::new()), true);
         }
     };
-    let mut found: Vec<(units::hook::Hook, String)> = Vec::new();
+    let mut found: Vec<(hook::Hook, String)> = Vec::new();
     let mut configured = false;
     for record in records.into_iter().filter(|record| {
         record.cwd == cwd && record.scope.as_deref() == scope && record.label == o.key
     }) {
         let words: Vec<OsString> = record.argv.into_iter().map(OsString::from).collect();
-        let Ok(Some(parsed)) = units::hook::parse(&words) else {
+        let Ok(Some(parsed)) = hook::parse(&words) else {
             continue;
         };
         if !parsed.expanded_matches(&o.argv) {
             continue;
         }
-        let (warning, prepared) = units::config::finish(root, cwd, &words, parsed);
+        let (warning, prepared) = hook::config::finish(root, cwd, &words, parsed);
         if let Some(warning) = warning {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
@@ -2511,7 +2494,7 @@ pub fn hook_refusal(o: &Opts) -> Option<String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
-    let (warning, prepared) = units::config::prepare(&root, &rel_cwd, &o.argv, o.literal);
+    let (warning, prepared) = hook::config::prepare(&root, &rel_cwd, &o.argv, o.literal);
     match prepared {
         Err(error) => {
             if let Some(warning) = warning {
@@ -2570,7 +2553,7 @@ fn clear_hook_env(hook: bool, warn: bool) {
 pub fn forget_hook_records(o: &Opts, key: &str) -> Result<bool, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(o, &cwd);
-    units::hook_store::forget(&store_for(o, &cwd, &root), key)
+    hook::store::forget(&store_for(o, &cwd, &root), key)
 }
 
 /// Forget what was learned about environment variables under `key`. Returns whether anything was.
@@ -2627,7 +2610,7 @@ pub(crate) struct RunCx<'a> {
     pub(crate) rel_cwd: &'a String,
     scope: &'a Option<String>,
     store: &'a Store,
-    pub(crate) hook: &'a Option<units::hook::Hook>,
+    pub(crate) hook: &'a Option<hook::Hook>,
     pub(crate) full_reason: &'a Option<String>,
     max_age: u64,
     bypass: bool,
@@ -2638,110 +2621,6 @@ pub(crate) struct RunCx<'a> {
     pub(crate) env_learned: Vec<String>,
     salt: &'a Option<Vec<u8>>,
     remote: Option<Remote>,
-}
-
-impl RunCx<'_> {
-    pub(crate) fn runtime_hooks(&self, overlay: &BTreeMap<String, String>) -> Vec<&'static str> {
-        runtime_hooks_now(self.o, self.explain, overlay)
-    }
-}
-
-/// Why the options keep a hooked command from an attribution pass (spec 3.1), if they do. They also
-/// govern the later unit-execution path. Explain asks the same question, so this does not look at
-/// explain itself. `STOOP_OFF` is not here: `screen` names it before any other refusal.
-fn units_refusal(
-    cx: &RunCx<'_>,
-    config_invalid: bool,
-    independent_false: bool,
-) -> Option<units::attribution::Refusal> {
-    let o = cx.o;
-    let allowed = cx.hook.is_some()
-        && !cx.bypass
-        && cx.observe_runners
-        && !config_invalid
-        && !overlay_requested(o)
-        && !independent_false
-        && !o.no_record
-        && !o.allow_network
-        && o.probes.is_empty()
-        && o.ignore.is_empty()
-        && o.ignore_env.is_empty();
-    (!allowed).then_some(units::attribution::Refusal::Options)
-}
-
-/// The suite a hooked command names: its filter, the roster discovery finds for it, and the record
-/// a pass would write for that roster. `None` when the command names no filter or the tree cannot be
-/// read. A run passes no refusal, because it asks only when the options allow units. Explain passes
-/// the refusal it found, and reports it through the record.
-fn unit_suite(
-    cx: &RunCx<'_>,
-    config: &units::config::Config,
-    refusal: Option<units::attribution::Refusal>,
-) -> Option<units::attribution::Suite> {
-    let hook = cx.hook.as_ref()?;
-    let suite = config.select(&hook.original, cx.rel_cwd).ok().flatten();
-    let configured = suite
-        .and_then(|suite| suite.units.as_ref())
-        .map(|patterns| units::filter::Filter::configured(patterns));
-    let inline = (!hook.shell_env_code)
-        .then(|| {
-            hook.placeholders
-                .iter()
-                .flatten()
-                .find_map(|placeholder| placeholder.filter.as_ref())
-        })
-        .flatten();
-    let filter = inline.or(configured.as_ref())?;
-    let ignore = units::universe::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient).ok()?;
-    let catalog = units::universe::discover(cx.root, &ignore, filter, configured.as_ref()).ok()?;
-    // The listing paths of this walk. The residue leaves them out, because the walk itself covers them (spec 3.8).
-    let listings: Vec<String> = catalog
-        .inputs
-        .iter()
-        .map(|input| input.path.clone())
-        .collect();
-    let roster: Vec<String> = catalog.units.into_iter().map(|unit| unit.0).collect();
-    let id = units::bundle::suite_id(
-        &hook.original,
-        cx.rel_cwd,
-        cx.scope.as_deref(),
-        cx.o.key.as_deref(),
-    );
-    let pending = match refusal {
-        Some(refusal) => Err(refusal),
-        None => units::bundle::pending(units::bundle::PendingSpec {
-            argv: &hook.original,
-            cwd: cx.rel_cwd,
-            scope: cx.scope.as_deref(),
-            label: cx.o.key.as_deref(),
-            source: if inline.is_some() { "filter" } else { "config" },
-            filter: filter.text(),
-            units: roster.clone(),
-            config: config.key_source(),
-            config_suite: suite.map(|suite| suite.id.as_str()),
-            unit_env: suite
-                .map(|suite| suite.unit_env.clone())
-                .unwrap_or_default(),
-            listings,
-        }),
-    };
-    Some(units::attribution::Suite {
-        id,
-        units: roster,
-        pending,
-    })
-}
-
-fn unit_bookkeeping(
-    cx: &RunCx<'_>,
-    config: &units::config::Config,
-    config_invalid: bool,
-    independent_false: bool,
-) -> Option<units::bundle::Pending> {
-    if cx.explain || units_refusal(cx, config_invalid, independent_false).is_some() {
-        return None;
-    }
-    unit_suite(cx, config, None)?.pending.ok()
 }
 
 pub(crate) struct Lookup {
@@ -2950,9 +2829,8 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 Some(Decision::Failed)
             } else {
                 match &outcome.how {
-                    How::Skipped { .. } | How::UnitsSkipped => Some(Decision::Skipped),
+                    How::Skipped { .. } => Some(Decision::Skipped),
                     How::Recorded { .. } => Some(Decision::Recorded),
-                    How::Units => Some(Decision::Ran),
                     How::Unrecorded(_) if !runtime.launched => None,
                     How::Unrecorded(_) if !record => Some(Decision::Ran),
                     How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
@@ -2978,9 +2856,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         } else {
             match &outcome.how {
                 How::Skipped { .. } => outcome.measure,
-                How::UnitsSkipped => Measure::UnitSkip,
                 _ if explain => Measure::ExplainRun,
-                How::Units => Measure::Units,
                 _ if runtime.launched => Measure::Ran {
                     command_ms: runtime
                         .command_duration_ms
@@ -2995,7 +2871,6 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
 }
 
 fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
-    let profile_started = env_flag("STOOP_DEBUG").then(Instant::now);
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
         eprintln!("stoop: no command given");
@@ -3159,6 +3034,37 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             _ => None,
         }
     });
+    let scope = shared_scope(&root, &store_path);
+    let literal = o.literal || !observe_runners;
+    let (warning, prepared) = hook::config::prepare(&root, &rel_cwd, &o.argv, literal);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    let hook::config::Prepared {
+        mut hook,
+        config,
+        invalid: config_invalid,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("stoop: {error}");
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+    };
+    if config.legacy {
+        eprintln!("stoop: unit mode has been removed; .stoop.toml unit settings are ignored except hook option declarations");
+    }
+    // A placeholder that reached stoop intact: the shell expanded nothing into it.
+    let intact = hook.is_some();
+    if let Some(h) = &hook {
+        o.argv.clone_from(&h.argv);
+    }
     if !o.pass_env.is_empty() {
         if let Some(error) = &restore_usage_error {
             eprintln!("stoop: {}", safe(error));
@@ -3169,6 +3075,14 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 report: Report::default(),
                 how: How::Untraced,
             };
+        }
+        if !literal {
+            clear_hook_env(hook.is_some(), !intact);
+        }
+        if !o.quiet {
+            if let Some(h) = &hook {
+                eprintln!("stoop: full command: removed {}", hook::show(&h.removed));
+            }
         }
         if explain {
             if !o.quiet {
@@ -3192,35 +3106,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             report: Report::default(),
             how: How::Unrecorded("OIDC request credentials passed".into()),
         };
-    }
-    let scope = shared_scope(&root, &store_path);
-    let literal = o.literal || !observe_runners;
-    let (warning, prepared) = units::config::prepare(&root, &rel_cwd, &o.argv, literal);
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
-    }
-    let units::config::Prepared {
-        mut hook,
-        config,
-        invalid: config_invalid,
-        independent_false,
-    } = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            eprintln!("stoop: {error}");
-            return Outcome {
-                status: 2,
-                key: initial_key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Untraced,
-            };
-        }
-    };
-    // A placeholder that reached stoop intact: the shell expanded nothing into it.
-    let intact = hook.is_some();
-    if let Some(h) = &hook {
-        o.argv.clone_from(&h.argv);
     }
     if RUNTIME.with(|runtime| runtime.borrow().pass_unauthenticated) {
         if let Some(error) = restore_usage_error {
@@ -3312,7 +3197,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             expanded = true;
         }
     }
-    units::profile::enable(hook.is_some());
     let bypass = expanded || matches > 1;
     // Stoop owns the hook variables for its child. A hook exports them empty. Any other run
     // replaces an inherited value and names it, unless a placeholder reached stoop intact.
@@ -3406,24 +3290,19 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let note = if expanded {
         hook.as_ref().map(|h| {
             if explain {
-                units::hook::expanded_explain(h)
+                hook::expanded_explain(h)
             } else {
-                units::hook::expanded_line(h)
+                hook::expanded_line(h)
             }
         })
     } else if matches > 1 {
-        Some(units::hook::ambiguous_line(&o.argv, matches, explain))
+        Some(hook::ambiguous_line(&o.argv, matches, explain))
     } else if !literal && hook.is_none() {
-        units::hook::empty_value_line(&o.argv, explain)
+        hook::empty_value_line(&o.argv, explain)
     } else {
         None
     };
     if let Some(line) = note {
-        if explain {
-            units::profile::record("run.prepare", profile_started);
-            units::profile::record("run.total", profile_started);
-            units::profile::print();
-        }
         eprintln!("{line}");
         if explain {
             return Outcome {
@@ -3443,7 +3322,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             let words = recordable_argv(&h.original);
             match words {
                 Some(argv) => {
-                    let record = units::hook_store::Record {
+                    let record = hook::store::Record {
                         key: key.clone(),
                         argv,
                         cwd: rel_cwd.clone(),
@@ -3451,7 +3330,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                         label: o.key.clone(),
                         created: now(),
                     };
-                    if let Err(warning) = units::hook_store::record(&store_path, record) {
+                    if let Err(warning) = hook::store::record(&store_path, record) {
                         if !o.quiet {
                             eprintln!("{warning}");
                         }
@@ -3475,9 +3354,14 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     }
     // STOOP_OFF runs a hook's first-run form without tracing, and its hints still print above.
     if env_switch("STOOP_OFF", true) && !explain {
-        units::profile::record("run.prepare", profile_started);
-        units::profile::record("run.total", profile_started);
-        units::profile::print();
+        if !o.quiet {
+            if let Some(h) = &hook {
+                eprintln!(
+                    "stoop: run full (STOOP_OFF): removed {}",
+                    hook::show(&h.removed)
+                );
+            }
+        }
         return Outcome {
             status: plain(&o.argv, &[]),
             key: initial_key,
@@ -3494,37 +3378,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         } else {
             let dir = if rel_cwd.is_empty() { "." } else { &rel_cwd };
             eprintln!("stoop: dir {dir:?}");
-        }
-        if let Some(hook) = &hook {
-            if hook.shell_env_code {
-                eprintln!("stoop: shell-operand filters are unavailable; use a quoted argv placeholder such as '{{changed:/foo}}'");
-            }
-            let suite = config.select(&hook.original, &rel_cwd).ok().flatten();
-            let configured = suite.and_then(|suite| {
-                suite.units.as_ref().map(|patterns| {
-                    (
-                        units::filter::Filter::configured(patterns),
-                        suite.id.as_str(),
-                    )
-                })
-            });
-            let inline = hook
-                .placeholders
-                .iter()
-                .flatten()
-                .find_map(|placeholder| placeholder.filter.as_ref());
-            match units::universe::catalog_ignore(&root, &o.ignore, &o.transient) {
-                Ok(ignore) => eprintln!(
-                    "{}",
-                    units::universe::explain(
-                        &root,
-                        &ignore,
-                        inline,
-                        configured.as_ref().map(|(filter, id)| (filter, *id)),
-                    )
-                ),
-                Err(reason) => eprintln!("stoop: no unit universe: {}", units::hook::safe(&reason)),
-            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -3543,16 +3396,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 return outcome;
             }
         }
-        units::profile::record("run.prepare", profile_started);
-        units::profile::record("run.total", profile_started);
-        units::profile::print();
         if explain {
             match &hook {
                 Some(h) => eprintln!(
                     "stoop: would run full {key} (not traced: {}): removed {}, argv {}",
                     trace::UNAVAILABLE,
-                    units::hook::show(&h.removed),
-                    units::hook::render(&h.argv)
+                    hook::show(&h.removed),
+                    hook::render(&h.argv)
                 ),
                 None => eprintln!(
                     "stoop: would run {key}: not traced ({}); no proof can be used",
@@ -3571,7 +3421,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             match &hook {
                 Some(h) => eprintln!(
                     "stoop: run full {key} (no compatible tracer): removed {}",
-                    units::hook::show(&h.removed)
+                    hook::show(&h.removed)
                 ),
                 None => eprintln!("stoop: run {key}: no compatible tracer"),
             }
@@ -3592,18 +3442,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         Some("STOOP_FULL is set".to_string())
     } else if env_switch("STOOP_SHADOW", true) && !explain {
         Some("STOOP_SHADOW is set".to_string())
-    } else if hook.is_some() && config_invalid {
-        Some("invalid unit configuration".to_string())
-    } else if hook.is_some() && independent_false {
-        Some("suite is not independent".to_string())
-    } else if hook.is_some() {
-        let sync = o.sync.clone().or_else(|| env_str("STOOP_SYNC"));
-        units::policy::forced_reason(
-            &root,
-            &config,
-            sync.as_deref(),
-            o.sync_write || env_flag("STOOP_SYNC_WRITE"),
-        )
     } else {
         None
     };
@@ -3721,25 +3559,9 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         salt: &salt,
         remote,
     };
-    units::profile::record("run.prepare", profile_started);
-    let split = units::engine::switch() == Some(true);
-    if split && overlay_requested(&o) {
-        if !o.quiet {
-            eprintln!("stoop: unit mode is unavailable with the overlay; running without a proof");
-        }
-        return Outcome {
-            status: if explain { 1 } else { plain(&o.argv, &[]) },
-            key,
-            measure: Default::default(),
-            report: Report::default(),
-            how: How::Untraced,
-        };
-    }
-    let started = units::profile::start();
     let lookup_started = Instant::now();
     let lookup_seconds = lookup_seconds();
-    let Some(mut lookup) = lookup_until(&cx, &key, split && cx.hook.is_some(), lookup_seconds)
-    else {
+    let Some(mut lookup) = lookup_until(&cx, &key, false, lookup_seconds) else {
         RUNTIME.with(|runtime| {
             let mut runtime = runtime.borrow_mut();
             runtime.lookup_timed_out = true;
@@ -3840,312 +3662,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         runtime.report.reason.clone_from(&lookup.why);
         runtime.report.reason_code = reported_reason_code(lookup.reason_code, &lookup.why);
     });
-    units::profile::record("run.lookup", started);
-    // A malformed or differently keyed proof cannot authorize a unit decision,
-    // even when another stored proof supplied the lookup's first miss reason.
-    if cx.hook.is_some() {
-        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&o));
-        let floor = crate::proof::environment_floor(&lookup.proofs);
-        let enumeration_floor = crate::proof::hook_enumeration_floor(&lookup.proofs);
-        if lookup.proofs.iter().any(|proof| {
-            !has_environment_floor(proof, &floor, enumeration_floor, &o)
-                || proof
-                    .env_relevance
-                    .as_ref()
-                    .is_none_or(|relevance| relevance.mention_hash != mention_hash.as_str())
-        }) {
-            return finish_legacy(&cx, key, &mut lookup);
-        }
-    }
-    let hook_env_miss = conservative_hook_environment(
-        cx.hook.is_some(),
-        lookup.hit_idx.is_some(),
-        lookup.reason_code,
-    );
-    let started = units::profile::start();
-    // The roster is taken before the command launches. Only a run that launches takes it: a
-    // whole-command hit that is skipped never walks the tree. This is the skip legacy_finish applies.
-    let launches = cx.full_reason.is_some() || lookup.hit_idx.is_none();
-    let pending = if launches {
-        unit_bookkeeping(&cx, &config, config_invalid, independent_false)
-    } else {
-        None
-    };
-    units::profile::record("run.bookkeeping", started);
-    let started = units::profile::start();
-    // With `STOOP_SPLIT` on, the decision engine judges the run before any attribution pass (spec 3.10). Explain judges
-    // the suite it names, because it takes no roster. A run judges the roster it took.
-    let named = (explain && split)
-        .then(|| {
-            let refusal = units_refusal(&cx, config_invalid, independent_false);
-            unit_suite(&cx, &config, refusal)
-        })
-        .flatten();
-    let roster = if explain {
-        named.as_ref().and_then(|suite| suite.pending.as_ref().ok())
-    } else {
-        pending.as_ref()
-    };
-    let verdict = (split && !hook_env_miss)
-        .then(|| {
-            roster.map(|pending| {
-                units::engine::decide(
-                    &cx,
-                    &config,
-                    &lookup,
-                    pending,
-                    &volatile_store,
-                    &key,
-                    max_age,
-                )
-            })
-        })
-        .flatten();
-    units::profile::record("engine.decide", started);
-    let (decision, affected) = match verdict {
-        Some(verdict) => (Some(verdict.decision), verdict.affected),
-        None => (None, None),
-    };
-    // Explain prints the decision of a subset or an attribution pass, and launches nothing (spec 3.12). Its decision line
-    // prints whatever the quiet setting, and its suite lines follow when the run is not quiet.
-    if explain {
-        if let Some(units::engine::Decision::Pass(plan) | units::engine::Decision::Subset(plan)) =
-            &decision
-        {
-            units::profile::record("run.total", profile_started);
-            units::profile::print();
-            let whole = matches!(&decision, Some(units::engine::Decision::Pass(_)));
-            eprintln!("{}", units::subset::decision_line(&cx, &key, plan, whole));
-            if let (false, Some(suite)) = (o.quiet, named.as_ref()) {
-                let affected: Vec<(String, String)> = plan
-                    .affected
-                    .iter()
-                    .map(|unit| (unit.unit.clone(), unit.why.clone()))
-                    .collect();
-                for line in units::engine::explain_after(
-                    &volatile_store,
-                    &suite.id,
-                    &suite.units,
-                    &key,
-                    Some(&affected),
-                ) {
-                    eprintln!("{line}");
-                }
-            }
-            return Outcome {
-                status: 1,
-                key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Untraced,
-            };
-        }
-    }
-    // A subset or an attribution pass launches under the suite lock, which decides again before it launches (spec 3.10).
-    // The verdict the lock reads is the run's decision when it no longer keeps the launches.
-    let (decision, affected) = match decision {
-        Some(units::engine::Decision::Pass(_) | units::engine::Decision::Subset(_)) => {
-            match pending.as_ref() {
-                Some(pending) => {
-                    units::profile::record("run.total", profile_started);
-                    units::profile::print();
-                    match units::subset::execute(
-                        &cx,
-                        &lookup,
-                        pending,
-                        &volatile_store,
-                        &key,
-                        max_age,
-                    ) {
-                        units::subset::Attempt::Ran(outcome) => return outcome,
-                        units::subset::Attempt::Decided(verdict) => {
-                            (Some(verdict.decision), verdict.affected)
-                        }
-                    }
-                }
-                None => (Some(units::engine::Decision::Full(None)), None),
-            }
-        }
-        other => (other, affected),
-    };
-    // A skip that drops versions of units that left the roster settles them under the suite lock, and may change its
-    // decision there (spec 3.10, E16). Explain never settles the suite.
-    let decision = match decision {
-        Some(units::engine::Decision::Skip(skip)) if skip.drop && !explain => match &pending {
-            Some(pending) => Some(
-                units::engine::settle(&cx, pending, &lookup, &volatile_store, &key, max_age)
-                    .unwrap_or(units::engine::Decision::Skip(skip)),
-            ),
-            None => Some(units::engine::Decision::Skip(skip)),
-        },
-        other => other,
-    };
-    // Explain prints a disabled suite's switch-off refusal (spec 3.12), so only a run takes the engine's reason.
-    let decision = match decision {
-        Some(units::engine::Decision::Disabled(_)) if explain => {
-            Some(units::engine::Decision::Legacy)
-        }
-        other => other,
-    };
-    let forced = cx.full_reason.is_some();
-    let engine_full = matches!(
-        &decision,
-        Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_))
-    );
-    if let Some(units::engine::Decision::Skip(skip)) = decision {
-        units::profile::record("run.total", profile_started);
-        units::profile::print();
-        if !o.quiet {
-            eprintln!("{}", units::engine::skip_line(&key, &skip));
-            if let Some(suite) = named.as_ref().filter(|_| explain) {
-                eprintln!(
-                    "{}",
-                    units::attribution::tracked(&volatile_store, &suite.id, &suite.units, &key)
-                );
-            }
-        }
-        return Outcome {
-            status: 0,
-            key,
-            measure: Default::default(),
-            report: Report::default(),
-            how: How::UnitsSkipped,
-        };
-    }
-    // A failed full run can disagree only if fresh unit proofs held both before it and under the suite lock.
-    let check_disagreement = split
-        && !explain
-        && (forced || engine_full)
-        && pending.as_ref().is_some_and(|pending| {
-            units::engine::disagreement_clean(&cx, pending, &lookup, &volatile_store, &key, max_age)
-        });
-    let after_full = match (&decision, named.as_ref()) {
-        (
-            Some(units::engine::Decision::Full(_) | units::engine::Decision::Disabled(_)),
-            Some(suite),
-        ) if explain && !o.quiet => Some(units::engine::explain_after(
-            &volatile_store,
-            &suite.id,
-            &suite.units,
-            &key,
-            affected.as_deref(),
-        )),
-        _ => None,
-    };
-    // A full decision of the engine keeps the legacy form, with the reason the engine gives (spec 3.10).
-    if let Some(
-        units::engine::Decision::Disabled(reason) | units::engine::Decision::Full(Some(reason)),
-    ) = decision
-    {
-        lookup.why = reason;
-        lookup.reason_code = "other";
-    }
-    // The one call that dispatches an attribution pass (spec 3.1). Removing this statement returns every hooked run
-    // to the legacy path. A full decision of the engine skips it. Under the switch no attribution pass decides a
-    // verdict: the full command does (spec 3.10, issue #84), so the call is skipped there too.
-    if !engine_full && !split && !hook_env_miss {
-        if let Some(outcome) = pending.as_ref().and_then(|pending| {
-            units::attribution::pass(
-                &cx,
-                &config,
-                &lookup,
-                pending,
-                &volatile_store,
-                &key,
-                profile_started,
-            )
-        }) {
-            return outcome;
-        }
-    }
-    // Explain adds lines to a suite's decision (spec 4.16). A full decision of the engine prints its own lines after the
-    // legacy full form's decision line (spec 3.12). Every other decision prints the switch-off lines, which are computed
-    // while the context is whole.
-    let mut suite_lines = match after_full {
-        Some(lines) => Some(lines),
-        None => (explain && !o.quiet)
-            .then(|| {
-                let refusal = units_refusal(&cx, config_invalid, independent_false);
-                let suite = unit_suite(&cx, &config, refusal);
-                units::attribution::explain_lines(
-                    &cx,
-                    &config,
-                    &lookup,
-                    suite.as_ref(),
-                    &volatile_store,
-                    &key,
-                )
-            })
-            .flatten(),
-    };
-    let runs_full = lookup.hit_idx.is_none() || cx.full_reason.is_some();
-    // Explain adds the line of a learning run after a full command (spec 3.12, W7-3): the units that the passing run
-    // would learn. It comes last, and nothing else is predicted for it.
-    let records = units_refusal(&cx, config_invalid, independent_false).is_none();
-    if explain && split && !o.quiet && runs_full && records {
-        if let Some(line) = roster.and_then(|pending| {
-            units::engine::learn_line(
-                &cx,
-                &config,
-                pending,
-                &lookup,
-                &volatile_store,
-                &key,
-                max_age,
-            )
-        }) {
-            suite_lines.get_or_insert_with(Vec::new).push(line);
-        }
-    }
-    units::profile::record("run.total", profile_started);
-    units::profile::print();
-    let outcome = finish_legacy(&cx, key, &mut lookup);
-    for line in suite_lines.into_iter().flatten() {
-        eprintln!("{line}");
-    }
-    // The disagreement check (spec 3.10, E1): the full command failed while every unit's proof held.
-    if check_disagreement && matches!(outcome.how, How::Failed) {
-        if let Some(pending) = pending.as_ref() {
-            units::engine::disagree(
-                &cx,
-                pending,
-                &lookup,
-                &volatile_store,
-                &outcome.key,
-                max_age,
-            );
-        }
-    }
-    if let (Some(pending), How::Recorded { proof: digest }) = (pending, &outcome.how) {
-        if let Some(proof) = stored_proof(&store, &outcome.key, digest) {
-            units::bundle::record(
-                &volatile_store,
-                &pending,
-                &outcome.key,
-                digest,
-                &proof,
-                split,
-            );
-            // Completion (spec 3.10, W7-3): a passing, recorded first-run form learns the unit proofs that it leaves
-            // without a valid version, after its verdict is settled.
-            if split {
-                units::subset::learn(
-                    &cx,
-                    &config,
-                    &pending,
-                    &proof,
-                    &volatile_store,
-                    &outcome.key,
-                    max_age,
-                );
-            }
-        }
-    }
-    outcome
-}
-
-fn conservative_hook_environment(hook: bool, hit: bool, reason: &str) -> bool {
-    hook && !hit && reason == "environment"
+    finish_legacy(&cx, key, &mut lookup)
 }
 
 fn command_mentions(o: &Opts) -> String {
@@ -4722,7 +4239,7 @@ fn revalidate_after_wait(
     if !restoring && !verify(cx.root, &proof.outputs, true).is_empty() {
         return Err("output changed during pass lookup".into());
     }
-    if !units::universe::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient)
+    if !crate::ignore::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient)
         .is_ok_and(|current| same_ignore_patterns(&proof.ignore, &current))
     {
         return Err("ignore rules changed during pass lookup".into());
@@ -5391,7 +4908,7 @@ fn lookup_worker(
     let no_record = o.no_record;
     let remote = &cx.remote;
     let t0 = Instant::now();
-    let patterns = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
+    let patterns = match crate::ignore::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) => ignore.patterns(),
         Err(error) => {
             return LookupResult {
@@ -6005,7 +5522,7 @@ fn merge_remote_proofs(key: &str, bytes: &[u8], proofs: &mut Vec<Proof>) -> Resu
 fn finish_legacy(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let outcome = legacy_finish(cx, key, lookup);
     if RUNTIME.with(|runtime| runtime.borrow().launched)
-        || matches!(outcome.how, How::Skipped { .. } | How::UnitsSkipped)
+        || matches!(outcome.how, How::Skipped { .. })
     {
         set_launch_state(LaunchState::Finished {
             status: outcome.status,
@@ -6223,8 +5740,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         match hook {
             Some(h) => eprintln!(
                 "stoop: would run full {key} ({why}): removed {}, argv {}",
-                units::hook::show(&h.removed),
-                units::hook::render(&h.argv)
+                hook::show(&h.removed),
+                hook::render(&h.argv)
             ),
             None => eprintln!("stoop: would run {key}: {why}"),
         }
@@ -6240,7 +5757,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         match hook {
             Some(h) => eprintln!(
                 "stoop: run full {key} ({why}): removed {}",
-                units::hook::show(&h.removed)
+                hook::show(&h.removed)
             ),
             None => eprintln!("stoop: run {key}: {why}"),
         }
@@ -6261,7 +5778,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 
     // The ignore rules must still be those used by the lookup before tracing.
-    let mut ignore = match units::universe::catalog_ignore(root, &o.ignore, &o.transient) {
+    let mut ignore = match crate::ignore::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) if same_ignore_patterns(ignore_patterns, &ignore) => ignore,
         _ => {
             if !o.quiet {
@@ -6367,7 +5884,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         &real_root,
         o.allow_network || !o.probes.is_empty(),
         observe_runners && !o.no_record && !o.quiet,
-        (Launch::Whole, observe_reads),
+        observe_reads,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -6385,7 +5902,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     };
     let duration_ms = u64::try_from(command_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(duration_ms));
-    if let Some(line) = trace.execs.as_deref().and_then(units::diagnostic) {
+    if let Some(line) = trace.execs.as_deref().and_then(hook::diagnostic) {
         eprintln!("{line}");
     }
     let status = trace.status;
@@ -6461,7 +5978,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             before
         }
     };
-    if !units::universe::catalog_ignore(root, &o.ignore, &o.transient)
+    if !crate::ignore::catalog_ignore(root, &o.ignore, &o.transient)
         .is_ok_and(|current| same_ignore_patterns(ignore_patterns, &current))
     {
         if !o.quiet {
@@ -6913,17 +6430,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Launch {
-    Whole,
-    Unit,
-}
-
 fn trace_scope<'a>(
     root: &'a Path,
     real_root: &Path,
     ignore: &'a Ignore,
-    kind: Launch,
     consumption_candidates: Option<&'a HashSet<String>>,
 ) -> trace::Scope<'a> {
     trace::Scope {
@@ -6932,17 +6442,12 @@ fn trace_scope<'a>(
         ignore,
         observe_reads: consumption_candidates.is_some(),
         consumption_candidates,
-        unit_floor: matches!(kind, Launch::Unit),
-        // Unit proofs have no blob ids, so only whole launches capture attributes.
-        oid_epoch: (matches!(kind, Launch::Whole) && trace::supported())
+        unit_floor: false,
+        oid_epoch: trace::supported()
             .then(|| crate::oid_attrs::capture(real_root))
             .flatten()
             .map(Arc::new),
     }
-}
-
-fn set_launch_kind(kind: Launch) {
-    RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = matches!(kind, Launch::Unit));
 }
 
 fn overlay_requested(options: &Opts) -> bool {
@@ -7313,15 +6818,15 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     Ok(trace)
 }
 
-/// One traced launch of `argv`; units omit the Git attribute snapshot.
-pub(crate) fn launch_traced(
+/// One traced launch of the full command.
+fn launch_traced(
     cx: &RunCx<'_>,
     argv: &[OsString],
     ignore: &Ignore,
     real_root: &Path,
     allow_network: bool,
     observe_execs: bool,
-    (kind, consumption_candidates): (Launch, Option<&HashSet<String>>),
+    consumption_candidates: Option<&HashSet<String>>,
 ) -> std::io::Result<Trace> {
     let root_snapshot = (!cx.o.no_record)
         .then(|| trace::SocketRootSnapshot::capture(cx.root))
@@ -7332,16 +6837,8 @@ pub(crate) fn launch_traced(
     if let Some(shims) = &launch {
         shims.exclude(&mut launch_ignore, cx.root);
     }
-    let trace_scope = (!cx.o.no_record).then(|| {
-        trace_scope(
-            cx.root,
-            real_root,
-            &launch_ignore,
-            kind,
-            consumption_candidates,
-        )
-    });
-    set_launch_kind(kind);
+    let trace_scope = (!cx.o.no_record)
+        .then(|| trace_scope(cx.root, real_root, &launch_ignore, consumption_candidates));
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let mut result = {
@@ -7383,7 +6880,7 @@ pub(crate) fn launch_traced(
         };
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
-            if overlay_requested(cx.o) && matches!(kind, Launch::Whole) {
+            if overlay_requested(cx.o) {
                 launch_overlay(cx, argv, real_root)
             } else {
                 legacy()
@@ -8216,10 +7713,8 @@ mod flag_tests {
     fn whole_launch_scope_has_no_unit_floor() {
         let root = std::path::Path::new("/");
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
-        let whole = super::trace_scope(root, root, &ignore, super::Launch::Whole, None);
-        let unit = super::trace_scope(root, root, &ignore, super::Launch::Unit, None);
+        let whole = super::trace_scope(root, root, &ignore, None);
         assert!(!whole.unit_floor);
-        assert!(unit.unit_floor);
     }
 
     #[test]
@@ -9103,7 +8598,7 @@ mod hook_key_tests {
             OsString::from("{changed}"),
             OsString::from_vec(word.to_vec()),
         ];
-        let hook = units::hook::prepare(&words).unwrap().unwrap();
+        let hook = hook::prepare(&words).unwrap().unwrap();
         hook_key(&hook, None, "", None)
     }
 
@@ -10222,19 +9717,16 @@ mod reason_override_tests {
                 &command_mentions(&opts),
             ));
             proof.ignore = Some(
-                units::universe::catalog_ignore(&root, &[], &[])
+                crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
                     .patterns(),
             );
             store.save("k", proof).unwrap();
         }
-        let hook = hooked_miss.then(|| units::hook::Hook {
+        let hook = hooked_miss.then(|| hook::Hook {
             original: opts.argv.clone(),
             argv: opts.argv.clone(),
             removed: vec![],
-            spans: vec![],
-            placeholders: vec![],
-            shell_env_code: false,
             placeholder: String::new(),
         });
         let (rel_cwd, scope, full_reason, salt) = (
@@ -10632,7 +10124,6 @@ mod launch_state_tests {
             return;
         }
         initialize_runtime(&Opts::default(), true, false, false);
-        set_launch_kind(Launch::Unit);
         let started = command_started();
         assert!(matches!(
             launch_state(),
@@ -10646,7 +10137,7 @@ mod launch_state_tests {
         command_finished(started, 0);
         assert!(matches!(
             launch_state(),
-            LaunchState::Running { traced: false, .. }
+            LaunchState::Finished { status: 0 }
         ));
         set_launch_state(LaunchState::Finished { status: 7 });
         tracer_armed();
@@ -10673,89 +10164,6 @@ mod launch_state_tests {
         assert!(
             matches!(launch_state(), LaunchState::Deciding { plain_argv } if plain_argv == vec![OsString::from("runner")])
         );
-    }
-
-    #[test]
-    fn completed_command_status_survives_later_unit_launches() {
-        if isolated(
-            "run::launch_state_tests::completed_command_status_survives_later_unit_launches",
-        ) {
-            return;
-        }
-        initialize_runtime(&Opts::default(), true, false, false);
-        set_launch_state(LaunchState::Finished { status: 7 });
-        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
-        let started = command_started();
-        command_finished(started, 0);
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 7 }
-        ));
-        let failed_launch = command_started();
-        command_not_started(failed_launch, true);
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 7 }
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn untraced_unit_fallback_does_not_latch_a_partial_status() {
-        if isolated(
-            "run::launch_state_tests::untraced_unit_fallback_does_not_latch_a_partial_status",
-        ) {
-            return;
-        }
-        initialize_runtime(&Opts::default(), true, false, false);
-        RUNTIME.with(|runtime| runtime.borrow_mut().unit_run = true);
-        let argv = vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
-        assert_eq!(plain(&argv, &[]), 0);
-        assert!(matches!(launch_state(), LaunchState::Running { .. }));
-    }
-
-    #[test]
-    fn whole_launch_after_unit_can_finish_the_command() {
-        if isolated("run::launch_state_tests::whole_launch_after_unit_can_finish_the_command") {
-            return;
-        }
-        initialize_runtime(&Opts::default(), true, false, false);
-        set_launch_kind(Launch::Unit);
-        let unit = command_started();
-        command_finished(unit, 0);
-        assert!(matches!(launch_state(), LaunchState::Running { .. }));
-        set_launch_kind(Launch::Whole);
-        let whole = command_started();
-        command_finished(whole, 7);
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 7 }
-        ));
-    }
-
-    #[test]
-    fn unit_launch_is_not_a_finished_command_until_the_run_returns() {
-        if isolated(
-            "run::launch_state_tests::unit_launch_is_not_a_finished_command_until_the_run_returns",
-        ) {
-            return;
-        }
-        set_launch_state(LaunchState::Idle);
-        RUNTIME.with(|runtime| {
-            *runtime.borrow_mut() = Runtime {
-                key: "suite".into(),
-                unit_run: true,
-                ..Runtime::default()
-            };
-        });
-        let started = command_started();
-        command_finished(started, 0);
-        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
-        let failed_launch = command_started();
-        command_not_started(failed_launch, true);
-        assert!(matches!(launch_state(), LaunchState::Running { key, .. } if key == "suite"));
-        RUNTIME.with(|runtime| *runtime.borrow_mut() = Runtime::default());
-        set_launch_state(LaunchState::Idle);
     }
 }
 
@@ -11339,7 +10747,7 @@ mod lookup_deadline_tests {
         let root = std::env::temp_dir().join(format!("stoop-ignore-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let expected = units::universe::catalog_ignore(&root, &[], &[])
+        let expected = crate::ignore::catalog_ignore(&root, &[], &[])
             .unwrap()
             .patterns();
         std::fs::write(root.join(".stoopignore"), "new-pattern\n").unwrap();

@@ -1278,7 +1278,6 @@ fn run_inner<'a>(
             tr.pending_shared_clone.remove(&p);
             if p == pid {
                 tr.t.status = libc::WEXITSTATUS(st);
-                tr.t.exec_failed = !root_execed;
                 tr.t.exit_kind = if root_execed {
                     ExitKind::Exited
                 } else {
@@ -5969,7 +5968,11 @@ for path in sys.argv[1:]:
             let argv: Vec<OsString> = words.iter().copied().map(OsString::from).collect();
             let trace = run(&argv, &cwd, false, None, false).unwrap();
             assert_eq!(trace.status, status, "{words:?}");
-            assert_eq!(trace.exec_failed, exec_failed, "{words:?}");
+            assert_eq!(
+                trace.exit_kind == ExitKind::Unknown,
+                exec_failed,
+                "{words:?}"
+            );
         }
     }
 

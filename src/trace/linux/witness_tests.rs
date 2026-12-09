@@ -1410,13 +1410,13 @@ fn direct_write_binding_requires_the_witness_and_plain_spelling() {
 }
 
 #[test]
-fn unit_floor_non_utf8_lossy_ignore_reaches_judge() {
+fn non_utf8_lossy_ignore_preserves_raw_trace() {
     const CHILD: &str = "STOOP_TEST_NONUTF_IGNORE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "trace::linux::witness_tests::unit_floor_non_utf8_lossy_ignore_reaches_judge",
+                "trace::linux::witness_tests::non_utf8_lossy_ignore_preserves_raw_trace",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1440,7 +1440,6 @@ fn unit_floor_non_utf8_lossy_ignore_reaches_judge() {
     fs::write(root.join("tests/a.t"), "unit").unwrap();
     let raw = outside.join(std::ffi::OsString::from_vec(b"missing-\xff".to_vec()));
     let ignore = Ignore::new(&[raw.to_string_lossy().into_owned()], None, &[]);
-    let before = crate::run::units::launch::root_names(&root);
     let argv = [
         OsString::from("/usr/bin/python3"),
         OsString::from("-c"),
@@ -1469,24 +1468,5 @@ fn unit_floor_non_utf8_lossy_ignore_reaches_judge() {
         trace.seen.as_ref().unwrap().contains_key(&raw),
         "a lossy replacement-character ignore must not suppress the raw observation"
     );
-    let members = vec!["tests/a.t".to_owned()];
-    let roster = crate::run::units::independence::Roster::new(&members);
-    let written = crate::run::units::independence::Written::default();
-    let named = crate::run::units::independence::Named::default();
-    let observed = crate::run::units::launch::Observed::of(&trace, &root, &root, &ignore);
-    let context = crate::run::units::launch::Context {
-        root: &root,
-        real_root: &root,
-        ignore: &ignore,
-        roster: &roster,
-        members: &members,
-        written: &written,
-        named: &named,
-        root_before: &before,
-    };
-    assert!(matches!(
-        crate::run::units::launch::judge(&context, &trace, &observed),
-        crate::run::units::launch::Verdict::Unrecorded(reason) if reason.contains("not valid UTF-8")
-    ));
     fs::remove_dir_all(base).unwrap();
 }

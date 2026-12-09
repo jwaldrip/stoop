@@ -21,22 +21,6 @@ use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const CHUNK: usize = 64 * 1024;
-const UNIT_FILES: &[&str] = &[
-    "ls-files",
-    "-z",
-    "--cached",
-    "--others",
-    "--exclude-standard",
-];
-const IGNORED_UNIT_DIRS: &[&str] = &[
-    "ls-files",
-    "-z",
-    "--others",
-    "--ignored",
-    "--exclude-standard",
-    "--directory",
-];
-const MAX_UNIT_FILES_BYTES: usize = 64 * 1024 * 1024;
 
 // The only invocations a probe may run, matched exactly. None runs a hook,
 // filter, pager, shell or transport. Adding one needs the same review.
@@ -57,79 +41,12 @@ const ALLOWED: &[&[&str]] = &[
         "--show-origin",
     ],
     &["ls-files", "--stage", "-z"],
-    UNIT_FILES,
-    IGNORED_UNIT_DIRS,
     &["var", "-l"],
     &["check-attr", "--all", "-z", "--stdin"],
 ];
 
-fn valid_remote(remote: &str) -> bool {
-    !remote.is_empty()
-        && !remote.starts_with(['-', '.'])
-        && !remote.contains("..")
-        && remote
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
-
-fn remote_head_ref(remote: &str) -> Option<String> {
-    valid_remote(remote).then(|| format!("refs/remotes/{remote}/HEAD"))
-}
-
 fn allowed(args: &[&str]) -> bool {
     ALLOWED.contains(&args)
-        || matches!(args, ["symbolic-ref", "-q", "HEAD"])
-        || matches!(args, ["symbolic-ref", "-q", reference]
-            if reference.strip_prefix("refs/remotes/")
-                .and_then(|tail| tail.strip_suffix("/HEAD"))
-                .is_some_and(valid_remote))
-}
-
-// The branch name is used only to require more verification. Still reject malformed or
-// multi-line output rather than mistaking a failed probe for a non-default branch.
-fn branch_name(output: &[u8], prefix: &str) -> Option<String> {
-    let text = std::str::from_utf8(output).ok()?.strip_suffix('\n')?;
-    let name = text.strip_prefix(prefix)?;
-    if name.is_empty()
-        || name == "@"
-        || name.chars().any(char::is_control)
-        || name.starts_with('/')
-        || name.ends_with(['/', '.'])
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-        || name
-            .split('/')
-            .any(|part| part.starts_with('.') || part.ends_with(".lock"))
-        || name
-            .bytes()
-            .any(|byte| byte <= b' ' || byte == 0x7f || b"~^:?*[\\".contains(&byte))
-    {
-        return None;
-    }
-    Some(name.to_owned())
-}
-
-/// The checked-out branch, or None for a detached HEAD or an invalid probe.
-pub fn head_branch(root: &Path) -> Option<String> {
-    let bytes = output(root, &["symbolic-ref", "-q", "HEAD"], &[], 16 * 1024)?;
-    branch_name(&bytes, "refs/heads/")
-}
-
-/// The local symbolic HEAD of a named sync remote, without contacting that remote.
-pub fn remote_head_branch(root: &Path, remote: &str) -> Option<String> {
-    let reference = remote_head_ref(remote)?;
-    let bytes = output(root, &["symbolic-ref", "-q", &reference], &[], 16 * 1024)?;
-    branch_name(&bytes, &format!("refs/remotes/{remote}/"))
-}
-/// Enumerate tracked and unignored untracked files without accepting pathspecs or stdin.
-pub(crate) fn unit_files(root: &Path) -> Option<Vec<u8>> {
-    output(root, UNIT_FILES, &[], MAX_UNIT_FILES_BYTES)
-}
-
-/// Enumerate ignored entries, with wholly ignored directories collapsed.
-pub(crate) fn ignored_unit_dirs(root: &Path) -> Option<Vec<u8>> {
-    output(root, IGNORED_UNIT_DIRS, &[], MAX_UNIT_FILES_BYTES)
 }
 
 /// Runs `git -C root <args>` with `input` on stdin. Returns stdout only when
@@ -140,7 +57,7 @@ pub(crate) fn ignored_unit_dirs(root: &Path) -> Option<Vec<u8>> {
 /// This bounds how Git runs. It does not establish that the repository's
 /// configuration and attribute sources are safe; the caller must do that first.
 pub fn output(root: &Path, args: &[&str], input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if !allowed(args) || ((args == UNIT_FILES || args == IGNORED_UNIT_DIRS) && !input.is_empty()) {
+    if !allowed(args) {
         return None;
     }
     let root = root.canonicalize().ok()?;
@@ -606,124 +523,6 @@ mod tests {
         assert!(!allowed(&["config", "--edit"]));
         assert!(!allowed(&["-c", "alias.x=!sh", "x"]));
         assert!(!allowed(&["status"]));
-    }
-
-    #[test]
-    fn unit_file_probe_is_exact_bounded_and_requires_a_worktree() {
-        let dir = repo();
-        fs::write(dir.0.join("test.t"), b"x").unwrap();
-        assert!(allowed(UNIT_FILES));
-        assert!(!allowed(&[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "."
-        ]));
-        assert!(!allowed(&[
-            "ls-files",
-            "-z",
-            "--others",
-            "--exclude-standard"
-        ]));
-        assert_eq!(output(&dir.0, UNIT_FILES, b"unexpected", 64), None);
-        assert_eq!(output(&dir.0, UNIT_FILES, &[], 6), None);
-        assert_eq!(unit_files(&dir.0), Some(b"test.t\0".to_vec()));
-        assert_eq!(unit_files(&Dir::new().0), None);
-    }
-
-    #[test]
-    fn ignored_directory_probe_is_exact_bounded_and_requires_a_worktree() {
-        let dir = repo();
-        fs::write(dir.0.join(".gitignore"), b"ignored/\n").unwrap();
-        fs::create_dir(dir.0.join("ignored")).unwrap();
-        fs::write(dir.0.join("ignored/file.t"), b"x").unwrap();
-        assert!(allowed(IGNORED_UNIT_DIRS));
-        assert!(!allowed(&[
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "."
-        ]));
-        assert!(!allowed(&[
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard"
-        ]));
-        assert_eq!(output(&dir.0, IGNORED_UNIT_DIRS, b"unexpected", 64), None);
-        assert_eq!(output(&dir.0, IGNORED_UNIT_DIRS, &[], 4), None);
-        assert_eq!(ignored_unit_dirs(&dir.0), Some(b"ignored/\0".to_vec()));
-        assert_eq!(ignored_unit_dirs(&Dir::new().0), None);
-    }
-
-    #[test]
-    fn unit_inventory_over_64_mib_returns_no_bytes() {
-        let output = run(
-            sh("head -c 67108865 /dev/zero"),
-            b"",
-            MAX_UNIT_FILES_BYTES,
-            Duration::from_secs(10),
-        );
-        assert_eq!(output, None);
-    }
-
-    #[test]
-    fn symbolic_ref_probes_are_exact_and_validate_remote_names() {
-        assert!(allowed(&["symbolic-ref", "-q", "HEAD"]));
-        assert!(allowed(&[
-            "symbolic-ref",
-            "-q",
-            "refs/remotes/upstream-1/HEAD"
-        ]));
-        for remote in ["", "-origin", ".origin", "a..b", "a/b", "a\0b", "a b"] {
-            assert!(remote_head_ref(remote).is_none(), "{remote:?}");
-            let reference = format!("refs/remotes/{remote}/HEAD");
-            assert!(!allowed(&["symbolic-ref", "-q", &reference]));
-        }
-        assert!(!allowed(&["symbolic-ref", "HEAD"]));
-        assert!(!allowed(&["symbolic-ref", "-q", "--short", "HEAD"]));
-        assert!(!allowed(&["symbolic-ref", "-q", "HEAD", "extra"]));
-        assert!(!allowed(&[
-            "symbolic-ref",
-            "-q",
-            "refs/remotes/origin/main"
-        ]));
-    }
-
-    #[test]
-    fn symbolic_ref_output_must_be_a_single_valid_branch() {
-        assert_eq!(
-            branch_name(b"refs/heads/feature/x\n", "refs/heads/"),
-            Some("feature/x".to_string())
-        );
-        for invalid in [
-            &b"refs/heads/\n"[..],
-            &b"refs/heads/main"[..],
-            &b"refs/heads/main\nrefs/heads/other\n"[..],
-            &b"refs/heads/main\r\n"[..],
-            &b"refs/heads/a..b\n"[..],
-            "refs/heads/main\u{0085}\n".as_bytes(),
-            &b"refs/heads/@\n"[..],
-        ] {
-            assert_eq!(branch_name(invalid, "refs/heads/"), None);
-        }
-    }
-
-    #[test]
-    fn detached_head_is_unknown() {
-        let dir = repo();
-        fs::write(
-            dir.0.join(".git/HEAD"),
-            "0123456789012345678901234567890123456789\n",
-        )
-        .unwrap();
-        assert_eq!(head_branch(&dir.0), None);
     }
 
     #[test]

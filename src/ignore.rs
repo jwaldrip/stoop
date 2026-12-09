@@ -26,6 +26,165 @@ struct Rule {
     anchored: bool,
 }
 pub(crate) const FILE_LIMIT: u64 = 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_child(dir: &std::fs::File, name: &mut Vec<u8>) -> Result<std::fs::File, String> {
+    name.push(0);
+    // Directory entry names cannot contain NUL.
+    let result = open_child_cstr(dir, unsafe {
+        std::ffi::CStr::from_bytes_with_nul_unchecked(name)
+    });
+    name.pop();
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_child_cstr(dir: &std::fs::File, name: &std::ffi::CStr) -> Result<std::fs::File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // The final component must be a directory and cannot be followed through a symlink.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open a directory without following links: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_root(root: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")
+        .map_err(|error| format!("cannot open root directory: {error}"))?;
+    for component in root.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                dir = open_child(&dir, &mut name.as_bytes().to_vec())?;
+            }
+            _ => return Err("invalid root directory".into()),
+        }
+    }
+    Ok(dir)
+}
+
+/// Read the catalog's ignore file through the root descriptor without following links.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn catalog_ignore(
+    root: &Path,
+    extra: &[String],
+    transient: &[String],
+) -> Result<Ignore, String> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("cannot read root: {error}"))?;
+    let directory = open_root(&root)?;
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".stoopignore".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Ignore::from_text(None, extra, transient));
+        }
+        return Err(format!("cannot safely open .stoopignore: {error}"));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect .stoopignore: {error}"))?;
+    if !metadata.is_file() || metadata.len() > crate::ignore::FILE_LIMIT {
+        return Err(".stoopignore is not a regular file within the size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(crate::ignore::FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read .stoopignore: {error}"))?;
+    if bytes.len() as u64 > crate::ignore::FILE_LIMIT {
+        return Err(".stoopignore exceeds the size limit".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ".stoopignore is not UTF-8")?;
+    Ok(Ignore::from_text(Some(text), extra, transient))
+}
+
+/// Read the ignore file where descriptor-relative opens are unavailable. Links are refused,
+/// never followed: the path is checked first and the open itself does not traverse a reparse point.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn catalog_ignore(
+    root: &Path,
+    extra: &[String],
+    transient: &[String],
+) -> Result<Ignore, String> {
+    use std::io::Read;
+    let path = root.join(".stoopignore");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Ignore::from_text(None, extra, transient));
+        }
+        Err(error) => return Err(format!("cannot inspect .stoopignore: {error}")),
+        Ok(metadata) if is_link(&metadata) => {
+            return Err(".stoopignore is not a regular file within the size limit".into());
+        }
+        Ok(_) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link swapped in after the check opens as itself and is refused below.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("cannot safely open .stoopignore: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect .stoopignore: {error}"))?;
+    if !metadata.is_file() || metadata.len() > crate::ignore::FILE_LIMIT || is_link(&metadata) {
+        return Err(".stoopignore is not a regular file within the size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(crate::ignore::FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read .stoopignore: {error}"))?;
+    if bytes.len() as u64 > crate::ignore::FILE_LIMIT {
+        return Err(".stoopignore exceeds the size limit".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ".stoopignore is not UTF-8")?;
+    Ok(Ignore::from_text(Some(text), extra, transient))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: symlinks, junctions and other reparse points.
+        metadata.file_attributes() & 0x0000_0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
 
 const DEFAULTS: &[&str] = &[
     "/proc",
@@ -102,6 +261,7 @@ impl Ignore {
     }
 
     /// An unrepresentable path is ignored only when a UTF-8 ancestor proves the exclusion.
+    #[cfg(target_os = "linux")]
     pub(crate) fn ignores_utf8_ancestor(&self, root: &Path, path: &Path) -> bool {
         path.ancestors()
             .filter(|ancestor| ancestor.to_str().is_some())
