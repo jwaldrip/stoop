@@ -41,7 +41,7 @@
 mod script;
 mod stderr;
 
-use super::{ExitKind, Scope, Touch, Trace};
+use super::{ExitKind, Scope, ShimActivity, Touch, Trace};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -49,7 +49,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// The reason every diagnostic observation carries.
@@ -60,8 +60,9 @@ pub const DIAGNOSTIC_ONLY: &str =
 /// libraries live in a shared cache that only a new build changes.
 pub const TRACER: &str = "dtrace";
 /// Bumped when a change to the recording rules could make an older proof wrong. Version 2 reads
-/// paths before calls that can mutate them and clears saved arguments after faults.
-pub const TRACER_VERSION: u32 = 2;
+/// paths before calls that can mutate them and clears saved arguments after faults. Version 3
+/// reconciles runtime hook scratch integrity.
+pub const TRACER_VERSION: u32 = 3;
 
 const DESCRIPTOR_UNKNOWN: &str =
     "a path relative to a directory descriptor the tracer did not see opened";
@@ -104,6 +105,7 @@ const USER_BUFFER_UNREADABLE: &str =
 
 /// `AT_FDCWD` on macOS.
 const AT_FDCWD: i32 = -2;
+const AT_SYMLINK_FOLLOW: i32 = 0x40;
 const O_WRONLY: i32 = 0x1;
 const O_RDWR: i32 = 0x2;
 const O_APPEND: i32 = 0x8;
@@ -111,6 +113,7 @@ const O_CREAT: i32 = 0x200;
 const O_TRUNC: i32 = 0x400;
 const O_EXCL: i32 = 0x800;
 const O_NOFOLLOW: i32 = 0x100;
+const O_SYMLINK: i32 = 0x200000;
 const O_DIRECTORY: i32 = 0x100000;
 const POSIX_SPAWN_SETEXEC: i64 = 0x40;
 /// The script's strings are cut at this many bytes, so a path this long may be truncated.
@@ -186,6 +189,15 @@ struct SpawnInfo {
     actions: BTreeMap<u32, Action>,
 }
 
+#[derive(Clone, Copy)]
+enum FdWriteKind {
+    Metadata,
+    Truncate,
+    Sequential,
+    Positional,
+    ClearAppend,
+}
+
 /// One record the tracer printed, checked and decoded.
 enum Record {
     /// A process the tree started. `tid` is the spawning thread when a posix_spawn call made it.
@@ -194,6 +206,16 @@ enum Record {
         tid: Option<u32>,
     },
     Exit,
+    ExecSuccess,
+    Thread {
+        tid: u64,
+    },
+    ShmForget {
+        fd: i32,
+    },
+    FdEnd {
+        tid: u64,
+    },
     PthreadChdirLost,
     Fchdir {
         fd: i32,
@@ -216,9 +238,15 @@ enum Record {
         entry: u64,
         fd: i32,
     },
+    /// A successful open of a POSIX shared-memory object.
+    ShmOpen {
+        fd: i32,
+        name: Arc<str>,
+    },
     Dup {
         old: i32,
         new: i32,
+        is_dup2: bool,
     },
     Close {
         fd: i32,
@@ -228,6 +256,8 @@ enum Record {
     },
     FdWrite {
         fd: i32,
+        kind: FdWriteKind,
+        tid: u64,
     },
     SpawnHeader {
         tid: u32,
@@ -255,9 +285,25 @@ struct Queued {
 }
 
 #[derive(Clone)]
-struct Fd {
+enum Fd {
+    File(FileFd),
+    SharedMemory { _name: Arc<str> },
+}
+
+impl Fd {
+    fn file(&self) -> Option<&FileFd> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::SharedMemory { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FileFd {
     path: PathBuf,
     writable: bool,
+    append: bool,
 }
 
 struct Member {
@@ -265,12 +311,186 @@ struct Member {
     cwd: Option<PathBuf>,
     /// The descriptors this process is known to hold. A descriptor that is not here is unknown.
     fds: HashMap<i32, Fd>,
+    forgotten_shared: HashMap<i32, &'static str>,
+    thread: Option<u64>,
+    multiple_threads: bool,
+    image: u64,
+    ambiguous: bool,
     exited: bool,
+}
+
+impl Member {
+    fn forget_all_shared(&mut self, guard: &'static str) {
+        let forgotten = &mut self.forgotten_shared;
+        self.fds.retain(|fd, entry| {
+            if matches!(entry, Fd::SharedMemory { .. }) {
+                forgotten.insert(*fd, guard);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SharedPending {
+    image: u64,
+    fd: i32,
 }
 
 struct PendingOpen {
     path: PathBuf,
     writable: bool,
+    flags: i32,
+}
+
+/// Both spellings are captured before the command starts; DTrace applies its records later.
+#[derive(Clone)]
+struct ShimScope {
+    run: PathBuf,
+    events: PathBuf,
+    real_run: PathBuf,
+    real_events: PathBuf,
+    /// Identities of the run and events directories. A path reached by any spelling is placed by them.
+    run_id: (u64, u64),
+    events_id: (u64, u64),
+}
+
+enum ShimPath {
+    Outside,
+    Scratch,
+    Event(OsString),
+}
+
+/// A call whose effect on runtime hook scratch waits for its result, or that could not be placed.
+enum ShimPending {
+    Destructive(PathBuf),
+    Unknown,
+}
+
+impl ShimScope {
+    fn capture(events: &Path) -> io::Result<Self> {
+        let run = events
+            .parent()
+            .ok_or_else(|| io::Error::other("runtime hook events have no run directory"))?;
+        let real_run = std::fs::canonicalize(run)?;
+        let real_events = std::fs::canonicalize(events)?;
+        if real_events.parent() != Some(real_run.as_path()) {
+            return Err(io::Error::other("runtime hook events directory changed"));
+        }
+        let run_id = identity_of(&real_run)?;
+        let events_id = identity_of(&real_events)?;
+        Ok(Self {
+            run: run.to_path_buf(),
+            events: events.to_path_buf(),
+            real_run,
+            real_events,
+            run_id,
+            events_id,
+        })
+    }
+
+    fn known_path(&self, path: &Path) -> ShimPath {
+        if let Some(relative) = path
+            .strip_prefix(&self.events)
+            .ok()
+            .or_else(|| path.strip_prefix(&self.real_events).ok())
+        {
+            let mut parts = relative.components();
+            if let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) {
+                return ShimPath::Event(name.to_os_string());
+            }
+            return ShimPath::Scratch;
+        }
+        if path.starts_with(&self.run) || path.starts_with(&self.real_run) {
+            ShimPath::Scratch
+        } else {
+            ShimPath::Outside
+        }
+    }
+
+    /// Places a path by the identity of the directories around it. A firmlink names the same
+    /// directory through another spelling, which the canonical paths above do not match.
+    fn place_by_identity(&self, location: &Path, follows: bool) -> ShimPath {
+        use std::os::unix::fs::MetadataExt;
+        let on_scope = |id: (u64, u64)| id == self.events_id || id == self.run_id;
+        let leaf = if follows {
+            identity_of(location)
+        } else {
+            std::fs::symlink_metadata(location).map(|metadata| (metadata.dev(), metadata.ino()))
+        };
+        if leaf.is_ok_and(on_scope) {
+            return ShimPath::Scratch;
+        }
+        for (depth, ancestor) in location.ancestors().skip(1).enumerate() {
+            match identity_of(ancestor) {
+                Ok(id) if id == self.events_id => {
+                    return match (depth, location.file_name()) {
+                        (0, Some(name)) => ShimPath::Event(name.to_os_string()),
+                        _ => ShimPath::Scratch,
+                    };
+                }
+                Ok(id) if id == self.run_id => return ShimPath::Scratch,
+                _ => {}
+            }
+        }
+        ShimPath::Outside
+    }
+
+    /// Where a path names after the run, or `Err` when it cannot be placed.
+    ///
+    /// DTrace reports a path at its call, but the file system is read only after the run. A path
+    /// whose names still exist resolves exactly. A directory missing on the way was removed during
+    /// the run: a removed directory was a real one, since only a symbolic link can redirect a path,
+    /// so its name still places the path. A missing name that the command made into a symbolic
+    /// link may have redirected the path when it was used, so that path cannot be placed.
+    fn classify(
+        &self,
+        path: &Path,
+        follows: bool,
+        links: &HashSet<PathBuf>,
+    ) -> Result<ShimPath, ()> {
+        let direct = self.known_path(path);
+        if !matches!(direct, ShimPath::Outside) {
+            return Ok(direct);
+        }
+        if follows {
+            if let Ok(real) = std::fs::canonicalize(path) {
+                let resolved = self.known_path(&real);
+                if !matches!(resolved, ShimPath::Outside) {
+                    return Ok(resolved);
+                }
+            }
+        }
+        let name = path.file_name().ok_or(())?;
+        let mut missing = Vec::new();
+        let mut existing = path.parent().ok_or(())?;
+        let canonical = loop {
+            match std::fs::canonicalize(existing) {
+                Ok(real) => break real,
+                Err(_) => {
+                    missing.push(existing);
+                    existing = existing.parent().ok_or(())?;
+                }
+            }
+        };
+        let redirected = missing.iter().any(|gone| {
+            links.contains(*gone) || gone.components().any(|part| part == Component::ParentDir)
+        });
+        if redirected {
+            return Err(());
+        }
+        let mut location = canonical;
+        for gone in missing.iter().rev() {
+            location.push(gone.file_name().ok_or(())?);
+        }
+        let placed = location.join(name);
+        match self.known_path(&placed) {
+            ShimPath::Outside => Ok(self.place_by_identity(&placed, follows)),
+            inside => Ok(inside),
+        }
+    }
 }
 
 /// Turns the tracer's lines into a `Trace`. Records are held until `settle`, then applied in
@@ -284,6 +504,11 @@ pub struct Observer {
     /// Records for pids not in the tree yet, held until a spawn edge links them.
     pending: HashMap<u32, Vec<(u64, Record)>>,
     queued: Vec<Queued>,
+    tied_events: HashSet<(u32, u64)>,
+    shared_pending: HashMap<(u32, u64), SharedPending>,
+    shared_example_fd: Option<i32>,
+    thread_records: u64,
+    thread_count: Option<u64>,
     seq: u64,
     trace: Trace,
     events: usize,
@@ -314,6 +539,12 @@ pub struct Observer {
     reported: BTreeMap<String, u64>,
     network: Vec<String>,
     canonical: HashMap<PathBuf, Option<PathBuf>>,
+    shim_scope: Option<ShimScope>,
+    /// Calls whose effect on runtime hook scratch waits for their results.
+    shim_pending: HashMap<(u32, u64), ShimPending>,
+    /// Names the tree made into symbolic links, or renamed to. A path through one of them that is
+    /// missing after the run may have been redirected when it was used.
+    shim_links: HashSet<PathBuf>,
     saw_agg_end: bool,
     saw_root_exec: bool,
     saw_root_exit: bool,
@@ -335,6 +566,21 @@ impl Observer {
         observer
     }
 
+    fn recording_with_shim(
+        root: u32,
+        cwd: &Path,
+        allow_network: bool,
+        scope: Option<ShimScope>,
+    ) -> Self {
+        let mut observer = Self::recording(root, cwd, allow_network);
+        observer.trace.shim_activity = Some(ShimActivity {
+            uncertain: scope.is_none(),
+            ..ShimActivity::default()
+        });
+        observer.shim_scope = scope;
+        observer
+    }
+
     fn with_mode(root: u32, cwd: &Path, recording: bool) -> Self {
         let mut members = HashMap::new();
         // The kernel's working directory is the physical one, so the observer starts from it.
@@ -344,6 +590,11 @@ impl Observer {
             Member {
                 cwd: Some(start),
                 fds: HashMap::new(),
+                forgotten_shared: HashMap::new(),
+                thread: None,
+                multiple_threads: false,
+                image: 0,
+                ambiguous: false,
                 exited: false,
             },
         );
@@ -354,6 +605,11 @@ impl Observer {
             members,
             pending: HashMap::new(),
             queued: Vec::new(),
+            tied_events: HashSet::new(),
+            shared_pending: HashMap::new(),
+            shared_example_fd: None,
+            thread_records: 0,
+            thread_count: None,
             seq: 0,
             trace: Trace::default(),
             events: 0,
@@ -378,6 +634,9 @@ impl Observer {
             reported: BTreeMap::new(),
             network: Vec::new(),
             canonical: HashMap::new(),
+            shim_scope: None,
+            shim_pending: HashMap::new(),
+            shim_links: HashSet::new(),
             saw_agg_end: false,
             saw_root_exec: false,
             saw_root_exit: false,
@@ -390,6 +649,10 @@ impl Observer {
         if self.trace.unsound.len() < MAX_REASONS {
             self.push_reason(reason);
         }
+    }
+
+    fn fd_write_unknown(&mut self, fd: i32, guard: &str) {
+        self.flag(format!("{FD_WRITE_UNKNOWN} (fd {fd}; guard: {guard})"));
     }
 
     /// A reason that is always kept: the end-of-run reasons must not be dropped by the cap.
@@ -440,6 +703,7 @@ impl Observer {
         let kind = line.split('\t').next().unwrap_or("");
         let limit = match kind {
             "EV" => 8,
+            "SHM" => 6,
             "FAIL" => 7,
             "SFA" => 10,
             _ => 10,
@@ -447,6 +711,19 @@ impl Observer {
         let mut parts = line.splitn(limit, '\t');
         parts.next();
         let rest: Vec<&str> = parts.collect();
+        if kind == "THREADCOUNT" {
+            match rest.as_slice() {
+                [count] if self.thread_count.is_none() => {
+                    if let Ok(count) = count.parse() {
+                        self.thread_count = Some(count);
+                    } else {
+                        self.flag("the tracer printed an invalid thread count");
+                    }
+                }
+                _ => self.flag("the tracer printed an invalid thread count"),
+            }
+            return;
+        }
         if matches!(kind, "AGG" | "NETAGG") {
             self.census_line(kind, &rest, line);
             return;
@@ -502,6 +779,36 @@ impl Observer {
             Some((ts, pid))
         };
         let parsed = match (kind, rest) {
+            ("EXECOK", [_, _]) => {
+                let (ts, pid) = head(rest)?;
+                Some((ts, pid, Record::ExecSuccess))
+            }
+            ("THREAD", [_, _, tid]) => {
+                let (ts, pid) = head(rest)?;
+                let tid = tid.parse().ok()?;
+                self.thread_records += 1;
+                Some((ts, pid, Record::Thread { tid }))
+            }
+            ("SHMFORGET", [_, _, fd]) => {
+                let (ts, pid) = head(rest)?;
+                Some((
+                    ts,
+                    pid,
+                    Record::ShmForget {
+                        fd: fd.parse().ok()?,
+                    },
+                ))
+            }
+            ("FDEND", [_, _, tid]) => {
+                let (ts, pid) = head(rest)?;
+                Some((
+                    ts,
+                    pid,
+                    Record::FdEnd {
+                        tid: tid.parse().ok()?,
+                    },
+                ))
+            }
             ("SPAWN", [_, _, child]) => {
                 let (ts, pid) = head(rest)?;
                 Some((
@@ -578,6 +885,22 @@ impl Observer {
                     },
                 ))
             }
+            ("SHM", [_, _, fd, len, name]) => {
+                let (ts, pid) = head(rest)?;
+                let fd = fd.parse::<i32>().ok()?;
+                if fd < 0 || name.len() != len.parse::<usize>().ok()? {
+                    self.flag(LENGTH_MISMATCH);
+                    return Some(None);
+                }
+                Some((
+                    ts,
+                    pid,
+                    Record::ShmOpen {
+                        fd,
+                        name: Arc::from(*name),
+                    },
+                ))
+            }
             ("RET", [_, _, entry, fd]) => {
                 let (ts, pid) = head(rest)?;
                 Some((
@@ -589,14 +912,20 @@ impl Observer {
                     },
                 ))
             }
-            ("DUP", [_, _, old, new]) => {
+            ("DUP", [_, _, old, new, operation]) => {
                 let (ts, pid) = head(rest)?;
+                let is_dup2 = match *operation {
+                    "dup2" => true,
+                    "dup" | "fcntl" | "fcntl_nocancel" => false,
+                    _ => return None,
+                };
                 Some((
                     ts,
                     pid,
                     Record::Dup {
                         old: old.parse().ok()?,
                         new: new.parse().ok()?,
+                        is_dup2,
                     },
                 ))
             }
@@ -620,13 +949,28 @@ impl Observer {
                     },
                 ))
             }
-            ("FDW", [_, _, fd, _name]) => {
+            ("FDW", [_, _, fd, name, tid]) => {
                 let (ts, pid) = head(rest)?;
                 Some((
                     ts,
                     pid,
                     Record::FdWrite {
                         fd: fd.parse().ok()?,
+                        tid: tid.parse().ok()?,
+                        kind: match *name {
+                            "ftruncate" => FdWriteKind::Truncate,
+                            "write" | "write_nocancel" | "writev" | "writev_nocancel" => {
+                                FdWriteKind::Sequential
+                            }
+                            "pwrite" | "pwrite_nocancel" | "pwritev" | "pwritev_nocancel"
+                            | "mmap-shared" => FdWriteKind::Positional,
+                            "clear-append" => FdWriteKind::ClearAppend,
+                            "fchmod" | "fchmod_extended" | "fchown" | "fchflags" | "futimes"
+                            | "fsetxattr" | "fremovexattr" | "fsetattrlist" => {
+                                FdWriteKind::Metadata
+                            }
+                            _ => return None,
+                        },
                     },
                 ))
             }
@@ -746,10 +1090,28 @@ impl Observer {
         });
     }
 
-    /// Applies every queued record in timestamp order (ties keep the order they were read).
+    /// Applies records in timestamp order. Equal-time descriptor events are ambiguous.
     pub fn settle(&mut self) {
         let mut queued = std::mem::take(&mut self.queued);
-        queued.sort_by_key(|q| (q.ts, q.seq));
+        queued.sort_by_key(|q| (q.ts, !matches!(q.record, Record::Thread { .. }), q.seq));
+        let mut last = HashMap::new();
+        for q in &queued {
+            if matches!(
+                q.record,
+                Record::Spawn { .. }
+                    | Record::ExecSuccess
+                    | Record::ShmOpen { .. }
+                    | Record::ShmForget { .. }
+                    | Record::Ret { .. }
+                    | Record::Dup { .. }
+                    | Record::Close { .. }
+                    | Record::FdWrite { .. }
+                    | Record::FdEnd { .. }
+            ) && last.insert(q.pid, q.ts) == Some(q.ts)
+            {
+                self.tied_events.insert((q.pid, q.ts));
+            }
+        }
         for q in queued {
             self.dispatch(q.pid, q.ts, q.record);
         }
@@ -764,14 +1126,81 @@ impl Observer {
     }
 
     fn apply(&mut self, pid: u32, ts: u64, record: Record) {
+        if self.tied_events.contains(&(pid, ts)) {
+            if let Some(member) = self.members.get_mut(&pid) {
+                member.ambiguous = true;
+            }
+        }
         match record {
             Record::Spawn { child, tid } => self.spawn(pid, child, tid),
             Record::Exit => {
+                if let Some(fd) = self
+                    .shared_pending
+                    .iter()
+                    .find_map(|((owner, _), pending)| (*owner == pid).then_some(pending.fd))
+                {
+                    self.fd_write_unknown(fd, "thread guard: process exited before syscall return");
+                    self.shared_pending.retain(|(owner, _), _| *owner != pid);
+                }
                 if let Some(member) = self.members.get_mut(&pid) {
                     member.exited = true;
                 }
                 if pid == self.root {
                     self.saw_root_exit = true;
+                }
+            }
+            Record::ExecSuccess => {
+                if let Some(fd) = self
+                    .shared_pending
+                    .iter()
+                    .find_map(|((owner, _), pending)| (*owner == pid).then_some(pending.fd))
+                {
+                    self.fd_write_unknown(fd, "thread guard: exec before syscall return");
+                    self.shared_pending.retain(|(owner, _), _| *owner != pid);
+                }
+                if let Some(member) = self.members.get_mut(&pid) {
+                    member.forgotten_shared.clear();
+                    member.forget_all_shared("exec-success drop");
+                    member.thread = None;
+                    member.multiple_threads = false;
+                    member.image += 1;
+                    member.ambiguous = self.tied_events.contains(&(pid, ts));
+                }
+            }
+            Record::Thread { tid } => {
+                if let Some(member) = self.members.get_mut(&pid) {
+                    match member.thread {
+                        None => member.thread = Some(tid),
+                        Some(first) if first != tid => member.multiple_threads = true,
+                        _ => {}
+                    }
+                }
+            }
+            Record::ShmForget { fd } => {
+                if let Some(member) = self.members.get_mut(&pid) {
+                    if matches!(member.fds.get(&fd), Some(Fd::SharedMemory { .. })) {
+                        member.fds.remove(&fd);
+                        member.forgotten_shared.insert(fd, "F_SETFD invalidation");
+                    }
+                }
+            }
+            Record::FdEnd { tid } => {
+                if let Some(pending) = self.shared_pending.remove(&(pid, tid)) {
+                    let guard = match self.members.get(&pid) {
+                        None => Some("thread guard: process missing"),
+                        Some(member) if member.image != pending.image => Some("exec-success drop"),
+                        Some(member) if member.ambiguous => Some("thread guard: equal timestamps"),
+                        Some(member) if member.multiple_threads => {
+                            Some("thread guard: second syscall thread")
+                        }
+                        Some(member) if member.thread != Some(tid) => {
+                            Some("thread guard: missing owning thread")
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(guard) = guard {
+                        self.fd_write_unknown(pending.fd, guard);
+                    }
                 }
             }
             Record::PthreadChdirLost => {
@@ -786,6 +1215,7 @@ impl Observer {
                         .members
                         .get(&pid)
                         .and_then(|member| member.fds.get(&fd))
+                        .and_then(Fd::file)
                         .map(|entry| entry.path.clone());
                     let cwd = target.map(|path| self.physical(&path));
                     if let Some(member) = self.members.get_mut(&pid) {
@@ -800,6 +1230,7 @@ impl Observer {
                 path,
             } => self.path_event(pid, ts, &op, dirfd, value, &path),
             Record::Fail { errno, entry } => {
+                self.shim_pending.remove(&(pid, entry));
                 self.pending_opens.remove(&(pid, entry));
                 // A call that failed did not write or create anything: the paths it named were
                 // only looked at, so they are inputs again.
@@ -838,28 +1269,80 @@ impl Observer {
                 self.pending_paths.remove(&(pid, entry));
                 self.pending_writes.remove(&(pid, entry));
                 let open = self.pending_opens.remove(&(pid, entry));
+                let source_fd = open
+                    .as_ref()
+                    .and_then(|open| descriptor_alias(&open.path, open.flags));
+                let source = source_fd.and_then(|old| {
+                    self.members
+                        .get(&pid)
+                        .and_then(|member| member.fds.get(&old))
+                        .cloned()
+                });
+                if let Some(open) = &open {
+                    if source_fd.is_none() {
+                        self.shim_open(&open.path, open.flags);
+                    }
+                }
                 if let Some(member) = self.members.get_mut(&pid) {
-                    match open {
-                        Some(open) => {
-                            member.fds.insert(
-                                fd,
-                                Fd {
-                                    path: open.path,
-                                    writable: open.writable,
-                                },
-                            );
+                    member.forgotten_shared.remove(&fd);
+                    let opened = match (open, source_fd) {
+                        (Some(_), Some(_)) => source.filter(|entry| matches!(entry, Fd::File(_))),
+                        (Some(open), None) => Some(Fd::File(FileFd {
+                            path: open.path,
+                            writable: open.writable,
+                            append: open.flags & O_APPEND != 0,
+                        })),
+                        (None, _) => None,
+                    };
+                    match opened {
+                        Some(entry) => {
+                            member.fds.insert(fd, entry);
                         }
-                        // A descriptor this tracer could not name replaces whatever the number
-                        // meant before.
                         None => {
                             member.fds.remove(&fd);
                         }
                     }
                 }
             }
-            Record::Dup { old, new } => {
+            Record::ShmOpen { fd, name } => {
                 if let Some(member) = self.members.get_mut(&pid) {
+                    member.forgotten_shared.remove(&fd);
+                    member.fds.insert(fd, Fd::SharedMemory { _name: name });
+                }
+            }
+            Record::Dup { old, new, is_dup2 } => {
+                if let Some(member) = self.members.get_mut(&pid) {
+                    if new < 0 {
+                        member.forget_all_shared("failed duplication");
+                        return;
+                    }
+                    if new == old {
+                        if !is_dup2 {
+                            if self.trace.unsound.len() < MAX_REASONS {
+                                self.trace.unsound.push(format!(
+                                    "{FD_WRITE_UNKNOWN} (fd {new}; guard: ambiguous duplication)"
+                                ));
+                            }
+                            member.fds.remove(&new);
+                            member.forgotten_shared.insert(new, "ambiguous duplication");
+                        }
+                        return;
+                    }
+                    member.forgotten_shared.remove(&new);
                     match member.fds.get(&old).cloned() {
+                        Some(Fd::SharedMemory { .. })
+                            if member.thread.is_none()
+                                || member.multiple_threads
+                                || member.ambiguous =>
+                        {
+                            if self.trace.unsound.len() < MAX_REASONS {
+                                self.trace.unsound.push(format!(
+                                    "{FD_WRITE_UNKNOWN} (fd {new}; guard: ambiguous duplication)"
+                                ));
+                            }
+                            member.fds.remove(&new);
+                            member.forgotten_shared.insert(new, "ambiguous duplication");
+                        }
                         Some(entry) => {
                             member.fds.insert(new, entry);
                         }
@@ -871,7 +1354,15 @@ impl Observer {
             }
             Record::Close { fd } => {
                 if let Some(member) = self.members.get_mut(&pid) {
-                    member.fds.remove(&fd);
+                    match member.fds.remove(&fd) {
+                        Some(Fd::SharedMemory { .. }) => {
+                            member.forgotten_shared.insert(fd, "close-entry drop");
+                        }
+                        Some(Fd::File(_)) => {
+                            member.forgotten_shared.remove(&fd);
+                        }
+                        None => {}
+                    }
                 }
             }
             Record::List { fd } => {
@@ -879,6 +1370,7 @@ impl Observer {
                     .members
                     .get(&pid)
                     .and_then(|member| member.fds.get(&fd))
+                    .and_then(Fd::file)
                     .cloned();
                 match entry {
                     Some(entry) => {
@@ -889,16 +1381,66 @@ impl Observer {
                     None => self.flag(LIST_UNKNOWN),
                 }
             }
-            Record::FdWrite { fd } => {
+            Record::FdWrite { fd, kind, tid } => {
                 let entry = self
                     .members
                     .get(&pid)
-                    .and_then(|member| member.fds.get(&fd))
-                    .cloned();
-                match entry {
-                    Some(entry) if entry.writable => {}
-                    Some(entry) => self.write(entry.path, false),
-                    None => self.flag(FD_WRITE_UNKNOWN),
+                    .and_then(|member| member.fds.get(&fd));
+                if matches!(entry, Some(Fd::SharedMemory { .. })) {
+                    if matches!(
+                        kind,
+                        FdWriteKind::Positional | FdWriteKind::Sequential | FdWriteKind::Truncate
+                    ) {
+                        self.shared_example_fd.get_or_insert(fd);
+                        let image = self
+                            .members
+                            .get(&pid)
+                            .map(|member| member.image)
+                            .unwrap_or(0);
+                        if self
+                            .shared_pending
+                            .insert((pid, tid), SharedPending { image, fd })
+                            .is_some()
+                        {
+                            self.fd_write_unknown(fd, "thread guard: overlapping operations");
+                        }
+                    } else {
+                        self.fd_write_unknown(fd, "shared-memory operation outside the exemption");
+                    }
+                } else {
+                    let entry = entry.and_then(Fd::file).cloned();
+                    match (entry, kind) {
+                        (Some(entry), FdWriteKind::Metadata) => {
+                            if !entry.writable {
+                                self.write(entry.path, false);
+                            }
+                        }
+                        (Some(entry), FdWriteKind::Truncate) => {
+                            self.shim_destructive(&entry.path, true, None);
+                            if !entry.writable {
+                                self.write(entry.path, false);
+                            }
+                        }
+                        (Some(entry), FdWriteKind::Sequential) if !entry.append => {
+                            self.shim_stream_destructive(&entry.path);
+                        }
+                        (Some(entry), FdWriteKind::Positional | FdWriteKind::ClearAppend) => {
+                            self.shim_stream_destructive(&entry.path);
+                        }
+                        (
+                            None,
+                            FdWriteKind::Metadata | FdWriteKind::Truncate | FdWriteKind::Positional,
+                        ) => {
+                            let guard = self
+                                .members
+                                .get(&pid)
+                                .and_then(|member| member.forgotten_shared.get(&fd))
+                                .copied()
+                                .unwrap_or("unknown fd");
+                            self.fd_write_unknown(fd, guard);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Record::SpawnHeader {
@@ -950,8 +1492,31 @@ impl Observer {
     /// A new process. A child of fork has its parent's working directory and descriptors. A
     /// child of posix_spawn has them after the file actions the call asked for.
     fn spawn(&mut self, parent: u32, child: u32, tid: Option<u32>) {
+        let mut forgotten_shared = HashMap::new();
         let (mut cwd, mut fds) = match self.members.get(&parent) {
-            Some(member) => (member.cwd.clone(), member.fds.clone()),
+            Some(member) => {
+                let mut fds = member.fds.clone();
+                if tid.is_some()
+                    || member.multiple_threads
+                    || member.ambiguous
+                    || member.thread.is_none()
+                {
+                    let guard = if tid.is_some() {
+                        "spawn inheritance drop"
+                    } else {
+                        "thread guard: unsafe fork inheritance"
+                    };
+                    fds.retain(|fd, entry| {
+                        if matches!(entry, Fd::SharedMemory { .. }) {
+                            forgotten_shared.insert(*fd, guard);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                (member.cwd.clone(), fds)
+            }
             None => (None, HashMap::new()),
         };
         // Failed spawns can leave a header but no child or action records. Validate the
@@ -967,6 +1532,7 @@ impl Observer {
                 }
             }
         }
+        forgotten_shared.retain(|fd, _| !fds.contains_key(fd));
         if self.members.get(&child).is_some_and(|m| !m.exited) {
             self.flag(PID_REUSED);
         }
@@ -975,6 +1541,11 @@ impl Observer {
             Member {
                 cwd,
                 fds,
+                forgotten_shared,
+                thread: None,
+                multiple_threads: false,
+                image: 0,
+                ambiguous: false,
                 exited: false,
             },
         );
@@ -1020,8 +1591,24 @@ impl Observer {
                     let flags = action.x;
                     match resolved {
                         Some(path) => {
-                            let writes =
-                                flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
+                            if let Some(old) = descriptor_alias(&path, flags) {
+                                match fds
+                                    .get(&old)
+                                    .filter(|entry| matches!(entry, Fd::File(_)))
+                                    .cloned()
+                                {
+                                    Some(entry) => {
+                                        fds.insert(action.fd, entry);
+                                    }
+                                    None => {
+                                        fds.remove(&action.fd);
+                                    }
+                                }
+                                continue;
+                            }
+                            let writable = open_writable(flags);
+                            let writes = writable || flags & (O_APPEND | O_CREAT | O_TRUNC) != 0;
+                            self.shim_spawned_open(&path, flags);
                             if writes {
                                 self.write(path.clone(), open_follows(flags));
                             } else {
@@ -1029,10 +1616,11 @@ impl Observer {
                             }
                             fds.insert(
                                 action.fd,
-                                Fd {
+                                Fd::File(FileFd {
                                     path,
-                                    writable: flags & (O_WRONLY | O_RDWR | O_APPEND) != 0,
-                                },
+                                    writable,
+                                    append: flags & O_APPEND != 0,
+                                }),
                             );
                         }
                         None => {
@@ -1057,7 +1645,7 @@ impl Observer {
                 3 => {}
                 // PSFA_FILEPORT_DUP2: a descriptor made from a Mach port is unknown.
                 4 => {
-                    fds.remove(&action.fd);
+                    fds.remove(&action.x);
                 }
                 // PSFA_CHDIR
                 5 => {
@@ -1070,7 +1658,10 @@ impl Observer {
                 }
                 // PSFA_FCHDIR
                 6 => {
-                    *cwd = fds.get(&action.fd).map(|entry| entry.path.clone());
+                    *cwd = fds
+                        .get(&action.fd)
+                        .and_then(Fd::file)
+                        .map(|entry| entry.path.clone());
                     *cwd = cwd.clone().map(|path| self.physical(&path));
                 }
                 _ => {
@@ -1123,6 +1714,44 @@ impl Observer {
             .or_default()
             .push(resolved.clone());
         let key = (pid, ts);
+        let syscall = op.strip_suffix(":2").unwrap_or(op);
+        if matches!(syscall, "symlink" | "symlinkat")
+            || (op.ends_with(":2") && matches!(syscall, "rename" | "renameat" | "renameatx_np"))
+        {
+            self.shim_links.insert(resolved.clone());
+        }
+        if matches!(
+            syscall,
+            "unlink"
+                | "unlinkat"
+                | "rmdir"
+                | "rename"
+                | "renameat"
+                | "renameatx_np"
+                | "truncate"
+                | "link"
+                | "linkat"
+                | "symlink"
+                | "symlinkat"
+        ) {
+            let source = !op.ends_with(":2");
+            let follows = syscall == "truncate"
+                || (source
+                    && match syscall {
+                        "link" => true,
+                        "linkat" => match value {
+                            Some(flags) => flags & AT_SYMLINK_FOLLOW != 0,
+                            None => {
+                                if let Some(activity) = &mut self.trace.shim_activity {
+                                    activity.uncertain = true;
+                                }
+                                false
+                            }
+                        },
+                        _ => false,
+                    });
+            self.shim_destructive(&resolved, follows, Some(key));
+        }
         let op = canonical_op(op);
         let op = op.as_str();
         match op {
@@ -1138,17 +1767,30 @@ impl Observer {
             }
             "open" | "openat" => {
                 let flags = value.unwrap_or(0);
-                let writes = flags & (O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC) != 0;
-                let writable = flags & (O_WRONLY | O_RDWR | O_APPEND) != 0;
-                if writes {
-                    self.write_at(key, resolved.clone(), open_follows(flags), false);
+                let writable = open_writable(flags);
+                let writes = writable || flags & (O_APPEND | O_CREAT | O_TRUNC) != 0;
+                let source = descriptor_alias(&resolved, flags).and_then(|old| {
+                    self.members
+                        .get(&pid)
+                        .and_then(|member| member.fds.get(&old))
+                        .cloned()
+                });
+                if matches!(source, Some(Fd::SharedMemory { .. })) {
+                    self.flag(DESCRIPTOR_UNKNOWN);
                 } else {
-                    self.content(resolved.clone(), flags & O_DIRECTORY != 0);
+                    let file = source.as_ref().and_then(Fd::file);
+                    let observed = file.map_or(&resolved, |entry| &entry.path);
+                    if file.map_or(writes, |entry| entry.writable) {
+                        self.write_at(key, observed.clone(), open_follows(flags), false);
+                    } else {
+                        self.content(observed.clone(), flags & O_DIRECTORY != 0);
+                    }
                 }
                 let previous = self.pending_opens.insert(
                     (pid, ts),
                     PendingOpen {
                         path: resolved,
+                        flags,
                         writable,
                     },
                 );
@@ -1174,11 +1816,119 @@ impl Observer {
             "rmdir" | "unlink" | "renamefrom" | "renameto" => {
                 self.write_at(key, resolved, false, false)
             }
-            "wr" => self.write_at(key, resolved, true, false),
+            "wr" => {
+                let follows = !matches!(syscall, "symlink" | "symlinkat" | "link" | "linkat");
+                self.write_at(key, resolved, follows, false);
+            }
             _ => self.flag(format!(
                 "the tracer printed an operation this parser does not know: {}",
                 shown_text(op)
             )),
+        }
+    }
+
+    /// A call that may destroy runtime hook scratch. A call that has a result waits for it: the
+    /// call may have failed, and a failed call destroyed nothing.
+    fn shim_destructive(&mut self, path: &Path, follows: bool, key: Option<(u32, u64)>) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let pending = match scope.classify(path, follows, &self.shim_links) {
+            Ok(ShimPath::Scratch | ShimPath::Event(_)) => {
+                ShimPending::Destructive(path.to_path_buf())
+            }
+            Ok(ShimPath::Outside) => return,
+            Err(()) => ShimPending::Unknown,
+        };
+        match key {
+            Some(key) => {
+                self.shim_pending.insert(key, pending);
+            }
+            None => {
+                let Some(activity) = &mut self.trace.shim_activity else {
+                    return;
+                };
+                match pending {
+                    ShimPending::Destructive(path) => {
+                        activity.destructive_paths.insert(path);
+                    }
+                    ShimPending::Unknown => activity.uncertain = true,
+                }
+            }
+        }
+    }
+
+    /// A successful exclusive create starts a stream; other writable opens must preserve it.
+    fn shim_open(&mut self, path: &Path, flags: i32) {
+        let writable = open_writable(flags);
+        if !writable && flags & (O_CREAT | O_TRUNC) == 0 {
+            return;
+        }
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let location = scope.classify(path, open_follows(flags), &self.shim_links);
+        let Some(activity) = &mut self.trace.shim_activity else {
+            return;
+        };
+        let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+        match location {
+            Ok(ShimPath::Event(name)) => {
+                let started = activity.event_writes.contains_key(&name);
+                if (exclusive && started)
+                    || (!exclusive && (flags & O_TRUNC != 0 || (writable && flags & O_APPEND == 0)))
+                {
+                    activity.destructive_paths.insert(path.to_path_buf());
+                }
+                if exclusive {
+                    activity.event_writes.entry(name).or_default();
+                }
+            }
+            Ok(ShimPath::Scratch) => {
+                if flags & O_TRUNC != 0 && !exclusive {
+                    activity.destructive_paths.insert(path.to_path_buf());
+                }
+            }
+            Ok(ShimPath::Outside) => {}
+            Err(()) => activity.uncertain = true,
+        }
+    }
+
+    /// An in-place data write damages an event stream, but not an unrelated auxiliary file.
+    fn shim_stream_destructive(&mut self, path: &Path) {
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let placement = scope.classify(path, true, &self.shim_links);
+        let Some(activity) = &mut self.trace.shim_activity else {
+            return;
+        };
+        match placement {
+            Ok(ShimPath::Event(_)) => {
+                activity.destructive_paths.insert(path.to_path_buf());
+            }
+            Err(()) => activity.uncertain = true,
+            _ => {}
+        }
+    }
+
+    /// A file action of a spawn opens its path in the child, and the spawn may fail before that
+    /// open runs. No result reaches the tracer, so an open of scratch cannot be counted as done.
+    fn shim_spawned_open(&mut self, path: &Path, flags: i32) {
+        if !open_writable(flags) && flags & (O_CREAT | O_TRUNC) == 0 {
+            return;
+        }
+        let Some(scope) = &self.shim_scope else {
+            return;
+        };
+        let inside = !matches!(
+            scope.classify(path, open_follows(flags), &self.shim_links),
+            Ok(ShimPath::Outside)
+        );
+        if inside {
+            if let Some(activity) = &mut self.trace.shim_activity {
+                activity.uncertain = true;
+            }
         }
     }
 
@@ -1216,7 +1966,7 @@ impl Observer {
                 member.cwd.clone(),
                 dirfd
                     .filter(|fd| *fd != AT_FDCWD)
-                    .map(|fd| member.fds.get(&fd).cloned()),
+                    .map(|fd| member.fds.get(&fd).and_then(Fd::file).cloned()),
             ),
             None => (None, None),
         };
@@ -1260,7 +2010,7 @@ impl Observer {
             return Some(join(Path::new("/"), Path::new(path)));
         }
         if let Some(fd) = dirfd.filter(|fd| *fd != AT_FDCWD) {
-            let entry = fds.get(&fd)?;
+            let entry = fds.get(&fd).and_then(Fd::file)?;
             let base = self.physical(&entry.path);
             self.fd_bases.insert(base.clone());
             return Some(join(&base, Path::new(path)));
@@ -1277,6 +2027,54 @@ impl Observer {
     /// The observation, once the tracer's output has ended.
     pub fn finish(mut self, status: i32) -> Diagnostic {
         self.settle();
+        if let Some(fd) = self
+            .shared_pending
+            .values()
+            .next()
+            .map(|pending| pending.fd)
+        {
+            self.fd_write_unknown(fd, "thread guard: missing syscall return");
+        }
+        if let Some(fd) = self
+            .shared_example_fd
+            .filter(|_| self.thread_count != Some(self.thread_records))
+        {
+            self.fd_write_unknown(fd, "thread guard: incomplete thread census");
+        }
+        let unresolved_scratch = self.shim_scope.as_ref().is_some_and(|scope| {
+            self.pending_opens.iter().any(|((pid, _), open)| {
+                if !open_writable(open.flags) && open.flags & (O_CREAT | O_TRUNC) == 0 {
+                    return false;
+                }
+                let path = match descriptor_alias(&open.path, open.flags) {
+                    Some(old) => match self
+                        .members
+                        .get(pid)
+                        .and_then(|member| member.fds.get(&old))
+                    {
+                        Some(Fd::File(entry)) => &entry.path,
+                        Some(Fd::SharedMemory { .. }) => return true,
+                        None => return true,
+                    },
+                    None => &open.path,
+                };
+                !matches!(
+                    scope.classify(path, open_follows(open.flags), &self.shim_links),
+                    Ok(ShimPath::Outside)
+                )
+            })
+        });
+        if let Some(activity) = &mut self.trace.shim_activity {
+            activity.uncertain |= unresolved_scratch;
+            for pending in std::mem::take(&mut self.shim_pending).into_values() {
+                match pending {
+                    ShimPending::Destructive(path) => {
+                        activity.destructive_paths.insert(path);
+                    }
+                    ShimPending::Unknown => activity.uncertain = true,
+                }
+            }
+        }
         if self.losses == 0 && !self.fault_context.is_empty() {
             self.losses += 1;
             self.push_reason(format!(
@@ -1506,8 +2304,28 @@ fn canonical_op(op: &str) -> String {
     script::op_of(name, slot).map_or_else(|| op.to_owned(), str::to_owned)
 }
 
+fn open_writable(flags: i32) -> bool {
+    matches!(flags & (O_WRONLY | O_RDWR), O_WRONLY | O_RDWR)
+}
+
 fn open_follows(flags: i32) -> bool {
-    flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0)
+    flags & (O_NOFOLLOW | O_SYMLINK) == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0)
+}
+
+fn descriptor_alias(path: &Path, flags: i32) -> Option<i32> {
+    if !open_follows(flags) {
+        return None;
+    }
+    match path.to_str()? {
+        "/dev/stdin" => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        name => name
+            .strip_prefix("/dev/fd/")?
+            .parse::<i32>()
+            .ok()
+            .filter(|fd| *fd >= 0),
+    }
 }
 
 /// A timestamp `seconds.nanoseconds` as nanoseconds, or `None` when it is not one.
@@ -1523,6 +2341,13 @@ fn stamp(text: &str) -> Option<u64> {
 /// Text for a reason: control characters removed and the length capped.
 fn shown_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+/// The device and inode of a path, following symbolic links.
+fn identity_of(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// `path` joined to `base` with `.` dropped. `..` stays: a name before it may be a symbolic link,
@@ -1671,10 +2496,29 @@ fn dump_program(program: &str) {
 }
 
 /// How a run's observation is judged.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Mode {
     Diagnostic,
-    Record { allow_network: bool },
+    Record {
+        allow_network: bool,
+    },
+    ShimRecord {
+        allow_network: bool,
+        scope: Option<ShimScope>,
+    },
+}
+
+impl Mode {
+    fn observer(&self, root: u32, cwd: &Path) -> Observer {
+        match self {
+            Self::Diagnostic => Observer::new(root, cwd),
+            Self::Record { allow_network } => Observer::recording(root, cwd, *allow_network),
+            Self::ShimRecord {
+                allow_network,
+                scope,
+            } => Observer::recording_with_shim(root, cwd, *allow_network, scope.clone()),
+        }
+    }
 }
 
 /// Whether the child has exited within `timeout`.
@@ -2043,11 +2887,9 @@ fn run_controlled(
     let (done_tx, done_rx) = mpsc::channel::<Observer>();
     let (err_tx, err_rx) = mpsc::channel::<StderrSeen>();
     let start_cwd = cwd.to_owned();
+    let start_mode = mode.clone();
     std::thread::spawn(move || {
-        let mut observer = match mode {
-            Mode::Diagnostic => Observer::new(root, &start_cwd),
-            Mode::Record { allow_network } => Observer::recording(root, &start_cwd, allow_network),
-        };
+        let mut observer = start_mode.observer(root, &start_cwd);
         let mut ready = Some(ready_tx);
         let mut pid = Some(pid_tx);
         read_lines(stdout, &mut observer, &mut ready, &mut pid, keep_raw);
@@ -2119,12 +2961,7 @@ fn run_controlled(
                     observer
                 }
                 Err(_) => {
-                    let mut observer = match mode {
-                        Mode::Diagnostic => Observer::new(root, cwd),
-                        Mode::Record { allow_network } => {
-                            Observer::recording(root, cwd, allow_network)
-                        }
-                    };
+                    let mut observer = mode.observer(root, cwd);
                     observer.push_reason(DID_NOT_STOP);
                     observer
                 }
@@ -2261,6 +3098,26 @@ pub fn record(
     allow_network: bool,
     scope: Option<&Scope<'_>>,
 ) -> io::Result<Trace> {
+    record_inner(argv, cwd, allow_network, scope, None)
+}
+
+pub(crate) fn record_with_shim(
+    argv: &[OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    events: &Path,
+) -> io::Result<Trace> {
+    record_inner(argv, cwd, allow_network, scope, Some(events))
+}
+
+fn record_inner(
+    argv: &[OsString],
+    cwd: &Path,
+    allow_network: bool,
+    scope: Option<&Scope<'_>>,
+    events: Option<&Path>,
+) -> io::Result<Trace> {
     let Some(scope) = scope else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -2274,7 +3131,18 @@ pub fn record(
         ));
     }
     capability().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
-    let program = script::build(&available_syscalls()?);
+    let available = available_syscalls()?;
+    if let Some(name) = script::missing_name(&available).filter(|_| events.is_some()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("this host's DTrace has no probe for {name}, so runtime hook scratch cannot be observed"),
+        ));
+    }
+    let program = if events.is_some() {
+        script::build_with_shim(&available)
+    } else {
+        script::build(&available)
+    };
     dump_program(&program);
     let inherits_input = !stdin_is_empty();
     let mut diagnostic = run_controlled(
@@ -2286,7 +3154,13 @@ pub fn record(
         STOP_TIMEOUT,
         false,
         Control::for_run(),
-        Mode::Record { allow_network },
+        match events {
+            Some(events) => Mode::ShimRecord {
+                allow_network,
+                scope: ShimScope::capture(events).ok(),
+            },
+            None => Mode::Record { allow_network },
+        },
     )?;
     if inherits_input {
         diagnostic.trace.unsound.push(
@@ -2684,6 +3558,10 @@ mod tests {
             "EV\t0.{ts}\t{pid}\t{op}\t{dirfd}\t{value}\t{}\t{path}",
             path.len()
         )
+    }
+
+    fn shm(ts: u64, pid: u32, fd: i32, name: &str) -> String {
+        format!("SHM\t0.{ts}\t{pid}\t{fd}\t{}\t{name}", name.len())
     }
 
     fn fail_with(pid: u32, errno: i32, entry: u64, _path: &str) -> String {
@@ -4032,7 +4910,7 @@ mod tests {
             &[
                 &ev_at(10, 100, "open", "-", "0", "/work/a"),
                 &ret(100, 11, 10, 3),
-                "DUP\t0.12\t100\t3\t5",
+                "DUP\t0.12\t100\t3\t5\tdup",
                 "CLOSE\t0.13\t100\t3",
                 &ev_at(14, 100, "openat", "5", "0", "x"),
             ],
@@ -4050,7 +4928,7 @@ mod tests {
             &[
                 &ev_at(10, 100, "open", "-", "0", "/work/a"),
                 &ret(100, 11, 10, 5),
-                "DUP\t0.12\t100\t7\t5",
+                "DUP\t0.12\t100\t7\t5\tdup2",
                 &ev_at(14, 100, "openat", "5", "0", "x"),
             ],
         );
@@ -4226,7 +5104,7 @@ mod tests {
             &[
                 &ev_at(10, 100, "open", "-", "0", "/work/f"),
                 &ret(100, 11, 10, 3),
-                "FDW\t0.12\t100\t3\tfchmod",
+                "FDW\t0.12\t100\t3\tfchmod\t10",
             ],
         );
         let d = finished(o);
@@ -4241,7 +5119,7 @@ mod tests {
             &[
                 &ev_at(10, 100, "open", "-", "2", "/work/f"),
                 &ret(100, 11, 10, 3),
-                "FDW\t0.12\t100\t3\tftruncate",
+                "FDW\t0.12\t100\t3\tftruncate\t10",
             ],
         );
         let d = finished(o);
@@ -4252,7 +5130,7 @@ mod tests {
     #[test]
     fn a_change_through_an_unknown_descriptor_is_unsound() {
         let mut o = recorder();
-        feed(&mut o, &["FDW\t0.12\t100\t3\tfchmod"]);
+        feed(&mut o, &["FDW\t0.12\t100\t3\tfchmod\t10"]);
         let d = finished(o);
         assert!(reasons(&d).iter().any(|r| r.contains("changed through")));
     }
@@ -4400,6 +5278,26 @@ mod tests {
         // the lookup relative to it cannot be placed.
         assert!(d.trace.touched.contains_key(Path::new("/work/dir")));
         assert!(reasons(&d).iter().any(|r| r.contains("did not see opened")));
+    }
+
+    #[test]
+    fn a_spawn_fileport_invalidates_the_replaced_destination() {
+        let size = 8 + script::ACTION_SIZE;
+        let header = format!("SFAH\t0.14\t100\t7\t{size}\t1\t0\t0");
+        let action = action(0, 4, 77, 3, "");
+        let d = spawn_with(&[&action], &header);
+        assert!(reasons(&d).contains(&DESCRIPTOR_UNKNOWN));
+        assert!(!d.trace.touched.contains_key(Path::new("/work/a/inherited")));
+    }
+
+    #[test]
+    fn a_spawn_fileport_keeps_a_descriptor_equal_to_the_port_name() {
+        let size = 8 + script::ACTION_SIZE;
+        let header = format!("SFAH\t0.14\t100\t7\t{size}\t1\t0\t0");
+        let action = action(0, 4, 3, 77, "");
+        let d = spawn_with(&[&action], &header);
+        assert_eq!(reasons(&d), Vec::<&str>::new());
+        assert!(d.trace.touched.contains_key(Path::new("/work/a/inherited")));
     }
 
     #[test]
@@ -5000,5 +5898,968 @@ mod tests {
             .unsound
             .iter()
             .any(|r| r.contains("start of the run")));
+    }
+
+    fn shim_observer(name: &str) -> (Tree, Observer, PathBuf) {
+        let tree = Tree::new(name);
+        let events = tree.root.join("run/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let scope = ShimScope::capture(&events).unwrap();
+        let observer = Observer::recording_with_shim(100, &tree.root, false, Some(scope));
+        (tree, observer, events)
+    }
+
+    #[test]
+    fn shim_stream_starts_require_a_successful_create_and_do_not_count_reopens() {
+        let (_tree, mut observer, events) = shim_observer("shim-starts");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let path = event.to_str().unwrap();
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_TRUNC).to_string();
+        let append = (O_WRONLY | O_CREAT | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, path),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", &append, path),
+                &ret(100, 13, 12, 4),
+                &ev_at(
+                    14,
+                    100,
+                    "open",
+                    "-",
+                    &create,
+                    events.join("failed").to_str().unwrap(),
+                ),
+                &fail_with(100, 17, 14, ""),
+                &ev_at(
+                    16,
+                    999,
+                    "open",
+                    "-",
+                    &create,
+                    events.join("outsider").to_str().unwrap(),
+                ),
+            ],
+        );
+        observer.settle();
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert_eq!(activity.event_writes.len(), 1);
+        assert!(activity
+            .event_writes
+            .contains_key(event.file_name().unwrap()));
+        assert!(activity.destructive_paths.is_empty());
+        assert!(!activity.uncertain);
+    }
+
+    #[test]
+    fn shim_open_result_arriving_before_path_is_ordered_by_entry_time() {
+        for succeeded in [false, true] {
+            let (_tree, mut observer, events) = shim_observer("shim-return-first");
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let flags = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+            let path_record = ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap());
+            let result = if succeeded {
+                ret(100, 11, 10, 3)
+            } else {
+                fail_with(100, 2, 10, "")
+            };
+            feed(&mut observer, &[&result, &path_record]);
+            let diagnostic = finished(observer);
+            let activity = diagnostic.trace.shim_activity.unwrap();
+            assert_eq!(
+                activity
+                    .event_writes
+                    .contains_key(event.file_name().unwrap()),
+                succeeded
+            );
+            assert!(!activity.uncertain);
+            assert!(activity.destructive_paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn shim_records_each_destructive_syscall_path() {
+        for syscall in [
+            "unlink",
+            "unlinkat",
+            "rmdir",
+            "rename",
+            "rename:2",
+            "renameat",
+            "renameat:2",
+            "renameatx_np",
+            "renameatx_np:2",
+            "truncate",
+            "link",
+            "link:2",
+            "linkat",
+            "linkat:2",
+            "symlink",
+            "symlinkat",
+        ] {
+            let (_tree, mut observer, events) = shim_observer("shim-destructive");
+            let event = events.join("1-0123456789abcdef.ndjson");
+            observer.path_event(100, 10, syscall, None, Some(0), event.to_str().unwrap());
+            assert!(
+                observer.shim_pending.values().any(|pending| matches!(
+                    pending,
+                    ShimPending::Destructive(path) if *path == event
+                )),
+                "{syscall}"
+            );
+        }
+    }
+
+    #[test]
+    fn shim_detects_truncation_through_open_and_a_known_descriptor() {
+        let (_tree, mut observer, events) = shim_observer("shim-truncations");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_CREAT | O_EXCL).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                "FDW\t0.12\t100\t3\tftruncate\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+
+        let (_tree, mut observer, events) = shim_observer("shim-open-truncation");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_TRUNC).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &flags, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_refuses_a_stream_reached_through_an_alias_that_was_removed() {
+        let (tree, mut observer, events) = shim_observer("shim-alias");
+        let alias = tree.root.join("alias");
+        observer.path_event(100, 10, "symlink", None, None, alias.to_str().unwrap());
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let event = alias.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .event_writes
+            .contains_key(event.file_name().unwrap()));
+        std::fs::remove_file(&alias).unwrap();
+        observer.shim_open(&event, O_WRONLY | O_TRUNC);
+        assert!(observer.trace.shim_activity.as_ref().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_truncation_through_a_live_alias_destroys_the_stream() {
+        let (tree, mut observer, events) = shim_observer("shim-live-alias");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let event = alias.join("1-0123456789abcdef.ndjson");
+        std::fs::write(events.join("1-0123456789abcdef.ndjson"), b"{}\n").unwrap();
+        observer.shim_open(&event, O_WRONLY | O_APPEND | O_CREAT | O_EXCL);
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_TRUNC);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.destructive_paths.contains(&event));
+        assert!(!activity.uncertain);
+    }
+
+    #[test]
+    fn shim_stream_creation_requires_exclusive_creation() {
+        let (_tree, mut observer, events) = shim_observer("shim-exclusive-start");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_TRUNC);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.event_writes.is_empty());
+        assert!(activity.destructive_paths.contains(&event));
+    }
+
+    #[test]
+    fn shim_append_reopen_needs_an_exclusive_start() {
+        let (_tree, mut observer, events) = shim_observer("shim-append-start");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_APPEND);
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert!(activity.event_writes.is_empty());
+        assert!(activity.destructive_paths.is_empty());
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_append_reopen_and_sequential_write_preserve_a_stream() {
+        let (_tree, mut observer, events) = shim_observer("shim-safe-append");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+        let append = (O_WRONLY | O_CREAT | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", &append, event.to_str().unwrap()),
+                &ret(100, 13, 12, 4),
+                "FDW\t0.14\t100\t4\twrite\t10",
+            ],
+        );
+        observer.settle();
+        let activity = observer.trace.shim_activity.as_ref().unwrap();
+        assert_eq!(activity.event_writes.len(), 1);
+        assert!(activity.destructive_paths.is_empty());
+        assert!(!activity.uncertain);
+    }
+
+    #[test]
+    fn shim_nonappend_reopen_can_overwrite_a_stream() {
+        let (_tree, mut observer, events) = shim_observer("shim-nonappend");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        observer.shim_open(&event, O_WRONLY | O_CREAT | O_EXCL | O_APPEND);
+        observer.shim_open(&event, O_WRONLY);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_exclusive_auxiliary_create_does_not_truncate_scratch() {
+        let (_tree, mut observer, events) = shim_observer("shim-auxiliary-create");
+        let auxiliary = events.parent().unwrap().join("auxiliary");
+        observer.shim_open(&auxiliary, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC);
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .is_empty());
+    }
+
+    #[test]
+    fn shim_unresolved_writable_open_refuses_recording() {
+        let (_tree, mut observer, events) = shim_observer("shim-open-no-result");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let flags = (O_WRONLY | O_TRUNC).to_string();
+        feed(
+            &mut observer,
+            &[&ev_at(
+                10,
+                100,
+                "open",
+                "-",
+                &flags,
+                event.to_str().unwrap(),
+            )],
+        );
+        assert!(finished(observer).trace.shim_activity.unwrap().uncertain);
+    }
+
+    #[test]
+    fn shim_failed_outside_and_readonly_opens_do_not_leave_uncertainty() {
+        for case in ["failed", "outside", "readonly"] {
+            let (tree, mut observer, events) = shim_observer(case);
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let outside = tree.root.join("unrelated");
+            let path = if case == "outside" { &outside } else { &event };
+            let flags = if case == "readonly" {
+                0
+            } else {
+                O_WRONLY | O_TRUNC
+            };
+            let flags = flags.to_string();
+            feed(
+                &mut observer,
+                &[&ev_at(10, 100, "open", "-", &flags, path.to_str().unwrap())],
+            );
+            if case == "failed" {
+                feed(&mut observer, &[&fail_with(100, 2, 10, "")]);
+            }
+            assert!(
+                !finished(observer).trace.shim_activity.unwrap().uncertain,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn shim_dev_fd_duplicate_retains_the_stream_identity() {
+        let (_tree, mut observer, events) = shim_observer("shim-dev-fd");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                &ev_at(12, 100, "open", "-", "1", "/dev/fd/3"),
+                &ret(100, 13, 12, 4),
+                "CLOSE\t0.14\t100\t3",
+                "FDW\t0.15\t100\t4\tftruncate\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_positional_write_or_cleared_append_refuses() {
+        for operation in [
+            "pwrite",
+            "pwrite_nocancel",
+            "pwritev",
+            "pwritev_nocancel",
+            "clear-append",
+            "mmap-shared",
+        ] {
+            let (_tree, mut observer, events) = shim_observer(operation);
+            let event = events.join("1-0123456789abcdef.ndjson");
+            let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+            feed(
+                &mut observer,
+                &[
+                    &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                    &ret(100, 11, 10, 3),
+                    &format!("FDW\t0.12\t100\t3\t{operation}\t10"),
+                ],
+            );
+            observer.settle();
+            assert!(
+                observer
+                    .trace
+                    .shim_activity
+                    .as_ref()
+                    .unwrap()
+                    .destructive_paths
+                    .contains(&event),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn shim_unseen_file_backed_mapping_remains_unsound() {
+        let (_tree, mut observer, _events) = shim_observer("shim-unseen-mapping");
+        feed(&mut observer, &["FDW\t0.10\t100\t77\tmmap-shared\t10"]);
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 77; guard: unknown fd")));
+    }
+
+    #[test]
+    fn shim_shared_memory_kind_follows_duplicates_and_children() {
+        let (_tree, mut observer, _events) = shim_observer("shim-shared-memory");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.11\t100\t3\tftruncate\t10",
+                "FDEND\t0.12\t100\t10",
+                "DUP\t0.13\t100\t3\t4\tdup",
+                "DUP\t0.14\t100\t3\t5\tfcntl",
+                "CLOSE\t0.15\t100\t3",
+                "FDW\t0.16\t100\t4\tmmap-shared\t10",
+                "FDEND\t0.17\t100\t10",
+                "SPAWN\t0.18\t100\t200",
+                "THREAD\t0.19\t200\t20",
+                "FDW\t0.20\t200\t5\tmmap-shared\t20",
+                "FDEND\t0.21\t200\t20",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+        assert!(observer.trace.written.is_empty());
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .is_empty());
+    }
+
+    #[test]
+    fn shared_memory_mapping_refuses_after_a_second_thread() {
+        let (_tree, mut observer, _events) = shim_observer("shared-read-only");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.13\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("thread guard: second syscall thread")));
+        assert!(observer.shared_pending.is_empty());
+    }
+
+    #[test]
+    fn first_thread_record_at_mapping_entry_is_not_a_descriptor_tie() {
+        let (_tree, mut observer, _events) = shim_observer("shared-thread-tie");
+        feed(
+            &mut observer,
+            &[
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t10",
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.12\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("equal timestamps")));
+    }
+
+    #[test]
+    fn read_only_mapping_refuses_an_ambiguous_duplicate_source() {
+        for second in [9, 12] {
+            let (_tree, mut observer, _events) = shim_observer("shared-duplicate-source");
+            feed(
+                &mut observer,
+                &[
+                    "THREAD\t0.1\t100\t10",
+                    &format!("THREAD\t0.{second}\t100\t20"),
+                    &shm(10, 100, 3, "object"),
+                    "DUP\t0.11\t100\t3\t4\tdup",
+                    "FDW\t0.13\t100\t4\tmmap-shared\t10",
+                    "FDEND\t0.14\t100\t10",
+                ],
+            );
+            observer.settle();
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+        }
+    }
+
+    #[test]
+    fn ambiguous_duplicate_refuses_even_before_a_sequential_write() {
+        let (_tree, mut observer, _events) = shim_observer("shared-duplicate-write");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "DUP\t0.12\t100\t3\t4\tdup",
+                "FDW\t0.13\t100\t4\twrite\t10",
+                "FDEND\t0.14\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 4; guard: ambiguous duplication")));
+    }
+
+    #[test]
+    fn self_dup_preserves_shared_memory_after_a_second_thread() {
+        let (_tree, mut observer, _events) = shim_observer("shared-self-dup");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "THREAD\t0.11\t100\t20",
+                "DUP\t0.12\t100\t3\t3\tdup2",
+                "FDW\t0.13\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.14\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(matches!(
+            observer.members[&100].fds.get(&3),
+            Some(Fd::SharedMemory { .. })
+        ));
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("thread guard: second syscall thread")));
+    }
+
+    #[test]
+    fn non_dup2_returning_its_source_is_ambiguous() {
+        for operation in ["dup", "fcntl", "fcntl_nocancel"] {
+            let (_tree, mut observer, _events) = shim_observer("shared-ambiguous-self-dup");
+            feed(
+                &mut observer,
+                &[
+                    "THREAD\t0.1\t100\t10",
+                    &shm(10, 100, 3, "object"),
+                    &format!("DUP\t0.11\t100\t3\t3\t{operation}"),
+                ],
+            );
+            observer.settle();
+            assert!(!observer.members[&100].fds.contains_key(&3));
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("fd 3; guard: ambiguous duplication")));
+        }
+    }
+
+    #[test]
+    fn dup_record_without_a_known_operation_is_unsound() {
+        for record in ["DUP\t0.11\t100\t3\t3", "DUP\t0.11\t100\t3\t3\tunknown"] {
+            let (_tree, mut observer, _events) = shim_observer("unknown-dup-operation");
+            feed(&mut observer, &[record]);
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("could not be read")));
+        }
+    }
+
+    #[test]
+    fn unknown_fd_write_operation_is_unsound() {
+        for operation in ["mmap-shared-read-only", "unknown"] {
+            let (_tree, mut observer, _events) = shim_observer("unknown-fd-write-operation");
+            feed(
+                &mut observer,
+                &[&format!("FDW\t0.11\t100\t3\t{operation}\t10")],
+            );
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("could not be read")));
+        }
+    }
+
+    #[test]
+    fn read_only_mapping_refuses_an_ambiguous_descriptor_order() {
+        let (_tree, mut observer, _events) = shim_observer("shared-read-only-tie");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                "CLOSE\t0.10\t100\t3",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.12\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: equal timestamps")));
+    }
+
+    #[test]
+    fn shared_mapping_refuses_if_another_thread_appears_before_return() {
+        for operation in ["mmap-shared", "ftruncate", "pwrite", "write"] {
+            for second in [11, 13] {
+                let (_tree, mut observer, _events) = shim_observer("shared-thread-race");
+                feed(
+                    &mut observer,
+                    &[
+                        "THREAD\t0.1\t100\t10",
+                        &shm(10, 100, 3, "object"),
+                        &format!("FDW\t0.12\t100\t3\t{operation}\t10"),
+                        &format!("THREAD\t0.{second}\t100\t20"),
+                        "FDEND\t0.14\t100\t10",
+                    ],
+                );
+                observer.settle();
+                assert!(
+                    observer.trace.unsound.iter().any(|reason| reason
+                        .contains("fd 3; guard: thread guard: second syscall thread")),
+                    "{operation}: second thread at {second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_mapping_refuses_a_duplicate_replacing_the_fd_before_return() {
+        let (_tree, mut observer, _events) = shim_observer("shared-swap-during-mmap");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "THREAD\t0.13\t100\t20",
+                "DUP\t0.14\t100\t4\t3\tdup2",
+                "FDEND\t0.15\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: second syscall thread")));
+    }
+
+    #[test]
+    fn later_threads_do_not_invalidate_a_completed_startup_mapping() {
+        let (_tree, mut observer, _events) = shim_observer("shared-later-thread");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.14\t100\t10",
+                "THREAD\t0.15\t100\t20",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+        assert!(observer.shared_pending.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_descriptor_timestamps_never_exempt_a_mapping() {
+        let (_tree, mut observer, _events) = shim_observer("shared-tied-time");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                "CLOSE\t0.10\t100\t3",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.12\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: equal timestamps")));
+    }
+
+    #[test]
+    fn failed_dup_or_descriptor_flag_change_forgets_shared_memory() {
+        for (event, guard) in [
+            ("DUP\t0.11\t100\t3\t-1\tdup", "failed duplication"),
+            ("SHMFORGET\t0.11\t100\t3", "F_SETFD invalidation"),
+        ] {
+            let (_tree, mut observer, _events) = shim_observer("shared-invalidation");
+            feed(
+                &mut observer,
+                &[
+                    "THREAD\t0.1\t100\t10",
+                    &shm(10, 100, 3, "object"),
+                    event,
+                    "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                ],
+            );
+            observer.settle();
+            assert!(observer
+                .trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains(&format!("fd 3; guard: {guard}"))));
+            assert!(!observer.members[&100].fds.contains_key(&-1));
+        }
+    }
+
+    #[test]
+    fn failed_exec_attempt_leaves_shared_memory_bound() {
+        let (_tree, mut observer, _events) = shim_observer("shared-failed-exec");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                &ev_at(11, 100, "exec", "-", "-", "/missing"),
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.13\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+    }
+
+    #[test]
+    fn successful_spawn_exec_does_not_clear_the_parents_shared_memory() {
+        let (_tree, mut observer, _events) = shim_observer("shared-spawn-exec");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "SFAH\t0.11\t100\t7\t0\t0\t0\t0",
+                "SPAWNX\t0.12\t100\t200\t7",
+                &ev_at(13, 100, "exec", "-", "-", "/bin/true"),
+                "EXECOK\t0.14\t200",
+                "FDW\t0.15\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.16\t100\t10",
+            ],
+        );
+        observer.settle();
+        assert!(!observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+        assert!(matches!(
+            observer.members[&100].fds.get(&3),
+            Some(Fd::SharedMemory { .. })
+        ));
+        assert!(!observer.members[&200].fds.contains_key(&3));
+    }
+
+    #[test]
+    fn missing_thread_census_refuses_a_shared_exemption() {
+        let (_tree, mut observer, _events) = shim_observer("shared-census");
+        feed(
+            &mut observer,
+            &[
+                "THREAD\t0.1\t100\t10",
+                &shm(10, 100, 3, "object"),
+                "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                "FDEND\t0.13\t100\t10",
+                "THREADCOUNT\t0",
+            ],
+        );
+        let diagnostic = finished(observer);
+        assert!(diagnostic
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.contains("fd 3; guard: thread guard: incomplete thread census")));
+    }
+
+    #[test]
+    fn shim_shared_memory_closed_or_exec_reuse_is_unknown() {
+        for transition in ["close", "exec"] {
+            let (_tree, mut observer, _events) = shim_observer(transition);
+            let event = if transition == "close" {
+                "CLOSE\t0.11\t100\t3".to_owned()
+            } else {
+                "EXECOK\t0.11\t100".to_owned()
+            };
+            feed(
+                &mut observer,
+                &[
+                    &shm(10, 100, 3, "object"),
+                    &event,
+                    "FDW\t0.12\t100\t3\tmmap-shared\t10",
+                ],
+            );
+            observer.settle();
+            assert!(
+                observer.trace.unsound.iter().any(|reason| reason.contains(
+                    if transition == "close" {
+                        "fd 3; guard: close-entry drop"
+                    } else {
+                        "fd 3; guard: exec-success drop"
+                    }
+                )),
+                "{transition}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_shared_memory_record_never_marks_a_descriptor_known() {
+        let (_tree, mut observer, _events) = shim_observer("bad-shm");
+        feed(
+            &mut observer,
+            &[
+                "SHM\t0.10\t100\t3\t99\tobject",
+                "FDW\t0.11\t100\t3\tmmap-shared\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason == LENGTH_MISMATCH));
+        assert!(observer
+            .trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with(FD_WRITE_UNKNOWN)));
+    }
+
+    #[test]
+    fn shim_shared_mapping_of_duplicated_file_is_destructive() {
+        let (_tree, mut observer, events) = shim_observer("shim-duplicate-mapping");
+        let event = events.join("1-0123456789abcdef.ndjson");
+        let create = (O_WRONLY | O_CREAT | O_EXCL | O_APPEND).to_string();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "open", "-", &create, event.to_str().unwrap()),
+                &ret(100, 11, 10, 3),
+                "DUP\t0.12\t100\t3\t4\tdup",
+                "CLOSE\t0.13\t100\t3",
+                "FDW\t0.14\t100\t4\tmmap-shared\t10",
+            ],
+        );
+        observer.settle();
+        assert!(observer
+            .trace
+            .shim_activity
+            .as_ref()
+            .unwrap()
+            .destructive_paths
+            .contains(&event));
+    }
+
+    #[test]
+    fn shim_outside_symlink_is_not_scratch_but_its_child_is() {
+        let (tree, mut observer, events) = shim_observer("shim-outside-link");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        observer.path_event(100, 10, "symlink", None, None, alias.to_str().unwrap());
+        assert!(observer.shim_pending.is_empty());
+        assert!(!observer.follow_writes.contains(&alias));
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        let scope = observer.shim_scope.as_ref().unwrap();
+        assert!(matches!(
+            scope.classify(&stream, true, &observer.shim_links),
+            Ok(ShimPath::Event(name)) if name == "1-0123456789abcdef.ndjson"
+        ));
+    }
+
+    #[test]
+    fn shim_linkat_follows_its_source_only_when_requested() {
+        let (tree, mut observer, events) = shim_observer("shim-linkat-follow");
+        let stream = events.join("1-0123456789abcdef.ndjson");
+        std::fs::write(&stream, b"{}\n").unwrap();
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&stream, &alias).unwrap();
+        observer.path_event(100, 10, "linkat", None, Some(0), alias.to_str().unwrap());
+        assert!(observer.shim_pending.is_empty());
+        observer.path_event(100, 20, "linkat", None, Some(0x40), alias.to_str().unwrap());
+        assert!(matches!(
+            observer.shim_pending.get(&(100, 20)),
+            Some(ShimPending::Destructive(path)) if *path == alias
+        ));
+    }
+
+    #[test]
+    fn a_directory_reached_through_a_symbolic_link_is_placed_by_identity() {
+        let (tree, observer, events) = shim_observer("shim-identity");
+        let alias = tree.root.join("alias");
+        std::os::unix::fs::symlink(&events, &alias).unwrap();
+        let scope = observer.shim_scope.as_ref().unwrap();
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        assert!(matches!(
+            scope.place_by_identity(&stream, true),
+            ShimPath::Event(name) if name.to_str() == Some("1-0123456789abcdef.ndjson")
+        ));
+        assert!(matches!(
+            scope.place_by_identity(&alias.join("sub/1-0123456789abcdef.ndjson"), true),
+            ShimPath::Scratch
+        ));
+    }
+
+    #[test]
+    fn a_removed_real_directory_still_places_what_was_removed_from_it() {
+        let (tree, mut observer, _events) = shim_observer("shim-removed-directory");
+        let scratch = tree.root.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let object = scratch.join("object.o");
+        std::fs::write(&object, b"x").unwrap();
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "unlink", "-", "-", object.to_str().unwrap()),
+                &ev_at(11, 100, "rmdir", "-", "-", scratch.to_str().unwrap()),
+            ],
+        );
+        std::fs::remove_file(&object).unwrap();
+        std::fs::remove_dir(&scratch).unwrap();
+        let d = finished(observer);
+        let activity = d.trace.shim_activity.as_ref().unwrap();
+        assert!(!activity.uncertain);
+        assert!(activity.destructive_paths.is_empty());
+    }
+
+    #[test]
+    fn an_unlink_through_a_symbolic_link_the_command_removed_is_unplaceable() {
+        let (tree, mut observer, _events) = shim_observer("shim-removed-alias");
+        let alias = tree.root.join("alias");
+        let stream = alias.join("1-0123456789abcdef.ndjson");
+        feed(
+            &mut observer,
+            &[
+                &ev_at(10, 100, "symlink", "-", "-", alias.to_str().unwrap()),
+                &ev_at(11, 100, "unlink", "-", "-", stream.to_str().unwrap()),
+            ],
+        );
+        let d = finished(observer);
+        assert!(d.trace.shim_activity.as_ref().unwrap().uncertain);
     }
 }

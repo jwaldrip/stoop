@@ -540,6 +540,8 @@ impl LaunchShims {
         let (mut events, streams) = self.read_with_streams();
         #[allow(unused_mut)]
         let mut scratch_verified = false;
+        #[allow(unused_mut)]
+        let mut destructive_found = false;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -580,40 +582,55 @@ impl LaunchShims {
                 }
             }
             if let Some(activity) = &trace.shim_activity {
-                let known_inodes = streams
-                    .values()
-                    .copied()
-                    .chain([self.run_id, self.events_id])
-                    .collect::<std::collections::HashSet<_>>();
-                if !activity.destructive_paths.is_empty()
-                    || !activity.destructive_inodes.is_disjoint(&known_inodes)
-                {
-                    events.problems.insert(
-                        0,
-                        "a command destructively changed runtime hook scratch".into(),
-                    );
-                }
+                let destructive = !activity.destructive_paths.is_empty();
+                #[cfg(target_os = "linux")]
+                let destructive = {
+                    let known_inodes = streams
+                        .values()
+                        .copied()
+                        .chain([self.run_id, self.events_id])
+                        .collect::<std::collections::HashSet<_>>();
+                    destructive || !activity.destructive_inodes.is_disjoint(&known_inodes)
+                };
+                destructive_found = destructive;
                 if activity.uncertain {
                     events
                         .problems
                         .push("runtime hook scratch activity could not be inspected".into());
                 }
-                if cfg!(target_os = "linux") && streams.len() != activity.event_writes.len() {
-                    events
-                        .problems
-                        .push("a collected event file lacks a traced identity".into());
-                }
-                for (name, identities) in &activity.event_writes {
-                    if !streams.get(name).is_some_and(|identity| {
-                        identities.len() == 1 && identities.contains(identity)
-                    }) {
+                #[cfg(target_os = "linux")]
+                {
+                    if streams.len() != activity.event_writes.len() {
                         events
                             .problems
-                            .push("a traced event file identity did not reconcile".into());
+                            .push("a collected event file lacks a traced identity".into());
+                    }
+                    for (name, identities) in &activity.event_writes {
+                        if !streams.get(name).is_some_and(|identity| {
+                            identities.len() == 1 && identities.contains(identity)
+                        }) {
+                            events
+                                .problems
+                                .push("a traced event file identity did not reconcile".into());
+                        }
+                    }
+                    scratch_verified = events.problems.is_empty() && !destructive_found;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    // Identities are not captured on this platform, so the stream names must match.
+                    if streams.len() != activity.event_writes.len()
+                        || activity
+                            .event_writes
+                            .keys()
+                            .any(|name| !streams.contains_key(name))
+                    {
+                        events
+                            .problems
+                            .push("traced event file names did not reconcile".into());
                     }
                 }
-                scratch_verified = cfg!(target_os = "linux") && events.problems.is_empty();
-            } else if cfg!(target_os = "linux") {
+            } else if cfg!(any(target_os = "linux", target_os = "macos")) {
                 events
                     .problems
                     .push("runtime hook scratch activity is unavailable".into());
@@ -634,10 +651,17 @@ impl LaunchShims {
             }
         }
         let redact_paths = std::env::var_os("STOOP_REDACT_PATHS").is_some_and(|value| value == "1");
-        let beacons = beacon_problems(trace, redact_paths);
-        trace.unsound.splice(0..0, beacons);
+        let mut leading = beacon_problems(trace, redact_paths);
+        if destructive_found {
+            // The destructive act leads the refusal; the tracer's path reasons follow it.
+            leading.push(super::events::refusal_for_display(
+                "runtime hook evidence: a command destructively changed runtime hook scratch",
+                redact_paths,
+            ));
+        }
+        trace.unsound.splice(0..0, leading);
         #[cfg(unix)]
-        if !streams.is_empty() || !events.problems.is_empty() {
+        if !streams.is_empty() || !events.problems.is_empty() || destructive_found {
             if let Some(problem) = events_filesystem_problem(&self.events_directory) {
                 events.problems.push(problem);
             }
