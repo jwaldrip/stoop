@@ -22,10 +22,6 @@ fn in_export(target: &std::path::Path, root: &std::path::Path) -> Option<Vec<Str
     let mut components = target.components();
     for expected in root.components() {
         let actual = components.next()?;
-        #[cfg(windows)]
-        let equal = actual.as_os_str().to_string_lossy().to_uppercase()
-            == expected.as_os_str().to_string_lossy().to_uppercase();
-        #[cfg(not(windows))]
         let equal = actual == expected;
         if !equal {
             return None;
@@ -43,7 +39,7 @@ pub(super) fn resolve(
     follow_final: bool,
 ) -> Result<Resolved, u32> {
     let root = host.root(export);
-    let mut current_export = export;
+    let current_export = export;
     let mut names = Vec::<String>::new();
     let mut stack = vec![root];
     let mut queue: VecDeque<String> = path
@@ -93,21 +89,10 @@ pub(super) fn resolve(
                         || target_text.starts_with(['/', '\\'])
                         || target_text.contains(':')
                     {
-                        let mut best: Option<(u32, usize, Vec<String>)> = None;
-                        for index in 0..host.export_count() {
-                            if let Some(root) = host.export_path(index) {
-                                if let Some(parts) = in_export(target_path, &root) {
-                                    let depth = root.components().count();
-                                    if best.as_ref().is_none_or(|(_, old, _)| depth > *old) {
-                                        best = Some((index, depth, parts));
-                                    }
-                                }
-                            }
-                        }
-                        let (index, _, parts) = best.ok_or(0xc000003au32)?;
-                        current_export = index;
+                        let root = host.export_path(current_export).ok_or(0xc000003au32)?;
+                        let parts = in_export(target_path, &root).ok_or(0xc000003au32)?;
                         stack.clear();
-                        stack.push(host.root(index));
+                        stack.push(host.root(current_export));
                         names.clear();
                         parts.into()
                     } else {

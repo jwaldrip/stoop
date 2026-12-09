@@ -143,6 +143,7 @@ struct Open {
     parent: Node,
     name: String,
     followed_link: bool,
+    reparse: bool,
     path: String,
     access: u32,
     dir: bool,
@@ -150,6 +151,11 @@ struct Open {
     listing: Option<Arc<Listing>>,
     pattern: String,
 }
+fn same_link(host: &dyn Host, parent: Node, name: &OsStr, expected: Node) -> bool {
+    host.lookup(parent, name)
+        .is_ok_and(|(node, _)| node == expected)
+}
+
 pub(super) struct Files {
     locks: Arc<Locks>,
     host: Arc<dyn Host>,
@@ -184,8 +190,11 @@ impl Files {
                 let id = get64(b, 8).ok_or(INVALID)?;
                 let manager = Arc::clone(&self.locks);
                 let _guard = manager.namespace.lock().unwrap();
-                self.opened.remove(&id).ok_or(BAD_HANDLE)?;
-                if let Some(pending) = manager.release(id) {
+                let opened = self.opened.remove(&id).ok_or(BAD_HANDLE)?;
+                if let Some(pending) = manager
+                    .release(id)
+                    .filter(|p| same_link(host, p.parent, &p.name, opened.node))
+                {
                     host.remove(pending.parent, &pending.name, pending.directory)
                         .map_err(err)?;
                     manager.emit(
@@ -206,6 +215,8 @@ impl Files {
                 Ok(vec![4, 0, 0, 0])
             }
             8 => {
+                let manager = Arc::clone(&self.locks);
+                let _guard = manager.namespace.lock().unwrap();
                 if b.len() < 48 || get16(b, 0) != Some(49) {
                     return Err(INVALID);
                 }
@@ -215,6 +226,9 @@ impl Files {
                 }
                 let off = get64(b, 8).ok_or(INVALID)?;
                 let o = self.open(b, 16)?;
+                if o.reparse {
+                    return Err(0xc0000010);
+                }
                 if o.access & 1 == 0 {
                     return Err(0xc0000022);
                 }
@@ -241,6 +255,8 @@ impl Files {
                 Ok(r)
             }
             9 => {
+                let manager = Arc::clone(&self.locks);
+                let _guard = manager.namespace.lock().unwrap();
                 if b.len() < 48 || get16(b, 0) != Some(49) {
                     return Err(INVALID);
                 }
@@ -254,11 +270,14 @@ impl Files {
                     return Err(INVALID);
                 }
                 let o = self.open(b, 16)?;
+                if o.reparse {
+                    return Err(0xc0000010);
+                }
+                if o.access & 2 == 0 && (o.access & 4 == 0 || off != u64::MAX) {
+                    return Err(0xc0000022);
+                }
                 if off == u64::MAX {
                     off = host.getattr(o.node).map_err(err)?.size;
-                }
-                if o.access & 6 == 0 {
-                    return Err(0xc0000022);
                 }
                 if o.dir {
                     return Err(0xc00000ba);
@@ -284,6 +303,8 @@ impl Files {
                 Ok(r)
             }
             10 => {
+                let manager = Arc::clone(&self.locks);
+                let _guard = manager.namespace.lock().unwrap();
                 let (node, owner, elements, _) = self.lock_plan(b)?;
                 self.locks.apply(node, owner, &elements)?;
                 Ok(vec![4, 0, 0, 0])
@@ -372,6 +393,9 @@ impl Files {
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
         let options = get32(b, 40).ok_or(INVALID)?;
+        if options & 0x41 == 0x41 {
+            return Err(INVALID);
+        }
         let resolved = super::path::resolve(host, export, &path, options & 0x00200000 == 0)?;
         let parent = resolved.parent;
         let name = resolved.name.as_str();
@@ -487,6 +511,7 @@ impl Files {
                 name: name.to_owned(),
                 path: resolved.canonical,
                 followed_link: resolved.followed,
+                reparse: attr.kind == Kind::Symlink && options & 0x00200000 != 0,
                 access,
                 dir: attr.kind == Kind::Dir,
                 cursor: 0,
@@ -591,6 +616,10 @@ impl Files {
                         true,
                     )
                     .map_err(err)?;
+                if !same_link(host, o.parent, OsStr::new(&o.name), o.node) {
+                    let _ = host.remove(o.parent, OsStr::new(&staged), false);
+                    return Err(NO_FILE);
+                }
                 if let Err(error) =
                     host.rename(o.parent, OsStr::new(&staged), o.parent, OsStr::new(&o.name))
                 {
@@ -631,7 +660,13 @@ impl Files {
         if !o.dir {
             return Err(0xc0000103);
         }
+        if o.access & 1 == 0 {
+            return Err(0xc0000022);
+        }
         let length = get16(b, 26).ok_or(INVALID)? as usize;
+        if length > 1024 {
+            return Err(INVALID);
+        }
         if length > 0 && o.listing.is_none() {
             let start = get16(b, 24).ok_or(INVALID)? as usize;
             if start < 96 {
@@ -649,7 +684,7 @@ impl Files {
             o.listing = Some(host.list(o.node, true).map_err(err)?);
             o.cursor = 0;
         }
-        let limit = get32(b, 28).ok_or(INVALID)? as usize;
+        let limit = (get32(b, 28).ok_or(INVALID)? as usize).min(65536);
         let list = o.listing.as_ref().unwrap();
         let mut data = Vec::new();
         let mut prev = None;
@@ -896,7 +931,7 @@ impl Files {
             }
             _ => return Err(NOT_SUPPORTED),
         };
-        let limit = get32(b, 4).ok_or(INVALID)? as usize;
+        let limit = (get32(b, 4).ok_or(INVALID)? as usize).min(65536);
         if data.len() > limit {
             data.truncate(limit);
             return Err(0x80000005);
@@ -986,11 +1021,15 @@ impl Files {
                 match host.lookup(target, OsStr::new(name)) {
                     Ok(_) if data[0] == 0 => return Err(0xc0000035),
                     Ok(_) if b[3] == 11 => return Err(NOT_SUPPORTED),
+                    Ok((node, _)) if !manager.can_replace(node) => return Err(0xc0000043),
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(err(e)),
                 }
                 if matches!(b[3], 10 | 65) {
+                    if !same_link(host, o.parent, OsStr::new(&o.name), o.node) {
+                        return Err(NO_FILE);
+                    }
                     host.rename(o.parent, OsStr::new(&o.name), target, OsStr::new(name))
                         .map_err(err)?;
                     manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
@@ -1046,6 +1085,9 @@ impl Files {
                     return Err(INVALID);
                 }
                 if flags & 1 != 0 && flags & 2 != 0 {
+                    if !same_link(host, o.parent, OsStr::new(&o.name), o.node) {
+                        return Err(NO_FILE);
+                    }
                     host.remove(o.parent, OsStr::new(&o.name), o.dir)
                         .map_err(err)?;
                     manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
@@ -1068,6 +1110,9 @@ impl Files {
                 }
             }
             19 | 20 => {
+                if o.reparse {
+                    return Err(0xc0000010);
+                }
                 let size = get64(data, 0).ok_or(INVALID)?;
                 if o.access & 2 == 0 {
                     return Err(0xc0000022);
@@ -1095,8 +1140,11 @@ impl Drop for Files {
     fn drop(&mut self) {
         let manager = Arc::clone(&self.locks);
         let _guard = manager.namespace.lock().unwrap();
-        for id in self.opened.keys() {
-            if let Some(pending) = manager.release(*id) {
+        for (id, opened) in &self.opened {
+            if let Some(pending) = manager
+                .release(*id)
+                .filter(|p| same_link(self.host.as_ref(), p.parent, &p.name, opened.node))
+            {
                 if self
                     .host
                     .remove(pending.parent, &pending.name, pending.directory)

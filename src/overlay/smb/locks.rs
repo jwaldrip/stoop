@@ -117,6 +117,14 @@ impl Locks {
             .iter()
             .any(|o| o.node == node && o.owner == owner)
     }
+    pub(super) fn can_replace(&self, node: Node) -> bool {
+        let opens = self.opens.lock().unwrap();
+        !opens.pending.contains_key(&node)
+            && !opens
+                .entries
+                .iter()
+                .any(|o| o.node == node && o.share & 4 == 0)
+    }
     pub(super) fn can_rebind(&self, owner: u64, node: Node) -> bool {
         !self
             .opens
@@ -218,8 +226,8 @@ impl Locks {
     ) -> bool {
         self.held.lock().unwrap().iter().any(|l| {
             l.node == node
-                && l.owner != owner
-                && (write || l.exclusive)
+                && ((l.owner != owner && (write || l.exclusive))
+                    || (l.owner == owner && write && !l.exclusive))
                 && overlap(l.offset, l.length, offset, length)
         })
     }
