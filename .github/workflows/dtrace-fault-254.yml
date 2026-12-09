@@ -22,8 +22,6 @@ jobs:
     name: DTrace fault diagnostics
     runs-on: macos-latest
     timeout-minutes: 60
-    env:
-      STOOP_STORE: ${{ runner.temp }}/dtrace-fault-254-store
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +39,8 @@ jobs:
           cargo test --locked --features fault-injection --test shim_node --no-run
           cc -O0 -o "$RUNNER_TEMP/dtprobe" .github/dtrace-fault-254/probe.c
       - name: Reproduce and observe the fault
+        env:
+          STOOP_STORE: ${{ runner.temp }}/dtrace-fault-254-store
         # stoop: unwrapped -- the sidecar and fixtures launch their own DTrace consumers
         run: bash .github/dtrace-fault-254/run.sh
       - name: Preserve diagnostic evidence
