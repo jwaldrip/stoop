@@ -16,13 +16,14 @@ env:
   STOOP_MACOS_TRACE: dtrace
   STOOP_REQUIRE_DTRACE: '1'
   STOOP_REQUIRE_SHIM_NODE: '1'
-  STOOP_STORE: ${{ runner.temp }}/dtrace-fault-254-store
 
 jobs:
   probe:
     name: DTrace fault diagnostics
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      STOOP_STORE: ${{ runner.temp }}/dtrace-fault-254-store
     steps:
       - uses: actions/checkout@v4
         with:
