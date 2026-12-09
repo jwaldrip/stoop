@@ -944,6 +944,24 @@ impl WireTrace {
             request.len().saturating_sub(64),
             reply.len().saturating_sub(64),
         );
+        if command == Some(16) && request.len() >= 72 {
+            eprintln!(
+                "stoop: SMB query info type={} class={} output_length={:?} status={:?} response_body={}",
+                request[66],
+                request[67],
+                le32(request, 68),
+                le32(reply, 8),
+                reply.len().saturating_sub(64)
+            );
+        } else if command == Some(14) && request.len() >= 96 {
+            eprintln!(
+                "stoop: SMB query directory class={} output_length={:?} status={:?} response_body={}",
+                request[66],
+                le32(request, 92),
+                le32(reply, 8),
+                reply.len().saturating_sub(64)
+            );
+        }
         if command == Some(0) && !self.negotiate_logged {
             self.negotiate_logged = true;
             eprintln!("stoop: SMB negotiate request {:02x?}", request);
