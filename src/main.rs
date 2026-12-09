@@ -275,6 +275,18 @@ fn doctor_command(args: &[OsString]) -> i32 {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        let command = std::env::args_os().nth(1);
+        if command.as_deref() == Some(std::ffi::OsStr::new("__fuse_guard")) {
+            std::process::exit(overlay::launch_fuse_host::guard_main());
+        }
+        if command.as_deref() != Some(std::ffi::OsStr::new("__sandbox")) {
+            if let Err(error) = overlay::launch_fuse_host::cleanup_stale() {
+                eprintln!("stoop: cannot repair stale FUSE mounts: {error}");
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__overlay_guard")) {
         std::process::exit(overlay::launch_unix::guard_main(

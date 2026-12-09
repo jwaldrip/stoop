@@ -224,6 +224,8 @@ pub(crate) mod host_unix;
 pub(crate) mod host_windows;
 pub(crate) mod launch;
 #[cfg(target_os = "linux")]
+pub(crate) mod launch_fuse_host;
+#[cfg(target_os = "linux")]
 pub(crate) mod launch_linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod launch_unix;

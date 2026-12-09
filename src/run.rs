@@ -6700,7 +6700,11 @@ fn launch_linux_overlay(
                     Ok(()),
                 ),
             },
-            "fuse-userns" | "fuse-host" => {
+            "fuse-host" => (
+                crate::overlay::launch_fuse_host::launch(spec, host.clone()),
+                Ok(()),
+            ),
+            "fuse-userns" => {
                 reasons.push(format!("{tier}: not available"));
                 continue;
             }

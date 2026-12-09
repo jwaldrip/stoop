@@ -6,6 +6,8 @@ on:
     paths:
       - 'src/overlay/**'
       - 'src/run.rs'
+      - 'src/main.rs'
+      - 'scripts/overlay-fuse-host-proof.sh'
       - 'scripts/overlay-fuse-proof.sh'
       - '.github/workflows/overlay-fuse.yml'
       - 'Cargo.toml'
@@ -51,3 +53,21 @@ jobs:
       - name: Exercise the private FUSE observer
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
         run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
+
+  fuse-host:
+    name: FUSE host mount (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Exercise the host FUSE observer
+        # stoop: unwrapped -- the proof exercises the observer and its signal handling
+        run: bash scripts/overlay-fuse-host-proof.sh "$PWD/target/debug/stoop"
