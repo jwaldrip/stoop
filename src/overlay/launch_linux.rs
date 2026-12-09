@@ -621,7 +621,15 @@ fn main() {
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let helper = children(worker.id())[0];
+            // Under sudo the launcher's child is sudo, and the helper is sudo's child.
+            let mut helper = children(worker.id())[0];
+            if std::fs::read_to_string(format!("/proc/{helper}/comm"))
+                .unwrap()
+                .trim()
+                == "sudo"
+            {
+                helper = children(helper)[0];
+            }
             let init = children(helper)[0];
             let victim = match target {
                 "stoop" => worker.id(),
