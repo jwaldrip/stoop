@@ -69,6 +69,61 @@ use super::{Bind, Running};
 
 pub(crate) struct MacLauncher;
 
+// Lock files must remain in place: unlinking a locked inode lets another process
+// create and lock a different inode for the same root.
+fn lock_roots(roots: &[PathBuf]) -> io::Result<Vec<std::fs::File>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    let uid = unsafe { libc::geteuid() };
+    let directory = PathBuf::from(format!("/tmp/stoop-overlay-locks-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(&directory)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("overlay lock directory is not private"));
+    }
+
+    let mut paths = roots.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut locks = Vec::with_capacity(paths.len());
+    for root in paths {
+        let name = blake3::hash(root.as_os_str().as_bytes())
+            .to_hex()
+            .to_string();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(directory.join(name))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
+            return Err(io::Error::other("invalid overlay root lock"));
+        }
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot lock overlay root {}: {error}", root.display()),
+            ));
+        }
+        locks.push(file);
+    }
+    Ok(locks)
+}
+
 fn stream(mode: StdioMode) -> Stdio {
     match mode {
         StdioMode::Inherit => Stdio::inherit(),
@@ -123,7 +178,9 @@ impl Launcher for MacLauncher {
             .arg(&server.endpoint().secret)
             .arg(spec.roots.len().to_string());
         for root in &spec.roots {
-            guard.arg(root.export.to_string()).arg(&root.path);
+            let path =
+                std::fs::canonicalize(&root.path).map_err(|e| fail(e, false, false, None))?;
+            guard.arg(root.export.to_string()).arg(path);
         }
         guard
             .arg(&spec.cwd)
@@ -304,6 +361,14 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     control.set_nonblocking(true)?;
+    let root_paths: Vec<_> = roots.iter().map(|(_, path)| path.clone()).collect();
+    let _locks = match lock_roots(&root_paths) {
+        Ok(locks) => locks,
+        Err(error) => {
+            let _ = writeln!(control, "error {error}");
+            return Ok(());
+        }
+    };
     let mut mounted = Vec::new();
     let mut command_status = None;
     let mut failure = None;
@@ -332,7 +397,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             eprintln!("stoop: overlay mount helper returned");
         }
         // A mount may have succeeded even when the helper died before reporting it.
-        mounted.push(root.clone());
+        let reported_mounted = matches!(&result, Ok(Some(status)) if status.success());
+        mounted.push((root.clone(), reported_mounted));
         match result {
             Ok(Some(status)) if status.success() => {}
             Ok(Some(status)) => {
@@ -393,8 +459,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         eprintln!("stoop: overlay unmounting");
     }
     let mut teardown_failed = false;
-    for root in mounted.iter().rev() {
-        if let Err(e) = unmount(root, &socket) {
+    for (root, reported_mounted) in mounted.iter().rev() {
+        if let Err(e) = unmount(root, &socket, *reported_mounted) {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
         }
@@ -475,21 +541,68 @@ fn wait_child(
     }
 }
 
-fn unmount(root: &Path, socket: &Path) -> io::Result<()> {
-    // Read only the kernel mount table: never issue an I/O request to a dead mount.
+#[derive(Debug, PartialEq, Eq)]
+enum MountPosition {
+    Absent,
+    Top,
+    Covered,
+}
+
+fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> MountPosition {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut prefix = Vec::with_capacity(socket.as_os_str().as_bytes().len() + 3);
+    prefix.push(b'<');
+    prefix.extend_from_slice(socket.as_os_str().as_bytes());
+    prefix.extend_from_slice(b">:");
+    let mut found = false;
+    let mut top_is_ours = false;
+    // Darwin returns the mount list oldest first, so the last match is on top.
+    for entry in entries {
+        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
+        if target != root.as_os_str().as_bytes() {
+            continue;
+        }
+        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
+        top_is_ours = from.starts_with(&prefix);
+        found |= top_is_ours;
+    }
+    match (found, top_is_ours) {
+        (false, _) => MountPosition::Absent,
+        (true, true) => MountPosition::Top,
+        (true, false) => MountPosition::Covered,
+    }
+}
+
+/// macOS 15 has no fd-based unmount. A foreign mount at the same root can race
+/// the mount-table check and the path-based unmount.
+fn unmount(root: &Path, socket: &Path, expected: bool) -> io::Result<()> {
+    // Never send an I/O request through a dead mount to identify it.
+    let mut attempted = false;
     for _ in 0..5 {
-        if !is_our_mount(root, socket)? {
-            return Ok(());
+        match mount_position(&mount_table()?, root, socket) {
+            MountPosition::Absent if expected && !attempted => {
+                return Err(io::Error::other(format!(
+                    "overlay mount at {} disappeared before teardown",
+                    root.display()
+                )));
+            }
+            MountPosition::Absent => return Ok(()),
+            MountPosition::Covered => {
+                return Err(io::Error::other(format!(
+                    "overlay mount at {} is covered by another mount",
+                    root.display()
+                )));
+            }
+            MountPosition::Top => {}
         }
         let _ = Command::new("/sbin/umount").arg("-f").arg(root).status();
+        attempted = true;
         std::thread::sleep(Duration::from_millis(100));
     }
-    if is_our_mount(root, socket)? {
-        Err(io::Error::other(
-            "overlay mount remains after force-unmount",
-        ))
-    } else {
-        Ok(())
+    match mount_position(&mount_table()?, root, socket) {
+        MountPosition::Absent => Ok(()),
+        _ => Err(io::Error::other("overlay mount remains after teardown")),
     }
 }
 
@@ -521,26 +634,17 @@ fn mount_table() -> io::Result<Vec<libc::statfs>> {
     }
 }
 
-fn is_our_mount(root: &Path, socket: &Path) -> io::Result<bool> {
-    let entries = mount_table()?;
-    use std::os::unix::ffi::OsStrExt;
-    Ok(entries.iter().any(|entry| {
-        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
-        let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
-        target == root.as_os_str().as_bytes()
-            && from
-                .windows(socket.as_os_str().as_bytes().len())
-                .any(|window| window == socket.as_os_str().as_bytes())
-    }))
-}
-
 /// Repair dead stoop mounts without opening anything below a mounted root.
 pub(crate) fn cleanup_stale() -> io::Result<()> {
+    use std::collections::BTreeMap;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+
     let temp = std::env::temp_dir();
+    let uid = unsafe { libc::geteuid() };
+    let mut mounts: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for entry in mount_table()? {
-        if entry.f_owner != unsafe { libc::geteuid() } {
+        if entry.f_owner != uid {
             continue;
         }
         let from = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) }.to_bytes();
@@ -566,23 +670,113 @@ pub(crate) fn cleanup_stale() -> io::Result<()> {
         let Ok(meta) = std::fs::symlink_metadata(dir) else {
             continue;
         };
-        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_dir() || meta.uid() != uid {
             continue;
         }
-        match UnixStream::connect(&socket) {
-            Ok(_) => continue,
+        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
+        mounts
+            .entry(socket)
+            .or_default()
+            .push(PathBuf::from(OsStr::from_bytes(target)));
+    }
+
+    for (socket, roots) in mounts {
+        let dead = || match UnixStream::connect(&socket) {
+            Ok(_) => Ok(false),
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) => {}
-            Err(error) => return Err(error),
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        };
+        if !dead()? {
+            continue;
         }
-        let target = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
-        let root = Path::new(OsStr::from_bytes(target));
-        unmount(root, &socket)?;
+        let _locks = match lock_roots(&roots) {
+            Ok(locks) => locks,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        };
+        if !dead()? {
+            continue;
+        }
+        for root in roots.iter().rev() {
+            unmount(root, &socket, true)?;
+        }
         let _ = std::fs::remove_file(&socket);
-        let _ = std::fs::remove_dir(dir);
+        if let Some(dir) = socket.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(target: &str, source: &str) -> libc::statfs {
+        let mut entry: libc::statfs = unsafe { std::mem::zeroed() };
+        for (slot, byte) in entry.f_mntonname.iter_mut().zip(target.bytes()) {
+            *slot = byte as libc::c_char;
+        }
+        for (slot, byte) in entry.f_mntfromname.iter_mut().zip(source.bytes()) {
+            *slot = byte as libc::c_char;
+        }
+        entry
+    }
+
+    #[test]
+    fn only_the_topmost_matching_mount_is_owned() {
+        let root = Path::new("/root");
+        let socket = Path::new("/tmp/our-nfs");
+        let ours = || entry("/root", "</tmp/our-nfs>:/secret/0");
+        let foreign = || entry("/root", "</tmp/our-nfs-other>:/secret/0");
+        assert_eq!(mount_position(&[], root, socket), MountPosition::Absent);
+        assert_eq!(
+            mount_position(&[foreign()], root, socket),
+            MountPosition::Absent
+        );
+        assert_eq!(
+            mount_position(&[foreign(), ours()], root, socket),
+            MountPosition::Top
+        );
+        assert_eq!(
+            mount_position(&[ours(), foreign()], root, socket),
+            MountPosition::Covered
+        );
+        assert_eq!(
+            mount_position(&[ours(), entry("/other", "foreign")], root, socket),
+            MountPosition::Top
+        );
+    }
+
+    #[test]
+    fn a_reported_mount_must_still_exist_at_teardown() {
+        let root = Path::new("/stoop-unmounted-test-root");
+        let socket = Path::new("/tmp/stoop-test-socket");
+        assert!(unmount(root, socket, true)
+            .unwrap_err()
+            .to_string()
+            .contains("disappeared before teardown"));
+        assert!(unmount(root, socket, false).is_ok());
+    }
+
+    #[test]
+    fn root_locks_are_exclusive_and_released_on_drop() {
+        let root = PathBuf::from(format!("/stoop-lock-test-{}", std::process::id()));
+        let locks = lock_roots(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            lock_roots(std::slice::from_ref(&root)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let other = root.with_extension("other");
+        drop(lock_roots(&[other]).unwrap());
+        drop(locks);
+        drop(lock_roots(&[root]).unwrap());
+    }
 }

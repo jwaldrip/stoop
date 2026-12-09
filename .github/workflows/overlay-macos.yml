@@ -1,0 +1,51 @@
+name: Overlay macOS proof
+
+on:
+  push:
+    branches: [main]
+    paths: &overlay_inputs
+      - 'src/**'
+      - 'shims/**'
+      - 'action/shared/metrics-exclusion.json'
+      - 'collector/badge/**'
+      - 'site/static/AGENTS.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/overlay-macos-proof.sh'
+      - '.github/workflows/overlay-macos.yml'
+  pull_request:
+    branches: [main]
+    paths: *overlay_inputs
+
+concurrency:
+  group: overlay-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Overlay proof (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+        with:
+          scope: overlay-macos-${{ matrix.runner }}
+      - name: Build the revision under test
+        shell: stoop sh {0}
+        env:
+          # The proof must use the current binary even if a previous build was recorded.
+          STOOP_FULL: '1'
+        run: cargo build --locked --bin stoop
+      - name: Exercise mounts and watchdog recovery
+        # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
+        run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
