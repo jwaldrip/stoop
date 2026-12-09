@@ -926,6 +926,15 @@ fn shared_open_and_delete_pending() {
     assert_eq!(u32at(&pending, 8), 0x103);
     let message = b.id - 1;
     let async_id = u64at(&pending, 32);
+    cancel(&mut b, message, async_id ^ 1);
+    b.stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(150)))
+        .unwrap();
+    let mut unexpected = [0u8; 1];
+    assert!(
+        matches!(&b.stream.read(&mut unexpected), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    );
+    b.stream.set_read_timeout(None).unwrap();
     cancel(&mut b, message, async_id);
     assert_eq!(u32at(&receive_async(&mut b), 8), 0xc0000120);
     let pending = b.call(10, &waiting);

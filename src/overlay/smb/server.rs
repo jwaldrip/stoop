@@ -631,12 +631,12 @@ struct WaitRequest {
     canceled: Arc<AtomicBool>,
 }
 struct PendingSet {
-    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    entries: Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>,
     workers: Vec<JoinHandle<()>>,
 }
 impl Drop for PendingSet {
     fn drop(&mut self) {
-        for value in self.entries.lock().unwrap().values() {
+        for (_, value) in self.entries.lock().unwrap().values() {
             value.store(true, Ordering::Release);
         }
         for worker in self.workers.drain(..) {
@@ -682,7 +682,7 @@ fn wait_request(
     wait: WaitRequest,
     shared: Arc<Shared>,
     output: Arc<Mutex<TcpStream>>,
-    entries: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    entries: Arc<Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>>,
 ) {
     let (status, body) = loop {
         if wait.canceled.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire) {
@@ -816,6 +816,13 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
             pos = end;
         }
         if spans.len() == 1 && le16(&packet, 12) == Some(12) {
+            if packet.len() != 68
+                || le16(&packet, 64) != Some(4)
+                || le16(&packet, 66) != Some(0)
+                || le32(&packet, 16).unwrap_or(0) & 2 == 0
+            {
+                return;
+            }
             let Some(key) = connection.key else {
                 return;
             };
@@ -823,13 +830,15 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                 return;
             }
             let _guard = shared.locks.namespace.lock().unwrap();
-            if let Some(cancel) = pending
+            if let Some((async_id, cancel)) = pending
                 .entries
                 .lock()
                 .unwrap()
                 .get(&le64(&packet, 24).unwrap())
             {
-                cancel.store(true, Ordering::Release);
+                if le64(&packet, 32) == Some(*async_id) {
+                    cancel.store(true, Ordering::Release);
+                }
             }
             continue;
         }
@@ -1001,9 +1010,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
                             credits,
                         );
                     } else {
-                        entries.insert(message, Arc::clone(&canceled));
-                        drop(entries);
                         let async_id = shared.locks.allocate();
+                        entries.insert(message, (async_id, Arc::clone(&canceled)));
+                        drop(entries);
                         put32(&mut reply, 8, 0x103);
                         mark_async(&mut reply, async_id, &key);
                         waits.push(WaitRequest {
