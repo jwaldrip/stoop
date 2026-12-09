@@ -7,6 +7,8 @@ on:
       - 'src/**'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/overlay_windows_termination.ps1'
+      - 'tests/overlay_windows_cargo.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -18,6 +20,8 @@ on:
       - 'src/run.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/overlay_windows_termination.ps1'
+      - 'tests/overlay_windows_cargo.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -68,6 +72,16 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: ./tests/overlay_windows_acceptance.ps1
+      - name: Build Cargo fixture through overlay
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, the fixture exercises the observer.
+        shell: pwsh
+        run: ./tests/overlay_windows_cargo.ps1
+      - name: Exercise termination and recovery
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this terminates the observer under test.
+        shell: pwsh
+        run: ./tests/overlay_windows_termination.ps1
       - name: Report Windows SMB client diagnostics
         if: failure()
         shell: pwsh
