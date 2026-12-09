@@ -199,7 +199,21 @@ impl Recorder {
             .seen
             .as_ref()
             .and_then(|seen| seen.get(path))
-            .is_some_and(|first| &first.seen != current);
+            .is_some_and(|first| {
+                if let Seen::Dir(stat) = current {
+                    let post = identity::Post::Dir {
+                        stat: *stat,
+                        names: None,
+                    };
+                    if matches!(
+                        identity::skip(&trace.footprint, Some(first), path, true, &post),
+                        Some(identity::Skip::OwnEntries)
+                    ) {
+                        return false;
+                    }
+                }
+                &first.seen != current
+            });
         if changed {
             let reason = format!("overlay input changed before write: {}", path.display());
             if !trace.unsound.contains(&reason) {
