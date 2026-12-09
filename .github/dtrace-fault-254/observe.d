@@ -3,6 +3,11 @@
 #pragma D option switchrate=10ms
 #pragma D option dynvarsize=16m
 
+int tree[pid_t];
+uint64_t image[pid_t];
+uint64_t watched[pid_t];
+int unmatched[pid_t];
+
 /* This is a separate DTrace consumer. It never changes the recorder's program or verdict. */
 BEGIN
 {
