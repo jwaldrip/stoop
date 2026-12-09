@@ -114,6 +114,7 @@ def selected_tier(output):
 
 
 def observed(binary, label, argv, root, env, store, log, mode, tier=None):
+    store.mkdir(parents=True, exist_ok=False)
     key = "matrix"
     run_env = env.copy()
     run_env["MATRIX_OBSERVER"] = mode
@@ -126,6 +127,11 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None):
                "--observer", mode, "--", *argv]
     first = execute(command, root, run_env, log.with_name(log.name + "-record.log"))
     proof, path = proof_at(store, key)
+    if path is not None:
+        snapshot = log.parent.parent / "proofs" / f"{log.name}.json"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, snapshot)
+        path = snapshot
     second = execute(command, root, run_env, log.with_name(log.name + "-skip.log"))
     reason = [line for line in first[1].splitlines() if "not traced" in line or "not recorded" in line]
     actual_tier = selected_tier(first[1]) if mode == "overlay" else None
@@ -245,6 +251,11 @@ def startup(binary, evidence, results, env, tiers):
                 status, output, seconds = execute(["/usr/bin/true"], root, env, log)
             else:
                 store = evidence / "startup-stores" / f"{label}-{repeat}"
+                try:
+                    store.mkdir(parents=True, exist_ok=False)
+                except FileExistsError:
+                    item["reason"] = f"startup store already exists: {store}"
+                    break
                 run_env = env.copy()
                 if observer == "overlay" and tier != "auto":
                     run_env["STOOP_OVERLAY_TIERS"] = tier
@@ -287,6 +298,7 @@ def network_observation(binary, evidence, results, env):
             output = root / "received.txt"
             output.unlink(missing_ok=True)
             store = evidence / "network-stores" / name
+            store.mkdir(parents=True, exist_ok=False)
             run_env = env.copy()
             argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "network",
                     "--observer", observer]
@@ -318,6 +330,7 @@ def fallback_control(binary, evidence, results, env, tiers):
         if observer == "overlay" and tier != "auto":
             run_env["STOOP_OVERLAY_TIERS"] = tier
         store = evidence / "exit-stores" / label
+        store.mkdir(parents=True, exist_ok=False)
         argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "exit-seven",
                 "--observer", observer, "--", "sh", "-c", "exit 7"]
         code, text, _ = execute(argv, root, run_env, evidence / "logs" / f"exit-seven-{label}.log")
@@ -334,6 +347,7 @@ def file_command(binary, evidence, results, env, tiers):
         output = evidence / f"gha-output-{tier}"
         output.write_bytes(b"")
         store = evidence / "file-command-stores" / tier
+        store.mkdir(parents=True, exist_ok=False)
         run_env = env.copy()
         run_env["GITHUB_OUTPUT"] = str(output)
         if tier != "auto":

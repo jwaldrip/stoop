@@ -45,6 +45,9 @@ def prepare(runner):
     result = _results(runner)
     _save(result)
     try:
+        for name in ("stores", "inner", "file-command-store"):
+            if (BASE / name).exists():
+                raise RuntimeError(f"recording store already exists: {BASE / name}")
         seed = BASE / "seed"
         fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed)
         modes = ("native", "dtrace", "overlay") if sys.platform == "darwin" else ("native", "overlay")

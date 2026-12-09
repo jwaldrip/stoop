@@ -2,8 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import aggregate
+import dominance
 import fixtures
 import linux
 import selection
@@ -42,6 +44,37 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(linux.selected_tier("stoop: overlay frontend=fuse tier=fuse-host"), "fuse-host")
         self.assertEqual(linux.selected_tier("stoop: mounted NFS with mount(2)"), "nfs-sudo")
         self.assertIsNone(linux.selected_tier("stoop: recorded"))
+
+    def test_observed_run_refuses_an_existing_store(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = root / "store"
+            store.mkdir()
+            with patch.object(linux, "execute") as execute:
+                with self.assertRaises(FileExistsError):
+                    linux.observed(root / "stoop", "ptrace", ["true"], root, {}, store,
+                                   root / "logs" / "run", "ptrace")
+                execute.assert_not_called()
+
+    def test_recorded_proof_is_snapshotted_before_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store, log = root / "stores" / "run", root / "logs" / "run"
+            proof = {"provenance": {"tracer": "ptrace-seccomp"}, "inputs": []}
+            calls = 0
+            def execute(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                path = store / "proofs" / "matrix.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"proofs": [proof] * calls}))
+                return 0, "MATRIX_WORKLOAD_OK", 0.1
+            with patch.object(linux, "execute", side_effect=execute):
+                _, loaded, snapshot = linux.observed(root / "stoop", "ptrace", ["true"],
+                                                     root, {}, store, log, "ptrace")
+            self.assertEqual(dominance.read_proof(snapshot), loaded)
+            with self.assertRaisesRegex(ValueError, "exactly one proof"):
+                dominance.read_proof(store / "proofs" / "matrix.json")
 
 
 class AggregateTests(unittest.TestCase):

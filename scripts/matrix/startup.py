@@ -43,6 +43,12 @@ def measure(binary, runner):
         results["modes"][label] = item
         for index in range(1, 21):
             store = BASE / "stores" / f"{mode}-{index:02}"
+            if mode != "native":
+                try:
+                    store.mkdir(parents=True, exist_ok=False)
+                except FileExistsError:
+                    item["reason"] = f"startup store already exists: {store}"
+                    break
             argv = command if mode == "native" else [str(binary), "run", "--root", str(root),
                     "--store", str(store), "--key", "startup", "--observer", mode, "--", *command]
             run_env = env.copy()
