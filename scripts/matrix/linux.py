@@ -139,11 +139,11 @@ def _failed(results, message):
     results["failures"].append(message)
 
 
-def run_corpus(binary, seed, evidence, results, env, repeats, tiers):
+def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
     work = evidence.parent / "work"
     work.mkdir(parents=True, exist_ok=True)
     modes = [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]
-    for workload in fixtures.WORKLOADS:
+    for workload in workloads:
         results["measurements"][workload] = {}
         for repeat in range(1, repeats + 1):
             trace_proof = None
@@ -345,10 +345,15 @@ def main():
     parser.add_argument("--repeats", type=int, required=True)
     parser.add_argument("--tiers", default="auto")
     parser.add_argument("--runner", required=True)
+    parser.add_argument("--workloads", default=",".join(fixtures.WORKLOADS))
+    parser.add_argument("--no-supplemental", action="store_true")
     args = parser.parse_args()
     tiers = [tier.strip() for tier in args.tiers.split(",") if tier.strip()]
-    if args.repeats < 1 or not tiers or any(tier not in {*TIERS, "auto"} for tier in tiers) or len(set(tiers)) != len(tiers):
-        raise SystemExit("repeats must be positive and tiers must be distinct known tiers")
+    workloads = [name.strip() for name in args.workloads.split(",") if name.strip()]
+    if (args.repeats < 1 or not tiers or any(tier not in {*TIERS, "auto"} for tier in tiers)
+            or len(set(tiers)) != len(tiers) or not workloads
+            or any(name not in fixtures.WORKLOADS for name in workloads)):
+        raise SystemExit("repeats must be positive and tiers and workloads must be valid")
     binary = args.binary.resolve()
     evidence = Path(os.environ["RUNNER_TEMP"]) / "matrix-evidence"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -359,12 +364,13 @@ def main():
     failed_setup = False
     try:
         seed = evidence.parent / "matrix-seed"
-        fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed)
-        run_corpus(binary, seed, evidence, results, env, args.repeats, tiers)
-        startup(binary, evidence, results, env, tiers)
-        network_observation(binary, evidence, results, env)
-        fallback_control(binary, evidence, results, env, tiers)
-        file_command(binary, evidence, results, env, tiers)
+        fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed, workloads)
+        run_corpus(binary, seed, evidence, results, env, args.repeats, tiers, workloads)
+        if not args.no_supplemental:
+            startup(binary, evidence, results, env, tiers)
+            network_observation(binary, evidence, results, env)
+            fallback_control(binary, evidence, results, env, tiers)
+            file_command(binary, evidence, results, env, tiers)
         mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
         remaining = [line for line in mounts.splitlines() if str(evidence.parent / "work") in line]
         results["checks"]["teardown"].append({"name": "normal exit mount cleanup", "passed": not remaining,
