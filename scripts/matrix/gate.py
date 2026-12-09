@@ -127,6 +127,14 @@ def inspect(result):
     if not isinstance(result, dict):
         return ["invalid results: expected an object"], ["invalid results: expected an object"], False
     findings, failures, missing = _tracer_findings(result)
+    unmeasured = result.get("not_measured_workloads", [])
+    if not isinstance(unmeasured, list):
+        findings.append("invalid not_measured_workloads list")
+        failures.append("invalid not_measured_workloads list")
+    else:
+        for workload in unmeasured:
+            findings.append(f"{workload}: not measured")
+            missing = True
     errors = result.get("failures", [])
     if not isinstance(errors, list):
         findings.append("invalid failures list")

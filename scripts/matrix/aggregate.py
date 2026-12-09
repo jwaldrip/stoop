@@ -11,6 +11,8 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+import fixtures
+
 
 def jobs_api(repository, run, attempt):
     page, jobs = 1, []
@@ -152,6 +154,7 @@ def combine(artifacts, expected, jobs):
                 item = copy.deepcopy(data)
                 item["proof_artifact"] = artifact.parent.name
                 result["startup"][mode] = item
+        result["not_measured_workloads"] = sorted(set(fixtures.WORKLOADS) - result["measurements"].keys())
         combined.append(result)
     return combined
 
