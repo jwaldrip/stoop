@@ -2331,3 +2331,55 @@ fn concurrent_appenders_do_not_overwrite_successful_writes() {
         "{contents:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn reparse_open_refuses_read_write_and_truncate() {
+    let host = Arc::new(TempHost::new());
+    let target = host.second.join("target.txt");
+    fs::write(&target, b"outside").unwrap();
+    std::os::unix::fs::symlink(&target, host.root.join("reparse")).unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let name = utf16("reparse");
+    let mut create = vec![0; 56];
+    p16(&mut create, 0, 57);
+    p32(&mut create, 24, 0x001f01ff);
+    p32(&mut create, 32, 7);
+    p32(&mut create, 36, 1);
+    p32(&mut create, 40, 0x00200040);
+    p16(&mut create, 44, 120);
+    p16(&mut create, 46, name.len() as u16);
+    create.extend(name);
+    let reply = client.call(5, &create);
+    assert_eq!(u32at(&reply, 8), 0);
+    let id = u64at(&reply, 128);
+    let mut read = vec![0; 48];
+    p16(&mut read, 0, 49);
+    p32(&mut read, 4, 1);
+    p64(&mut read, 16, id);
+    p64(&mut read, 24, id);
+    let mut write = vec![0; 48];
+    p16(&mut write, 0, 49);
+    p16(&mut write, 2, 112);
+    p32(&mut write, 4, 1);
+    p64(&mut write, 16, id);
+    p64(&mut write, 24, id);
+    write.push(b'X');
+    let mut truncate = vec![0; 32];
+    p16(&mut truncate, 0, 33);
+    truncate[2] = 1;
+    truncate[3] = 20;
+    p32(&mut truncate, 4, 8);
+    p16(&mut truncate, 8, 96);
+    p64(&mut truncate, 16, id);
+    p64(&mut truncate, 24, id);
+    truncate.extend_from_slice(&0u64.to_le_bytes());
+    let statuses = [
+        u32at(&client.call(8, &read), 8),
+        u32at(&client.call(9, &write), 8),
+        u32at(&client.call(17, &truncate), 8),
+    ];
+    assert_eq!(statuses, [0xc0000010; 3]);
+    assert_eq!(fs::read(target).unwrap(), b"outside");
+}
