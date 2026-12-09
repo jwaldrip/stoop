@@ -25,8 +25,8 @@ TIERS = {"fuse-userns": "overlay-fuse", "fuse-sudo": "overlay-fuse",
 
 
 def roots_for(root, env):
-    home = Path(env["HOME"])
-    candidates = [home / ".cargo", home / ".npm", home / ".rustup"]
+    home = env.get("HOME")
+    candidates = [Path(home) / name for name in (".cargo", ".npm", ".rustup")] if home else []
     if env.get("RUNNER_TOOL_CACHE"):
         candidates.append(Path(env["RUNNER_TOOL_CACHE"]))
     path_dirs = [Path(path) for path in env["PATH"].split(os.pathsep) if path]

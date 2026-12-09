@@ -11,6 +11,7 @@ import sys
 
 import dominance
 import fixtures
+import linux
 
 
 BASE = Path(os.environ.get("RUNNER_TEMP", ".")) / "matrix-portable"
@@ -136,8 +137,7 @@ def collect(runner, steps):
                 if tracer != expected:
                     result["failures"].append(f"{workload} {label}: tracer {tracer!r}, expected {expected}")
                 root = BASE / "cases" / mode / workload
-                inputs = dominance._entries(proof, "inputs", root)
-                count_inputs = sum(len(ids) for path, ids in inputs.items() if path == root or root in path.parents)
+                count_inputs = linux.root_count(proof, root, linux.roots_for(root, os.environ))
                 item["records"].append({"tracer": tracer, "tier": label if mode == "overlay" else None,
                                         "contract": provenance.get("contract"), "input_count": count_inputs,
                                         "duration_ms": proof.get("duration_ms"),
