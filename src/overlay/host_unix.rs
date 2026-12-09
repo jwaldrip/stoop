@@ -567,6 +567,10 @@ fn socket_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
             } else {
                 let mut addr: libc::sockaddr_un = std::mem::zeroed();
                 addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                #[cfg(target_os = "macos")]
+                {
+                    addr.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+                }
                 let bytes = name.to_bytes_with_nul();
                 if bytes.len() > addr.sun_path.len() {
                     error = libc::ENAMETOOLONG;
@@ -1327,6 +1331,65 @@ mod host_tests {
         let mut buffer = [0u8; 5];
         assert_eq!(host.read(node, 0, &mut buffer).unwrap().0, 5);
         assert_eq!(&buffer, b"other");
+    }
+
+    #[test]
+    fn namespace_and_attribute_operations_write_through() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host
+            .create(root, OsStr::new("dir"), NewKind::Dir { mode: 0o700 }, true)
+            .unwrap();
+        let (file, _) = host
+            .create(dir, OsStr::new("file"), NewKind::File { mode: 0o600 }, true)
+            .unwrap();
+        host.write(file, 0, b"hello").unwrap();
+        host.setattr(
+            file,
+            &SetAttr {
+                mode: Some(0o640),
+                size: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        host.link(file, dir, OsStr::new("hard")).unwrap();
+        let (hard, _) = host.lookup(dir, OsStr::new("hard")).unwrap();
+        assert_eq!(file, hard);
+        host.rename(dir, OsStr::new("file"), root, OsStr::new("moved"))
+            .unwrap();
+        host.create(
+            root,
+            OsStr::new("sym"),
+            NewKind::Symlink {
+                target: OsString::from("moved"),
+            },
+            true,
+        )
+        .unwrap();
+        host.create(
+            root,
+            OsStr::new("fifo"),
+            NewKind::Fifo { mode: 0o600 },
+            true,
+        )
+        .unwrap();
+        host.create(
+            root,
+            OsStr::new("sock"),
+            NewKind::Socket { mode: 0o600 },
+            true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(f.0.join("moved")).unwrap(), b"hel");
+        assert_eq!(
+            std::fs::read_link(f.0.join("sym")).unwrap(),
+            Path::new("moved")
+        );
+        assert_eq!(host.getattr(file).unwrap().mode, 0o640);
+        host.remove(root, OsStr::new("sock"), false).unwrap();
+        host.remove(root, OsStr::new("fifo"), false).unwrap();
     }
 }
 
