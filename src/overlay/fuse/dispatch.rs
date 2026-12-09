@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FUSE_MAJOR: u32 = 7;
 const FUSE_MINOR: u32 = 31;
-const MAX_WRITE: u32 = 128 * 1024;
+const MAX_WRITE: u32 = MAX_IO as u32;
 
 fn errno(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
@@ -88,40 +88,53 @@ fn attr(out: &mut Vec<u8>, id: u64, a: &Attr) {
     put_u32(out, 0);
 }
 
-fn entry(id: u64, a: &Attr) -> Vec<u8> {
+fn entry(state: &State, id: u64, a: &Attr) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     put_u64(&mut out, id);
     put_u64(&mut out, 0);
-    put_u64(&mut out, 0);
-    put_u64(&mut out, 0);
+    put_u64(&mut out, state.cache_validity());
+    put_u64(&mut out, state.cache_validity());
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
     attr(&mut out, id, a);
     out
 }
 
-fn attributes(id: u64, a: &Attr) -> Vec<u8> {
+fn negative_entry(state: &State) -> Vec<u8> {
+    let mut out = vec![0; 128];
+    out[16..24].copy_from_slice(&state.cache_validity().to_ne_bytes());
+    out
+}
+
+fn attributes(state: &State, id: u64, a: &Attr) -> Vec<u8> {
     let mut out = Vec::with_capacity(104);
-    put_u64(&mut out, 0);
+    put_u64(&mut out, state.cache_validity());
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
     attr(&mut out, id, a);
     out
 }
 
-fn opened(handle: u64) -> Vec<u8> {
+fn opened(handle: u64, keep_cache: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     put_u64(&mut out, handle);
-    put_u32(&mut out, 0);
+    put_u32(
+        &mut out,
+        if keep_cache {
+            wire::FOPEN_KEEP_CACHE
+        } else {
+            0
+        },
+    );
     put_u32(&mut out, 0);
     out
 }
 
 fn created(state: &State, dir: u64, node: Node, a: &Attr, open: bool) -> io::Result<Vec<u8>> {
     let id = state.inode(node, dir)?;
-    let mut out = entry(id, a);
+    let mut out = entry(state, id, a);
     if open {
-        out.extend_from_slice(&opened(id));
+        out.extend_from_slice(&opened(0, true));
     }
     Ok(out)
 }
@@ -130,7 +143,7 @@ fn one_name(body: &[u8]) -> io::Result<&OsStr> {
     component(wire::names(body, 1)?[0])
 }
 
-fn init(body: &[u8]) -> io::Result<Vec<u8>> {
+fn init(state: &State, body: &[u8]) -> io::Result<Vec<u8>> {
     let major = get_u32(body, 0)?;
     let minor = get_u32(body, 4)?;
     let mut out = Vec::with_capacity(64);
@@ -144,7 +157,20 @@ fn init(body: &[u8]) -> io::Result<Vec<u8>> {
     }
     let minor = minor.min(FUSE_MINOR);
     let readahead = get_u32(body, 8)?.min(MAX_WRITE);
-    let flags = get_u32(body, 12)? & (1 << 5); // FUSE_BIG_WRITES only.
+    let offered = get_u32(body, 12)?;
+    let mut supported = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
+    if minor >= 23 {
+        supported |= wire::FUSE_NO_OPEN_SUPPORT;
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if minor >= 28 && page_size > 0 {
+        supported |= wire::FUSE_MAX_PAGES;
+    }
+    let flags = offered & supported;
+    state.set_flags(flags);
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        eprintln!("stoop: fuse INIT offered=0x{offered:x} accepted=0x{flags:x}");
+    }
     put_u32(&mut out, minor);
     put_u32(&mut out, readahead);
     put_u32(&mut out, flags);
@@ -153,6 +179,14 @@ fn init(body: &[u8]) -> io::Result<Vec<u8>> {
     put_u32(&mut out, MAX_WRITE);
     if minor >= 23 {
         put_u32(&mut out, 1);
+        let max_pages = if flags & wire::FUSE_MAX_PAGES != 0 {
+            let page_size = page_size as usize;
+            ((MAX_IO + page_size - 1) / page_size).min(u16::MAX as usize) as u16
+        } else {
+            0
+        };
+        put_u16(&mut out, max_pages);
+        put_u16(&mut out, 0);
         out.resize(64, 0);
     }
     Ok(out)
@@ -215,16 +249,17 @@ fn readdir(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
     let offset = get_u64(req.body, 8)?;
     let size = (get_u32(req.body, 16)? as usize).min(MAX_IO);
     let directory = state.directory(handle, state.node(req.nodeid)?)?;
+    let listing = directory.listing(state.host.as_ref(), offset == 0)?;
     let mut out = Vec::with_capacity(size);
     let mut index = usize::try_from(offset).map_err(|_| errno(libc::EINVAL))?;
-    let count = directory.listing.entries.len().saturating_add(2);
+    let count = listing.entries.len().saturating_add(2);
     while index < count {
         let next = (index + 1) as u64;
         let (inode, name): (u64, &[u8]) = match index {
             0 => (req.nodeid, b"."),
             1 => (directory.parent, b".."),
             n => {
-                let item = &directory.listing.entries[n - 2];
+                let item = &listing.entries[n - 2];
                 (state.inode(item.node, req.nodeid)?, item.name.as_bytes())
             }
         };
@@ -263,18 +298,22 @@ fn access(req: &Request<'_>, a: &Attr) -> io::Result<()> {
 
 pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
     match req.opcode {
-        26 => init(req.body),
-        1 => {
-            let (node, a) = state
-                .host
-                .lookup(state.node(req.nodeid)?, one_name(req.body)?)?;
-            created(state, req.nodeid, node, &a, false)
-        }
+        26 => init(state, req.body),
+        1 => match state
+            .host
+            .lookup(state.node(req.nodeid)?, one_name(req.body)?)
+        {
+            Ok((node, a)) => created(state, req.nodeid, node, &a, false),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(negative_entry(state)),
+            Err(error) => Err(error),
+        },
         3 => Ok(attributes(
+            state,
             req.nodeid,
             &state.host.getattr(state.node(req.nodeid)?)?,
         )),
         4 => Ok(attributes(
+            state,
             req.nodeid,
             &state
                 .host
@@ -362,20 +401,21 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         14 => {
             get_u32(req.body, 0)?;
-            let a = state.host.getattr(state.node(req.nodeid)?)?;
+            let node = state.node(req.nodeid)?;
+            if state.flags() & wire::FUSE_NO_OPEN_SUPPORT != 0 {
+                return Err(errno(libc::ENOSYS));
+            }
+            let a = state.host.getattr(node)?;
             if a.kind == Kind::Dir {
                 return Err(errno(libc::EISDIR));
             }
             if a.kind == Kind::Symlink {
                 return Err(errno(libc::ELOOP));
             }
-            Ok(opened(req.nodeid))
+            Ok(opened(0, true))
         }
         15 => {
-            let handle = get_u64(req.body, 0)?;
-            if handle != req.nodeid {
-                return Err(errno(libc::EBADF));
-            }
+            get_u64(req.body, 0)?;
             let offset = get_u64(req.body, 8)?;
             let size = (get_u32(req.body, 16)? as usize).min(MAX_IO);
             let mut out = vec![0; size];
@@ -387,10 +427,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             Ok(out)
         }
         16 => {
-            let handle = get_u64(req.body, 0)?;
-            if handle != req.nodeid {
-                return Err(errno(libc::EBADF));
-            }
+            get_u64(req.body, 0)?;
             let offset = get_u64(req.body, 8)?;
             let size = get_u32(req.body, 16)? as usize;
             let data = req.body.get(40..).ok_or_else(wire::invalid)?;
@@ -422,7 +459,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             Ok(out)
         }
         18 => {
-            state.node(req.nodeid)?;
+            get_u64(req.body, 0)?;
             Ok(Vec::new())
         }
         20 | 30 => {
@@ -437,10 +474,10 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
                 }
             }
         }
-        25 => Err(errno(libc::ENOSYS)),
+        25 | 31..=33 => Err(errno(libc::ENOSYS)),
         27 => {
             get_u32(req.body, 0)?;
-            Ok(opened(state.open_directory(req.nodeid)?))
+            Ok(opened(state.open_directory(req.nodeid)?, false))
         }
         28 => readdir(state, req),
         29 => {

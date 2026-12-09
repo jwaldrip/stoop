@@ -11,7 +11,7 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKERS: usize = 4;
 const QUEUE: usize = 64;
@@ -24,6 +24,20 @@ struct Requests {
 }
 
 type RequestGate = Arc<(Mutex<Requests>, Condvar)>;
+
+struct TransportExit(RequestGate);
+
+impl Drop for TransportExit {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.0;
+        let mut requests = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !requests.stopping {
+            requests
+                .reply_error
+                .get_or_insert_with(|| "FUSE transport exited unexpectedly".to_string());
+        }
+    }
+}
 
 struct InFlight(RequestGate);
 
@@ -41,6 +55,7 @@ struct Active {
     stop: Arc<AtomicBool>,
     requests: RequestGate,
     threads: Vec<JoinHandle<()>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Running for Active {
@@ -48,30 +63,48 @@ impl Running for Active {
         &self.endpoint
     }
 
-    /// A WouldBlock result means a Host operation is still running; the caller must veto recording.
+    /// A WouldBlock result means a worker has not stopped; the caller must veto recording.
     fn shutdown(&mut self) -> io::Result<()> {
-        let (lock, changed) = &*self.requests;
+        let (lock, _) = &*self.requests;
         lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
         self.stop.store(true, Ordering::Release);
-        let mut failed = false;
         for thread in self.threads.drain(..) {
-            failed |= thread.join().is_err();
+            if thread.join().is_err() {
+                lock.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reply_error
+                    .get_or_insert_with(|| "FUSE transport thread panicked".to_string());
+            }
         }
-        if failed {
-            return Err(io::Error::other("FUSE transport thread panicked"));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let finished = self
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(JoinHandle::is_finished);
+            if finished {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "FUSE workers have not stopped",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for worker in workers.drain(..) {
+            if worker.join().is_err() {
+                lock.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reply_error
+                    .get_or_insert_with(|| "FUSE worker thread panicked".to_string());
+            }
         }
         let requests = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (requests, _) = changed
-            .wait_timeout_while(requests, Duration::from_millis(100), |state| {
-                state.in_flight != 0
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        if requests.in_flight != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "FUSE host requests remain in flight",
-            ));
-        }
         match &requests.reply_error {
             Some(error) => Err(io::Error::other(error.clone())),
             None => Ok(()),
@@ -129,15 +162,17 @@ impl Server for FuseServer {
             stop: Arc::clone(&stop),
             requests: Arc::new((Mutex::new(Requests::default()), Condvar::new())),
             threads: Vec::new(),
+            workers: Arc::new(Mutex::new(Vec::new())),
         };
         for (export, fd) in fds.into_iter().enumerate() {
             let requests = Arc::clone(&active.requests);
             let state = Arc::new(State::new(Arc::clone(&host), export as u32));
             let stopped = Arc::clone(&stop);
+            let workers = Arc::clone(&active.workers);
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let thread = thread::Builder::new()
                 .name(format!("stoop-fuse-{export}"))
-                .spawn(move || serve(fd, state, stopped, requests, ready_tx))?;
+                .spawn(move || serve(fd, state, stopped, requests, workers, ready_tx))?;
             active.threads.push(thread);
             ready_rx
                 .recv()
@@ -217,6 +252,7 @@ fn serve(
     state: Arc<State>,
     stop: Arc<AtomicBool>,
     gate: RequestGate,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     ready: mpsc::SyncSender<io::Result<()>>,
 ) {
     let wake_pair = UnixDatagram::pair().and_then(|(read, write)| {
@@ -231,6 +267,7 @@ fn serve(
             return;
         }
     };
+    let _transport_exit = TransportExit(Arc::clone(&gate));
     let (requests_tx, requests_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
     let requests_rx = Arc::new(Mutex::new(requests_rx));
     let (replies_tx, replies_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
@@ -265,9 +302,15 @@ fn serve(
                     let _ = wake.send(&[1]);
                 }
             });
-        if let Err(error) = spawn {
-            let _ = ready.send(Err(error));
-            return;
+        match spawn {
+            Ok(worker) => workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(worker),
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
         }
     }
     let _ = ready.send(Ok(()));

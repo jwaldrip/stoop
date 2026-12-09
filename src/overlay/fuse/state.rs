@@ -1,6 +1,7 @@
 use crate::overlay::{Host, Listing, Node};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Inodes {
@@ -38,8 +39,24 @@ impl Inodes {
 
 pub struct Directory {
     pub node: Node,
-    pub listing: Arc<Listing>,
     pub parent: u64,
+    snapshot: Mutex<DirectorySnapshot>,
+}
+
+struct DirectorySnapshot {
+    listing: Arc<Listing>,
+    started: bool,
+}
+
+impl Directory {
+    pub fn listing(&self, host: &dyn Host, rewind: bool) -> io::Result<Arc<Listing>> {
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if rewind && snapshot.started {
+            snapshot.listing = host.list(self.node, false)?;
+        }
+        snapshot.started = true;
+        Ok(Arc::clone(&snapshot.listing))
+    }
 }
 
 pub struct State {
@@ -47,17 +64,41 @@ pub struct State {
     inodes: Mutex<Inodes>,
     directories: Mutex<HashMap<u64, Arc<Directory>>>,
     next_handle: Mutex<u64>,
+    flags: AtomicU32,
+    cache_valid_seconds: u64,
 }
 
 impl State {
     pub fn new(host: Arc<dyn Host>, export: u32) -> Self {
         let root = host.root(export);
+        #[cfg(feature = "fault-injection")]
+        let zero_cache = std::env::var_os("STOOP_FUSE_ZERO_CACHE").is_some_and(|v| v == "1");
+        #[cfg(not(feature = "fault-injection"))]
+        let zero_cache = false;
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            let mode = if zero_cache { "zero" } else { "cached" };
+            eprintln!("stoop: fuse validity={mode}");
+        }
         Self {
             host,
             inodes: Mutex::new(Inodes::new(root)),
             directories: Mutex::new(HashMap::new()),
             next_handle: Mutex::new(0),
+            flags: AtomicU32::new(0),
+            cache_valid_seconds: if zero_cache { 0 } else { 86_400 },
         }
+    }
+
+    pub fn cache_validity(&self) -> u64 {
+        self.cache_valid_seconds
+    }
+
+    pub fn set_flags(&self, flags: u32) {
+        self.flags.store(flags, Ordering::Release);
+    }
+
+    pub fn flags(&self) -> u32 {
+        self.flags.load(Ordering::Acquire)
     }
 
     pub fn node(&self, id: u64) -> io::Result<Node> {
@@ -110,8 +151,11 @@ impl State {
                 handle,
                 Arc::new(Directory {
                     node,
-                    listing,
                     parent,
+                    snapshot: Mutex::new(DirectorySnapshot {
+                        listing,
+                        started: false,
+                    }),
                 }),
             );
         Ok(handle)

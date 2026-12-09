@@ -90,16 +90,21 @@ impl Kernel {
         assert_eq!(error, 0, "opcode {opcode}");
         body
     }
-    fn init(&mut self) {
+    fn init_flags(&mut self, offered: u32) -> Vec<u8> {
         let mut init = Vec::new();
-        for value in [7, 38, 256 * 1024, u32::MAX] {
+        for value in [7, 38, 256 * 1024, offered] {
             wire::put_u32(&mut init, value);
         }
         let reply = self.call(26, 0, &init);
         assert_eq!(wire::get_u32(&reply, 0).unwrap(), 7);
         assert_eq!(wire::get_u32(&reply, 4).unwrap(), 31);
-        assert_eq!(wire::get_u32(&reply, 12).unwrap(), 1 << 5);
-        assert_eq!(wire::get_u32(&reply, 20).unwrap(), 128 * 1024);
+        assert_eq!(wire::get_u32(&reply, 20).unwrap(), wire::MAX_IO as u32);
+        reply
+    }
+    fn init(&mut self) {
+        let offered = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
+        let reply = self.init_flags(offered);
+        assert_eq!(wire::get_u32(&reply, 12).unwrap(), offered);
     }
     fn lookup(&mut self, parent: u64, name: &str) -> u64 {
         let reply = self.call(1, parent, format!("{name}\0").as_bytes());
@@ -160,6 +165,8 @@ fn protocol_round_trip_uses_host_and_stable_directory_snapshots() {
     assert_eq!(wire::get_u64(&attr, 24).unwrap(), 6);
     let open = kernel.call(14, source, &open_body());
     let fh = wire::get_u64(&open, 0).unwrap();
+    assert_eq!(fh, 0);
+    assert_eq!(wire::get_u32(&open, 8).unwrap(), wire::FOPEN_KEEP_CACHE);
     assert_eq!(kernel.call(15, source, &read_body(fh, 1, 3)), b"bcd");
     let written = kernel.call(16, source, &write_body(fh, 2, b"XY"));
     assert_eq!(wire::get_u32(&written, 0).unwrap(), 2);
@@ -179,6 +186,8 @@ fn protocol_round_trip_uses_host_and_stable_directory_snapshots() {
     let file = kernel.call(35, 1, &create_body("new", 0o640));
     let new_node = wire::get_u64(&file, 0).unwrap();
     let new_fh = wire::get_u64(&file, 128).unwrap();
+    assert_eq!(new_fh, 0);
+    assert_eq!(wire::get_u32(&file, 136).unwrap(), wire::FOPEN_KEEP_CACHE);
     kernel.call(16, new_node, &write_body(new_fh, 0, b"new content"));
     let mut names = first;
     let mut cookie = 1;
@@ -193,6 +202,8 @@ fn protocol_round_trip_uses_host_and_stable_directory_snapshots() {
     assert!(names.iter().any(|(name, _)| name == "source"));
     assert!(names.iter().any(|(name, _)| name == "other"));
     assert!(!names.iter().any(|(name, _)| name == "new"));
+    let rewound = dir_names(&kernel.call(28, 1, &read_body(dh, 0, 4096)));
+    assert!(rewound.iter().any(|(name, _)| name == "new"));
     kernel.call(29, 1, &words64(&[dh]));
 
     let mut mkdir = vec![0; 8];
@@ -415,34 +426,30 @@ fn kernel_reads_and_partial_directory_pages_reach_the_recorder() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("data"), b"recorded").unwrap();
     fs::write(fixture.0.join("second"), b"also listed").unwrap();
-    let mut host = fixture.host();
+    let host = fixture.host();
     let mut kernel = Kernel::new(host.clone());
     kernel.init();
     let node = kernel.lookup(1, "data");
     kernel.call(14, node, &open_body());
     assert_eq!(kernel.call(15, node, &read_body(node, 0, 32)), b"recorded");
-    let absent = kernel.send(1, 1, b"absent\0");
-    assert_eq!(kernel.recv(absent).0, -libc::ENOENT);
+    let absent = kernel.call(1, 1, b"absent\0");
+    assert_eq!(wire::get_u64(&absent, 0).unwrap(), 0);
+    assert!(wire::get_u64(&absent, 16).unwrap() > 0);
     let dir = wire::get_u64(&kernel.call(27, 1, &open_body()), 0).unwrap();
     assert_eq!(
         dir_names(&kernel.call(28, 1, &read_body(dir, 0, 32)))[0].0,
         "."
     );
     kernel.server.shutdown().unwrap();
+    assert_eq!(
+        Arc::strong_count(&host),
+        1,
+        "FUSE workers retained the host"
+    );
     drop(kernel);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let host = loop {
-        match Arc::try_unwrap(host) {
-            Ok(host) => break host,
-            Err(remaining) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "FUSE workers did not release the host"
-                );
-                host = remaining;
-                std::thread::yield_now();
-            }
-        }
+    let host = match Arc::try_unwrap(host) {
+        Ok(host) => host,
+        Err(_) => panic!("FUSE workers did not release the host"),
     };
     let trace = host.finish();
     let touched = &trace.touched[&fixture.0.join("data")];
@@ -526,7 +533,7 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
         entered: Mutex::new(Some(tx)),
         gate: Arc::clone(&gate),
     });
-    let mut kernel = Kernel::new(host);
+    let mut kernel = Kernel::new(host.clone());
     kernel.init();
     let node = kernel.lookup(1, "data");
     kernel.call(14, node, &open_body());
@@ -540,4 +547,213 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
     let (lock, cond) = &*gate;
     *lock.lock().unwrap() = true;
     cond.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match kernel.server.shutdown() {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "FUSE workers did not finish");
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("unexpected shutdown error: {error}"),
+        }
+    }
+    assert_eq!(Arc::strong_count(&host), 1);
+}
+
+#[test]
+fn init_negotiates_only_supported_offered_capabilities() {
+    let fixture = Fixture::new();
+    let mut kernel = Kernel::new(fixture.host());
+    let reply = kernel.init_flags(u32::MAX);
+    let accepted = wire::get_u32(&reply, 12).unwrap();
+    let required = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES | wire::FUSE_NO_OPEN_SUPPORT;
+    assert_eq!(accepted & required, required);
+    assert_eq!(accepted & !(required | wire::FUSE_MAX_PAGES), 0);
+    if accepted & wire::FUSE_MAX_PAGES != 0 {
+        assert!(u16::from_ne_bytes(reply[28..30].try_into().unwrap()) > 0);
+    }
+    kernel.server.shutdown().unwrap();
+}
+
+#[test]
+fn open_negotiation_and_file_handles_follow_the_kernel_contract() {
+    for offered in [0, wire::FUSE_NO_OPEN_SUPPORT] {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("file"), b"abcdef").unwrap();
+        let mut kernel = Kernel::new(fixture.host());
+        let init = kernel.init_flags(offered);
+        assert_eq!(wire::get_u32(&init, 12).unwrap(), offered);
+        let node = kernel.lookup(1, "file");
+        let open = kernel.send(14, node, &open_body());
+        let (error, reply) = kernel.recv(open);
+        if offered == 0 {
+            assert_eq!(error, 0);
+            assert_eq!(wire::get_u64(&reply, 0).unwrap(), 0);
+            assert_eq!(wire::get_u32(&reply, 8).unwrap(), wire::FOPEN_KEEP_CACHE);
+        } else {
+            assert_eq!(error, -libc::ENOSYS);
+        }
+        for handle in [0, 0x1234_5678_9abc_def0] {
+            assert_eq!(kernel.call(15, node, &read_body(handle, 1, 3)), b"bcd");
+            let written = kernel.call(16, node, &write_body(handle, 2, b"c"));
+            assert_eq!(wire::get_u32(&written, 0).unwrap(), 1);
+            let mut sync = words64(&[handle]);
+            wire::put_u32(&mut sync, 0);
+            wire::put_u32(&mut sync, 0);
+            kernel.call(20, node, &sync);
+            kernel.call(18, node, &words64(&[handle, 0, 0]));
+        }
+        let created = kernel.call(35, 1, &create_body("created", 0o600));
+        assert_eq!(wire::get_u64(&created, 128).unwrap(), 0);
+        assert_eq!(
+            wire::get_u32(&created, 136).unwrap(),
+            wire::FOPEN_KEEP_CACHE
+        );
+        for opcode in [25, 31, 32, 33] {
+            let id = kernel.send(opcode, node, &words64(&[0, 0, 0]));
+            assert_eq!(kernel.recv(id).0, -libc::ENOSYS, "opcode {opcode}");
+        }
+        kernel.server.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn cache_override_requires_fault_injection_and_covers_all_timeouts() {
+    const CHILD: &str = "STOOP_FUSE_CACHE_OVERRIDE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "overlay::fuse::tests::cache_override_requires_fault_injection_and_covers_all_timeouts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("STOOP_FUSE_ZERO_CACHE", "1")
+            .env("STOOP_DEBUG", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("cache override child exercised"));
+        let mode = if cfg!(feature = "fault-injection") {
+            "zero"
+        } else {
+            "cached"
+        };
+        let marker = format!("stoop: fuse validity={mode}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line == marker));
+        return;
+    }
+    let expected = if cfg!(feature = "fault-injection") {
+        0
+    } else {
+        86_400
+    };
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("file"), b"data").unwrap();
+    let mut kernel = Kernel::new(fixture.host());
+    kernel.init();
+    let entry = kernel.call(1, 1, b"file\0");
+    let node = wire::get_u64(&entry, 0).unwrap();
+    assert_ne!(node, 0);
+    assert_eq!(wire::get_u64(&entry, 16).unwrap(), expected);
+    assert_eq!(wire::get_u64(&entry, 24).unwrap(), expected);
+    let attrs = kernel.call(3, node, &[]);
+    assert_eq!(wire::get_u64(&attrs, 0).unwrap(), expected);
+    let missing = kernel.call(1, 1, b"missing\0");
+    assert_eq!(wire::get_u64(&missing, 0).unwrap(), 0);
+    assert_eq!(wire::get_u64(&missing, 16).unwrap(), expected);
+    assert_eq!(wire::get_u64(&missing, 24).unwrap(), 0);
+    kernel.server.shutdown().unwrap();
+    println!("cache override child exercised");
+}
+
+#[test]
+fn unexpected_transport_exit_vetoes_shutdown() {
+    let fixture = Fixture::new();
+    let mut kernel = Kernel::new(fixture.host());
+    kernel.init();
+    kernel.socket.send(&[]).unwrap();
+    kernel.socket.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match kernel.socket.send(&[]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ECONNREFUSED) | Some(libc::ENOTCONN) | Some(libc::EPIPE)
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("unexpected socket error: {error}"),
+        }
+        assert!(Instant::now() < deadline, "FUSE transport did not exit");
+        std::thread::yield_now();
+    }
+    let error = kernel.server.shutdown().unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("FUSE transport exited unexpectedly"));
+    assert!(kernel.server.shutdown().is_err());
+}
+
+#[test]
+fn positive_and_negative_entries_and_attributes_have_long_validity() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("file"), b"data").unwrap();
+    let mut kernel = Kernel::new(fixture.host());
+    kernel.init();
+    let entry = kernel.call(1, 1, b"file\0");
+    let node = wire::get_u64(&entry, 0).unwrap();
+    assert_ne!(node, 0);
+    assert!(wire::get_u64(&entry, 16).unwrap() >= 3_600);
+    assert!(wire::get_u64(&entry, 24).unwrap() >= 3_600);
+    let attrs = kernel.call(3, node, &[]);
+    assert!(wire::get_u64(&attrs, 0).unwrap() >= 3_600);
+    let missing = kernel.call(1, 1, b"missing\0");
+    assert_eq!(wire::get_u64(&missing, 0).unwrap(), 0);
+    assert!(wire::get_u64(&missing, 16).unwrap() >= 3_600);
+    assert_eq!(wire::get_u64(&missing, 24).unwrap(), 0);
+    kernel.server.shutdown().unwrap();
+}
+
+#[test]
+fn large_reads_and_writes_use_the_supplied_file_handle() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("file"), b"").unwrap();
+    let host = fixture.host();
+    let state = super::state::State::new(host.clone(), 0);
+    let (node, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+    let inode = state.inode(node, 1).unwrap();
+    let data = vec![b'x'; 512 * 1024];
+    let write = write_body(123, 0, &data);
+    let request = wire::Request {
+        opcode: 16,
+        unique: 1,
+        nodeid: inode,
+        uid: 0,
+        gid: 0,
+        body: &write,
+    };
+    let written = super::dispatch::dispatch(&state, &request).unwrap();
+    assert_eq!(wire::get_u32(&written, 0).unwrap(), data.len() as u32);
+    let read = read_body(456, 0, data.len() as u32);
+    let request = wire::Request {
+        opcode: 15,
+        unique: 2,
+        nodeid: inode,
+        uid: 0,
+        gid: 0,
+        body: &read,
+    };
+    assert_eq!(super::dispatch::dispatch(&state, &request).unwrap(), data);
 }
