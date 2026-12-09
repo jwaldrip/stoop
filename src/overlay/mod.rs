@@ -180,7 +180,7 @@ pub trait Server {
 #[cfg(unix)]
 pub(crate) mod host_unix;
 #[cfg(windows)]
-mod host_windows;
+pub(crate) mod host_windows;
 mod nfs;
 mod recorder;
 #[cfg(unix)]
