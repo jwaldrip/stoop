@@ -26,6 +26,7 @@ struct Shared {
     host: Arc<dyn Host>,
     secret: String,
     clients: Mutex<Vec<TcpStream>>,
+    locks: Arc<super::locks::Locks>,
 }
 struct SmbRunning {
     endpoint: Endpoint,
@@ -56,6 +57,7 @@ impl Server for SmbServer {
             host,
             secret: secret.clone(),
             clients: Mutex::new(Vec::new()),
+            locks: Arc::new(super::locks::Locks::new()),
         });
         let state = Arc::clone(&shared);
         let thread = thread::spawn(move || {
@@ -63,12 +65,27 @@ impl Server for SmbServer {
             while !state.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let Ok(handle) = stream.try_clone() else {
                             continue;
                         };
-                        state.clients.lock().unwrap().push(handle);
+                        let mut clients = state.clients.lock().unwrap();
+                        if state.stop.load(Ordering::Acquire) {
+                            let _ = handle.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        clients.push(handle);
+                        drop(clients);
                         let shared = Arc::clone(&state);
-                        workers.push(thread::spawn(move || serve(stream, shared)));
+                        workers.push(thread::spawn(move || {
+                            let guard = stream.try_clone().ok();
+                            serve(stream, shared);
+                            if let Some(guard) = guard {
+                                let _ = guard.shutdown(Shutdown::Both);
+                            }
+                        }));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10))
@@ -158,14 +175,14 @@ struct Connection {
     files: super::files::Files,
 }
 impl Connection {
-    fn new() -> Self {
+    fn new(locks: Arc<super::locks::Locks>) -> Self {
         Self {
             negotiated: false,
             pending: None,
             session: 0,
             key: None,
             tree: false,
-            files: super::files::Files::new(),
+            files: super::files::Files::new(locks),
         }
     }
     fn request(&mut self, raw: &[u8], shared: &Shared) -> io::Result<Vec<u8>> {
@@ -317,7 +334,7 @@ impl Connection {
                     }
                 }
             }
-            5..=9 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
+            5..=10 | 14 | 16 | 17 if self.tree && out_tree == 1 => {
                 match self.files.dispatch(command, raw, shared.host.as_ref()) {
                     Ok(body) => (0, body),
                     Err(status) => (status, error_body()),
@@ -379,7 +396,7 @@ fn response(
     out
 }
 fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
-    let mut connection = Connection::new();
+    let mut connection = Connection::new(Arc::clone(&shared.locks));
     while !shared.stop.load(Ordering::Acquire) {
         let mut frame = [0u8; 4];
         if stream.read_exact(&mut frame).is_err() {

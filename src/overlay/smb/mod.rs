@@ -1,6 +1,8 @@
 mod auth;
 mod digest;
 mod files;
-mod server;
+mod locks;
+pub(super) mod server;
 
-pub use server::SmbServer;
+#[cfg(test)]
+mod tests;
