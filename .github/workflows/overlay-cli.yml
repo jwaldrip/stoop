@@ -1,0 +1,39 @@
+name: Overlay CLI proof (Linux)
+on:
+  push:
+    branches: [feat/overlay-s4-integration]
+    paths:
+      - 'src/overlay/**'
+      - 'src/run.rs'
+      - 'src/main.rs'
+      - 'src/shim/**'
+      - 'scripts/overlay-cli-proof.sh'
+      - '.github/workflows/overlay-cli.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    paths:
+      - 'src/overlay/**'
+      - 'src/run.rs'
+      - 'src/main.rs'
+      - 'src/shim/**'
+      - 'scripts/overlay-cli-proof.sh'
+      - '.github/workflows/overlay-cli.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NFS client utilities
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make
+      - name: Build stoop
+        run: cargo build --bin stoop
+      - name: Run the CLI proof through sudo helper
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop"

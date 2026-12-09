@@ -944,6 +944,57 @@ impl WireTrace {
             request.len().saturating_sub(64),
             reply.len().saturating_sub(64),
         );
+        if command == Some(5) && request.len() >= 120 {
+            let name = le16(request, 108)
+                .zip(le16(request, 110))
+                .and_then(|(offset, length)| {
+                    request.get(offset as usize..offset as usize + length as usize)
+                })
+                .map(|bytes| {
+                    String::from_utf16_lossy(
+                        &bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            eprintln!(
+                "stoop: SMB create name={name:?} desired={:?} attributes={:?} share={:?} disposition={:?} options={:?} status={:?} action={:?}",
+                le32(request, 88), le32(request, 92), le32(request, 96),
+                le32(request, 100), le32(request, 104), le32(reply, 8), le32(reply, 68)
+            );
+        }
+        if command == Some(17) && request.len() >= 96 {
+            let offset = le16(request, 72).unwrap_or(0) as usize;
+            let length = le32(request, 68).unwrap_or(0) as usize;
+            let data = offset
+                .checked_add(length)
+                .and_then(|end| request.get(offset..end));
+            let class = request[67];
+            let target = data
+                .filter(|data| matches!(class, 10 | 65) && data.len() >= 20)
+                .and_then(|data| {
+                    let len = le32(data, 16)? as usize;
+                    let bytes = data.get(20..20usize.checked_add(len)?)?;
+                    Some(String::from_utf16_lossy(
+                        &bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect::<Vec<_>>(),
+                    ))
+                });
+            eprintln!(
+                "stoop: SMB set info type={} class={} length={} flags={:?} root={:?} target={target:?} status={:?}",
+                request[66], class, length,
+                data.and_then(|data| le32(data, 0)),
+                data.and_then(|data| le64(data, 8)),
+                le32(reply, 8)
+            );
+        }
         if command == Some(16) && request.len() >= 72 {
             eprintln!(
                 "stoop: SMB query info type={} class={} output_length={:?} status={:?} response_body={}",
