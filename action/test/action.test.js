@@ -1204,3 +1204,40 @@ for (const shim of [false, true]) {
     }
   });
 }
+
+test('stoop children see runner credentials only where they need them', async () => {
+  const credentials = {ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token', ACTIONS_RUNTIME_TOKEN: 'runtime-token'};
+  const withCachedStore = (ctx) => {
+    ctx.env.STUB_ENV_LOG = path.join(ctx.env.RUNNER_TEMP, 'env.log');
+    const store = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store');
+    const prefix = path.relative(ctx.env.GITHUB_WORKSPACE, store).split(path.sep).join('/');
+    ctx.cacheApi = cacheFixture(async (_paths, keys) => ({key: keys.key, location: tarArchive([{name: `${prefix}/proof`, data: 'cached'}])}));
+    return ctx;
+  };
+  const seenBy = async (ctx) => new Map((await readFile(ctx.env.STUB_ENV_LOG, 'utf8')).trim().split('\n').map(JSON.parse)
+    .map((entry) => [entry.args.slice(0, 2).join(' '), entry.credentials]));
+
+  const record = withCachedStore(await context(credentials));
+  const recorded = await setup(record);
+  assert.equal(recorded.storeState, 'restored');
+  await writeFile(path.join(recorded.store, 'proof'), 'changed');
+  await finish({...record, state: recorded});
+  const seen = await seenBy(record);
+  assert.deepEqual([...seen.keys()].sort(),
+    ['--version', 'prune --local', 'prune --outputs', 'store attest', 'store verify', 'summary']);
+  for (const command of ['--version', 'store verify', 'summary', 'prune --local', 'prune --outputs']) {
+    assert.deepEqual(seen.get(command), [], `${command} must not see runner credentials`);
+  }
+  // The control: the log does report credentials, and attest is the one child that needs the OIDC pair.
+  assert.deepEqual(seen.get('store attest'), ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL']);
+
+  const check = withCachedStore(await context({...credentials, GITHUB_EVENT_NAME: 'pull_request'}));
+  const checked = await setup(check);
+  await finish({...check, state: checked});
+  const checkSeen = await seenBy(check);
+  assert.deepEqual([...checkSeen.keys()].sort(), ['--version', 'store verify', 'summary']);
+  for (const [command, names] of checkSeen) {
+    assert.deepEqual(names, [], `${command} on a check run must not see runner credentials`);
+  }
+});

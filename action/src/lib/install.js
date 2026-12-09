@@ -3,6 +3,7 @@ import {execFile as execFileCallback} from 'node:child_process';
 import {chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {childEnv} from './child-env.js';
 import {describe} from './log.js';
 import {targetFor, validateRelease} from './release.js';
 
@@ -205,7 +206,7 @@ async function shimResult(actionDir, binDir, windows, fields) {
 
 /** A binary the caller supplies runs once for its version. Nothing about it is verified. */
 async function installSupplied(binary, env, binDir, windows, target) {
-  const {stdout} = await runBinary(binary, ['--version'], {env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
+  const {stdout} = await runBinary(binary, ['--version'], {env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
   const match = /^stoop\s+(\S+)\s*$/.exec(stdout);
   if (!match) throw new Error('the binary did not report a stoop version');
   const version = match[1].replace(/[^A-Za-z0-9._-]/g, '_');
@@ -238,11 +239,11 @@ async function installRelease({env, binDir, release, assetTarget, target, testBa
   try {
     const archivePath = path.join(work, 'release.tar.gz');
     await writeFile(archivePath, archive, {mode: 0o600});
-    await execFile('tar', ['-xzf', archivePath, '-C', work, 'stoop'], {timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
+    await execFile('tar', ['-xzf', archivePath, '-C', work, 'stoop'], {env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
     const extracted = path.join(work, 'stoop');
     if (!(await lstat(extracted)).isFile()) throw new Error('release stoop is not a regular file');
     await chmod(extracted, 0o555);
-    const {stdout} = await runBinary(extracted, ['--version'], {timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
+    const {stdout} = await runBinary(extracted, ['--version'], {env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
     if (stdout.trim() !== `stoop ${release.version}`) throw new Error('release version mismatch');
     const file = path.join(binDir, 'stoop');
     await clearLaunchers(binDir);
