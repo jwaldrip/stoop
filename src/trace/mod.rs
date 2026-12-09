@@ -90,6 +90,21 @@ impl Provenance {
             contract: None,
         }
     }
+    /// The observe-only overlay records access through its selected roots.
+    pub fn overlay() -> Self {
+        Self {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            tracer: if cfg!(windows) {
+                "overlay-smb"
+            } else {
+                "overlay-nfs"
+            }
+            .into(),
+            version: version::OVERLAY_VERSION,
+            contract: Some(2),
+        }
+    }
 
     pub fn is_current(&self) -> bool {
         let (tracer, version) = current_tracer();
@@ -222,6 +237,8 @@ pub struct Trace {
     pub listings: HashMap<PathBuf, identity::ListSeen>,
     /// Paths hidden from an overlay directory listing, in host filesystem coordinates.
     pub(crate) overlay_hidden: HashSet<PathBuf>,
+    /// Hash of the active overlay view, absent for syscall observers.
+    pub(crate) overlay_view: Option<String>,
     /// Paths and inodes that the run may have modified.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub footprint: identity::Footprint,

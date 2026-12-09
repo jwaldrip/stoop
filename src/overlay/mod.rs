@@ -174,6 +174,8 @@ pub trait Server {
 #[cfg(unix)]
 mod host_unix;
 pub(crate) mod launch;
+#[cfg(target_os = "macos")]
+pub(crate) mod launch_unix;
 mod nfs;
 mod recorder;
 #[cfg(unix)]
