@@ -1,0 +1,87 @@
+//! Windows SMB launcher support.
+
+mod mapping;
+mod process;
+mod recovery;
+mod runner;
+
+pub(crate) use runner::{guard_main, launch, sweep};
+
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CompareStringOrdinal(
+        left: *const u16,
+        left_len: i32,
+        right: *const u16,
+        right_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+}
+
+fn same_component(left: &OsStr, right: &OsStr) -> bool {
+    let left: Vec<u16> = left.encode_wide().collect();
+    let right: Vec<u16> = right.encode_wide().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == 2 }
+}
+
+fn contains_root(parent: &Path, child: &Path) -> bool {
+    let mut child = child.components();
+    parent.components().all(|component| {
+        child
+            .next()
+            .is_some_and(|other| same_component(component.as_os_str(), other.as_os_str()))
+    })
+}
+
+fn validate_roots(roots: &[PathBuf]) -> io::Result<()> {
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no observed roots",
+        ));
+    }
+    for (index, root) in roots.iter().enumerate() {
+        if root
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+            || std::fs::canonicalize(root)? != *root
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "observed root is not canonical",
+            ));
+        }
+        for previous in &roots[..index] {
+            if contains_root(previous, root) || contains_root(root, previous) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "observed roots overlap",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_roots;
+
+    #[test]
+    fn rejects_duplicate_and_nested_roots() {
+        let child = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let root = child.parent().unwrap().to_path_buf();
+        assert!(validate_roots(&[root.clone(), root.clone()]).is_err());
+        assert!(validate_roots(&[root.clone(), child.clone()]).is_err());
+        assert!(validate_roots(&[child, root]).is_err());
+    }
+}
