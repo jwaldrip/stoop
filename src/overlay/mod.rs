@@ -169,4 +169,4 @@ pub trait Server {
         Self: Sized;
 }
 
-mod nfs;
+pub(crate) mod nfs;
