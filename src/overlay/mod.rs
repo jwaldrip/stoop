@@ -120,7 +120,9 @@ pub trait Host: Send + Sync {
     fn readlink(&self, node: Node) -> io::Result<OsString>;
     /// Reads up to `buf.len()` bytes at `offset`; the bool is true at end of file.
     fn read(&self, node: Node, offset: u64, buf: &mut [u8]) -> io::Result<(usize, bool)>;
-    /// Synchronous and write-through: the bytes are on the host when this returns.
+    /// Synchronous and write-through: the bytes are visible to every later host read when this
+    /// returns. It is not fsynced; the view lives for one stoop command, so crash durability is
+    /// not a goal and protocol servers may reply with the strongest stability class.
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr>;
     fn create(
         &self,
