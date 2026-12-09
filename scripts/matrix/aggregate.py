@@ -85,9 +85,28 @@ def combine(artifacts, expected, jobs):
         entries = groups[runner]
         first = entries[0][1]
         if not first.get("job_name"):
-            if len(entries) != 1:
-                raise ValueError(f"duplicate Linux result for {runner}")
             result = copy.deepcopy(first)
+            result["measurements"] = {}
+            result["startup"] = {}
+            result["failures"] = []
+            result["checks"] = {name: [] for name in ("dominance", "reuse", "file_command", "teardown")}
+            result["observations"] = {}
+            for artifact, sample in entries:
+                for workload, modes in sample.get("measurements", {}).items():
+                    if workload in result["measurements"]:
+                        raise ValueError(f"duplicate {runner} workload {workload}")
+                    result["measurements"][workload] = copy.deepcopy(modes)
+                    for data in result["measurements"][workload].values():
+                        for record in data.get("records", []):
+                            record["proof_artifact"] = artifact.parent.name
+                result["startup"].update(sample.get("startup", {}))
+                result["observations"].update(sample.get("observations", {}))
+                result["failures"].extend(sample.get("failures", []))
+                for name, checks in sample.get("checks", {}).items():
+                    copied = copy.deepcopy(checks)
+                    for check in copied:
+                        check["proof_artifact"] = artifact.parent.name
+                    result["checks"].setdefault(name, []).extend(copied)
         else:
             result = copy.deepcopy(first)
             result["measurements"] = {}
