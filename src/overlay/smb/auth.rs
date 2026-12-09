@@ -210,7 +210,8 @@ impl Exchange {
             | 0x0000_0004
             | 0x0200_0000
             | (flags & 0x10))
-            & flags;
+            & flags
+            | 0x0080_0000;
         let mut nonce = [0u8; 8];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -343,6 +344,17 @@ mod tests {
             .chunks_exact(2)
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn challenge_advertises_server_supplied_target_info() {
+        let mut negotiate = vec![0u8; 32];
+        negotiate[..8].copy_from_slice(NTLM);
+        negotiate[8..12].copy_from_slice(&1u32.to_le_bytes());
+        negotiate[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let (_, challenge) = Exchange::start(&negotiate).unwrap();
+        assert!(!field(&challenge, 40).unwrap().is_empty());
+        assert_ne!(u32le(&challenge, 20).unwrap() & 0x0080_0000, 0);
     }
 
     #[test]
