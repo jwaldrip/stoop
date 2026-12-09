@@ -189,4 +189,9 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(unix)]
+pub(crate) mod host_unix;
 pub(crate) mod nfs;
+mod recorder;
+#[cfg(unix)]
+pub(crate) mod trace_adapter;

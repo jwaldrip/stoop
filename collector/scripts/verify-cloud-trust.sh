@@ -161,6 +161,13 @@ while IFS= read -r email; do
   index=$((index + 1))
 done < <(jq -r '.[].email' "$dir/accounts.json")
 
+# Once the passes runtime exists, every deploy checks its dedicated bucket.
+if [[ $mode == gcp ]] && jq -e --arg email "stoop-metrics-passes-run@$project.iam.gserviceaccount.com" 'any(.[]; .email == $email)' "$dir/accounts.json" >/dev/null; then
+  capture "$dir/passes-bucket.json" gcloud storage buckets describe "gs://$project-passes" --raw --format=json
+  capture "$dir/passes-policy.json" gcloud storage buckets get-iam-policy "gs://$project-passes" --format=json
+  python3 "$checker" passes-bucket --project-id "$project" --project-number "$number" "$dir/passes-bucket.json" "$dir/passes-policy.json"
+fi
+
 if [[ $mode == preflight ]]; then
   capture "$dir/roles.json" gcloud iam roles list --project="$project" --show-deleted --format=json
   valid 'type == "array" and all(.[]; (.name | type) == "string") and ([.[].name] | length == (unique | length))' "$dir/roles.json"

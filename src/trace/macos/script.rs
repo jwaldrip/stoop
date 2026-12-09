@@ -202,7 +202,15 @@ static PATH_CALLS: &[PathCall] = &[
     },
     PathCall {
         names: &["linkat"],
-        args: &[rd_at(0, 1, "rd"), rd_at(2, 3, "wr")],
+        args: &[
+            Arg {
+                path: 1,
+                dirfd: Some(0),
+                op: "rd",
+                flags: Some(4),
+            },
+            rd_at(2, 3, "wr"),
+        ],
         read_at: ReadAt::Return,
     },
 ];
@@ -228,6 +236,21 @@ const FD_WRITE_CALLS: &[&str] = &[
     "fsetattrlist",
 ];
 
+/// Data writes need individual records only when protecting runtime hook scratch.
+const SHIM_WRITE_CALLS: &[&str] = &[
+    "write",
+    "write_nocancel",
+    "writev",
+    "writev_nocancel",
+    "pwrite",
+    "pwrite_nocancel",
+    "pwritev",
+    "pwritev_nocancel",
+];
+
+/// A shared mapping can later become writable without another file write syscall.
+const SHIM_MAP_CALLS: &[&str] = &["mmap"];
+
 /// Calls that make descriptors close, or copy one.
 const CLOSE_CALLS: &[&str] = &["close", "close_nocancel"];
 const DUP_CALLS: &[&str] = &["dup", "dup2", "fcntl", "fcntl_nocancel"];
@@ -242,6 +265,7 @@ const OTHER_MODELLED: &[&str] = &[
     "execve",
     "connect",
     "connect_nocancel",
+    "shm_open",
 ];
 
 /// Calls that reach other hosts or local services. A run that makes one is not recorded unless
@@ -467,7 +491,6 @@ const BENIGN: &[&str] = &[
     "getdtablesize",
     "pipe",
     "socketpair",
-    "shm_open",
     "shm_unlink",
     "sem_open",
     "sem_close",
@@ -563,6 +586,54 @@ fn probes(names: &[&str], available: &BTreeSet<String>, when: &str) -> Option<St
         .map(|name| format!("syscall::{name}:{when}"))
         .collect();
     (!found.is_empty()).then(|| found.join(",\n"))
+}
+
+/// System calls whose effects a shim recording must observe. Each is a call a host can make under
+/// its own name, so each needs its own probe: a probe for one name cannot show another.
+const REQUIRED_NAMES: &[&str] = &[
+    "open",
+    "open_nocancel",
+    "openat",
+    "openat_nocancel",
+    "mkdir",
+    "mkdirat",
+    "unlink",
+    "unlinkat",
+    "rmdir",
+    "rename",
+    "renameat",
+    "renameatx_np",
+    "link",
+    "linkat",
+    "symlink",
+    "symlinkat",
+    "truncate",
+    "chmod",
+    "chown",
+    "chflags",
+    "utimes",
+    "setxattr",
+    "setattrlist",
+    "fchmodat",
+    "chdir",
+    "fchdir",
+    "__pthread_chdir",
+    "__pthread_fchdir",
+    "posix_spawn",
+    "shm_open",
+];
+
+/// The first required system call that the host's DTrace has no probe for.
+pub(super) fn missing_name(available: &BTreeSet<String>) -> Option<&'static str> {
+    REQUIRED_NAMES
+        .iter()
+        .chain(FD_WRITE_CALLS)
+        .chain(SHIM_WRITE_CALLS)
+        .chain(SHIM_MAP_CALLS)
+        .chain(CLOSE_CALLS)
+        .chain(DUP_CALLS)
+        .copied()
+        .find(|name| !available.contains(*name))
 }
 
 const TIME: &str = "\tthis->s = timestamp / 1000000000;\n\tthis->n = timestamp % 1000000000;\n";
@@ -829,24 +900,48 @@ fn spawn_clauses() -> String {
 /// The whole program. `available` is the set of system calls this host can probe: a probe that
 /// does not exist makes the whole program fail to compile, so the clauses name only those.
 pub(super) fn build(available: &BTreeSet<String>) -> String {
+    build_program(available, false)
+}
+
+/// Include data-write and append-flag probes needed to protect runtime hook scratch.
+pub(super) fn build_with_shim(available: &BTreeSet<String>) -> String {
+    build_program(available, true)
+}
+
+fn build_program(available: &BTreeSet<String>, with_shim: bool) -> String {
     let mut out = String::new();
     out.push_str(
-        "#pragma D option quiet\n#pragma D option dynvarsize=128m\n#pragma D option strsize=1024\n#pragma D option switchrate=10ms\n\nint tree[pid_t];\nint done;\nint idle;\nint seen_root;\n\n",
+        "#pragma D option quiet\n#pragma D option dynvarsize=128m\n#pragma D option strsize=1024\n#pragma D option switchrate=10ms\n\nint tree[pid_t];\nuint64_t image[pid_t];\nint seen_thread[pid_t, uint64_t, uint64_t];\nint done;\nint idle;\nint seen_root;\n\n",
     );
-    out.push_str("BEGIN\n{\n\ttree[$1] = 1;\n\tprintf(\"READY\\n\");\n}\n\n");
+    out.push_str(
+        "BEGIN\n{\n\ttree[$1] = 1;\n\t@threads_seen = sum(0);\n\tprintf(\"READY\\n\");\n}\n\n",
+    );
+    // XNU's fdalloc, falloc, close, dup and SCM_RIGHTS installation are BSD paths
+    // (bsd/kern/kern_descrip.c, posix_shm.c and uipc_usrreq.c). Its Mach trap
+    // table (osfmk/kern/syscall_sw.c) has no direct calls to those fd operations.
+    // iokit_user_client_trap dispatches driver methods, including third-party code;
+    // none is known to alter fd tables, but published XNU cannot rule that out.
+    let _ = write!(
+        out,
+        "syscall:::entry\n/tree[pid] && seen_thread[pid, image[pid], (uint64_t)tid] == 0/\n{{\n\tseen_thread[pid, image[pid], (uint64_t)tid] = 1;\n\t@threads_seen = sum(1);\n{TIME}\tprintf(\"THREAD\\t%u.%u\\t%d\\t%llu\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (uint64_t)tid);\n}}\n\n"
+    );
     out.push_str(&spawn_clauses());
     out.push_str("proc:::exec\n/pid == $1/\n{\n\tseen_root = 1;\n}\n\n");
     let _ = write!(
         out,
-        "proc:::create\n/tree[pid] && arg0 != 0 && self->spawning/\n{{\n\ttree[args[0]->pr_pid] = 1;\n{TIME}\tprintf(\"SPAWNX\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, args[0]->pr_pid, tid);\n}}\n\n"
+        "proc:::create\n/tree[pid] && arg0 != 0 && self->spawning/\n{{\n\ttree[args[0]->pr_pid] = 1;\n\timage[args[0]->pr_pid] = image[args[0]->pr_pid] + 1;\n{TIME}\tprintf(\"SPAWNX\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, args[0]->pr_pid, tid);\n}}\n\n"
     );
     let _ = write!(
         out,
-        "proc:::create\n/tree[pid] && arg0 != 0 && !self->spawning/\n{{\n\ttree[args[0]->pr_pid] = 1;\n{TIME}\tprintf(\"SPAWN\\t%u.%u\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, args[0]->pr_pid);\n}}\n\n"
+        "proc:::create\n/tree[pid] && arg0 != 0 && !self->spawning/\n{{\n\ttree[args[0]->pr_pid] = 1;\n\timage[args[0]->pr_pid] = image[args[0]->pr_pid] + 1;\n{TIME}\tprintf(\"SPAWN\\t%u.%u\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, args[0]->pr_pid);\n}}\n\n"
     );
     let _ = write!(
         out,
         "proc:::exec\n/tree[pid] && arg0 != 0/\n{{\n\tthis->p = stringof(args[0]);\n{TIME}\tprintf(\"EV\\t%u.%u\\t%d\\texec\\t-\\t-\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, strlen(this->p), this->p);\n}}\n\n"
+    );
+    let _ = write!(
+        out,
+        "proc:::exec-success\n/tree[pid]/\n{{\n\timage[pid] = image[pid] + 1;\n{TIME}\tprintf(\"EXECOK\\t%u.%u\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid);\n}}\n\n"
     );
     let _ = write!(
         out,
@@ -929,6 +1024,22 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     ));
 
     // Descriptors.
+    if let Some(header) = probes(&["shm_open"], available, "entry") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid]/\n{{\n\tself->shmp = arg0;\n}}\n\n"
+        );
+    }
+    if let Some(header) = probes(&["shm_open"], available, "return") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid] && self->shmp != 0 && (int)arg0 >= 0/\n{{\n\tthis->p = copyinstr(self->shmp);\n{TIME}\tprintf(\"SHM\\t%u.%u\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, strlen(this->p), this->p);\n}}\n\n"
+        );
+        let _ = write!(
+            out,
+            "{header}\n/self->shmp != 0/\n{{\n\tself->shmp = 0;\n}}\n\n"
+        );
+    }
     out.push_str(&simple_clause(
         CLOSE_CALLS,
         available,
@@ -942,8 +1053,67 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     out.push_str(&simple_clause(
         FD_WRITE_CALLS,
         available,
-        &pid_line("FDW", "%d\\t%s", "(int)arg0, probefunc"),
+        &pid_line(
+            "FDW",
+            "%d\\t%s\\t%llu",
+            "(int)arg0, probefunc, (uint64_t)tid",
+        ),
     ));
+    if let Some(header) = probes(&["ftruncate"], available, "entry") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid]/\n{{\n\tself->shmwait = 1;\n}}\n\n"
+        );
+    }
+    if with_shim {
+        if let Some(header) = probes(SHIM_WRITE_CALLS, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg2 != 0/\n{{\n\tself->shmwait = 1;\n{TIME}{}}}\n\n",
+                pid_line(
+                    "FDW",
+                    "%d\\t%s\\t%llu",
+                    "(int)arg0, probefunc, (uint64_t)tid"
+                )
+            );
+        }
+        if let Some(header) = probes(SHIM_MAP_CALLS, available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/\n{{\n\tself->shmwait = 1;\n{TIME}{}}}\n\n",
+                pid_line("FDW", "%d\\t%s\\t%llu", "(int)arg4, \"mmap-shared\", (uint64_t)tid")
+            );
+        }
+        if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
+            let _ = write!(
+                out,
+                "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
+                pid_line(
+                    "FDW",
+                    "%d\\t%s\\t%llu",
+                    "(int)arg0, \"clear-append\", (uint64_t)tid"
+                )
+            );
+        }
+    }
+    if let Some(header) = probes(&["fcntl", "fcntl_nocancel"], available, "entry") {
+        let _ = write!(
+            out,
+            "{header}\n/tree[pid] && arg1 == 2/\n{{\n{TIME}{}}}\n\n",
+            pid_line("SHMFORGET", "%d", "(int)arg0")
+        );
+    }
+    let mut end_calls = vec!["ftruncate"];
+    if with_shim {
+        end_calls.extend(SHIM_WRITE_CALLS);
+        end_calls.extend(SHIM_MAP_CALLS);
+    }
+    if let Some(header) = probes(&end_calls, available, "return") {
+        let _ = write!(
+            out,
+            "{header}\n/self->shmwait/\n{{\n{TIME}\tprintf(\"FDEND\\t%u.%u\\t%d\\t%llu\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (uint64_t)tid);\n\tself->shmwait = 0;\n}}\n\n"
+        );
+    }
     if let Some(header) = probes(&["dup", "dup2"], available, "entry") {
         let _ = write!(
             out,
@@ -959,7 +1129,7 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     if let Some(header) = probes(DUP_CALLS, available, "return") {
         let _ = write!(
             out,
-            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0);\n\tself->isdup = 0;\n\tself->dupold = 0;\n}}\n\n"
+            "{header}\n/self->isdup/\n{{\n{TIME}\tprintf(\"DUP\\t%u.%u\\t%d\\t%d\\t%d\\t%s\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, self->dupold, (int)arg0, probefunc);\n\tself->isdup = 0;\n\tself->dupold = 0;\n}}\n\n"
         );
     }
 
@@ -990,7 +1160,7 @@ pub(super) fn build(available: &BTreeSet<String>) -> String {
     // The census: every system call of the tree, counted by name.
     out.push_str("syscall:::entry\n/tree[pid]/\n{\n\t@sys[probefunc] = count();\n}\n\n");
     out.push_str(
-        "END\n{\n\tprinta(\"AGG\\t%s\\t%@d\\n\", @sys);\n\tprinta(\"NETAGG\\t%s\\t%@d\\n\", @net);\n\tprintf(\"AGGEND\\n\");\n}\n",
+        "END\n{\n\tprinta(\"AGG\\t%s\\t%@d\\n\", @sys);\n\tprinta(\"NETAGG\\t%s\\t%@d\\n\", @net);\n\tprinta(\"THREADCOUNT\\t%@d\\n\", @threads_seen);\n\tprintf(\"AGGEND\\n\");\n}\n",
     );
     out
 }
@@ -1007,6 +1177,8 @@ mod tests {
         for list in [
             LIST_CALLS,
             FD_WRITE_CALLS,
+            SHIM_WRITE_CALLS,
+            SHIM_MAP_CALLS,
             CLOSE_CALLS,
             DUP_CALLS,
             OTHER_MODELLED,
@@ -1033,6 +1205,152 @@ mod tests {
         let program = build(&available);
         assert!(!program.contains("syscall::mkdirat:"));
         assert!(program.contains("syscall::mkdir:entry"));
+    }
+
+    #[test]
+    fn a_destructive_call_without_its_own_probe_is_named() {
+        let mut available = every_name();
+        assert_eq!(missing_name(&available), None);
+        available.remove("unlinkat");
+        assert_eq!(missing_name(&available), Some("unlinkat"));
+    }
+
+    #[test]
+    fn every_required_probe_is_needed_for_shim_scratch() {
+        let all = every_name();
+        for &name in REQUIRED_NAMES
+            .iter()
+            .chain(FD_WRITE_CALLS)
+            .chain(SHIM_WRITE_CALLS)
+            .chain(SHIM_MAP_CALLS)
+            .chain(CLOSE_CALLS)
+            .chain(DUP_CALLS)
+        {
+            let mut available = all.clone();
+            assert!(available.remove(name), "{name} missing from test baseline");
+            assert_eq!(missing_name(&available), Some(name));
+        }
+    }
+
+    #[test]
+    fn shim_data_writes_are_counted_only_when_nonempty() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        let headers = SHIM_WRITE_CALLS
+            .iter()
+            .map(|name| format!("syscall::{name}:entry"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let clause = shim
+            .split(&headers)
+            .nth(1)
+            .expect("shim data-write probes")
+            .split("\n}\n\n")
+            .next()
+            .unwrap();
+        assert!(clause.starts_with("\n/tree[pid] && arg2 != 0/\n{\n"));
+        assert!(clause.contains("self->shmwait = 1;"));
+        assert!(clause.contains(
+            "printf(\"FDW\\t%u.%u\\t%d\\t%d\\t%s\\t%llu\\n\", (unsigned int)this->s, (unsigned int)this->n, pid, (int)arg0, probefunc, (uint64_t)tid);"
+        ));
+        for name in SHIM_WRITE_CALLS {
+            assert!(!unhooked.contains(&format!("syscall::{name}:entry")));
+            let mut missing = available.clone();
+            missing.remove(*name);
+            assert_eq!(missing_name(&missing), Some(*name));
+            assert!(!build_with_shim(&missing).contains(&format!("syscall::{name}:entry")));
+        }
+    }
+
+    #[test]
+    fn shim_reports_clearing_append_without_changing_dup_handling() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        let header = "syscall::fcntl:entry,\nsyscall::fcntl_nocancel:entry";
+        let clear = format!(
+            "{header}\n/tree[pid] && arg1 == 4 && (arg2 & 0x8) == 0/\n{{\n{TIME}{}}}\n\n",
+            pid_line(
+                "FDW",
+                "%d\\t%s\\t%llu",
+                "(int)arg0, \"clear-append\", (uint64_t)tid"
+            )
+        );
+        assert!(shim.contains(&clear));
+        assert!(!unhooked.contains("clear-append"));
+        let dup = format!(
+            "{header}\n/tree[pid] && (arg1 == 0 || arg1 == 67)/\n{{\n\tself->dupold = (int)arg0;\n\tself->isdup = 1;\n}}\n\n"
+        );
+        assert!(shim.contains(&dup));
+        assert!(unhooked.contains(&dup));
+        for program in [&shim, &unhooked] {
+            assert!(program.contains("self->dupold, (int)arg0, probefunc"));
+        }
+        for name in ["fcntl", "fcntl_nocancel"] {
+            let mut missing = available.clone();
+            missing.remove(name);
+            assert_eq!(missing_name(&missing), Some(name));
+        }
+    }
+
+    #[test]
+    fn shared_memory_opens_report_successful_descriptor_and_name() {
+        let available = every_name();
+        for program in [build(&available), build_with_shim(&available)] {
+            assert!(program.contains("syscall::shm_open:entry\n/tree[pid]/"));
+            assert!(program.contains("self->shmp = arg0;"));
+            assert!(program.contains(
+                "syscall::shm_open:return\n/tree[pid] && self->shmp != 0 && (int)arg0 >= 0/"
+            ));
+            assert!(program.contains("copyinstr(self->shmp)"));
+            assert!(program.contains("printf(\"SHM\\t"));
+        }
+        assert!(!BENIGN.contains(&"shm_open"));
+        let mut missing = available;
+        missing.remove("shm_open");
+        assert_eq!(missing_name(&missing), Some("shm_open"));
+    }
+
+    #[test]
+    fn thread_detection_precedes_other_syscall_clauses_and_brackets_mappings() {
+        let program = build_with_shim(&every_name());
+        let first_thread = program
+            .find("syscall:::entry\n/tree[pid] && seen_thread")
+            .unwrap();
+        assert!(first_thread < program.find("syscall::posix_spawn:entry").unwrap());
+        assert!(first_thread < program.find("syscall::mmap:entry").unwrap());
+        assert!(!program.contains("mach_trap:::entry"));
+        assert!(program.contains("proc:::exec-success\n/tree[pid]/"));
+        assert!(program.contains("printf(\"FDEND\\t"));
+        assert!(program.contains("printa(\"THREADCOUNT\\t"));
+    }
+
+    #[test]
+    fn shim_reports_shared_file_mappings() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        assert!(shim.contains(
+            "syscall::mmap:entry\n/tree[pid] && arg1 != 0 && (arg3 & 0x1) != 0 && (arg3 & 0x1000) == 0 && (int)arg4 >= 0/"
+        ));
+        assert!(shim.contains("(int)arg4, \"mmap-shared\", (uint64_t)tid"));
+        assert!(!unhooked.contains("mmap-shared"));
+        let mut missing = available;
+        missing.remove("mmap");
+        assert_eq!(missing_name(&missing), Some("mmap"));
+    }
+
+    #[test]
+    fn positional_vector_writes_are_probed_only_for_shims() {
+        let available = every_name();
+        let shim = build_with_shim(&available);
+        let unhooked = build(&available);
+        for name in ["pwritev", "pwritev_nocancel"] {
+            assert_eq!(classify(name), Class::Known);
+            assert!(shim.contains(&format!("syscall::{name}:entry")));
+            assert!(!unhooked.contains(&format!("syscall::{name}:entry")));
+        }
     }
 
     #[test]
@@ -1071,6 +1389,18 @@ mod tests {
         assert_eq!(op_of("stat64", 0), Some("stat"));
         assert_eq!(op_of("symlink", 0), Some("wr"));
         assert!(program.contains("syscall::renameat:entry"));
+        let linkat = PATH_CALLS
+            .iter()
+            .find(|call| call.names == ["linkat"])
+            .unwrap();
+        assert_eq!(linkat.args[0].flags, Some(4));
+        let at_entry = program.contains("pid, probefunc, (int)arg0, (int)arg4, strlen(this->p0)");
+        let at_return = program.contains("self->efl = (int)arg4")
+            && program.contains("pid, probefunc, self->ed0, self->efl, strlen(this->p0)");
+        assert!(
+            at_entry || at_return,
+            "linkat source flags must reach the event"
+        );
     }
 
     #[test]
@@ -1105,7 +1435,7 @@ mod tests {
             return;
         }
         let path = std::env::temp_dir().join(format!("stoop-script-{}.d", std::process::id()));
-        let mut program = build(&every_name());
+        let mut program = build_with_shim(&every_name());
         if !privileged {
             // `args[]` of the proc provider is checked against the provider's own probes, which
             // an unprivileged compile does not have. The substitutes keep the types used.

@@ -28,11 +28,11 @@ run "bootstrap_resources" {
     error_message = "The default Firestore database must retain both deletion protections."
   }
   assert {
-    condition = toset(keys(google_firestore_field.expire_at)) == toset(["jobs", "projects"]) && alltrue([
+    condition = toset(keys(google_firestore_field.expire_at)) == toset(["jobs", "projects", "pathsets", "passes", "reservations"]) && alltrue([
       for field in google_firestore_field.expire_at :
       field.field == "expire_at" && length(field.ttl_config) == 1 && length(field.index_config) == 1 && length(one(field.index_config).indexes) == 0
     ])
-    error_message = "Both collections need TTL and no single-field indexing on expire_at."
+    error_message = "Every retained collection needs TTL and no single-field indexing on expire_at."
   }
   assert {
     condition     = google_secret_manager_secret_version.pkey.secret == "projects/stoop-ci-test/secrets/stoop-metrics-pkey" && google_secret_manager_secret_version.pkey.version == "1" && google_secret_manager_secret_version.pkey.deletion_policy == "PREVENT" && google_secret_manager_secret_version.pkey.secret_data_wo_version == "1" && !google_secret_manager_secret_version.pkey.is_secret_data_base64

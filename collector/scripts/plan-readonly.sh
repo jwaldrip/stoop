@@ -12,7 +12,7 @@ for key in "${!TF_LOG@}"; do unset "$key"; done
 dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stoop-plan.XXXXXXXX")
 trap 'rm -rf -- "$dir"' EXIT
 mkdir -p "$dir/collector/terraform" "$dir/collector/internal/store/firestore"
-cp -R collector/terraform/bootstrap collector/terraform/runtime collector/terraform/contract "$dir/collector/terraform/"
+cp -R collector/terraform/bootstrap collector/terraform/runtime collector/terraform/contract collector/terraform/passes "$dir/collector/terraform/"
 cp collector/internal/store/firestore/indexes.json "$dir/collector/internal/store/firestore/indexes.json"
 module="$dir/collector/terraform/$root"
 # The GCS backend initializes absent state by writing it, even with plan -lock=false.
@@ -52,8 +52,10 @@ terraform -chdir="$module" init -input=false -no-color -lockfile=readonly > "$lo
 }
 args=(-var="project_id=$METRICS_GCP_PROJECT")
 if [[ $root == runtime ]]; then
+  [[ ${STOOP_PASSES_PROVISIONED:-false} == true || ${STOOP_PASSES_PROVISIONED:-false} == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
   # No image has been pushed yet. This sentinel is never deployed.
-  args+=(-var="image=us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000" -var="commit_sha=$GITHUB_SHA")
+  args+=(-var="image=us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000" -var="commit_sha=$GITHUB_SHA"
+         -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var="passes_provisioned=${STOOP_PASSES_PROVISIONED:-false}")
 fi
 terraform -chdir="$module" plan -json -input=false -no-color -lock=false "${args[@]}" -out="$dir/plan.tfplan" > "$log" 2>&1 || {
   echo 'Read-only Terraform plan failed; no state or plan was published.' >&2

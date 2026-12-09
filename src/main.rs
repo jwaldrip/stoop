@@ -29,6 +29,8 @@ mod pathutil;
 #[allow(dead_code)]
 mod plan;
 mod proof;
+#[cfg(unix)]
+mod relay;
 mod run;
 #[allow(dead_code)]
 mod shim;
@@ -96,6 +98,7 @@ USAGE
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
+  stoop relay start|flush|stop                  share passes within this job
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
@@ -298,7 +301,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -306,6 +309,15 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         _ => "run".to_string(),
     };
+    if cmd == "relay" {
+        #[cfg(unix)]
+        return relay::command(&args);
+        #[cfg(not(unix))]
+        {
+            eprintln!("stoop: relay is not available on this platform");
+            return 2;
+        }
+    }
     if cmd == "doctor" {
         return doctor_command(&args);
     }
