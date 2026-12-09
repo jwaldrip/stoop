@@ -503,7 +503,7 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         drop(devices);
         let mut response = [0];
         control.read_exact(&mut response)?;
-        if response != [b'R'] {
+        if response != *b"R" {
             return Err(io::Error::other("FUSE observer did not start"));
         }
     }
@@ -564,7 +564,7 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         writeln!(control, "finished")?;
         let mut response = [0];
         control.read_exact(&mut response)?;
-        if response != [b'S'] {
+        if response != *b"S" {
             return Err(io::Error::other("FUSE observer did not stop"));
         }
     }

@@ -47,7 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the proof binary
         # stoop: unwrapped -- the binary being built is the observer under test
-        run: cargo build --locked --release --bin stoop --features fault-injection
+        run: cargo build --locked --bin stoop --features fault-injection
       - name: Exercise the private FUSE observer
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
-        run: bash scripts/overlay-fuse-proof.sh "$PWD/target/release/stoop"
+        run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"

@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 
 /// A single byte associates one SCM_RIGHTS descriptor with one message.
 pub(crate) fn send_fd(socket: &UnixStream, fd: RawFd) -> io::Result<()> {
-    let mut byte = [b'F'];
+    let mut byte = *b"F";
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: byte.len(),
@@ -68,7 +68,7 @@ pub(crate) fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
         }
     };
     let mut fds = Vec::new();
-    let mut valid = received == 1 && byte == [b'F'] && msg.msg_flags & libc::MSG_CTRUNC == 0;
+    let mut valid = received == 1 && byte == *b"F" && msg.msg_flags & libc::MSG_CTRUNC == 0;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {

@@ -181,7 +181,7 @@ fn init(state: &State, body: &[u8]) -> io::Result<Vec<u8>> {
         put_u32(&mut out, 1);
         let max_pages = if flags & wire::FUSE_MAX_PAGES != 0 {
             let page_size = page_size as usize;
-            ((MAX_IO + page_size - 1) / page_size).min(u16::MAX as usize) as u16
+            MAX_IO.div_ceil(page_size).min(u16::MAX as usize) as u16
         } else {
             0
         };
