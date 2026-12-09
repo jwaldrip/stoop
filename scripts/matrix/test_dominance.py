@@ -1,5 +1,9 @@
 import copy
+import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import dominance
@@ -125,6 +129,24 @@ class DominanceTests(unittest.TestCase):
         failures = compare(trace, overlay, roots=(checkout,), checkout=checkout)
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0]["path"], checkout + "/link")
+
+    def test_cli_reads_stores_and_reports_the_missing_input(self):
+        trace = proof("ptrace-seccomp", [entry("input", "f:original")])
+        overlay = proof("overlay-nfs", [entry("input", "f:original")])
+        with tempfile.TemporaryDirectory() as directory:
+            trace_path = Path(directory) / "trace.json"
+            overlay_path = Path(directory) / "overlay.json"
+            trace_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [trace]}))
+            overlay_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [overlay]}))
+            command = [sys.executable, str(Path(dominance.__file__)), str(trace_path),
+                       str(overlay_path), "--checkout", CHECKOUT, "--root", CHECKOUT]
+            success = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(success.returncode, 0, success.stderr)
+            overlay["inputs"] = []
+            overlay_path.write_text(json.dumps({"v": 4, "key": "t", "proofs": [overlay]}))
+            failure = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(failure.returncode, 1, failure.stderr)
+            self.assertEqual(json.loads(failure.stdout)[0]["path"], CHECKOUT + "/input")
 
 
 if __name__ == "__main__":
