@@ -1151,6 +1151,23 @@ fn explicit_loopback_bind_uses_requested_address() {
     let _stream = TcpStream::connect(actual).unwrap();
     server.shutdown().unwrap();
 }
+#[test]
+fn prebound_listener_requires_loopback_and_reports_its_address() {
+    let host = Arc::new(TempHost::new());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut server = SmbServer::start_with_listener(host.clone(), listener).unwrap();
+    assert!(matches!(server.endpoint().bind, Bind::Address(actual) if actual == address));
+    assert_eq!(server.endpoint().port, Some(address.port()));
+    let _client = TcpStream::connect(address).unwrap();
+    server.shutdown().unwrap();
+
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let error = SmbServer::start_with_listener(host, listener)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
 
 fn open_named(c: &mut Client, name: &str, disposition: u32) -> (u32, u64) {
     let name = utf16(name);

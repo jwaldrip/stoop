@@ -55,9 +55,23 @@ impl Server for SmbServer {
                 ))
             }
         };
-        let listener = TcpListener::bind(address)?;
+        Self::start_with_listener(host, TcpListener::bind(address)?)
+    }
+}
+impl SmbServer {
+    pub(crate) fn start_with_listener(
+        host: Arc<dyn Host>,
+        listener: TcpListener,
+    ) -> io::Result<Box<dyn Running>> {
+        let address = listener.local_addr()?;
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SMB requires TCP loopback",
+            ));
+        }
         listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
+        let port = address.port();
         let mut random = [0u8; 32];
         SystemRandom::new()
             .fill(&mut random)
@@ -141,11 +155,7 @@ impl Server for SmbServer {
         })?;
         Ok(Box::new(SmbRunning {
             endpoint: Endpoint {
-                bind: if matches!(bind, Bind::Loopback { .. }) {
-                    Bind::Loopback { port: Some(port) }
-                } else {
-                    Bind::Address(SocketAddr::new(address.ip(), port))
-                },
+                bind: Bind::Address(address),
                 port: Some(port),
                 secret,
             },
