@@ -995,16 +995,16 @@ fn run_command(
         if owner_state(control, false).is_err() {
             abandoned = true;
             break;
-            if unsafe { libc::getpgid(pid) } == pid {
-                let pending = GUARD_SIGNALS.swap(0, Ordering::SeqCst);
-                for signal in super::FORWARDED_SIGNALS {
-                    if pending & super::signal_bit(signal) != 0
-                        && unsafe { libc::kill(-pid, signal) } != 0
-                    {
-                        let failure = io::Error::last_os_error();
-                        if failure.raw_os_error() != Some(libc::ESRCH) {
-                            error = Some(failure.to_string());
-                        }
+        }
+        if unsafe { libc::getpgid(pid) } == pid {
+            let pending = GUARD_SIGNALS.swap(0, Ordering::SeqCst);
+            for signal in super::FORWARDED_SIGNALS {
+                if pending & super::signal_bit(signal) != 0
+                    && unsafe { libc::kill(-pid, signal) } != 0
+                {
+                    let failure = io::Error::last_os_error();
+                    if failure.raw_os_error() != Some(libc::ESRCH) {
+                        error = Some(failure.to_string());
                     }
                 }
             }
@@ -1217,5 +1217,74 @@ mod tests {
         let second = lock_at(&base, root).unwrap();
         drop(second);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn forwards_sigterm_to_running_process_group() {
+        const CHILD: &str = "STOOP_TEST_FUSE_GUARD_SIGNAL_CHILD";
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = PathBuf::from(directory);
+            let ready = directory.join("command-ready");
+            install_signals().unwrap();
+            let mut signaler = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "while [ ! -f \"$1\" ]; do /bin/sleep 0.01; done; kill -TERM \"$2\"",
+                    "signaler",
+                ])
+                .arg(&ready)
+                .arg(std::process::id().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let request = Request {
+                argv: vec![
+                    b"/bin/sh".to_vec(),
+                    b"-c".to_vec(),
+                    b"printf ready > \"$1\"; exec /bin/sleep 3".to_vec(),
+                    b"workload".to_vec(),
+                    ready.as_os_str().as_bytes().to_vec(),
+                ],
+                env: Vec::new(),
+                cwd: directory.as_os_str().as_bytes().to_vec(),
+                roots: vec![directory.as_os_str().as_bytes().to_vec()],
+                stdin_null: true,
+                stdout_null: true,
+                stderr_null: true,
+            };
+            let (_owner, control) = UnixStream::pair().unwrap();
+            let (status, error, abandoned) = run_command(&control, &request, &mut []);
+            let _ = signaler.kill();
+            let _ = signaler.wait();
+            assert!(!abandoned);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(status, Some(libc::SIGTERM));
+            return;
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "stoop-guard-signal-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let full_name = concat!(
+            module_path!(),
+            "::forwards_sigterm_to_running_process_group"
+        );
+        let test_name = full_name.split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, &directory)
+            .spawn()
+            .unwrap();
+        let result = wait_child(&mut child, Duration::from_secs(8), None);
+        if result.is_err() {
+            let _ = stop_helper(&mut child);
+        }
+        let _ = fs::remove_dir_all(&directory);
+        assert!(result.unwrap().success());
     }
 }
