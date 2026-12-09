@@ -215,7 +215,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         .take()
         .ok_or_else(|| io::Error::other("missing watchdog readiness pipe"))
         .and_then(|mut output| output.read_exact(&mut ready));
-    if armed.is_err() || ready != [b'R'] {
+    if armed.is_err() || ready != *b"R" {
         let _ = guard.kill();
         let _ = guard.wait();
         return Err(error(
