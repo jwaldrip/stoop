@@ -263,10 +263,14 @@ def startup(binary, evidence, results, env, tiers):
                            "--key", "startup", "--observer", observer, "--", "/usr/bin/true"]
                 status, output, seconds = execute(command, root, run_env, log)
                 proof, _ = proof_at(store, "startup")
-                tracer = ((proof or {}).get("provenance") or {}).get("tracer")
+                provenance = (proof or {}).get("provenance") or {}
+                tracer = provenance.get("tracer")
                 expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
-                if proof is None or (expected and tracer != expected) or (observer == "overlay" and not str(tracer).startswith("overlay-")):
-                    item["reason"] = f"missing or wrong proof; tracer {tracer!r}; exit {status}: {output.strip()}"
+                if (proof is None or (expected and tracer != expected)
+                        or (observer == "overlay" and (not str(tracer).startswith("overlay-")
+                                                       or provenance.get("contract") != 2))):
+                    item["reason"] = (f"missing or wrong proof; tracer {tracer!r}; "
+                                      f"contract {provenance.get('contract')!r}; exit {status}: {output.strip()}")
                     break
             if status != 0:
                 item["reason"] = f"exit {status}: {output.strip()}"

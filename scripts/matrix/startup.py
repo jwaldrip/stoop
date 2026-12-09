@@ -77,8 +77,9 @@ def measure(binary, runner):
                 provenance = proof.get("provenance") or {}
                 tracer = provenance.get("tracer")
                 expected = "dtrace" if mode == "dtrace" else "overlay-nfs" if label == "nfs" else "overlay-smb"
-                if tracer != expected:
-                    item["reason"] = f"tracer {tracer!r}, expected {expected}; exit {process.returncode}: {process.stdout.strip()}"
+                if tracer != expected or (mode == "overlay" and provenance.get("contract") != 2):
+                    item["reason"] = (f"tracer {tracer!r}, contract {provenance.get('contract')!r}; "
+                                      f"expected {expected}, overlay contract 2; exit {process.returncode}: {process.stdout.strip()}")
                     break
                 item["proof_duration_ms"].append(proof.get("duration_ms"))
                 destination = evidence / "proofs" / mode / f"{index:02}"

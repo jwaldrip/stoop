@@ -44,6 +44,23 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("p50_ms", result["modes"]["nfs"])
             self.assertIn("not traced (mount refused)", result["modes"]["nfs"]["reason"])
 
+    def test_overlay_with_wrong_contract_is_not_a_startup_sample(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(startup, "BASE", Path(temp) / "matrix"), \
+             patch.object(startup.sys, "platform", "darwin"):
+            def run(argv, **kwargs):
+                if argv[0] == "sudo":
+                    return subprocess.CompletedProcess(argv, 1, stdout="dtrace unavailable")
+                if "--observer" in argv:
+                    store = Path(argv[argv.index("--store") + 1]) / "proofs"
+                    store.mkdir(parents=True)
+                    (store / "startup.json").write_text(json.dumps({"proofs": [{
+                        "provenance": {"tracer": "overlay-nfs", "contract": 1}}]}))
+                return subprocess.CompletedProcess(argv, 0, stdout="")
+            with patch.object(startup.subprocess, "run", side_effect=run):
+                result = startup.measure(Path("/fake/stoop"), "macos-latest")
+            self.assertEqual(result["modes"]["nfs"]["samples_ms"], [])
+            self.assertIn("contract 1", result["modes"]["nfs"]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
